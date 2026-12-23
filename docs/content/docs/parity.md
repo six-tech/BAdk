@@ -31,8 +31,8 @@ order: 40
 
 Full parity is being built crate-by-crate with mandatory module-by-module checklists:
 
-1. **Epic 1 — Core Ontology & Governance:** `badk_core`, `badk_awp_types`, `badk_action`
-2. **Epic 2 — Storage & Persistence:** `badk_session`, `badk_memory`, `badk_artifact`, `badk_storage` (real PG/Redis/KV/SQLite/file backends)
+1. **Epic 1 — Core Ontology & Governance (`Done — 100%`):** `badk_core` (`69,364` src LOC, `212` tests, all `19` conformance suites), `badk_awp_types` (`9,110` src LOC, `37` tests), `badk_action` (`2,013` src LOC, `41` tests)
+2. **Epic 2 — Storage & Persistence (`In Progress`):** `badk_session`, `badk_memory`, `badk_artifact`, `badk_storage` (real PG/Redis/KV/SQLite/file backends + Aspire Postgres/Redis E2E)
 3. **Epic 3 — Tools, MCP, Devtools, Code, Sandbox & RAG:** `badk_tool`, `badk_tool_mcp`, `badk_devtools`, `badk_code`, `badk_codeact`, `badk_sandbox`, `badk_rag`
 4. **Epic 4 — LLM Providers, Local LLM, GCP & Telemetry:** `badk_gemini`, `badk_anthropic`, `badk_model`, `badk_local_llm`, `badk_gcp`, `badk_telemetry`
 5. **Epic 5 — Agents, Graph, Runner, Governance & Eval:** `badk_plugin`, `badk_retry_reflect`, `badk_guardrail`, `badk_skill`, `badk_auth`, `badk_agent`, `badk_graph`, `badk_runner`, `badk_managed`, `badk_eval`

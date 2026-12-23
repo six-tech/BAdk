@@ -38,8 +38,8 @@ Full parity is executed crate-by-crate with mandatory file-by-file module checkl
 
 | Epic | Target Packages | Scope | Status |
 | --- | --- | --- | --- |
-| **Epic 1** | `badk_core`, `badk_awp_types`, `badk_action` | Full 97-file `adk-core`, 27-file `awp-types`, 4-file `adk-action` module & test parity | Planned (Next) |
-| **Epic 2** | `badk_session`, `badk_memory`, `badk_artifact`, `badk_storage` | Real PG/Redis/KV/SQLite/file backends, migrations, transactions, conformance suites | Planned |
+| **Epic 1** | `badk_core`, `badk_awp_types`, `badk_action` | Full 97-file `adk-core`, 27-file `awp-types`, 4-file `adk-action` module & test parity (`134` src files / `80,487` LOC, `16` test files / `12,910` LOC, `290` tests, `59` seeded properties, all `19` conformance suites) | **Done (100%)** |
+| **Epic 2** | `badk_session`, `badk_memory`, `badk_artifact`, `badk_storage` | Real PG/Redis/KV/SQLite/file backends, migrations, transactions, conformance suites, Aspire Postgres/Redis E2E | In Progress |
 | **Epic 3** | `badk_tool`, `badk_tool_mcp`, `badk_devtools`, `badk_code`, `badk_codeact`, `badk_sandbox`, `badk_rag` | Full MCP suite, builtin/advisor/vertex tools, real devtools, sandbox/code/RAG | Planned |
 | **Epic 4** | `badk_gemini`, `badk_anthropic`, `badk_model`, `badk_local_llm`, `badk_gcp`, `badk_telemetry` | Full multi-provider wire/API parity, pricing, GGUF, GCP, OTel, all provider fixtures | Planned |
 | **Epic 5** | `badk_plugin`, `badk_retry_reflect`, `badk_guardrail`, `badk_skill`, `badk_auth`, `badk_agent`, `badk_graph`, `badk_runner`, `badk_managed`, `badk_eval` | Full agents (`codeact`/`team`/`ambient`), full `StateGraph`, `Runner`, `auth`, `eval`, durability gates | Planned |
