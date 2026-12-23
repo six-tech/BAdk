@@ -1,0 +1,286 @@
+/// RealtimeAgent and non-blocking concurrent RealtimeRunner (parallel tool dispatch + single create_response).
+namespace badk_realtime
+
+/// Service seam invoked by `RealtimeRunner` to execute tool calls concurrently beside the audio loop.
+pub shareable service RealtimeToolExecutor {
+    fn execute_call(call_id: str, name: str, args: badk_core.JsonValue) -> ToolResponse
+}
+
+/// Declarative realtime voice agent combining config, instructions, and toolset.
+@derive(Eq)
+pub struct RealtimeAgent {
+    pub name: str
+    pub description: str
+    pub config: RealtimeConfig
+    pub toolset: badk_tool.BasicToolset
+}
+
+/// Creates a new `RealtimeAgent` with default `RealtimeConfig`.
+pub fn RealtimeAgent.new(name: view str, model: view str, instructions: view str) -> RealtimeAgent {
+    let config = RealtimeConfig.new(model)
+    config.instructions = instructions.to_owned()
+    RealtimeAgent {
+        name: name.to_owned()
+        description: ""
+        config
+        toolset: badk_tool.BasicToolset.new()
+    }
+}
+
+/// Registers a tool descriptor on the agent and mirrors it into `config.tools`.
+pub fn RealtimeAgent.add_tool(mut agent: RealtimeAgent, move desc: badk_core.ToolDescriptor) {
+    agent.config.tools.push(RealtimeToolDef {
+        name: desc.name.clone()
+        description: desc.description.clone()
+        parameters: desc.parameters_schema.clone()
+        effect: desc.effect
+        concurrency_safe: desc.concurrency_safe
+    })
+    agent.toolset.register(move desc)
+}
+
+/// Outcome summary produced by `run_realtime_session`.
+@derive(Eq)
+pub struct SessionReport {
+    pub events_received: u64
+    pub audio_chunks_received: u64
+    pub audio_bytes_received: u64
+    pub audio_chunks_while_tools_running: u64
+    pub tool_calls_completed: u64
+    pub tool_results_sent: u64
+    pub response_creates_sent: u64
+    pub barge_ins: u64
+    pub errors_seen: u64
+    pub transcript: str
+    pub usage: RealtimeUsage
+    pub history: badk_core.HistoryLog
+    pub sent_events: Vec<ClientEvent>
+}
+
+priv struct PendingToolCall {
+    priv call_id: str
+    priv name: str
+    priv args: badk_core.JsonValue
+}
+
+priv fn push_pending_call(
+    queue: std.sync.Shared<std.sync.Mutex<Vec<PendingToolCall>>>,
+    move call: PendingToolCall,
+) {
+    let staging = std.sync.Channel.new<PendingToolCall>(1)
+    let _ = staging.send(move call)
+    let _ = queue.with_mutex(|mut items: Vec<PendingToolCall>| -> () {
+        if staging.try_recv() is .Ok(c) {
+            items.push(move c)
+        }
+    })
+    staging.release()
+}
+
+priv fn pop_pending_call(
+    queue: std.sync.Shared<std.sync.Mutex<Vec<PendingToolCall>>>,
+) -> Option<PendingToolCall> {
+    let out_ch = std.sync.Channel.new<Option<PendingToolCall>>(1)
+    let _ = queue.with_mutex(|mut items: Vec<PendingToolCall>| -> () {
+        let got: Option<PendingToolCall> = try { .Some(items.pop()?) } catch { std.NotFound { .. } => .None }
+        let _ = out_ch.send(move got)
+    })
+    let res = try { out_ch.recv()? } catch { std.sync.ChannelClosed { .. } => .None }
+    out_ch.release()
+    res
+}
+
+priv fn push_tool_result(
+    box: std.sync.Shared<std.sync.Mutex<Vec<ToolResponse>>>,
+    done_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    move resp: ToolResponse,
+) {
+    let staging = std.sync.Channel.new<ToolResponse>(1)
+    let _ = staging.send(move resp)
+    let _ = box.with_mutex(|mut items: Vec<ToolResponse>| -> () {
+        if staging.try_recv() is .Ok(r) {
+            items.push(move r)
+        }
+    })
+    staging.release()
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(done_flag) { a => a.fetch_add(1, .Release) }
+}
+
+priv fn take_settled_results(
+    box: std.sync.Shared<std.sync.Mutex<Vec<ToolResponse>>>,
+) -> Vec<ToolResponse> {
+    let out_ch = std.sync.Channel.new<Vec<ToolResponse>>(1)
+    let _ = box.with_mutex(|mut items: Vec<ToolResponse>| -> () {
+        let taken = std.mem.take(mut items)
+        let _ = out_ch.send(move taken)
+    })
+    let res = try { out_ch.recv()? } catch { std.sync.ChannelClosed { .. } => [] }
+    out_ch.release()
+    res
+}
+
+priv fn emit_tool_batch(
+    mut batch_results: Vec<ToolResponse>,
+    mut report: SessionReport,
+) needs { RealtimeTransport } {
+    let ready = std.mem.take(mut batch_results)
+    for r in ready {
+        let ev = ClientEvent.ToolResult { response: r.clone() }
+        let _ = try { RealtimeTransport.send_event(ev)?; true } catch { RealtimeError { .. } => false }
+        report.sent_events.push(ev)
+        report.tool_results_sent += 1
+    }
+    let create = ClientEvent.ResponseCreate { config: .None }
+    let _ = try { RealtimeTransport.send_event(create)?; true } catch { RealtimeError { .. } => false }
+    report.sent_events.push(create)
+    report.response_creates_sent += 1
+}
+
+/// Runs a realtime voice session where tool execution runs concurrently inside `scope { fork { ... } }`
+/// so audio intake and barge-in handling NEVER block waiting on tools.
+///
+/// After ALL parallel tool calls in a batch settle, submits every `ToolResult` and issues
+/// EXACTLY ONE `ClientEvent.ResponseCreate`.
+pub fn run_realtime_session(
+    agent: RealtimeAgent,
+    _identity: badk_core.AdkIdentity,
+    mut playback_buffer: SmartAudioBuffer,
+) -> SessionReport needs { RealtimeTransport, RealtimeToolExecutor, std.tasks.Tasks } fails { RealtimeError } {
+    RealtimeTransport.connect(agent.config)?
+    let report = SessionReport {
+        events_received: 0
+        audio_chunks_received: 0
+        audio_bytes_received: 0
+        audio_chunks_while_tools_running: 0
+        tool_calls_completed: 0
+        tool_results_sent: 0
+        response_creates_sent: 0
+        barge_ins: 0
+        errors_seen: 0
+        transcript: ""
+        usage: RealtimeUsage.zero()
+        history: badk_core.HistoryLog.new()
+        sent_events: []
+    }
+    let empty_calls: Vec<PendingToolCall> = []
+    let call_queue = std.sync.Shared.new_mutex(move empty_calls)
+    let empty_res: Vec<ToolResponse> = []
+    let results_box = std.sync.Shared.new_mutex(move empty_res)
+    let init_done: u64 = 0
+    let done_count = std.sync.Shared.new_atomic(init_done)
+    let dispatched: u64 = 0
+    let consumed: u64 = 0
+    let batch_results: Vec<ToolResponse> = []
+    let seq: u64 = 0
+    let err_out: Option<RealtimeError> = .None
+    let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+
+    scope {
+        loop {
+            let ready_count = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(done_count) { a => a.load(.Acquire) }
+            if ready_count > consumed {
+                let settled = take_settled_results(results_box)
+                for r in settled {
+                    consumed += 1
+                    report.tool_calls_completed += 1
+                    batch_results.push(r.clone())
+                }
+            }
+            if dispatched > 0 && consumed == dispatched && !batch_results.is_empty() {
+                emit_tool_batch(mut batch_results, mut report)
+            }
+
+            let next_res = try { RealtimeTransport.recv_event()? }
+            let ev_opt: Option<ServerEvent> = match next_res {
+                .Ok(o) => o
+                .Err(e) => {
+                    err_out = .Some(e)
+                    break
+                }
+            }
+            let .Some(ev) = ev_opt else { break }
+            report.events_received += 1
+
+            match ev {
+                .AudioDelta { audio, .. } => {
+                    let _ = playback_buffer.push(audio.view_of())
+                    report.audio_chunks_received += 1
+                    report.audio_bytes_received += audio.len()
+                    if dispatched > consumed {
+                        report.audio_chunks_while_tools_running += 1
+                    }
+                }
+                .TranscriptDelta { delta, .. } => report.transcript.push(delta)
+                .TextDelta { delta, .. } => report.transcript.push(delta)
+                .SpeechStarted { .. } => {
+                    report.barge_ins += 1
+                    playback_buffer.clear()
+                    let cancel = ClientEvent.ResponseCancel
+                    let _ = try { RealtimeTransport.send_event(cancel)?; true } catch { RealtimeError { .. } => false }
+                    report.sent_events.push(cancel)
+                    let clear = ClientEvent.OutputAudioBufferClear
+                    let _ = try { RealtimeTransport.send_event(clear)?; true } catch { RealtimeError { .. } => false }
+                    report.sent_events.push(clear)
+                }
+                .Interrupted => {
+                    report.barge_ins += 1
+                    playback_buffer.clear()
+                }
+                .FunctionCallDone { call_id, name, arguments } => {
+                    dispatched += 1
+                    push_pending_call(call_queue, PendingToolCall { call_id, name, args: arguments })
+                    let job = fork {
+                        let q = call_queue.share()
+                        let b = results_box.share()
+                        let c = done_count.share()
+                        if pop_pending_call(q) is .Some(call) {
+                            let out = RealtimeToolExecutor.execute_call(call.call_id, call.name, call.args)
+                            push_tool_result(b, c, move out)
+                        }
+                        std.sync.Shared.release_atomic(move c)
+                        std.sync.Shared.release_mutex(move b)
+                        std.sync.Shared.release_mutex(move q)
+                    }
+                    jobs.push_linear(move job)
+                }
+                .ResponseDone { usage, .. } => {
+                    if usage is .Some(u) {
+                        report.usage.accumulate(u)
+                    }
+                    seq += 1
+                    if !report.transcript.is_empty() {
+                        let resp_obj = badk_core.LlmResponse.empty()
+                        resp_obj.content = .Some(badk_core.Content.with_text(.Model, report.transcript))
+                        resp_obj.turn_complete = true
+                        let hist_ev = badk_core.Event.new("rt-${seq}", seq.to_i64(), "inv-${seq}", "", agent.name, move resp_obj)
+                        report.history.append(move hist_ev)
+                    }
+                }
+                .UsageUpdated { usage } => report.usage.accumulate(usage)
+                .Error { .. } => report.errors_seen += 1
+                .Disconnected { .. } => break
+                _ => ()
+            }
+        }
+        jobs.drain_with { move job => job.join_ok() }
+    }
+
+    let final_settled = take_settled_results(results_box)
+    for r in final_settled {
+        consumed += 1
+        report.tool_calls_completed += 1
+        batch_results.push(r.clone())
+    }
+    if !batch_results.is_empty() {
+        emit_tool_batch(mut batch_results, mut report)
+    }
+
+    std.sync.Shared.release_atomic(move done_count)
+    std.sync.Shared.release_mutex(move results_box)
+    std.sync.Shared.release_mutex(move call_queue)
+    RealtimeTransport.close()
+    if err_out is .Some(e) {
+        fail e
+    }
+    report
+}

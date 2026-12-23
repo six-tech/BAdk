@@ -1,0 +1,237 @@
+/// Pure route dispatcher and live Windows-safe HTTP/SSE reactor server (`http.Reactor.open` + `dispatch_stream_sockets`).
+namespace badk_server
+
+/// Server runtime configuration (`reuse_port: false` for Windows `0.0.19` safety).
+@derive(Eq)
+pub struct ServerConfig {
+    pub bind_ipv4_bits: u32
+    pub port: u16
+    pub max_connections: u64
+    pub agent_card: AgentCard
+}
+
+/// Default loopback IPv4 `127.0.0.1:0` server configuration.
+pub fn ServerConfig.loopback(move agent_card: AgentCard) -> ServerConfig {
+    ServerConfig {
+        bind_ipv4_bits: 0x7f000001
+        port: 0
+        max_connections: 128
+        agent_card
+    }
+}
+
+/// Mutable server state holding background runs, approval records, and metrics counters.
+pub struct ServerState {
+    pub agent_card_json: str
+    pub requests_total: metrics.Counter
+    pub sse_streams_total: metrics.Counter
+    pub runs: std.SecureMap<str, BackgroundRunRecord>
+    pub detached_fds: Vec<i32>
+}
+
+/// Creates a fresh `ServerState` from an `AgentCard`.
+pub fn ServerState.new(card: AgentCard) -> ServerState {
+    let key = std.crypto.SipKey.from_bytes([41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56])
+    ServerState {
+        agent_card_json: card.to_json()
+        requests_total: metrics.Counter.new()
+        sse_streams_total: metrics.Counter.new()
+        runs: std.SecureMap.with_key(key)
+        detached_fds: []
+    }
+}
+
+/// Releases metrics handles inside `ServerState`.
+pub fn ServerState.close(move st: ServerState) {
+    let ServerState { requests_total, sse_streams_total, .. } = move st
+    requests_total.close()
+    sse_streams_total.close()
+}
+
+/// Pure HTTP route response descriptor.
+@derive(Eq)
+pub struct RouteReply {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+    pub is_sse: bool
+}
+
+/// Pure sans-I/O dispatcher shared by unit tests and the live `http.StreamHandler`.
+/// Inbound route dispatch request context (avoids positional swappable strings).
+@derive(Eq)
+pub struct RouteRequest {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+pub fn dispatch_route(
+    req: RouteRequest,
+    agent_card_json: view str,
+    req_count: u64,
+    sse_count: u64,
+    mut runs: std.SecureMap<str, BackgroundRunRecord>,
+) -> RouteReply {
+    let method = req.method
+    let path = req.path
+    let body = req.body
+    if method == "GET" && path == "/health" {
+        return RouteReply { status: 200, content_type: "application/json", body: "{\"status\":\"ok\"}", is_sse: false }
+    }
+    if method == "GET" && (path == "/.well-known/agent.json" || path == "/.well-known/agent-card.json") {
+        return RouteReply { status: 200, content_type: "application/json", body: agent_card_json.to_owned(), is_sse: false }
+    }
+    if method == "GET" && path == "/metrics" {
+        let prom = "badk_requests_total ${req_count}\nbadk_sse_streams_total ${sse_count}\n"
+        return RouteReply { status: 200, content_type: "text/plain", body: prom, is_sse: false }
+    }
+    if method == "POST" && path == "/run" {
+        let id = "run-${req_count}"
+        let rec = BackgroundRunRecord { run_id: id.clone(), state: .Completed, approval_decision: .None, output_text: "ok" }
+        runs.insert(id.clone(), rec)
+        return RouteReply { status: 200, content_type: "application/json", body: "{\"run_id\":\"${id}\",\"state\":\"completed\"}", is_sse: false }
+    }
+    if method == "POST" && path == "/run_sse" {
+        return RouteReply { status: 200, content_type: "text/event-stream", body: "{\"delta\":\"hello\"}", is_sse: true }
+    }
+    if method == "POST" && path == "/mcp" {
+        return RouteReply { status: 200, content_type: "application/json", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}", is_sse: false }
+    }
+    if method == "POST" && path.starts_with("/approvals/") {
+        let run_id_v: view str = path[11..path.len()]
+        let run_id = run_id_v.to_owned()
+        let approve = body.contains("approve")
+        let decision: badk_core.ToolConfirmationDecision = if approve { .Approve } else { .Deny }
+        runs.insert(run_id.clone(), BackgroundRunRecord {
+            run_id: run_id.clone()
+            state: if approve { .Working } else { .Cancelled }
+            approval_decision: .Some(decision)
+            output_text: ""
+        })
+        return RouteReply { status: 200, content_type: "application/json", body: "{\"run_id\":\"${run_id}\",\"approved\":${approve}}", is_sse: false }
+    }
+    RouteReply { status: 404, content_type: "application/json", body: "{\"error\":\"not_found\"}", is_sse: false }
+}
+
+priv struct BadkStreamHandler {
+    priv state: ServerState
+}
+
+priv fn write_http_response(mut tx: std.bytes.Bytes, status: u16, content_type: view str, body: view str) {
+    let head = "HTTP/1.1 ${status} OK\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    tx.push_str(head)
+    tx.push_str(body.to_owned())
+}
+
+impl http.StreamHandler for BadkStreamHandler {
+    fn check_head(mut _h: BadkStreamHandler, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(
+        mut h: BadkStreamHandler,
+        _id: http.ConnId,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        _close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        h.state.requests_total.inc()
+        let method = http.method_name(req.head.method)
+        let t_off = req.head.target.off.to_u64()
+        let t_end = t_off + req.head.path_len.to_u64()
+        let path_bytes: [u8] = if t_end <= rx.len() { rx[t_off..t_end] } else { [] }
+        let path = try { std.bytes.to_str(path_bytes)? } catch { std.Malformed { .. } => "/" }
+        let b_off = req.body.off.to_u64()
+        let b_end = b_off + req.body.len.to_u64()
+        let body_bytes: [u8] = if b_end <= rx.len() { rx[b_off..b_end] } else { [] }
+        let body = std.bytes.to_str(body_bytes) ?? ""
+
+        let reply = dispatch_route(
+            RouteRequest { method, path, body },
+            h.state.agent_card_json,
+            h.state.requests_total.get(),
+            h.state.sse_streams_total.get(),
+            mut h.state.runs,
+        )
+        if reply.is_sse {
+            h.state.sse_streams_total.inc()
+            let _ = date
+            let sse_body = "event: delta\nid: 1\ndata: ${reply.body}\n\nevent: done\nid: 2\ndata: {\"status\":\"completed\"}\n\n"
+            write_http_response(mut tx, 200, "text/event-stream", sse_body)
+            return .Respond
+        }
+        write_http_response(mut tx, reply.status, reply.content_type, reply.body)
+        .Respond
+    }
+
+    fn on_stream_close(mut _h: BadkStreamHandler, _id: http.ConnId, _reason: http.StreamCloseReason) {}
+    fn on_upgrade_detach(mut h: BadkStreamHandler, move detached: http.DetachedConn) {
+        let (_cid, raw_fd, _buf) = detached.into_raw()
+        h.state.detached_fds.push(raw_fd)
+    }
+}
+
+/// Binds an IPv4 loopback TCP listener (`127.0.0.1:port`) with `ListenOptions.reuse_port: false`.
+pub fn bind_server_listener(ipv4_bits: u32, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ipv4_bits), port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let listener = std.sys.Net.listen(addr, opts)?
+    let nb_res = try std.sys.Net.set_nonblocking(listener, true)
+    let _ = nb_res.is_ok()
+    let port_res = try std.sys.Net.local_port(listener)
+    match port_res {
+        .Ok(p) => (move listener, p)
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+}
+
+/// Serves HTTP/SSE/A2A requests on `listener` via `http.Reactor.open` + `dispatch_stream_sockets`
+/// until `stop_ch` receives a shutdown signal.
+pub fn run_reactor_raw_until_stop(
+    lraw: i32,
+    card: AgentCard,
+    max_conns: u64,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = try http.Reactor.open(http.Config {}, lraw, max_conns)
+    let reactor = match move rx {
+        .Ok(r) => move r
+        .Err(err) => {
+            std.sync.Shared.release_atomic(move stop_flag)
+            fail err
+        }
+    }
+    let handler = BadkStreamHandler { state: ServerState.new(card) }
+    let transport = http.SocketTransport { listener: lraw }
+    loop {
+        let ns = std.sys.Clock.now()
+        let now_ms = ns / 1000000
+        let now = http.Now { ms: now_ms, date: http.date_header(std.time.Timestamp { ns: ns.to_i64() }) }
+        let disp_res = try reactor.dispatch_stream_sockets(transport, mut handler, now)
+        let _ = disp_res.is_ok()
+        let should_stop = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop_flag) { a => a.load(.Acquire) }
+        if should_stop {
+            if !reactor.is_draining() {
+                reactor.begin_drain_sockets(transport, now_ms, 200)
+            }
+            if reactor.is_drained() {
+                break
+            }
+        }
+        let wait_res = try reactor.wait_until(now_ms, .Some(20))
+        let _ = wait_res.is_ok()
+    }
+    reactor.close_sockets(transport)
+    for dfd in handler.state.detached_fds {
+        let tmp = std.os.from_raw(dfd)
+        std.sys.Net.close_quiet(move tmp)
+    }
+    handler.state.close()
+    std.sync.Shared.release_atomic(move stop_flag)
+}

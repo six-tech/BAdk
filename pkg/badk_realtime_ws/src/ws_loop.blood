@@ -1,0 +1,263 @@
+/// OpenAI Realtime & Gemini Live WS endpoint builders and single-owner full-duplex RFC 6455 loop.
+/// Drives `http.Duplex` using `std.sync.IoSlot` + `std.sync.wait_any` + `IoSlot.inbox()` (NO `Channel.with_receiver`!).
+namespace badk_realtime_ws
+
+/// Outbound WebSocket frame command delivered to the single-owner WS loop via Vyukov `Channel` + `InboxSignal`.
+@derive(Eq)
+pub enum WsCommand {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+    Close { code: u16, reason: str }
+}
+
+/// Builds the OpenAI Realtime WebSocket endpoint URL for `model`.
+pub fn openai_realtime_ws_url(base_url: view str, model: view str) -> str {
+    "${base_url}/v1/realtime?model=${model}"
+}
+
+/// Builds the Gemini Live WebSocket endpoint URL (API key passed as caller-supplied query param).
+pub fn gemini_live_ws_url(base_url: view str, model: view str) -> str {
+    "${base_url}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?model=${model}"
+}
+
+/// Encodes a Gemini Live initial `setup` JSON frame from `badk_realtime.RealtimeConfig`.
+pub fn encode_gemini_setup_frame(config: badk_realtime.RealtimeConfig) -> str {
+    let model_j = badk_core.JsonValue.from_str(config.model).encode()
+    let ins_j = badk_core.JsonValue.from_str(config.instructions).encode()
+    "{\"setup\":{\"model\":${model_j},\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]},\"systemInstruction\":{\"parts\":[{\"text\":${ins_j}}]}}}"
+}
+
+/// Encodes an OpenAI Realtime `session.update` JSON frame from `badk_realtime.RealtimeConfig`.
+pub fn encode_openai_session_update(config: badk_realtime.RealtimeConfig) -> str {
+    let ins_j = badk_core.JsonValue.from_str(config.instructions).encode()
+    let voice = config.voice ?? "alloy"
+    let voice_j = badk_core.JsonValue.from_str(voice).encode()
+    "{\"type\":\"session.update\",\"session\":{\"instructions\":${ins_j},\"voice\":${voice_j},\"modalities\":[\"audio\",\"text\"]}}"
+}
+
+/// Builds the RFC 6455 HTTP/1.1 `101 Switching Protocols` response head for a WebSocket upgrade.
+pub fn build_ws_upgrade_response(client_key: view str) -> str {
+    let accept = http.websocket_accept_key(client_key.to_owned())
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+}
+
+/// Encodes a single unmasked server text frame into `out`.
+pub fn encode_server_text_frame(text: view str, mut out: std.bytes.Bytes) {
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text.to_owned()).view_of(), .None)
+}
+
+/// Encodes a single masked client text frame into `out`.
+pub fn encode_client_text_frame(text: view str, mask: [u8; 4], mut out: std.bytes.Bytes) {
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text.to_owned()).view_of(), .Some(mask))
+}
+
+priv fn flush_raw_tx(
+    move duplex: http.Duplex,
+    move out_buf: std.bytes.Bytes,
+    out_at: u64,
+) -> (http.Duplex, std.bytes.Bytes, u64, bool) needs { std.sys.Net } {
+    let d = move duplex
+    let buf = move out_buf
+    let at = out_at
+    while at < buf.len() {
+        let (d2, flow) = d.write(buf.view_range(at, buf.len()))
+        d = move d2
+        match flow {
+            .Moved { n } => {
+                at += n
+                if n == 0 {
+                    return (move d, move buf, at, true)
+                }
+            }
+            .Blocked => return (move d, move buf, at, false)
+            .Ended => return (move d, move buf, at, true)
+            .Failed { .. } => return (move d, move buf, at, true)
+        }
+    }
+    buf = std.bytes.Bytes.new()
+    at = 0
+    (move d, move buf, at, false)
+}
+
+/// Single-owner full-duplex RFC 6455 server event loop over `http.Duplex`.
+/// Registers `io_src` strictly BEFORE `inbox_src` in `std.sync.wait_any` and uses a Vyukov
+/// `Channel<WsCommand>` + `IoSlot.inbox()` signal (zero `Channel.with_receiver`!).
+/// Calls `on_text(msg, mut reply_tx)` for every complete inbound UTF-8 text frame.
+pub fn run_single_owner_ws_server(
+    move duplex: http.Duplex,
+    move cmd_ch: std.sync.Channel<WsCommand>,
+    max_frame_bytes: u64,
+    on_text: |str| -> Option<str>,
+) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let d: http.Duplex = move duplex
+    let rx: Vec<u8> = []
+    let init_len = d.buffered_len()
+    if init_len > 0 {
+        rx.push_bytes(d.buffered_view())
+        let drain_buf = std.bytes.Bytes.new()
+        let (d_next, _) = d.read(mut drain_buf, init_len)
+        d = move d_next
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let out_at: u64 = 0
+    let slot = std.sync.IoSlot.new()
+    let inbox_src = slot.inbox()
+    let raw_fd = d.fd()
+    let io_src: Option<std.sync.WaitSource> = .None
+    let want_write_reg = false
+    let messages_handled: u64 = 0
+    let done = false
+
+    loop {
+        // 1. Drain any outbound commands posted on the Vyukov channel.
+        loop {
+            match cmd_ch.try_recv() {
+                .Ok(cmd) => match cmd {
+                    .Text { text } => encode_server_text_frame(text, mut out_buf)
+                    .Binary { data } => http.ws_encode_frame_into(mut out_buf, true, http.WS_OPCODE_BINARY, data.view_of(), .None)
+                    .Close { code, reason } => {
+                        let cp = std.bytes.Bytes.with_capacity(2 + reason.len())
+                        cp.push_u16_be(code)
+                        cp.push_str(reason)
+                        http.ws_encode_frame_into(mut out_buf, true, http.WS_OPCODE_CLOSE, cp.view_of(), .None)
+                        done = true
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+
+        // 2. Decode any complete RFC 6455 frames already in `rx`.
+        let rx_at: u64 = 0
+        loop {
+            if rx_at >= rx.len() { break }
+            let slice: [u8] = rx.view_of()[rx_at..rx.len()]
+            match http.ws_decode_frame(slice, max_frame_bytes) {
+                .Incomplete => break
+                .TooLarge { .. } => { done = true; break }
+                .Malformed => { done = true; break }
+                .Frame { frame, consumed } => {
+                    rx_at += consumed
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        if (try std.bytes.to_str(frame.payload.view_of())) is .Ok(txt) {
+                            messages_handled += 1
+                            if on_text(txt) is .Some(reply) {
+                                encode_server_text_frame(reply, mut out_buf)
+                            }
+                        } else {
+                            done = true
+                            break
+                        }
+                    } else if frame.opcode == http.WS_OPCODE_PING {
+                        http.ws_encode_frame_into(mut out_buf, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                    } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let close_payload: [u8] = [3, 232]
+                        http.ws_encode_frame_into(mut out_buf, true, http.WS_OPCODE_CLOSE, close_payload, .None)
+                        done = true
+                        break
+                    }
+                }
+            }
+        }
+        if rx_at > 0 {
+            let tail = rx.slice(rx_at, rx.len())
+            rx.clear()
+            if tail.len() > 0 {
+                rx.push_bytes(tail.view_of())
+            }
+        }
+
+        // 3. Flush outbound bytes.
+        if out_at < out_buf.len() {
+            let (d2, b2, at2, fail_w) = flush_raw_tx(move d, move out_buf, out_at)
+            d = move d2
+            out_buf = move b2
+            out_at = at2
+            if fail_w {
+                done = true
+            }
+        }
+        if done && out_at >= out_buf.len() {
+            break
+        }
+
+        // 4. Register/refresh `io_src` strictly before `inbox_src`.
+        let need_write = out_at < out_buf.len()
+        let need_rereg = match io_src {
+            .None => true
+            .Some(_) => need_write != want_write_reg
+        }
+        if need_rereg {
+            if io_src is .Some(old) {
+                let _ = try { slot.remove(old)? } catch { std.sys.IoError { .. } => false }
+                io_src = .None
+            }
+            let interest = if need_write {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            let tmp_fd = std.os.from_raw(raw_fd)
+            let bfd = tmp_fd.borrow()
+            let reg = try { slot.io(bfd, interest)? }
+            let _ = std.os.into_raw(move tmp_fd)
+            match reg {
+                .Ok(s) => {
+                    io_src = .Some(s)
+                    want_write_reg = need_write
+                }
+                .Err(_) => break
+            }
+        }
+
+        let sources: Vec<std.sync.WaitSource> = []
+        if io_src is .Some(s) {
+            sources.push(s)
+        }
+        sources.push(inbox_src)
+
+        let wait_res: Option<Option<u32>> = try std.sync.wait_any(mut slot, sources.view_of(), .None)
+        let woke = match wait_res {
+            .Some(.Some(i)) => i
+            _ => break
+        }
+        if woke == 0 {
+            let tmp_in = std.bytes.Bytes.new()
+            let (d3, flow) = d.read(mut tmp_in, 16384)
+            d = move d3
+            match flow {
+                .Moved { n } => {
+                    if n == 0 { break }
+                    rx.push_bytes(tmp_in.view_of())
+                }
+                .Blocked => ()
+                .Ended => break
+                .Failed { .. } => break
+            }
+        }
+    }
+
+    if io_src is .Some(old) {
+        let _ = try { slot.remove(old)? } catch { std.sys.IoError { .. } => false }
+    }
+    let close_err = try slot.close()
+    let _ = close_err.is_ok()
+    d.close()
+    cmd_ch.release()
+    messages_handled
+}
+
+/// Binds an IPv4 loopback TCP listener on `127.0.0.1:0` with `ListenOptions.reuse_port: false`.
+pub fn bind_loopback_ws_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), 0)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+    let listener = std.sys.Net.listen(addr, opts)?
+    let port_res = try std.sys.Net.local_port(listener)
+    match port_res {
+        .Ok(p) => (move listener, p)
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+}
