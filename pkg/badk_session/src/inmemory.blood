@@ -1,0 +1,683 @@
+/// Full upstream-parity `InMemorySessionService`, thread-safe `SharedInMemorySessionService`,
+/// and `InMemoryFullSessionLayer` implementing `FullSessionService`.
+namespace badk_session
+
+@derive(Eq)
+priv struct InMemSessionData {
+    priv identity: badk_core.AdkIdentity
+    priv events: Vec<badk_core.Event>
+    priv state: Map<str, badk_core.JsonValue>
+    priv initial_state: Map<str, badk_core.JsonValue>
+    priv updated_at: badk_core.UtcTimestamp
+}
+
+/// In-memory session service matching upstream `adk_session::InMemorySessionService`:
+/// three-tier state (`app:`, `user:`, session; `temp:` dropped), `initial_state` tracking,
+/// `num_recent_events` + `after` filtering, `(updated_at DESC, session_id DESC)` listing,
+/// `delete_all_sessions`, history fork/rewind/edit/import, and archive/unarchive/export.
+@derive(Eq)
+pub struct InMemorySessionService {
+    priv sessions: Map<badk_core.AdkIdentity, InMemSessionData>
+    priv app_state: Map<str, Map<str, badk_core.JsonValue>>
+    priv user_state: Map<str, Map<str, Map<str, badk_core.JsonValue>>>
+    priv clock_ms: i64
+}
+
+/// Creates a new empty `InMemorySessionService`.
+pub fn InMemorySessionService.new() -> InMemorySessionService {
+    InMemorySessionService {
+        sessions: Map.new()
+        app_state: Map.new()
+        user_state: Map.new()
+        clock_ms: 1767225600000
+    }
+}
+
+/// Creates a new `InMemorySessionService` starting its monotonic clock at `start`.
+pub fn InMemorySessionService.with_start_time(start: badk_core.UtcTimestamp) -> InMemorySessionService {
+    InMemorySessionService {
+        sessions: Map.new()
+        app_state: Map.new()
+        user_state: Map.new()
+        clock_ms: start.millis
+    }
+}
+
+priv fn inmem_next_now(mut me: InMemorySessionService) -> badk_core.UtcTimestamp {
+    me.clock_ms += 1
+    badk_core.UtcTimestamp.from_millis(me.clock_ms)
+}
+
+priv fn inmem_tiers(
+    me: InMemorySessionService,
+    app_name: view str,
+    user_id: view str,
+) -> (Map<str, badk_core.JsonValue>, Map<str, badk_core.JsonValue>) {
+    let app = me.app_state.get_cloned(app_name.to_owned()) ?? Map.new()
+    let user: Map<str, badk_core.JsonValue> = match me.user_state.get_view(app_name.to_owned()) {
+        .Some(users) => users.get_cloned(user_id.to_owned()) ?? Map.new()
+        .None => Map.new()
+    }
+    (app, user)
+}
+
+priv fn inmem_view(
+    me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+    session_state: Map<str, badk_core.JsonValue>,
+    move events: Vec<badk_core.Event>,
+    updated_at: badk_core.UtcTimestamp,
+) -> SessionSnapshot {
+    let (app, user) = inmem_tiers(me, identity.app_name.as_str_view(), identity.user_id.as_str_view())
+    SessionSnapshot {
+        identity: identity.clone()
+        state: merge_states(app, user, session_state)
+        events
+        updated_at
+    }
+}
+
+priv fn inmem_history_of(data: InMemSessionData) -> SessionHistory {
+    SessionHistory.new(data.events.clone(), data.state.clone(), .Some(data.initial_state.clone()))
+}
+
+priv fn inmem_cmp_session_desc(a: InMemSessionData, b: InMemSessionData) -> Ordering {
+    if a.updated_at.millis > b.updated_at.millis {
+        return .Less
+    }
+    if a.updated_at.millis < b.updated_at.millis {
+        return .Greater
+    }
+    let sa = a.identity.session_id.as_str_view()
+    let sb = b.identity.session_id.as_str_view()
+    let an = sa.len()
+    let bn = sb.len()
+    let m = std.num.min(an, bn)
+    let i: u64 = 0
+    while i < m {
+        let ab = sa.byte(i)
+        let bb = sb.byte(i)
+        if ab > bb { return .Less }
+        if ab < bb { return .Greater }
+        i += 1
+    }
+    if an > bn { .Less } else if an < bn { .Greater } else { .Equal }
+}
+
+priv fn inmem_append_to(
+    mut me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+    move event: badk_core.Event,
+) -> () fails { badk_core.AdkError } {
+    event.actions.state_delta = strip_temp_keys(event.actions.state_delta)
+    let tiers = extract_state_deltas(event.actions.state_delta)
+    let .Some(data) = me.sessions.get_cloned(identity.clone()) else {
+        fail identity_not_found(identity)
+    }
+    let next_ts = if event.timestamp_ms != 0 {
+        badk_core.UtcTimestamp.from_millis(event.timestamp_ms)
+    } else {
+        inmem_next_now(mut me)
+    }
+    let st = data.state
+    extend_state_map(mut st, tiers.session)
+    let evs = data.events
+    evs.push(move event)
+    me.sessions.insert(
+        identity.clone(),
+        InMemSessionData {
+            identity: data.identity
+            events: evs
+            state: st
+            initial_state: data.initial_state
+            updated_at: next_ts
+        },
+    )
+    let app_name = identity.app_name.to_str()
+    if !tiers.app.is_empty() {
+        let app_tbl = me.app_state.get_cloned(app_name.clone()) ?? Map.new()
+        extend_state_map(mut app_tbl, tiers.app)
+        me.app_state.insert(app_name.clone(), move app_tbl)
+    }
+    if !tiers.user.is_empty() {
+        let users_tbl = me.user_state.get_cloned(app_name.clone()) ?? Map.new()
+        let user_key = identity.user_id.to_str()
+        let user_tbl = users_tbl.get_cloned(user_key.clone()) ?? Map.new()
+        extend_state_map(mut user_tbl, tiers.user)
+        users_tbl.insert(user_key, move user_tbl)
+        me.user_state.insert(app_name, move users_tbl)
+    }
+}
+
+/// Creates a new session, failing with `session.already_exists` without mutating any tier if taken.
+pub fn InMemorySessionService.create(
+    mut me: InMemorySessionService,
+    req: CreateRequest,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let session_id = match req.session_id {
+        .Some(sid) => sid
+        .None => badk_core.uuid_v4_from_seed(std.sync.next_unique_id(), 0x53455353494f4e02u64)
+    }
+    let identity = validated_identity(req.app_name, req.user_id, session_id)?
+    if me.sessions.contains(identity.clone()) {
+        fail session_already_exists(req.app_name, req.user_id, session_id)
+    }
+    let tiers = extract_state_deltas(req.state)
+    let now = inmem_next_now(mut me)
+
+    let app_tbl = me.app_state.get_cloned(req.app_name.clone()) ?? Map.new()
+    extend_state_map(mut app_tbl, tiers.app)
+    me.app_state.insert(req.app_name.clone(), app_tbl.clone())
+
+    let users_tbl = me.user_state.get_cloned(req.app_name.clone()) ?? Map.new()
+    let user_tbl = users_tbl.get_cloned(req.user_id.clone()) ?? Map.new()
+    extend_state_map(mut user_tbl, tiers.user)
+    users_tbl.insert(req.user_id.clone(), user_tbl.clone())
+    me.user_state.insert(req.app_name.clone(), move users_tbl)
+
+    me.sessions.insert(
+        identity.clone(),
+        InMemSessionData {
+            identity: identity.clone()
+            events: []
+            state: tiers.session.clone()
+            initial_state: tiers.session.clone()
+            updated_at: now
+        },
+    )
+    SessionSnapshot {
+        identity
+        state: merge_states(app_tbl, user_tbl, tiers.session)
+        events: []
+        updated_at: now
+    }
+}
+
+/// Retrieves an existing session with optional `num_recent_events` and `after` filtering.
+pub fn InMemorySessionService.get(
+    me: InMemorySessionService,
+    req: GetRequest,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let identity = validated_identity(req.app_name, req.user_id, req.session_id)?
+    let .Some(data) = me.sessions.get_cloned(identity.clone()) else {
+        fail session_not_found(req)
+    }
+    let total = data.events.len()
+    let start: u64 = match req.num_recent_events {
+        .Some(num) => if num >= total { 0 } else { total - num }
+        .None => 0
+    }
+    let events: Vec<badk_core.Event> = []
+    let i = start
+    while i < total {
+        let ev = data.events[i]
+        let keep = match req.after {
+            .Some(after_ts) => ev.timestamp_ms >= after_ts.millis
+            .None => true
+        }
+        if keep {
+            events.push(ev.clone())
+        }
+        i += 1
+    }
+    inmem_view(me, identity, data.state, move events, data.updated_at)
+}
+
+/// Lists sessions of `(app_name, user_id)` ordered by `(updated_at DESC, session_id DESC)`.
+pub fn InMemorySessionService.list(
+    me: InMemorySessionService,
+    req: ListRequest,
+) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    validate_scope(req.app_name, req.user_id)?
+    let matched: Vec<InMemSessionData> = []
+    me.sessions.for_each { _, data =>
+        if data.identity.app_name.as_str_view() == req.app_name
+            && data.identity.user_id.as_str_view() == req.user_id
+        {
+            matched.push(data.clone())
+        }
+    }
+    matched.sort_by { a, b => inmem_cmp_session_desc(a, b) }
+    let (app_tbl, user_tbl) = inmem_tiers(me, req.app_name, req.user_id)
+    let offset = req.offset ?? 0u64
+    let limit = req.limit ?? std.u64.MAX
+    let out: Vec<SessionSnapshot> = []
+    let i = offset
+    while i < matched.len() && out.len() < limit {
+        let d = matched[i]
+        out.push(SessionSnapshot {
+            identity: d.identity.clone()
+            state: merge_current_tiers(app_tbl, user_tbl, d.state)
+            events: d.events.clone()
+            updated_at: d.updated_at
+        })
+        i += 1
+    }
+    out
+}
+
+/// Deletes a session (idempotent on missing session after validating identifiers).
+pub fn InMemorySessionService.delete(
+    mut me: InMemorySessionService,
+    req: DeleteRequest,
+) -> () fails { badk_core.AdkError } {
+    let identity = validated_identity(req.app_name, req.user_id, req.session_id)?
+    let _ = me.sessions.remove(identity)
+}
+
+/// Deletes every session of `(app_name, user_id)` and erases that user's `user:` state tier.
+pub fn InMemorySessionService.delete_all_sessions(
+    mut me: InMemorySessionService,
+    app_name: view str,
+    user_id: view str,
+) -> () fails { badk_core.AdkError } {
+    validate_scope(app_name, user_id)?
+    let to_remove: Vec<badk_core.AdkIdentity> = []
+    me.sessions.for_each { k, data =>
+        if data.identity.app_name.as_str_view() == app_name
+            && data.identity.user_id.as_str_view() == user_id
+        {
+            to_remove.push(k.clone())
+        }
+    }
+    for k in to_remove {
+        let _ = me.sessions.remove(k)
+    }
+    if me.user_state.get_cloned(app_name.to_owned()) is .Some(users_tbl) {
+        let _ = users_tbl.remove(user_id.to_owned())
+        me.user_state.insert(app_name.to_owned(), move users_tbl)
+    }
+}
+
+/// Appends an event by bare `session_id`, failing if missing or ambiguous across tenants.
+pub fn InMemorySessionService.append_event(
+    mut me: InMemorySessionService,
+    session_id: view str,
+    move event: badk_core.Event,
+) -> () fails { badk_core.AdkError } {
+    validate_session_id(session_id)?
+    let owners: Vec<badk_core.AdkIdentity> = []
+    me.sessions.for_each { id, _ =>
+        if id.session_id.as_str_view() == session_id {
+            owners.push(id.clone())
+        }
+    }
+    if owners.is_empty() {
+        fail session_id_not_found(session_id)
+    }
+    if owners.len() > 1 {
+        fail ambiguous_session_id(session_id)
+    }
+    inmem_append_to(mut me, owners[0].clone(), move event)?
+}
+
+/// Appends an event using typed `AdkIdentity` addressing.
+pub fn InMemorySessionService.append_event_for_identity(
+    mut me: InMemorySessionService,
+    req: AppendEventRequest,
+) -> () fails { badk_core.AdkError } {
+    inmem_append_to(mut me, req.identity, req.event.clone())?
+}
+
+/// Retrieves a session by typed `AdkIdentity`.
+pub fn InMemorySessionService.get_for_identity(
+    me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let .Some(data) = me.sessions.get_cloned(identity.clone()) else {
+        fail identity_not_found(identity)
+    }
+    inmem_view(me, identity, data.state, data.events, data.updated_at)
+}
+
+/// Deletes a session by typed `AdkIdentity`.
+pub fn InMemorySessionService.delete_for_identity(
+    mut me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+) {
+    let _ = me.sessions.remove(identity)
+}
+
+/// Reads the stored `SessionHistory` of `identity`.
+pub fn InMemorySessionService.history(
+    me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+) -> SessionHistory fails { badk_core.AdkError } {
+    let .Some(data) = me.sessions.get_cloned(identity.clone()) else {
+        fail identity_not_found(identity)
+    }
+    inmem_history_of(data)
+}
+
+/// Atomically rewrites the history of `req.identity`.
+pub fn InMemorySessionService.rewrite_history(
+    mut me: InMemorySessionService,
+    req: RewriteHistoryRequest,
+) -> HistoryOutcome fails { badk_core.AdkError } {
+    let identity = req.identity
+    let .Some(data) = me.sessions.get_cloned(identity.clone()) else {
+        fail identity_not_found(identity)
+    }
+    let rewritten = inmem_history_of(data).rewrite(identity, req.rewrite, req.expected_version)?
+    let updated_at = inmem_next_now(mut me)
+    me.sessions.insert(
+        identity.clone(),
+        InMemSessionData {
+            identity: data.identity
+            events: rewritten.events.clone()
+            state: rewritten.state.clone()
+            initial_state: data.initial_state
+            updated_at
+        },
+    )
+    let session = inmem_view(me, identity, rewritten.state, rewritten.events, updated_at)
+    HistoryOutcome.new(move session, rewritten.change)
+}
+
+/// Creates a session pre-populated with events without touching shared `app:`/`user:` tiers.
+pub fn InMemorySessionService.import_session(
+    mut me: InMemorySessionService,
+    req: ImportSessionRequest,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let identity = req.identity
+    if me.sessions.contains(identity.clone()) {
+        fail session_already_exists(
+            identity.app_name.as_str_view(),
+            identity.user_id.as_str_view(),
+            identity.session_id.as_str_view(),
+        )
+    }
+    let state = extract_state_deltas(req.state).session
+    let initial_state = extract_state_deltas(req.initial_state).session
+    let updated_at = if req.events.is_empty() {
+        inmem_next_now(mut me)
+    } else {
+        badk_core.UtcTimestamp.from_millis(req.events[req.events.len() - 1].timestamp_ms)
+    }
+    me.sessions.insert(
+        identity.clone(),
+        InMemSessionData {
+            identity: identity.clone()
+            events: req.events.clone()
+            state: state.clone()
+            initial_state
+            updated_at
+        },
+    )
+    inmem_view(me, identity, state, req.events.clone(), updated_at)
+}
+
+/// Forks a session according to `req`.
+pub fn InMemorySessionService.fork(
+    mut me: InMemorySessionService,
+    req: ForkRequest,
+) -> HistoryOutcome fails { badk_core.AdkError } {
+    let now = inmem_next_now(mut me)
+    backend_fork(mut me, req, now)?
+}
+
+/// Rewinds a session to `target_event_id`.
+pub fn InMemorySessionService.rewind(
+    mut me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+    target_event_id: view str,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    backend_rewind(mut me, identity, target_event_id)?
+}
+
+/// Rewinds a session by `steps` events from the end.
+pub fn InMemorySessionService.rewind_steps(
+    mut me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+    steps: u64,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    backend_rewind_steps(mut me, identity, steps)?
+}
+
+/// Archives `identity` by appending an archive marker event.
+pub fn InMemorySessionService.archive(
+    mut me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+    reason: Option<str>,
+) -> ArchiveMark fails { badk_core.AdkError } {
+    let now = inmem_next_now(mut me)
+    backend_archive(mut me, identity, reason, now)?
+}
+
+/// Unarchives `identity` by appending a clear marker event.
+pub fn InMemorySessionService.unarchive(
+    mut me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+) -> () fails { badk_core.AdkError } {
+    let now = inmem_next_now(mut me)
+    backend_unarchive(mut me, identity, now)?
+}
+
+/// Exports `identity` as a portable `SessionBundle`.
+pub fn InMemorySessionService.export_session(
+    mut me: InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+) -> SessionBundle fails { badk_core.AdkError } {
+    let now = inmem_next_now(mut me)
+    backend_export_session(mut me, identity, now)?
+}
+
+/// Lists active (non-archived) sessions of `(app_name, user_id)`.
+pub fn InMemorySessionService.list_active(
+    me: InMemorySessionService,
+    req: ListRequest,
+) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    backend_list_kept(me, req, .Active)?
+}
+
+/// Lists archived sessions of `(app_name, user_id)`.
+pub fn InMemorySessionService.list_archived(
+    me: InMemorySessionService,
+    req: ListRequest,
+) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    backend_list_kept(me, req, .Archived)?
+}
+
+/// Always succeeds for in-memory storage.
+pub fn InMemorySessionService.health_check(me: InMemorySessionService) -> () {
+    let _ = me.clock_ms
+}
+
+impl FullSessionBackend for InMemorySessionService {
+    fn create(mut me: InMemorySessionService, req: CreateRequest) -> SessionSnapshot fails { badk_core.AdkError } { me.create(req)? }
+    fn get(mut me: InMemorySessionService, req: GetRequest) -> SessionSnapshot fails { badk_core.AdkError } { me.get(req)? }
+    fn list(me: InMemorySessionService, req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { me.list(req)? }
+    fn delete(mut me: InMemorySessionService, req: DeleteRequest) -> () fails { badk_core.AdkError } { me.delete(req)? }
+    fn append_event(mut me: InMemorySessionService, session_id: view str, move event: badk_core.Event) -> () fails { badk_core.AdkError } { me.append_event(session_id, move event)? }
+    fn get_for_identity(mut me: InMemorySessionService, identity: badk_core.AdkIdentity) -> SessionSnapshot fails { badk_core.AdkError } { me.get_for_identity(identity)? }
+    fn delete_for_identity(mut me: InMemorySessionService, identity: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } { me.delete_for_identity(identity) }
+    fn append_event_for_identity(mut me: InMemorySessionService, req: AppendEventRequest) -> () fails { badk_core.AdkError } { me.append_event_for_identity(req)? }
+    fn delete_all_sessions(mut me: InMemorySessionService, app_name: view str, user_id: view str) -> () fails { badk_core.AdkError } { me.delete_all_sessions(app_name, user_id)? }
+    fn history(me: InMemorySessionService, identity: badk_core.AdkIdentity) -> SessionHistory fails { badk_core.AdkError } { me.history(identity)? }
+    fn rewrite_history(mut me: InMemorySessionService, req: RewriteHistoryRequest) -> HistoryOutcome fails { badk_core.AdkError } { me.rewrite_history(req)? }
+    fn import_session(mut me: InMemorySessionService, req: ImportSessionRequest) -> SessionSnapshot fails { badk_core.AdkError } { me.import_session(req)? }
+    fn fork(mut me: InMemorySessionService, req: ForkRequest) -> HistoryOutcome fails { badk_core.AdkError } { me.fork(req)? }
+    fn rewind(mut me: InMemorySessionService, identity: badk_core.AdkIdentity, target_event_id: view str) -> SessionSnapshot fails { badk_core.AdkError } { me.rewind(identity, target_event_id)? }
+    fn rewind_steps(mut me: InMemorySessionService, identity: badk_core.AdkIdentity, steps: u64) -> SessionSnapshot fails { badk_core.AdkError } { me.rewind_steps(identity, steps)? }
+    fn health_check(me: InMemorySessionService) -> () fails { badk_core.AdkError } { me.health_check() }
+    fn archive(mut me: InMemorySessionService, identity: badk_core.AdkIdentity, reason: Option<str>) -> ArchiveMark fails { badk_core.AdkError } { me.archive(identity, reason)? }
+    fn unarchive(mut me: InMemorySessionService, identity: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } { me.unarchive(identity)? }
+    fn export_session(mut me: InMemorySessionService, identity: badk_core.AdkIdentity) -> SessionBundle fails { badk_core.AdkError } { me.export_session(identity)? }
+    fn list_active(me: InMemorySessionService, req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { me.list_active(req)? }
+    fn list_archived(me: InMemorySessionService, req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { me.list_archived(req)? }
+}
+
+// ---------------------------------------------------------------------------
+// Shareable `InMemoryFullSessionLayer: FullSessionService`
+// ---------------------------------------------------------------------------
+
+priv fn full_inmem_create(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: CreateRequest,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.create(req.clone()) })
+    res?
+}
+priv fn full_inmem_get(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: GetRequest,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.get(req.clone()) })
+    res?
+}
+priv fn full_inmem_list(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: ListRequest,
+) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    let res: Result<Vec<SessionSnapshot>, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.list(req.clone()) })
+    res?
+}
+priv fn full_inmem_delete(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: DeleteRequest,
+) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.delete(req.clone()) })
+    res?
+}
+priv fn full_inmem_append(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    session_id: str,
+    move event: badk_core.Event,
+) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.append_event(session_id.clone(), event.clone()) })
+    res?
+}
+priv fn full_inmem_get_id(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    identity: badk_core.AdkIdentity,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.get_for_identity(identity.clone()) })
+    res?
+}
+priv fn full_inmem_delete_id(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    identity: badk_core.AdkIdentity,
+) {
+    std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { st.delete_for_identity(identity.clone()) })
+}
+priv fn full_inmem_append_id(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: AppendEventRequest,
+) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.append_event_for_identity(req.clone()) })
+    res?
+}
+priv fn full_inmem_delete_all(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    app_name: str,
+    user_id: str,
+) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.delete_all_sessions(app_name.clone(), user_id.clone()) })
+    res?
+}
+priv fn full_inmem_history(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    identity: badk_core.AdkIdentity,
+) -> SessionHistory fails { badk_core.AdkError } {
+    let res: Result<SessionHistory, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.history(identity.clone()) })
+    res?
+}
+priv fn full_inmem_rewrite(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: RewriteHistoryRequest,
+) -> HistoryOutcome fails { badk_core.AdkError } {
+    let res: Result<HistoryOutcome, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.rewrite_history(req.clone()) })
+    res?
+}
+priv fn full_inmem_import(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: ImportSessionRequest,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.import_session(req.clone()) })
+    res?
+}
+priv fn full_inmem_fork(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: ForkRequest,
+) -> HistoryOutcome fails { badk_core.AdkError } {
+    let res: Result<HistoryOutcome, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.fork(req.clone()) })
+    res?
+}
+priv fn full_inmem_rewind(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    identity: badk_core.AdkIdentity,
+    target_event_id: str,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.rewind(identity.clone(), target_event_id.clone()) })
+    res?
+}
+priv fn full_inmem_rewind_steps(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    identity: badk_core.AdkIdentity,
+    steps: u64,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.rewind_steps(identity.clone(), steps) })
+    res?
+}
+priv fn full_inmem_archive(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    identity: badk_core.AdkIdentity,
+    reason: Option<str>,
+) -> ArchiveMark fails { badk_core.AdkError } {
+    let res: Result<ArchiveMark, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.archive(identity.clone(), reason.clone()) })
+    res?
+}
+priv fn full_inmem_unarchive(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    identity: badk_core.AdkIdentity,
+) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.unarchive(identity.clone()) })
+    res?
+}
+priv fn full_inmem_export(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    identity: badk_core.AdkIdentity,
+) -> SessionBundle fails { badk_core.AdkError } {
+    let res: Result<SessionBundle, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.export_session(identity.clone()) })
+    res?
+}
+priv fn full_inmem_list_active(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: ListRequest,
+) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    let res: Result<Vec<SessionSnapshot>, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.list_active(req.clone()) })
+    res?
+}
+priv fn full_inmem_list_archived(
+    shared: std.sync.Shared<std.sync.Mutex<InMemorySessionService>>,
+    req: ListRequest,
+) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    let res: Result<Vec<SessionSnapshot>, badk_core.AdkError> = std.sync.Shared.with_mutex(shared, |mut st: InMemorySessionService| { try st.list_archived(req.clone()) })
+    res?
+}
+
+/// Shareable `FullSessionService` layer backed by `InMemorySessionService`.
+pub layer InMemoryFullSessionLayer: FullSessionService {
+    let store: std.sync.Shared<std.sync.Mutex<InMemorySessionService>> = std.sync.Shared.new_mutex(InMemorySessionService.new())
+    fn create(req: CreateRequest) -> SessionSnapshot fails { badk_core.AdkError } { full_inmem_create(store, req)? }
+    fn get(req: GetRequest) -> SessionSnapshot fails { badk_core.AdkError } { full_inmem_get(store, req)? }
+    fn list(req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { full_inmem_list(store, req)? }
+    fn delete(req: DeleteRequest) -> () fails { badk_core.AdkError } { full_inmem_delete(store, req)? }
+    fn append_event(session_id: str, move event: badk_core.Event) -> () fails { badk_core.AdkError } { full_inmem_append(store, session_id, move event)? }
+    fn get_for_identity(identity: badk_core.AdkIdentity) -> SessionSnapshot fails { badk_core.AdkError } { full_inmem_get_id(store, identity)? }
+    fn delete_for_identity(identity: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } { full_inmem_delete_id(store, identity) }
+    fn append_event_for_identity(req: AppendEventRequest) -> () fails { badk_core.AdkError } { full_inmem_append_id(store, req)? }
+    fn delete_all_sessions(app_name: str, user_id: str) -> () fails { badk_core.AdkError } { full_inmem_delete_all(store, app_name, user_id)? }
+    fn history(identity: badk_core.AdkIdentity) -> SessionHistory fails { badk_core.AdkError } { full_inmem_history(store, identity)? }
+    fn rewrite_history(req: RewriteHistoryRequest) -> HistoryOutcome fails { badk_core.AdkError } { full_inmem_rewrite(store, req)? }
+    fn import_session(req: ImportSessionRequest) -> SessionSnapshot fails { badk_core.AdkError } { full_inmem_import(store, req)? }
+    fn fork(req: ForkRequest) -> HistoryOutcome fails { badk_core.AdkError } { full_inmem_fork(store, req)? }
+    fn rewind(identity: badk_core.AdkIdentity, target_event_id: str) -> SessionSnapshot fails { badk_core.AdkError } { full_inmem_rewind(store, identity, target_event_id)? }
+    fn rewind_steps(identity: badk_core.AdkIdentity, steps: u64) -> SessionSnapshot fails { badk_core.AdkError } { full_inmem_rewind_steps(store, identity, steps)? }
+    fn health_check() -> () fails { badk_core.AdkError } { () }
+    fn archive(identity: badk_core.AdkIdentity, reason: Option<str>) -> ArchiveMark fails { badk_core.AdkError } { full_inmem_archive(store, identity, reason)? }
+    fn unarchive(identity: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } { full_inmem_unarchive(store, identity)? }
+    fn export_session(identity: badk_core.AdkIdentity) -> SessionBundle fails { badk_core.AdkError } { full_inmem_export(store, identity)? }
+    fn list_active(req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { full_inmem_list_active(store, req)? }
+    fn list_archived(req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { full_inmem_list_archived(store, req)? }
+}

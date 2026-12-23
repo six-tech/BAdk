@@ -1,0 +1,1263 @@
+/// Real PostgreSQL (`pkg/pg`) `SessionService` + history (fork/rewind/archive/import) +
+/// advisory-locked migrations + schema detection + `SubjectDataStore` GDPR export/erasure.
+namespace badk_storage
+
+/// Registry table tracking applied PostgreSQL session schema migrations.
+pub const PG_SESSION_REGISTRY_TABLE: str = "_adk_session_migrations"
+
+/// Compiled-in forward-only PostgreSQL session migration steps (v1, v2, v3, v4 archive table).
+pub fn pg_session_migrations() -> Vec<PgMigrationStep> {
+    [
+        PgMigrationStep {
+            version: 1,
+            description: "create initial session tables",
+            sql: """
+CREATE TABLE IF NOT EXISTS sessions (
+    app_name TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    state JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (app_name, user_id, session_id)
+);
+CREATE TABLE IF NOT EXISTS events (
+    id TEXT NOT NULL,
+    app_name TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    author TEXT NOT NULL,
+    timestamp TIMESTAMPTZ NOT NULL,
+    llm_response JSONB NOT NULL,
+    actions JSONB NOT NULL,
+    long_running_tool_ids JSONB NOT NULL,
+    PRIMARY KEY (id, app_name, user_id, session_id),
+    FOREIGN KEY (app_name, user_id, session_id)
+        REFERENCES sessions(app_name, user_id, session_id)
+        ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS app_states (
+    app_name TEXT PRIMARY KEY,
+    state JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS user_states (
+    app_name TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    state JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (app_name, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_app_user ON sessions(app_name, user_id);
+CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, timestamp);
+""",
+        },
+        PgMigrationStep {
+            version: 2,
+            description: "order events with equal timestamps by insertion",
+            sql: """
+ALTER TABLE events ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
+CREATE INDEX IF NOT EXISTS idx_events_session_order
+    ON events(app_name, user_id, session_id, timestamp, seq);
+""",
+        },
+        PgMigrationStep {
+            version: 3,
+            description: "record the session state each session was created with",
+            sql: "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS initial_state JSONB;",
+        },
+        PgMigrationStep {
+            version: 4,
+            description: "add session metadata columns and archive table",
+            sql: """
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS updated_at_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS timestamp_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS active_agent TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS event_metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
+CREATE TABLE IF NOT EXISTS archived_sessions (
+    app_name TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    archived_at_ms BIGINT NOT NULL,
+    snapshot_json JSONB NOT NULL,
+    PRIMARY KEY (app_name, user_id, session_id)
+);
+""",
+        },
+    ]
+}
+
+/// Returns the advisory lock key used by `PgSessionStore.migrate` (FNV-1a of `_adk_session_migrations`).
+pub fn pg_session_advisory_lock_key() -> i64 {
+    pg_advisory_lock_key(PG_SESSION_REGISTRY_TABLE)
+}
+
+/// Result of inspecting the PostgreSQL session schema in `current_schema()`.
+@derive(Copy, Eq)
+pub struct PgSessionSchemaReport {
+    pub schema_version: i64
+    pub has_sessions_table: bool
+    pub has_events_table: bool
+    pub has_app_states_table: bool
+    pub has_user_states_table: bool
+    pub has_events_seq_column: bool
+    pub has_initial_state_column: bool
+}
+
+/// Splits a state delta map into `(app_delta, user_delta, session_delta)`, discarding `temp:` keys
+/// and validating every key via `badk_core.validate_state_key`.
+pub fn pg_split_state_tiers(
+    delta: Map<str, badk_core.JsonValue>,
+) -> (Map<str, badk_core.JsonValue>, Map<str, badk_core.JsonValue>, Map<str, badk_core.JsonValue>)
+    fails { badk_core.AdkError }
+{
+    let app_map: Map<str, badk_core.JsonValue> = Map.new()
+    let user_map: Map<str, badk_core.JsonValue> = Map.new()
+    let sess_map: Map<str, badk_core.JsonValue> = Map.new()
+    for k in delta.keys_view() {
+        let sc = try { badk_core.validate_state_key(k)? } catch {
+            _ => fail badk_core.AdkError.invalid_input(.Session, "session.invalid_state_key", "invalid state key: ${k}")
+        }
+        if delta.get_view(k.clone()) is .Some(v) {
+            match sc {
+                .App => app_map.insert(k.clone(), v.to_owned())
+                .User => user_map.insert(k.clone(), v.to_owned())
+                .Session => sess_map.insert(k.clone(), v.to_owned())
+                .Temp => ()
+            }
+        }
+    }
+    (app_map, user_map, sess_map)
+}
+
+/// Encodes a `badk_core.LlmResponse` into a JSON value for PostgreSQL `JSONB`.
+pub fn pg_encode_llm_response(resp: badk_core.LlmResponse) -> badk_core.JsonValue {
+    let keys: Vec<str> = [
+        "content", "turn_complete", "interrupted", "error_code",
+        "error_message", "interaction_id", "model", "provider", "provider_metadata",
+    ]
+    let content_jv = match resp.content {
+        .Some(c) => c.to_json_value()
+        .None => badk_core.JsonValue.null()
+    }
+    let vals: Vec<badk_core.JsonValue> = [
+        move content_jv,
+        badk_core.JsonValue.from_bool(resp.turn_complete),
+        badk_core.JsonValue.from_bool(resp.interrupted),
+        match resp.error_code { .Some(s) => badk_core.JsonValue.from_str(s), .None => badk_core.JsonValue.null() },
+        match resp.error_message { .Some(s) => badk_core.JsonValue.from_str(s), .None => badk_core.JsonValue.null() },
+        match resp.interaction_id { .Some(s) => badk_core.JsonValue.from_str(s), .None => badk_core.JsonValue.null() },
+        match resp.model { .Some(s) => badk_core.JsonValue.from_str(s), .None => badk_core.JsonValue.null() },
+        match resp.provider { .Some(s) => badk_core.JsonValue.from_str(s), .None => badk_core.JsonValue.null() },
+        match resp.provider_metadata { .Some(pm) => pm.clone(), .None => badk_core.JsonValue.null() },
+    ]
+    pg_to_jsonb(badk_core.JsonValue.from_entries(move keys, move vals))
+}
+
+/// Decodes a PostgreSQL `JSONB` `llm_response` column back into `badk_core.LlmResponse`.
+pub fn pg_decode_llm_response(raw: view str) -> badk_core.LlmResponse {
+    let parsed = try { badk_core.JsonValue.parse(raw)? } catch {
+        std.json.Bad { .. } => return badk_core.LlmResponse {
+            content: .None, usage_metadata: .None, finish_reason: .None, citation_metadata: .None,
+            turn_complete: true, interrupted: false, error_code: .None, error_message: .None,
+            provider_metadata: .None, interaction_id: .None, model: .None, provider: .None,
+        }
+    }
+    let jv = pg_from_jsonb(parsed)
+    let content_opt: Option<badk_core.Content> = match jv.get_cloned("content") {
+        .Some(cv) => if cv.is_null() { .None } else {
+            match (try badk_core.Content.from_json_value(cv)) { .Ok(c) => .Some(move c), .Err(_) => .None }
+        }
+        .None => .None
+    }
+    let tc = match jv.get_cloned("turn_complete") { .Some(v) => v.as_bool() ?? true, .None => true }
+    let intr = match jv.get_cloned("interrupted") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let ec: Option<str> = match jv.get_cloned("error_code") { .Some(v) => v.as_str(), .None => .None }
+    let em: Option<str> = match jv.get_cloned("error_message") { .Some(v) => v.as_str(), .None => .None }
+    let iid: Option<str> = match jv.get_cloned("interaction_id") { .Some(v) => v.as_str(), .None => .None }
+    let mdl: Option<str> = match jv.get_cloned("model") { .Some(v) => v.as_str(), .None => .None }
+    let prv: Option<str> = match jv.get_cloned("provider") { .Some(v) => v.as_str(), .None => .None }
+    let pmeta: Option<badk_core.JsonValue> = match jv.get_cloned("provider_metadata") {
+        .Some(v) => if v.is_null() { .None } else { .Some(move v) }
+        .None => .None
+    }
+    (badk_core.LlmResponse {
+        content: content_opt, usage_metadata: .None, finish_reason: .None, citation_metadata: .None,
+        turn_complete: tc, interrupted: intr, error_code: ec, error_message: em,
+        provider_metadata: pmeta, interaction_id: iid, model: mdl, provider: prv,
+    }).normalized_turn_complete()
+}
+
+/// Encodes `badk_core.EventActions` into a NUL-escaped JSON value for PostgreSQL `JSONB`.
+pub fn pg_encode_event_actions(actions: badk_core.EventActions) -> badk_core.JsonValue {
+    let sd_keys: Vec<str> = []
+    let sd_vals: Vec<badk_core.JsonValue> = []
+    for k in actions.state_delta.keys_view() {
+        if actions.state_delta.get_view(k.clone()) is .Some(v) {
+            sd_keys.push(k.clone())
+            sd_vals.push(v.to_owned())
+        }
+    }
+    let ad_keys: Vec<str> = []
+    let ad_vals: Vec<badk_core.JsonValue> = []
+    for k in actions.artifact_delta.keys_view() {
+        if actions.artifact_delta.get_view(k.clone()) is .Some(v) {
+            ad_keys.push(k.clone())
+            ad_vals.push(badk_core.JsonValue.from_i64(v.to_owned()))
+        }
+    }
+    let keys: Vec<str> = ["state_delta", "artifact_delta", "skip_summarization", "transfer_to_agent", "escalate", "input_screened"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_entries(move sd_keys, move sd_vals),
+        badk_core.JsonValue.from_entries(move ad_keys, move ad_vals),
+        badk_core.JsonValue.from_bool(actions.skip_summarization),
+        match actions.transfer_to_agent { .Some(s) => badk_core.JsonValue.from_str(s), .None => badk_core.JsonValue.null() },
+        badk_core.JsonValue.from_bool(actions.escalate),
+        badk_core.JsonValue.from_bool(actions.input_screened),
+    ]
+    pg_to_jsonb(badk_core.JsonValue.from_entries(move keys, move vals))
+}
+
+/// Decodes a PostgreSQL `JSONB` `actions` column back into `badk_core.EventActions`.
+pub fn pg_decode_event_actions(raw: view str) -> badk_core.EventActions {
+    let base = badk_core.EventActions.empty()
+    let parsed = try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => return base }
+    let jv = pg_from_jsonb(parsed)
+    let state_delta: Map<str, badk_core.JsonValue> = match jv.get_cloned("state_delta") {
+        .Some(sd) => pg_decode_state_map(sd.encode())
+        .None => Map.new()
+    }
+    let artifact_delta: Map<str, i64> = Map.new()
+    if jv.get_cloned("artifact_delta") is .Some(ad) {
+        if ad.inner is .Object { keys, values } {
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                if std.buf.get(values, i).as_i64() is .Some(ver) {
+                    artifact_delta.insert(std.buf.get(keys, i).clone(), ver)
+                }
+                i += 1
+            }
+        }
+    }
+    let skip_sum = match jv.get_cloned("skip_summarization") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let transfer: Option<str> = match jv.get_cloned("transfer_to_agent") { .Some(v) => v.as_str(), .None => .None }
+    let esc = match jv.get_cloned("escalate") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let screened = match jv.get_cloned("input_screened") { .Some(v) => v.as_bool() ?? false, .None => false }
+    badk_core.EventActions {
+        state_delta,
+        artifact_delta,
+        skip_summarization: skip_sum,
+        transfer_to_agent: transfer,
+        escalate: esc,
+        tool_confirmation: .None,
+        tool_confirmation_decision: .None,
+        compaction: .None,
+        route: .None,
+        input_screened: screened,
+        workflow_positions: Map.new(),
+        steering: .None,
+        grounding_sources: [],
+    }
+}
+
+/// Encodes a `Vec<str>` as a NUL-escaped JSON array string.
+pub fn pg_encode_str_list(items: [str]) -> str {
+    let vals: Vec<badk_core.JsonValue> = []
+    let i: u64 = 0
+    while i < items.len() {
+        vals.push(badk_core.JsonValue.from_str(items[i]))
+        i += 1
+    }
+    pg_to_jsonb(badk_core.JsonValue.from_list(move vals)).encode()
+}
+
+/// Decodes a JSON array of strings from PostgreSQL `JSONB`.
+pub fn pg_decode_str_list(raw: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parsed = try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => return out }
+    let jv = pg_from_jsonb(parsed)
+    let i: u64 = 0
+    while i < jv.len() {
+        if jv.at_cloned(i) is .Some(el) {
+            if el.as_str() is .Some(s) { out.push(move s) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Encodes `Map<str, str>` into a NUL-escaped JSON object string.
+pub fn pg_encode_str_map(m: Map<str, str>) -> str {
+    let keys: Vec<str> = []
+    let vals: Vec<badk_core.JsonValue> = []
+    for k in m.keys_view() {
+        if m.get_view(k.clone()) is .Some(v) {
+            keys.push(k.clone())
+            vals.push(badk_core.JsonValue.from_str(v))
+        }
+    }
+    pg_to_jsonb(badk_core.JsonValue.from_entries(move keys, move vals)).encode()
+}
+
+/// Decodes a JSON object of string values from PostgreSQL `JSONB`.
+pub fn pg_decode_str_map(raw: view str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let parsed = try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => return out }
+    let jv = pg_from_jsonb(parsed)
+    if jv.inner is .Object { keys, values } {
+        let i: u64 = 0
+        while i < std.buf.len(keys) {
+            if std.buf.get(values, i).as_str() is .Some(s) {
+                out.insert(std.buf.get(keys, i).clone(), move s)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Encodes a full `badk_core.Event` to a `badk_core.JsonValue`.
+pub fn pg_encode_event_json(ev: badk_core.Event) -> badk_core.JsonValue {
+    let keys: Vec<str> = [
+        "id", "timestamp_ms", "invocation_id", "branch", "author",
+        "active_agent", "llm_response", "actions", "long_running_tool_ids", "event_metadata",
+    ]
+    let lrt = try { badk_core.JsonValue.parse(pg_encode_str_list(ev.long_running_tool_ids.view_of()))? } catch {
+        std.json.Bad { .. } => badk_core.JsonValue.empty_array()
+    }
+    let meta = try { badk_core.JsonValue.parse(pg_encode_str_map(ev.event_metadata))? } catch {
+        std.json.Bad { .. } => badk_core.JsonValue.empty_object()
+    }
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(ev.id),
+        badk_core.JsonValue.from_i64(ev.timestamp_ms),
+        badk_core.JsonValue.from_str(ev.invocation_id),
+        badk_core.JsonValue.from_str(ev.branch),
+        badk_core.JsonValue.from_str(ev.author),
+        match ev.active_agent { .Some(a) => badk_core.JsonValue.from_str(a), .None => badk_core.JsonValue.null() },
+        pg_encode_llm_response(ev.llm_response),
+        pg_encode_event_actions(ev.actions),
+        move lrt,
+        move meta,
+    ]
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes a `badk_core.Event` from a `badk_core.JsonValue`.
+pub fn pg_decode_event_json(jv: badk_core.JsonValue) -> badk_core.Event {
+    let id = match jv.get_cloned("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let ts = match jv.get_cloned("timestamp_ms") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    let inv = match jv.get_cloned("invocation_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let branch = match jv.get_cloned("branch") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let author = match jv.get_cloned("author") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let active_agent: Option<str> = match jv.get_cloned("active_agent") { .Some(v) => v.as_str(), .None => .None }
+    let resp = match jv.get_cloned("llm_response") {
+        .Some(v) => pg_decode_llm_response(v.encode())
+        .None => pg_decode_llm_response("{}")
+    }
+    let actions = match jv.get_cloned("actions") {
+        .Some(v) => pg_decode_event_actions(v.encode())
+        .None => badk_core.EventActions.empty()
+    }
+    let lrt = match jv.get_cloned("long_running_tool_ids") {
+        .Some(v) => pg_decode_str_list(v.encode())
+        .None => []
+    }
+    let meta = match jv.get_cloned("event_metadata") {
+        .Some(v) => pg_decode_str_map(v.encode())
+        .None => Map.new()
+    }
+    badk_core.Event {
+        id,
+        timestamp_ms: ts,
+        invocation_id: inv,
+        branch,
+        author,
+        active_agent,
+        llm_response: resp,
+        actions,
+        long_running_tool_ids: lrt,
+        llm_request: .None,
+        event_metadata: meta,
+    }
+}
+
+/// Real PostgreSQL-backed session store over `pkg/pg`.
+pub struct PgSessionStore {
+    pub pool: PgConnPool
+}
+
+/// Connects to PostgreSQL from a URL and constructs a `PgSessionStore`.
+pub fn PgSessionStore.connect(url: view str) -> PgSessionStore fails { badk_core.AdkError } {
+    PgSessionStore { pool: PgConnPool.open_url(url)? }
+}
+
+/// Wraps an existing `PgConnPool` as a `PgSessionStore`.
+pub fn PgSessionStore.from_pool(pool: PgConnPool) -> PgSessionStore {
+    PgSessionStore { pool: pool.fork_pool() }
+}
+
+/// Runs forward-only PostgreSQL session migrations under `pg_advisory_lock`.
+pub fn PgSessionStore.migrate(store: PgSessionStore) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let steps = pg_session_migrations()
+    pg_run_migrations_locked(store.pool, PG_SESSION_REGISTRY_TABLE, steps.view_of(), .Some("sessions"), .Session)?
+}
+
+/// Returns the highest applied migration version for the session schema.
+pub fn PgSessionStore.schema_version(store: PgSessionStore) -> i64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    pg_schema_version(store.pool, PG_SESSION_REGISTRY_TABLE, .Session)?
+}
+
+/// Inspects the current PostgreSQL schema for session tables and columns.
+pub fn PgSessionStore.detect_schema(store: PgSessionStore) -> PgSessionSchemaReport
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let ver = store.schema_version()?
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let q_tbl = "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1)"
+        let q_col = "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2)"
+        let has_s = pg_cell_bool(pg_conn_query(mut conn, q_tbl, [pg.Param.text("sessions")], .Session)?, 0, 0)
+        let has_e = pg_cell_bool(pg_conn_query(mut conn, q_tbl, [pg.Param.text("events")], .Session)?, 0, 0)
+        let has_a = pg_cell_bool(pg_conn_query(mut conn, q_tbl, [pg.Param.text("app_states")], .Session)?, 0, 0)
+        let has_u = pg_cell_bool(pg_conn_query(mut conn, q_tbl, [pg.Param.text("user_states")], .Session)?, 0, 0)
+        let has_seq = pg_cell_bool(pg_conn_query(mut conn, q_col, [pg.Param.text("events"), pg.Param.text("seq")], .Session)?, 0, 0)
+        let has_init = pg_cell_bool(pg_conn_query(mut conn, q_col, [pg.Param.text("sessions"), pg.Param.text("initial_state")], .Session)?, 0, 0)
+        PgSessionSchemaReport {
+            schema_version: ver,
+            has_sessions_table: has_s,
+            has_events_table: has_e,
+            has_app_states_table: has_a,
+            has_user_states_table: has_u,
+            has_events_seq_column: has_seq,
+            has_initial_state_column: has_init,
+        }
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Runs `SELECT 1` to verify live PostgreSQL connectivity.
+pub fn PgSessionStore.health_check(store: PgSessionStore) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let _ = pg_conn_query(mut conn, "SELECT 1", [], .Session)?
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+priv fn pg_apply_tier_deltas(
+    mut conn: pg.Conn,
+    app_name: view str,
+    user_id: view str,
+    app_delta: Map<str, badk_core.JsonValue>,
+    user_delta: Map<str, badk_core.JsonValue>,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll }
+    fails { badk_core.AdkError }
+{
+    if app_delta.len() > 0 {
+        let enc = pg_encode_state_map(app_delta)
+        let _ = pg_conn_exec(
+            mut conn,
+            "INSERT INTO app_states (app_name, state, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (app_name) DO UPDATE SET state = app_states.state || EXCLUDED.state, updated_at = NOW()",
+            [pg.Param.text(app_name.to_owned()), pg.Param.text(enc)],
+            .Session,
+        )?
+    }
+    if user_delta.len() > 0 {
+        let enc = pg_encode_state_map(user_delta)
+        let _ = pg_conn_exec(
+            mut conn,
+            "INSERT INTO user_states (app_name, user_id, state, updated_at) VALUES ($1, $2, $3::jsonb, NOW()) ON CONFLICT (app_name, user_id) DO UPDATE SET state = user_states.state || EXCLUDED.state, updated_at = NOW()",
+            [pg.Param.text(app_name.to_owned()), pg.Param.text(user_id.to_owned()), pg.Param.text(enc)],
+            .Session,
+        )?
+    }
+}
+
+priv fn pg_merge_tiers(
+    app_st: Map<str, badk_core.JsonValue>,
+    user_st: Map<str, badk_core.JsonValue>,
+    sess_st: Map<str, badk_core.JsonValue>,
+) -> Map<str, badk_core.JsonValue> {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    for k in app_st.keys_view() {
+        if app_st.get_view(k.clone()) is .Some(v) { out.insert(k.clone(), v.to_owned()) }
+    }
+    for k in user_st.keys_view() {
+        if user_st.get_view(k.clone()) is .Some(v) { out.insert(k.clone(), v.to_owned()) }
+    }
+    for k in sess_st.keys_view() {
+        if sess_st.get_view(k.clone()) is .Some(v) { out.insert(k.clone(), v.to_owned()) }
+    }
+    out
+}
+
+priv fn pg_read_tiers_conn(
+    mut conn: pg.Conn,
+    app_name: view str,
+    user_id: view str,
+) -> (Map<str, badk_core.JsonValue>, Map<str, badk_core.JsonValue>)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { badk_core.AdkError }
+{
+    let ares = pg_conn_query(mut conn, "SELECT state::text FROM app_states WHERE app_name = $1", [pg.Param.text(app_name.to_owned())], .Session)?
+    let app_st = if ares.rows.is_empty() { Map.new() } else { pg_decode_state_map(pg_cell_str(ares, 0, 0)) }
+    let ures = pg_conn_query(
+        mut conn,
+        "SELECT state::text FROM user_states WHERE app_name = $1 AND user_id = $2",
+        [pg.Param.text(app_name.to_owned()), pg.Param.text(user_id.to_owned())],
+        .Session,
+    )?
+    let user_st = if ures.rows.is_empty() { Map.new() } else { pg_decode_state_map(pg_cell_str(ures, 0, 0)) }
+    (app_st, user_st)
+}
+
+priv fn pg_insert_event_conn(
+    mut conn: pg.Conn,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    ev: badk_core.Event,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll }
+    fails { badk_core.AdkError }
+{
+    let resp_json = pg_encode_llm_response(ev.llm_response).encode()
+    let act_json = pg_encode_event_actions(ev.actions).encode()
+    let lrt_json = pg_encode_str_list(ev.long_running_tool_ids.view_of())
+    let meta_json = pg_encode_str_map(ev.event_metadata)
+    let _ = pg_conn_exec(
+        mut conn,
+        "INSERT INTO events (id, app_name, user_id, session_id, invocation_id, branch, author, timestamp, timestamp_ms, active_agent, llm_response, actions, long_running_tool_ids, event_metadata) VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8::double precision / 1000.0), $9::bigint, $10, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb)",
+        [
+            pg.Param.text(ev.id),
+            pg.Param.text(app_name.to_owned()),
+            pg.Param.text(user_id.to_owned()),
+            pg.Param.text(session_id.to_owned()),
+            pg.Param.text(ev.invocation_id),
+            pg.Param.text(ev.branch),
+            pg.Param.text(ev.author),
+            pg_i64_param(ev.timestamp_ms),
+            pg_i64_param(ev.timestamp_ms),
+            pg_opt_text_param(ev.active_agent),
+            pg.Param.text(resp_json),
+            pg.Param.text(act_json),
+            pg.Param.text(lrt_json),
+            pg.Param.text(meta_json),
+        ],
+        .Session,
+    )?
+}
+
+priv fn pg_load_events_conn(
+    mut conn: pg.Conn,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    num_recent: Option<u64>,
+    after_ms: Option<i64>,
+) -> badk_core.HistoryLog
+    needs { std.sys.Net, std.sys.Poll }
+    fails { badk_core.AdkError }
+{
+    let rows = match num_recent {
+        .Some(lim) => pg_conn_query(
+            mut conn,
+            "SELECT id, timestamp_ms, invocation_id, branch, author, active_agent, llm_response::text, actions::text, long_running_tool_ids::text, event_metadata::text FROM (SELECT * FROM events WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND ($4::bigint IS NULL OR timestamp_ms >= $4::bigint) ORDER BY timestamp_ms DESC, seq DESC LIMIT $5::bigint) recent ORDER BY timestamp_ms ASC, seq ASC",
+            [
+                pg.Param.text(app_name.to_owned()),
+                pg.Param.text(user_id.to_owned()),
+                pg.Param.text(session_id.to_owned()),
+                pg_opt_i64_param(after_ms),
+                pg_i64_param(lim.to_i64()),
+            ],
+            .Session,
+        )?
+        .None => pg_conn_query(
+            mut conn,
+            "SELECT id, timestamp_ms, invocation_id, branch, author, active_agent, llm_response::text, actions::text, long_running_tool_ids::text, event_metadata::text FROM events WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND ($4::bigint IS NULL OR timestamp_ms >= $4::bigint) ORDER BY timestamp_ms ASC, seq ASC",
+            [
+                pg.Param.text(app_name.to_owned()),
+                pg.Param.text(user_id.to_owned()),
+                pg.Param.text(session_id.to_owned()),
+                pg_opt_i64_param(after_ms),
+            ],
+            .Session,
+        )?
+    }
+    let hist = badk_core.HistoryLog.new()
+    let i: u64 = 0
+    while i < rows.rows.len() {
+        let ev = badk_core.Event {
+            id: pg_cell_str(rows, i, 0),
+            timestamp_ms: pg_cell_i64(rows, i, 1),
+            invocation_id: pg_cell_str(rows, i, 2),
+            branch: pg_cell_str(rows, i, 3),
+            author: pg_cell_str(rows, i, 4),
+            active_agent: pg_cell_opt_str(rows, i, 5),
+            llm_response: pg_decode_llm_response(pg_cell_str(rows, i, 6)),
+            actions: pg_decode_event_actions(pg_cell_str(rows, i, 7)),
+            long_running_tool_ids: pg_decode_str_list(pg_cell_str(rows, i, 8)),
+            llm_request: .None,
+            event_metadata: pg_decode_str_map(pg_cell_str(rows, i, 9)),
+        }
+        hist.append(move ev)
+        i += 1
+    }
+    hist
+}
+
+/// Creates a new PostgreSQL session with three-tier state merging inside a transaction.
+pub fn PgSessionStore.create(
+    store: PgSessionStore,
+    id: badk_core.AdkIdentity,
+    initial_state: Map<str, badk_core.JsonValue>,
+) -> badk_core.SessionRecord
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let (app_delta, user_delta, sess_state) = pg_split_state_tiers(initial_state)?
+    let app_s = id.app_name.to_str()
+    let user_s = id.user_id.to_str()
+    let sess_s = id.session_id.to_str()
+    let now_ms = storage_wall_now_ms()
+    let enc_sess = pg_encode_state_map(sess_state)
+
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let _ = pg_conn_simple(mut conn, "BEGIN", .Session)?
+        let tx_res = try {
+            pg_apply_tier_deltas(mut conn, app_s, user_s, app_delta, user_delta)?
+            let (app_st, user_st) = pg_read_tiers_conn(mut conn, app_s, user_s)?
+            match (try conn.exec(
+                "INSERT INTO sessions (app_name, user_id, session_id, state, initial_state, created_at, updated_at, updated_at_ms) VALUES ($1, $2, $3, $4::jsonb, $4::jsonb, NOW(), NOW(), $5::bigint)",
+                [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s), pg.Param.text(enc_sess), pg_i64_param(now_ms)],
+                0u64,
+                .None,
+            )) {
+                .Ok(_) => ()
+                .Err(e) => match e {
+                    .Server(srv) if srv.code == "23505" => fail badk_core.AdkError.new(.Session, .Conflict, "session.already_exists", "session already exists")
+                    other => fail pg_map_error(other, .Session, "storage.pg.create_session", "Postgres session insert failed")
+                }
+            }
+            let _ = pg_conn_simple(mut conn, "COMMIT", .Session)?
+            badk_core.SessionRecord {
+                identity: id.clone(),
+                state: pg_merge_tiers(app_st, user_st, sess_state),
+                events: badk_core.HistoryLog.new(),
+                updated_at_ms: now_ms,
+            }
+        }
+        if tx_res is .Err(e) {
+            pg_rollback_best_effort(mut conn, .Session)
+            fail e.clone()
+        }
+        tx_res?
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Gets a session with merged three-tier state and optional recent/after event filters.
+pub fn PgSessionStore.get_filtered(
+    store: PgSessionStore,
+    id: badk_core.AdkIdentity,
+    num_recent_events: Option<u64>,
+    after_ms: Option<i64>,
+) -> badk_core.SessionRecord
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let app_s = id.app_name.to_str()
+    let user_s = id.user_id.to_str()
+    let sess_s = id.session_id.to_str()
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let rows = pg_conn_query(
+            mut conn,
+            "SELECT s.state::text, s.updated_at_ms, a.state::text, u.state::text FROM sessions s LEFT JOIN app_states a ON a.app_name = s.app_name LEFT JOIN user_states u ON u.app_name = s.app_name AND u.user_id = s.user_id WHERE s.app_name = $1 AND s.user_id = $2 AND s.session_id = $3",
+            [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+            .Session,
+        )?
+        if rows.rows.is_empty() {
+            fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+        }
+        let sess_st = pg_decode_state_map(pg_cell_str(rows, 0, 0))
+        let updated_at_ms = pg_cell_i64(rows, 0, 1)
+        let app_st = match pg_cell_opt_str(rows, 0, 2) { .Some(s) => pg_decode_state_map(s), .None => Map.new() }
+        let user_st = match pg_cell_opt_str(rows, 0, 3) { .Some(s) => pg_decode_state_map(s), .None => Map.new() }
+        let events = pg_load_events_conn(mut conn, app_s, user_s, sess_s, num_recent_events, after_ms)?
+        badk_core.SessionRecord {
+            identity: id.clone(),
+            state: pg_merge_tiers(app_st, user_st, sess_st),
+            events,
+            updated_at_ms,
+        }
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Gets a session with all events.
+pub fn PgSessionStore.get(store: PgSessionStore, id: badk_core.AdkIdentity) -> badk_core.SessionRecord
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    store.get_filtered(id, .None, .None)?
+}
+
+/// Lists sessions for `(app_name, user_id)` ordered by `updated_at_ms DESC, session_id DESC`.
+pub fn PgSessionStore.list_paged(
+    store: PgSessionStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    limit: Option<u64>,
+    offset: Option<u64>,
+) -> Vec<badk_core.SessionSummary>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let app_s = app_name.to_str()
+    let user_s = user_id.to_str()
+    let lim: i64 = match limit { .Some(n) => n.to_i64(), .None => 1_000_000 }
+    let off: i64 = match offset { .Some(n) => n.to_i64(), .None => 0 }
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let rows = pg_conn_query(
+            mut conn,
+            "SELECT s.session_id, s.updated_at_ms, COALESCE((SELECT COUNT(*) FROM events e WHERE e.app_name = s.app_name AND e.user_id = s.user_id AND e.session_id = s.session_id), 0) FROM sessions s WHERE s.app_name = $1 AND s.user_id = $2 ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT $3::bigint OFFSET $4::bigint",
+            [pg.Param.text(app_s), pg.Param.text(user_s), pg_i64_param(lim), pg_i64_param(off)],
+            .Session,
+        )?
+        let out: Vec<badk_core.SessionSummary> = []
+        let i: u64 = 0
+        while i < rows.rows.len() {
+            let sid = storage_parse_session_id(pg_cell_str(rows, i, 0))?
+            out.push(badk_core.SessionSummary {
+                identity: badk_core.AdkIdentity.new(app_name.clone(), user_id.clone(), move sid),
+                event_count: pg_cell_i64(rows, i, 2).to_u64(),
+                updated_at_ms: pg_cell_i64(rows, i, 1),
+            })
+            i += 1
+        }
+        out
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Lists all sessions for `(app_name, user_id)`.
+pub fn PgSessionStore.list(
+    store: PgSessionStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+) -> Vec<badk_core.SessionSummary>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    store.list_paged(app_name, user_id, .None, .None)?
+}
+
+/// Deletes a single session (cascading to events).
+pub fn PgSessionStore.delete(store: PgSessionStore, id: badk_core.AdkIdentity) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let _ = pg_conn_exec(
+            mut conn,
+            "DELETE FROM sessions WHERE app_name = $1 AND user_id = $2 AND session_id = $3",
+            [pg.Param.text(id.app_name.to_str()), pg.Param.text(id.user_id.to_str()), pg.Param.text(id.session_id.to_str())],
+            .Session,
+        )?
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Deletes all sessions and user-tier state for `(app_name, user_id)` atomically.
+pub fn PgSessionStore.delete_all_sessions(
+    store: PgSessionStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let app_s = app_name.to_str()
+    let user_s = user_id.to_str()
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let _ = pg_conn_simple(mut conn, "BEGIN", .Session)?
+        let tx_res = try {
+            let n1 = pg_conn_exec(mut conn, "DELETE FROM sessions WHERE app_name = $1 AND user_id = $2", [pg.Param.text(app_s), pg.Param.text(user_s)], .Session)?
+            let n2 = pg_conn_exec(mut conn, "DELETE FROM user_states WHERE app_name = $1 AND user_id = $2", [pg.Param.text(app_s), pg.Param.text(user_s)], .Session)?
+            let _ = pg_conn_simple(mut conn, "COMMIT", .Session)?
+            (n1 + n2).to_u64()
+        }
+        if tx_res is .Err(e) {
+            let err_copy = e.clone()
+            pg_rollback_best_effort(mut conn, .Session)
+            fail err_copy
+        }
+        tx_res?
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Appends an event and atomically merges its persistent state deltas into session/app/user tiers.
+pub fn PgSessionStore.append_event(
+    store: PgSessionStore,
+    id: badk_core.AdkIdentity,
+    move ev: badk_core.Event,
+) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let (app_delta, user_delta, sess_delta) = pg_split_state_tiers(ev.actions.state_delta)?
+    let clean_delta: Map<str, badk_core.JsonValue> = Map.new()
+    for k in ev.actions.state_delta.keys_view() {
+        if !k.starts_with("temp:") {
+            if ev.actions.state_delta.get_view(k.clone()) is .Some(v) {
+                clean_delta.insert(k.clone(), v.to_owned())
+            }
+        }
+    }
+    let clean_ev = badk_core.Event {
+        id: ev.id,
+        timestamp_ms: ev.timestamp_ms,
+        invocation_id: ev.invocation_id,
+        branch: ev.branch,
+        author: ev.author,
+        active_agent: ev.active_agent,
+        llm_response: ev.llm_response,
+        actions: badk_core.EventActions {
+            state_delta: clean_delta,
+            artifact_delta: ev.actions.artifact_delta,
+            skip_summarization: ev.actions.skip_summarization,
+            transfer_to_agent: ev.actions.transfer_to_agent,
+            escalate: ev.actions.escalate,
+            tool_confirmation: ev.actions.tool_confirmation,
+            tool_confirmation_decision: ev.actions.tool_confirmation_decision,
+            compaction: ev.actions.compaction,
+            route: ev.actions.route,
+            input_screened: ev.actions.input_screened,
+            workflow_positions: ev.actions.workflow_positions,
+            steering: ev.actions.steering,
+            grounding_sources: ev.actions.grounding_sources,
+        },
+        long_running_tool_ids: ev.long_running_tool_ids,
+        llm_request: ev.llm_request,
+        event_metadata: ev.event_metadata,
+    }
+    let app_s = id.app_name.to_str()
+    let user_s = id.user_id.to_str()
+    let sess_s = id.session_id.to_str()
+    let delta_json = pg_encode_state_map(sess_delta)
+    let now_ms = if clean_ev.timestamp_ms > 0 { clean_ev.timestamp_ms } else { storage_wall_now_ms() }
+
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let _ = pg_conn_simple(mut conn, "BEGIN", .Session)?
+        let tx_res = try {
+            let updated = pg_conn_exec(
+                mut conn,
+                "UPDATE sessions SET state = state || $1::jsonb, updated_at = NOW(), updated_at_ms = $2::bigint WHERE app_name = $3 AND user_id = $4 AND session_id = $5",
+                [pg.Param.text(delta_json), pg_i64_param(now_ms), pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+                .Session,
+            )?
+            if updated == 0 {
+                fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+            }
+            pg_apply_tier_deltas(mut conn, app_s, user_s, app_delta, user_delta)?
+            pg_insert_event_conn(mut conn, app_s, user_s, sess_s, clean_ev)?
+            let _ = pg_conn_simple(mut conn, "COMMIT", .Session)?
+        }
+        if tx_res is .Err(e) {
+            pg_rollback_best_effort(mut conn, .Session)
+            fail e.clone()
+        }
+        tx_res?
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Applies a standalone three-tier state delta to an existing session.
+pub fn PgSessionStore.apply_state_delta(
+    store: PgSessionStore,
+    id: badk_core.AdkIdentity,
+    delta: Map<str, badk_core.JsonValue>,
+) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let (app_delta, user_delta, sess_delta) = pg_split_state_tiers(delta)?
+    let app_s = id.app_name.to_str()
+    let user_s = id.user_id.to_str()
+    let sess_s = id.session_id.to_str()
+    let now_ms = storage_wall_now_ms()
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let _ = pg_conn_simple(mut conn, "BEGIN", .Session)?
+        let tx_res = try {
+            let updated = pg_conn_exec(
+                mut conn,
+                "UPDATE sessions SET state = state || $1::jsonb, updated_at = NOW(), updated_at_ms = $2::bigint WHERE app_name = $3 AND user_id = $4 AND session_id = $5",
+                [pg.Param.text(pg_encode_state_map(sess_delta)), pg_i64_param(now_ms), pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+                .Session,
+            )?
+            if updated == 0 {
+                fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+            }
+            pg_apply_tier_deltas(mut conn, app_s, user_s, app_delta, user_delta)?
+            let _ = pg_conn_simple(mut conn, "COMMIT", .Session)?
+        }
+        if tx_res is .Err(e) {
+            pg_rollback_best_effort(mut conn, .Session)
+            fail e.clone()
+        }
+        tx_res?
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Forks `src_id` into a brand-new `dst_id`, copying session state and events up to `up_to_event`.
+pub fn PgSessionStore.fork(
+    store: PgSessionStore,
+    src_id: badk_core.AdkIdentity,
+    dst_id: badk_core.AdkIdentity,
+    up_to_event: Option<u64>,
+) -> badk_core.SessionRecord
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let src = store.get(src_id)?
+    let (_, _, sess_only) = pg_split_state_tiers(src.state)?
+    let created = store.create(dst_id, sess_only)?
+    let evs = badk_core.HistoryLog.events_view(src.events)
+    let cap: u64 = match up_to_event {
+        .Some(n) => if n < evs.len() { n } else { evs.len() }
+        .None => evs.len()
+    }
+    let i: u64 = 0
+    while i < cap {
+        store.append_event(dst_id, evs[i].clone())?
+        i += 1
+    }
+    let _ = created
+    store.get(dst_id)?
+}
+
+/// Rewinds a session to keep only its first `keep_events` events and rebuilds session state from `initial_state`.
+pub fn PgSessionStore.rewind(
+    store: PgSessionStore,
+    id: badk_core.AdkIdentity,
+    keep_events: u64,
+) -> badk_core.SessionRecord
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let app_s = id.app_name.to_str()
+    let user_s = id.user_id.to_str()
+    let sess_s = id.session_id.to_str()
+    let now_ms = storage_wall_now_ms()
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let _ = pg_conn_simple(mut conn, "BEGIN", .Session)?
+        let tx_res = try {
+            let srow = pg_conn_query(
+                mut conn,
+                "SELECT state::text, initial_state::text FROM sessions WHERE app_name = $1 AND user_id = $2 AND session_id = $3 FOR UPDATE",
+                [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+                .Session,
+            )?
+            if srow.rows.is_empty() {
+                fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+            }
+            let rebuilt: Map<str, badk_core.JsonValue> = match pg_cell_opt_str(srow, 0, 1) {
+                .Some(init_s) => pg_decode_state_map(init_s)
+                .None => pg_decode_state_map(pg_cell_str(srow, 0, 0))
+            }
+            let seq_rows = pg_conn_query(
+                mut conn,
+                "SELECT seq, actions::text FROM events WHERE app_name = $1 AND user_id = $2 AND session_id = $3 ORDER BY timestamp_ms ASC, seq ASC",
+                [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+                .Session,
+            )?
+            let kept = if keep_events < seq_rows.rows.len() { keep_events } else { seq_rows.rows.len() }
+            let i: u64 = 0
+            while i < kept {
+                let act = pg_decode_event_actions(pg_cell_str(seq_rows, i, 1))
+                for k in act.state_delta.keys_view() {
+                    if !k.starts_with("app:") && !k.starts_with("user:") && !k.starts_with("temp:") {
+                        if act.state_delta.get_view(k.clone()) is .Some(v) {
+                            rebuilt.insert(k.clone(), v.to_owned())
+                        }
+                    }
+                }
+                i += 1
+            }
+            if kept == 0 {
+                let _ = pg_conn_exec(
+                    mut conn,
+                    "DELETE FROM events WHERE app_name = $1 AND user_id = $2 AND session_id = $3",
+                    [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+                    .Session,
+                )?
+            } else if kept < seq_rows.rows.len() {
+                let cut_seq = pg_cell_i64(seq_rows, kept - 1, 0)
+                let _ = pg_conn_exec(
+                    mut conn,
+                    "DELETE FROM events WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND seq > $4::bigint",
+                    [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s), pg_i64_param(cut_seq)],
+                    .Session,
+                )?
+            }
+            let _ = pg_conn_exec(
+                mut conn,
+                "UPDATE sessions SET state = $1::jsonb, updated_at = NOW(), updated_at_ms = $2::bigint WHERE app_name = $3 AND user_id = $4 AND session_id = $5",
+                [pg.Param.text(pg_encode_state_map(rebuilt)), pg_i64_param(now_ms), pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+                .Session,
+            )?
+            let _ = pg_conn_simple(mut conn, "COMMIT", .Session)?
+        }
+        if tx_res is .Err(e) {
+            pg_rollback_best_effort(mut conn, .Session)
+            fail e.clone()
+        }
+        tx_res?
+    }
+    store.pool.release(move conn)
+    res?
+    store.get(id)?
+}
+
+/// Archives a session into `archived_sessions` and removes it from `sessions` atomically.
+pub fn PgSessionStore.archive(
+    store: PgSessionStore,
+    id: badk_core.AdkIdentity,
+    reason: view str,
+) -> badk_session.ArchivedSession
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let rec = store.get(id)?
+    let now_ms = storage_wall_now_ms()
+    let evs = badk_core.HistoryLog.events_view(rec.events)
+    let ev_jvs: Vec<badk_core.JsonValue> = []
+    let i: u64 = 0
+    while i < evs.len() {
+        ev_jvs.push(pg_encode_event_json(evs[i].clone()))
+        i += 1
+    }
+    let state_jv = try { badk_core.JsonValue.parse(pg_encode_state_map(rec.state))? } catch {
+        std.json.Bad { .. } => badk_core.JsonValue.empty_object()
+    }
+    let snap_keys: Vec<str> = ["state", "events", "updated_at_ms"]
+    let snap_vals: Vec<badk_core.JsonValue> = [
+        move state_jv,
+        badk_core.JsonValue.from_list(move ev_jvs),
+        badk_core.JsonValue.from_i64(rec.updated_at_ms),
+    ]
+    let snap_json = pg_to_jsonb(badk_core.JsonValue.from_entries(move snap_keys, move snap_vals)).encode()
+
+    let app_s = id.app_name.to_str()
+    let user_s = id.user_id.to_str()
+    let sess_s = id.session_id.to_str()
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let _ = pg_conn_simple(mut conn, "BEGIN", .Session)?
+        let tx_res = try {
+            let _ = pg_conn_exec(
+                mut conn,
+                "INSERT INTO archived_sessions (app_name, user_id, session_id, reason, archived_at_ms, snapshot_json) VALUES ($1, $2, $3, $4, $5::bigint, $6::jsonb) ON CONFLICT (app_name, user_id, session_id) DO UPDATE SET reason = EXCLUDED.reason, archived_at_ms = EXCLUDED.archived_at_ms, snapshot_json = EXCLUDED.snapshot_json",
+                [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s), pg.Param.text(reason.to_owned()), pg_i64_param(now_ms), pg.Param.text(snap_json)],
+                .Session,
+            )?
+            let _ = pg_conn_exec(
+                mut conn,
+                "DELETE FROM sessions WHERE app_name = $1 AND user_id = $2 AND session_id = $3",
+                [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+                .Session,
+            )?
+            let _ = pg_conn_simple(mut conn, "COMMIT", .Session)?
+        }
+        if tx_res is .Err(e) {
+            pg_rollback_best_effort(mut conn, .Session)
+            fail e.clone()
+        }
+        tx_res?
+    }
+    store.pool.release(move conn)
+    res?
+    badk_session.ArchivedSession {
+        record: rec,
+        archived_at_ms: now_ms,
+        reason: reason.to_owned(),
+    }
+}
+
+/// Restores an archived session back into `sessions` and removes it from `archived_sessions`.
+pub fn PgSessionStore.restore(
+    store: PgSessionStore,
+    id: badk_core.AdkIdentity,
+) -> badk_core.SessionRecord
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let app_s = id.app_name.to_str()
+    let user_s = id.user_id.to_str()
+    let sess_s = id.session_id.to_str()
+    let conn = store.pool.acquire(.Session)?
+    let snap_raw = try {
+        let r = pg_conn_query(
+            mut conn,
+            "SELECT snapshot_json::text FROM archived_sessions WHERE app_name = $1 AND user_id = $2 AND session_id = $3",
+            [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+            .Session,
+        )?
+        if r.rows.is_empty() {
+            fail badk_core.AdkError.new(.Session, .NotFound, "session.archived_not_found", "archived session not found")
+        }
+        let s = pg_cell_str(r, 0, 0)
+        let _ = pg_conn_exec(
+            mut conn,
+            "DELETE FROM archived_sessions WHERE app_name = $1 AND user_id = $2 AND session_id = $3",
+            [pg.Param.text(app_s), pg.Param.text(user_s), pg.Param.text(sess_s)],
+            .Session,
+        )?
+        s
+    }
+    store.pool.release(move conn)
+    let snap = try { pg_from_jsonb(badk_core.JsonValue.parse(snap_raw?)?) } catch {
+        _ => fail badk_core.AdkError.session("corrupt archived session snapshot")
+    }
+    let st = match snap.get_cloned("state") { .Some(v) => pg_decode_state_map(v.encode()), .None => Map.new() }
+    let _ = store.create(id, st)?
+    if snap.get_cloned("events") is .Some(ev_arr) {
+        let i: u64 = 0
+        while i < ev_arr.len() {
+            if ev_arr.at_cloned(i) is .Some(ejv) {
+                store.append_event(id, pg_decode_event_json(ejv))?
+            }
+            i += 1
+        }
+    }
+    store.get(id)?
+}
+
+/// Shareable `badk_core.SessionService` layer backed by real live PostgreSQL (`pkg/pg`).
+pub layer PgSessionLayer(store: PgSessionStore): badk_core.SessionService
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn create(id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        store.create(id, initial_state)?
+    }
+    fn get(id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        store.get(id)?
+    }
+    fn list(app_name: badk_core.AppName, user_id: badk_core.UserId) -> Vec<badk_core.SessionSummary> fails { badk_core.AdkError } {
+        store.list(app_name, user_id)?
+    }
+    fn delete(id: badk_core.AdkIdentity) fails { badk_core.AdkError } {
+        store.delete(id)?
+    }
+    fn append_event(id: badk_core.AdkIdentity, move ev: badk_core.Event) fails { badk_core.AdkError } {
+        store.append_event(id, move ev)?
+    }
+}
+
+/// GDPR export of all PostgreSQL sessions and user-state records for a `SubjectScope`.
+pub fn PgSessionStore.export_subject(
+    store: PgSessionStore,
+    subj_scope: badk_core.SubjectScope,
+) -> badk_core.JsonValue
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let user_ids = subj_scope.user_ids()
+    let items: Vec<badk_core.JsonValue> = []
+    let conn = store.pool.acquire(.Session)?
+    let res = try {
+        let ai: u64 = 0
+        while ai < subj_scope.app_names.len() {
+            let app = subj_scope.app_names[ai].clone()
+            let ui: u64 = 0
+            while ui < user_ids.len() {
+                let uid = user_ids[ui].clone()
+                let rows = pg_conn_query(
+                    mut conn,
+                    "SELECT session_id, state::text, updated_at_ms FROM sessions WHERE app_name = $1 AND user_id = $2 ORDER BY session_id ASC",
+                    [pg.Param.text(app), pg.Param.text(uid)],
+                    .Session,
+                )?
+                let ri: u64 = 0
+                while ri < rows.rows.len() {
+                    let ks: Vec<str> = ["app_name", "user_id", "session_id", "state", "updated_at_ms"]
+                    let st_jv = try { pg_from_jsonb(badk_core.JsonValue.parse(pg_cell_str(rows, ri, 1))?) } catch {
+                        std.json.Bad { .. } => badk_core.JsonValue.empty_object()
+                    }
+                    let vs: Vec<badk_core.JsonValue> = [
+                        badk_core.JsonValue.from_str(app),
+                        badk_core.JsonValue.from_str(uid),
+                        badk_core.JsonValue.from_str(pg_cell_str(rows, ri, 0)),
+                        move st_jv,
+                        badk_core.JsonValue.from_i64(pg_cell_i64(rows, ri, 2)),
+                    ]
+                    items.push(badk_core.JsonValue.from_entries(move ks, move vs))
+                    ri += 1
+                }
+                ui += 1
+            }
+            ai += 1
+        }
+        badk_core.JsonValue.from_list(move items)
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// GDPR hard erasure of all PostgreSQL sessions and user-state records for a `SubjectScope`.
+pub fn PgSessionStore.erase_subject(
+    store: PgSessionStore,
+    subj_scope: badk_core.SubjectScope,
+) -> badk_core.StoreErasure
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let user_ids = subj_scope.user_ids()
+    let deleted: u64 = 0
+    let ai: u64 = 0
+    while ai < subj_scope.app_names.len() {
+        let app = storage_parse_app_name(subj_scope.app_names[ai])?
+        let ui: u64 = 0
+        while ui < user_ids.len() {
+            let uid = storage_parse_user_id(user_ids[ui])?
+            deleted += store.delete_all_sessions(app, uid)?
+            ui += 1
+        }
+        ai += 1
+    }
+    badk_core.StoreErasure { deleted, retained: 0, completes_by: .None }
+}

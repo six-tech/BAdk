@@ -1,4 +1,5 @@
-/// PostgreSQL (`pkg/pg`), Redis (`pkg/redis`), KV (`pkg/kv`), and `std.sys.Fs` `ArtifactFs` adapters.
+/// PostgreSQL (`pkg/pg`), Redis (`pkg/redis`), KV (`pkg/kv`), and `std.sys.Fs` `ArtifactFs` adapters,
+/// plus shared connection pools, key/JSONB codecs, and migration utilities.
 namespace badk_storage
 
 /// Validated PostgreSQL connection config wrapper over `pkg/pg`.
@@ -95,4 +96,862 @@ pub layer StdArtifactFs: badk_artifact.ArtifactFs needs { std.sys.Fs } {
     fn remove(path: str) fails { badk_core.AdkError } {
         try { std.sys.Fs.remove_tree(path)? } catch { _ => fail badk_core.AdkError.artifact("fs remove failed") }
     }
+}
+
+// ===========================================================================
+// Shared Clock, Hashing, Encoding & JSONB NUL-Escaping Helpers
+// ===========================================================================
+
+/// Returns current wall-clock Unix epoch milliseconds via `std.sys.Clock.wall`.
+pub fn storage_wall_now_ms() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000)
+}
+
+/// Returns current wall-clock `badk_core.UtcTimestamp`.
+pub fn storage_wall_now() -> badk_core.UtcTimestamp needs { std.sys.Clock } {
+    badk_core.UtcTimestamp.from_millis(storage_wall_now_ms())
+}
+
+/// Generates a random `u64` via `std.sys.Random.bytes(8)`.
+pub fn storage_random_u64() -> u64 needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch { std.os.Errno { .. } => return 0x9e3779b97f4a7c15u64 }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() && i < 8 {
+        acc = (acc << 8) | raw[i].to_u64()
+        i += 1
+    }
+    acc
+}
+
+/// Parses a base-10 signed integer, returning `Option.None` on malformed or overflow input.
+pub fn storage_parse_i64_opt(s: view str) -> Option<i64> {
+    let opt: Option<i64> = try std.num.parse_i64(s.trim())
+    opt
+}
+
+/// Parses a base-10 unsigned integer, returning `Option.None` on malformed or overflow input.
+pub fn storage_parse_u64_opt(s: view str) -> Option<u64> {
+    let opt: Option<u64> = try std.num.parse_u64(s.trim())
+    opt
+}
+
+/// Parses an `AppName`, mapping `IdentityError` to `badk_core.AdkError`.
+pub fn storage_parse_app_name(s: view str) -> badk_core.AppName fails { badk_core.AdkError } {
+    try { badk_core.AppName.from_str(s)? } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Session, "session.invalid_app_name", "invalid app_name: ${s}")
+    }
+}
+
+/// Parses a `UserId`, mapping `IdentityError` to `badk_core.AdkError`.
+pub fn storage_parse_user_id(s: view str) -> badk_core.UserId fails { badk_core.AdkError } {
+    try { badk_core.UserId.from_str(s)? } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Session, "session.invalid_user_id", "invalid user_id: ${s}")
+    }
+}
+
+/// Parses a `SessionId`, mapping `IdentityError` to `badk_core.AdkError`.
+pub fn storage_parse_session_id(s: view str) -> badk_core.SessionId fails { badk_core.AdkError } {
+    try { badk_core.SessionId.from_str(s)? } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Session, "session.invalid_session_id", "invalid session_id: ${s}")
+    }
+}
+
+/// Computes the 64-bit FNV-1a hash (signed `i64` for PostgreSQL `pg_advisory_lock`).
+@overflow(wrap)
+pub fn pg_advisory_lock_key(registry_table: view str) -> i64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0
+    while i < registry_table.len() {
+        let b: u64 = registry_table.byte(i).to_u64()
+        hash = (hash ^ b) * 0x100000001b3u64
+        i += 1
+    }
+    hash.to_i64()
+}
+
+/// Validates a PostgreSQL migration registry table name (ASCII identifier, `<= 63` bytes).
+pub fn pg_validate_registry_table(name: view str) -> () fails { badk_core.AdkError } {
+    if name.is_empty() || name.len() > 63 {
+        fail badk_core.AdkError.invalid_input(
+            .Session,
+            "storage.pg.invalid_registry",
+            "invalid migration registry table `${name}`: length must be 1..=63 ASCII bytes",
+        )
+    }
+    let b0 = name.byte(0)
+    let first_ok = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8
+    if !first_ok {
+        fail badk_core.AdkError.invalid_input(
+            .Session,
+            "storage.pg.invalid_registry",
+            "invalid migration registry table `${name}`: must start with ASCII letter or underscore",
+        )
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            fail badk_core.AdkError.invalid_input(
+                .Session,
+                "storage.pg.invalid_registry",
+                "invalid migration registry table `${name}`: only ASCII letters, digits, and underscores allowed",
+            )
+        }
+        i += 1
+    }
+}
+
+/// Prefix marking a string stored in NUL-escaped form for PostgreSQL `JSONB` columns.
+pub const PG_NUL_ESCAPE_PREFIX: str = "\u{e000}adk-nul:"
+
+priv fn pg_str_needs_escape(text: view str) -> bool {
+    if text.starts_with(PG_NUL_ESCAPE_PREFIX) { return true }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0u8 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Escapes U+0000 and `%` when a string contains NUL or starts with `PG_NUL_ESCAPE_PREFIX`.
+pub fn pg_escape_jsonb_str(text: view str) -> str {
+    if !pg_str_needs_escape(text) {
+        return text.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(PG_NUL_ESCAPE_PREFIX.len() + text.len() + 8)
+    out.push_str(PG_NUL_ESCAPE_PREFIX)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 37u8 {
+            out.push_str("%25")
+        } else if b == 0u8 {
+            out.push_str("%00")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => text.to_owned() }
+}
+
+/// Reverses `pg_escape_jsonb_str`; unescaped legacy strings pass through unchanged.
+pub fn pg_unescape_jsonb_str(text: view str) -> str {
+    if !text.starts_with(PG_NUL_ESCAPE_PREFIX) {
+        return text.to_owned()
+    }
+    let rest: view str = text[PG_NUL_ESCAPE_PREFIX.len()..text.len()]
+    let out = std.bytes.Bytes.with_capacity(rest.len())
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest.byte(i) == 37u8 && i + 2 < rest.len() {
+            let b1 = rest.byte(i + 1)
+            let b2 = rest.byte(i + 2)
+            if b1 == 50u8 && b2 == 53u8 {
+                out.push_byte(37u8)
+                i += 3
+                continue
+            }
+            if b1 == 48u8 && b2 == 48u8 {
+                out.push_byte(0u8)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(rest.byte(i))
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => text.to_owned() }
+}
+
+priv fn pg_rewrite_raw_json(v: std.json.Value, escape: bool) -> std.json.Value {
+    match v {
+        .Str { value } => {
+            let rewritten = if escape { pg_escape_jsonb_str(value) } else { pg_unescape_jsonb_str(value) }
+            .Str { value: rewritten }
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            let i: u64 = 0
+            while i < std.buf.len(items) {
+                let elem: std.json.Value = std.buf.get(items, i).clone()
+                std.buf.push(mut out, pg_rewrite_raw_json(elem, escape))
+                i += 1
+            }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let new_keys: buf<str> = std.buf.new()
+            let new_vals: buf<std.json.Value> = std.buf.new()
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                let k = std.buf.get(keys, i)
+                let rk = if escape { pg_escape_jsonb_str(k) } else { pg_unescape_jsonb_str(k) }
+                std.buf.push(mut new_keys, rk)
+                let val: std.json.Value = std.buf.get(values, i).clone()
+                std.buf.push(mut new_vals, pg_rewrite_raw_json(val, escape))
+                i += 1
+            }
+            .Object { keys: new_keys, values: new_vals }
+        }
+        other => other.clone()
+    }
+}
+
+/// Escapes all U+0000 characters inside keys and string values before writing to PostgreSQL `JSONB`.
+pub fn pg_to_jsonb(val: badk_core.JsonValue) -> badk_core.JsonValue {
+    badk_core.JsonValue.from_raw(pg_rewrite_raw_json(val.inner, true))
+}
+
+/// Reverses `pg_to_jsonb` on a value read from PostgreSQL `JSONB`.
+pub fn pg_from_jsonb(val: badk_core.JsonValue) -> badk_core.JsonValue {
+    badk_core.JsonValue.from_raw(pg_rewrite_raw_json(val.inner, false))
+}
+
+/// Encodes a `Map<str, JsonValue>` as a NUL-safe JSON string for PostgreSQL `JSONB`.
+pub fn pg_encode_state_map(m: Map<str, badk_core.JsonValue>) -> str {
+    let keys: Vec<str> = []
+    let vals: Vec<badk_core.JsonValue> = []
+    for k in m.keys_view() {
+        if m.get_view(k.clone()) is .Some(v) {
+            keys.push(k.clone())
+            vals.push(v.to_owned())
+        }
+    }
+    pg_to_jsonb(badk_core.JsonValue.from_entries(move keys, move vals)).encode()
+}
+
+/// Decodes a PostgreSQL `JSONB` text payload into a `Map<str, JsonValue>` (unescaping NUL).
+pub fn pg_decode_state_map(raw: view str) -> Map<str, badk_core.JsonValue> {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    let parsed = try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => return out }
+    let unescaped = pg_from_jsonb(parsed)
+    if unescaped.inner is .Object { keys, values } {
+        let i: u64 = 0
+        while i < std.buf.len(keys) {
+            out.insert(
+                std.buf.get(keys, i).clone(),
+                badk_core.JsonValue.from_raw(std.buf.get(values, i).clone()),
+            )
+            i += 1
+        }
+    }
+    out
+}
+
+/// Lowercase hex encoding helper (for Redis/Postgres key segments).
+pub fn storage_hex_encode(raw: view str) -> str {
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 0x0fu8).to_u64()
+        out.push_byte(hex_digits.byte(hi))
+        out.push_byte(hex_digits.byte(lo))
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw.to_owned() }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+/// Decodes a lowercase/uppercase hex string back to UTF-8 text.
+pub fn storage_hex_decode(hex_str: view str) -> Option<str> {
+    if (hex_str.len() % 2) != 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(hex_str.len() / 2)
+    let i: u64 = 0
+    while i < hex_str.len() {
+        let .Some(hi) = hex_nibble(hex_str.byte(i)) else { return .None }
+        let .Some(lo) = hex_nibble(hex_str.byte(i + 1)) else { return .None }
+        out.push_byte((hi << 4) | lo)
+        i += 2
+    }
+    match (try out.to_str()) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+// ===========================================================================
+// Shareable `PgConnPool` over real `pkg/pg.Conn` (Zero `Channel.with_receiver`)
+// ===========================================================================
+
+/// Shareable non-blocking pool of real `pkg/pg.Conn` connections backed by a bounded
+/// `std.sync.Channel<pg.Conn>` (zero `Mutex`, zero `Channel.with_receiver`).
+pub struct PgConnPool {
+    pub config: pg.Config
+    priv conns: std.sync.Channel<pg.Conn>
+}
+
+/// Opens a validated `PgConnPool` from a PostgreSQL URL (e.g. `postgres://user:pass@host:port/db?sslmode=disable`).
+pub fn PgConnPool.open_url(url: view str) -> PgConnPool fails { badk_core.AdkError } {
+    PgConnPool.open_url_with_cap(url, 8u64)?
+}
+
+/// Opens a validated `PgConnPool` with explicit idle connection capacity.
+pub fn PgConnPool.open_url_with_cap(url: view str, cap: u64) -> PgConnPool fails { badk_core.AdkError } {
+    let cfg = try { pg.Config.from_url(url.to_owned())? } catch {
+        e => fail badk_core.AdkError.invalid_input(.Session, "storage.pg.bad_url", "invalid Postgres URL: ${std.text.show(e)}")
+    }
+    try { pg.validate_config(cfg)? } catch {
+        e => fail badk_core.AdkError.invalid_input(.Session, "storage.pg.bad_config", "invalid Postgres config: ${std.text.show(e)}")
+    }
+    let real_cap = if cap == 0 { 1u64 } else { cap }
+    PgConnPool { config: cfg, conns: std.sync.Channel.new(real_cap) }
+}
+
+/// Opens a validated `PgConnPool` from an explicit `pg.Config`.
+pub fn PgConnPool.from_config(config: pg.Config, cap: u64) -> PgConnPool fails { badk_core.AdkError } {
+    try { pg.validate_config(config)? } catch {
+        e => fail badk_core.AdkError.invalid_input(.Session, "storage.pg.bad_config", "invalid Postgres config: ${std.text.show(e)}")
+    }
+    let real_cap = if cap == 0 { 1u64 } else { cap }
+    PgConnPool { config: config.clone(), conns: std.sync.Channel.new(real_cap) }
+}
+
+/// Creates a fresh `PgConnPool` sharing the same validated `pg.Config`.
+pub fn PgConnPool.fork_pool(pool: PgConnPool) -> PgConnPool {
+    PgConnPool { config: pool.config.clone(), conns: std.sync.Channel.new(8u64) }
+}
+
+/// Opens a brand-new dedicated `pg.Conn` (used by advisory-locked migrations that must close on drop).
+pub fn PgConnPool.connect_fresh(pool: PgConnPool, comp: badk_core.ErrorComponent) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    try { pg.connect(pool.config)? } catch {
+        e => fail badk_core.AdkError.new(comp, .Unavailable, "storage.pg.connect", "Postgres connection failed: ${std.text.show(e)}")
+    }
+}
+
+/// Acquires a pooled idle `pg.Conn` or opens a fresh one if the pool is currently empty.
+pub fn PgConnPool.acquire(pool: PgConnPool, comp: badk_core.ErrorComponent) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    loop {
+        match move std.sync.Channel.try_recv<pg.Conn>(pool.conns) {
+            std.Result.Ok { value } => {
+                if value.is_closed() {
+                    pg.Conn.close(move value)
+                    continue
+                }
+                return move value
+            }
+            std.Result.Err { .. } => {
+                return pool.connect_fresh(comp)?
+            }
+        }
+    }
+}
+
+/// Returns a healthy `pg.Conn` back into the pool, or closes it if closed or full.
+pub fn PgConnPool.release(pool: PgConnPool, move conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    if conn.is_closed() {
+        pg.Conn.close(move conn)
+        return
+    }
+    match move std.sync.Channel.try_send<pg.Conn>(pool.conns, move conn) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => pg.Conn.close(move item)
+            std.sync.SendError.Closed { item } => pg.Conn.close(move item)
+        }
+    }
+}
+
+/// Drains and closes all idle connections currently stored in the pool.
+pub fn PgConnPool.drain_idle(pool: PgConnPool) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match move std.sync.Channel.try_recv<pg.Conn>(pool.conns) {
+            std.Result.Ok { value } => pg.Conn.close(move value)
+            std.Result.Err { .. } => return
+        }
+    }
+}
+
+/// Closes the pool and every idle connection inside it.
+pub fn PgConnPool.close(move pool: PgConnPool) needs { std.sys.Net, std.sys.Poll } {
+    let conns = std.sync.Channel.into_vec<pg.Conn>(move pool.conns)
+    for c in move conns {
+        pg.Conn.close(move c)
+    }
+}
+
+/// Maps a `pg.Error` into a structured `badk_core.AdkError` (recognizing SQLSTATE `23505` unique violation).
+pub fn pg_map_error(err: pg.Error, comp: badk_core.ErrorComponent, code: view str, context: view str) -> badk_core.AdkError {
+    match err {
+        .Server(srv) => {
+            if srv.code == "23505" {
+                badk_core.AdkError.new(comp, .Conflict, code.to_owned(), "${context}: ${srv.message}")
+            } else {
+                badk_core.AdkError.new(comp, .Unavailable, code.to_owned(), "${context}: [${srv.code}] ${srv.message}")
+            }
+        }
+        other => badk_core.AdkError.new(comp, .Unavailable, code.to_owned(), "${context}: ${std.text.show(other)}")
+    }
+}
+
+/// Executes a parameterized PostgreSQL statement on a connection (`PrepareMode.None` for safe dynamic SQL).
+pub fn pg_conn_exec(mut conn: pg.Conn, sql_text: view str, params: [pg.Param], comp: badk_core.ErrorComponent) -> i64
+    needs { std.sys.Net, std.sys.Poll }
+    fails { badk_core.AdkError }
+{
+    match (try conn.exec(sql_text.to_owned(), params, 0u64, .None)) {
+        .Ok(n) => n
+        .Err(e) => fail pg_map_error(e, comp, "storage.pg.exec", "Postgres exec failed")
+    }
+}
+
+/// Executes a parameterized PostgreSQL query returning a `pg.QueryResult`.
+pub fn pg_conn_query(mut conn: pg.Conn, sql_text: view str, params: [pg.Param], comp: badk_core.ErrorComponent) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Poll }
+    fails { badk_core.AdkError }
+{
+    match (try conn.query(sql_text.to_owned(), params, 0u64, .None)) {
+        .Ok(r) => move r
+        .Err(e) => fail pg_map_error(e, comp, "storage.pg.query", "Postgres query failed")
+    }
+}
+
+/// Best-effort PostgreSQL `ROLLBACK` after an aborted transaction (never masks the original error).
+pub fn pg_rollback_best_effort(mut conn: pg.Conn, comp: badk_core.ErrorComponent) needs { std.sys.Net, std.sys.Poll } {
+    match (try pg_conn_simple(mut conn, "ROLLBACK", comp)) {
+        .Ok(_) => ()
+        .Err(e) => { let _ = e }
+    }
+}
+
+/// Best-effort PostgreSQL `pg_advisory_unlock` during migration teardown.
+pub fn pg_unlock_best_effort(mut conn: pg.Conn, lock_key: i64, comp: badk_core.ErrorComponent) needs { std.sys.Net, std.sys.Poll } {
+    match (try pg_conn_query(mut conn, "SELECT pg_advisory_unlock($1::bigint)", [pg_i64_param(lock_key)], comp)) {
+        .Ok(_) => ()
+        .Err(e) => { let _ = e }
+    }
+}
+
+/// Extracts an `i64` from a `redis.Value` with an explicit fallback (zero `catch`).
+pub fn redis_val_i64(v: redis.Value, fallback: i64) -> i64 {
+    match v {
+        .Int(n) => n
+        .SimpleString(s) => storage_parse_i64_opt(s) ?? fallback
+        .Bulk(bs) => match (try std.text.from_utf8(bs)) {
+            .Ok(s) => storage_parse_i64_opt(s) ?? fallback
+            .Err(_) => fallback
+        }
+        _ => fallback
+    }
+}
+
+/// Extracts a `str` from a `redis.Value` with an explicit fallback (zero `catch`).
+pub fn redis_val_str(v: redis.Value, fallback: view str) -> str {
+    match v {
+        .SimpleString(s) => s.clone()
+        .Bulk(bs) => match (try std.text.from_utf8(bs)) {
+            .Ok(s) => move s
+            .Err(_) => fallback.to_owned()
+        }
+        _ => fallback.to_owned()
+    }
+}
+
+/// Executes a multi-statement PostgreSQL simple query script (DDL / migrations).
+pub fn pg_conn_simple(mut conn: pg.Conn, sql_text: view str, comp: badk_core.ErrorComponent) -> Vec<pg.QueryResult>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { badk_core.AdkError }
+{
+    match (try conn.simple_query(sql_text.to_owned())) {
+        .Ok(r) => move r
+        .Err(e) => fail pg_map_error(e, comp, "storage.pg.simple_query", "Postgres simple_query failed")
+    }
+}
+
+/// Helper: creates a `pg.Param` from `Option<str>`.
+pub fn pg_opt_text_param(opt: Option<str>) -> pg.Param {
+    match opt {
+        .Some(s) => pg.Param.text(s)
+        .None => pg.Param.null()
+    }
+}
+
+/// Helper: creates a `pg.Param` from `i64`.
+pub fn pg_i64_param(n: i64) -> pg.Param {
+    pg.Param.text("${n}")
+}
+
+/// Helper: creates a `pg.Param` from `Option<i64>`.
+pub fn pg_opt_i64_param(opt: Option<i64>) -> pg.Param {
+    match opt {
+        .Some(n) => pg.Param.text("${n}")
+        .None => pg.Param.null()
+    }
+}
+
+/// Helper: creates a `pg.Param` from `bool`.
+pub fn pg_bool_param(b: bool) -> pg.Param {
+    pg.Param.text(if b { "true" } else { "false" })
+}
+
+/// Decodes cell `(row, col)` of a `pg.QueryResult` as `Option<str>`.
+pub fn pg_cell_opt_str(res: pg.QueryResult, row: u64, col: u64) -> Option<str> {
+    if row >= res.rows.len() { return .None }
+    if col >= res.rows[row].len() { return .None }
+    match res.rows[row][col] {
+        .Some(bs) => match (try std.text.from_utf8(bs)) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+}
+
+/// Decodes cell `(row, col)` as `str` (empty if `NULL` or out of bounds).
+pub fn pg_cell_str(res: pg.QueryResult, row: u64, col: u64) -> str {
+    pg_cell_opt_str(res, row, col) ?? ""
+}
+
+/// Decodes cell `(row, col)` as `Option<i64>`.
+pub fn pg_cell_opt_i64(res: pg.QueryResult, row: u64, col: u64) -> Option<i64> {
+    let .Some(s) = pg_cell_opt_str(res, row, col) else { return .None }
+    storage_parse_i64_opt(s)
+}
+
+/// Decodes cell `(row, col)` as `i64` (0 if `NULL` or unparseable).
+pub fn pg_cell_i64(res: pg.QueryResult, row: u64, col: u64) -> i64 {
+    pg_cell_opt_i64(res, row, col) ?? 0
+}
+
+/// Decodes cell `(row, col)` as `bool` (`"t"`/`"true"`/`"1"`).
+pub fn pg_cell_bool(res: pg.QueryResult, row: u64, col: u64) -> bool {
+    let s = pg_cell_str(res, row, col)
+    s == "t" || s == "true" || s == "TRUE" || s == "1"
+}
+
+/// A single forward-only PostgreSQL migration step.
+@derive(Eq)
+pub struct PgMigrationStep {
+    pub version: i64
+    pub description: str
+    pub sql: str
+}
+
+/// Runs forward-only PostgreSQL migrations on a single dedicated connection under `pg_advisory_lock`.
+/// If `baseline_table` is non-empty and already exists in `current_schema()` while the registry is empty,
+/// records the first migration step as applied (baseline detection matching upstream `adk-session`/`adk-memory`).
+pub fn pg_run_migrations_locked(
+    pool: PgConnPool,
+    registry_table: view str,
+    steps: [PgMigrationStep],
+    baseline_table: Option<view str>,
+    comp: badk_core.ErrorComponent,
+) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    pg_validate_registry_table(registry_table)?
+    let lock_key = pg_advisory_lock_key(registry_table)
+    let conn = pool.connect_fresh(comp)?
+    let run_res = try {
+        let _ = pg_conn_query(mut conn, "SELECT pg_advisory_lock($1::bigint)", [pg_i64_param(lock_key)], comp)?
+        let create_reg = "CREATE TABLE IF NOT EXISTS ${registry_table} (version BIGINT PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL)"
+        let _ = pg_conn_simple(mut conn, create_reg, comp)?
+        let max_res = pg_conn_query(mut conn, "SELECT COALESCE(MAX(version), 0) AS max_v FROM ${registry_table}", [], comp)?
+        let max_applied: i64 = pg_cell_i64(max_res, 0, 0)
+
+        if max_applied == 0 {
+            if baseline_table is .Some(tbl) {
+                let det = pg_conn_query(
+                    mut conn,
+                    "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1) AS exists_flag",
+                    [pg.Param.text(tbl.to_owned())],
+                    comp,
+                )?
+                if pg_cell_bool(det, 0, 0) && steps.len() > 0 {
+                    let first = steps[0].clone()
+                    let now_ms = storage_wall_now_ms()
+                    let _ = pg_conn_exec(
+                        mut conn,
+                        "INSERT INTO ${registry_table} (version, description, applied_at) VALUES ($1::bigint, $2, $3) ON CONFLICT (version) DO NOTHING",
+                        [pg_i64_param(first.version), pg.Param.text(first.description), pg.Param.text("${now_ms}")],
+                        comp,
+                    )?
+                    max_applied = first.version
+                }
+            }
+        }
+
+        let max_compiled: i64 = if steps.is_empty() { 0 } else { steps[steps.len() - 1].version }
+        if max_applied > max_compiled {
+            fail badk_core.AdkError.new(
+                comp,
+                .Conflict,
+                "storage.pg.schema_version_mismatch",
+                "schema version mismatch: database is at v${max_applied} but code only knows up to v${max_compiled}",
+            )
+        }
+
+        let i: u64 = 0
+        while i < steps.len() {
+            let step = steps[i].clone()
+            if step.version > max_applied {
+                let _ = pg_conn_simple(mut conn, "BEGIN", comp)?
+                let step_res = try {
+                    let chk = pg_conn_query(
+                        mut conn,
+                        "SELECT COUNT(*) FROM ${registry_table} WHERE version = $1::bigint",
+                        [pg_i64_param(step.version)],
+                        comp,
+                    )?
+                    if pg_cell_i64(chk, 0, 0) == 0 {
+                        let _ = pg_conn_simple(mut conn, step.sql, comp)?
+                        let now_ms = storage_wall_now_ms()
+                        let _ = pg_conn_exec(
+                            mut conn,
+                            "INSERT INTO ${registry_table} (version, description, applied_at) VALUES ($1::bigint, $2, $3)",
+                            [pg_i64_param(step.version), pg.Param.text(step.description), pg.Param.text("${now_ms}")],
+                            comp,
+                        )?
+                    }
+                    let _ = pg_conn_simple(mut conn, "COMMIT", comp)?
+                }
+                if step_res is .Err(e) {
+                    pg_rollback_best_effort(mut conn, comp)
+                    fail e.clone()
+                }
+            }
+            i += 1
+        }
+    }
+    pg_unlock_best_effort(mut conn, lock_key, comp)
+    pg.Conn.close(move conn)
+    run_res?
+}
+
+/// Reads the highest applied migration version from `registry_table`, or `0` if absent/empty.
+pub fn pg_schema_version(pool: PgConnPool, registry_table: view str, comp: badk_core.ErrorComponent) -> i64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    pg_validate_registry_table(registry_table)?
+    let conn = pool.acquire(comp)?
+    let res = try {
+        let det = pg_conn_query(
+            mut conn,
+            "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1)",
+            [pg.Param.text(registry_table.to_owned())],
+            comp,
+        )?
+        if !pg_cell_bool(det, 0, 0) {
+            0
+        } else {
+            let r = pg_conn_query(mut conn, "SELECT COALESCE(MAX(version), 0) FROM ${registry_table}", [], comp)?
+            pg_cell_i64(r, 0, 0)
+        }
+    }
+    pool.release(move conn)
+    res?
+}
+
+// ===========================================================================
+// Shareable `RedisConnPool` over real `pkg/redis.Client` (Zero `Channel.with_receiver`)
+// ===========================================================================
+
+/// Shareable non-blocking pool of real `pkg/redis.Client` TCP connections backed by a bounded
+/// `std.sync.Channel<redis.Client>` (zero `Mutex`, zero `Channel.with_receiver`).
+pub struct RedisConnPool {
+    pub config: redis.Config
+    pub cluster_mode: bool
+    priv clients: std.sync.Channel<redis.Client>
+}
+
+/// Opens a validated `RedisConnPool` from a Redis URL (`redis://`, `rediss://`, or `redis-cluster://`).
+pub fn RedisConnPool.open_url(url: view str) -> RedisConnPool fails { badk_core.AdkError } {
+    RedisConnPool.open_url_with_cap(url, 8u64)?
+}
+
+/// Opens a validated `RedisConnPool` with explicit idle capacity.
+pub fn RedisConnPool.open_url_with_cap(url: view str, cap: u64) -> RedisConnPool fails { badk_core.AdkError } {
+    let is_cluster = url.starts_with("redis-cluster://")
+    let parse_url = if is_cluster {
+        let rest: view str = url[16..url.len()]
+        "redis://${rest}"
+    } else {
+        url.to_owned()
+    }
+    let cfg = try { redis.Config.from_url(parse_url)? } catch {
+        e => fail badk_core.AdkError.invalid_input(.Session, "storage.redis.bad_url", "invalid Redis URL: ${std.text.show(e)}")
+    }
+    try { redis.validate_config(cfg)? } catch {
+        e => fail badk_core.AdkError.invalid_input(.Session, "storage.redis.bad_config", "invalid Redis config: ${std.text.show(e)}")
+    }
+    let real_cap = if cap == 0 { 1u64 } else { cap }
+    RedisConnPool { config: cfg, cluster_mode: is_cluster, clients: std.sync.Channel.new(real_cap) }
+}
+
+/// Opens a validated `RedisConnPool` from an explicit `redis.Config`.
+pub fn RedisConnPool.from_config(config: redis.Config, cluster_mode: bool, cap: u64) -> RedisConnPool fails { badk_core.AdkError } {
+    try { redis.validate_config(config)? } catch {
+        e => fail badk_core.AdkError.invalid_input(.Session, "storage.redis.bad_config", "invalid Redis config: ${std.text.show(e)}")
+    }
+    let real_cap = if cap == 0 { 1u64 } else { cap }
+    RedisConnPool { config: config.clone(), cluster_mode, clients: std.sync.Channel.new(real_cap) }
+}
+
+/// Creates a fresh `RedisConnPool` sharing the same validated `redis.Config` and cluster mode.
+pub fn RedisConnPool.fork_pool(pool: RedisConnPool) -> RedisConnPool {
+    RedisConnPool { config: pool.config.clone(), cluster_mode: pool.cluster_mode, clients: std.sync.Channel.new(8u64) }
+}
+
+/// Acquires an idle `redis.Client` or connects a fresh one if the pool is empty.
+pub fn RedisConnPool.acquire(pool: RedisConnPool, comp: badk_core.ErrorComponent) -> redis.Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    loop {
+        match move std.sync.Channel.try_recv<redis.Client>(pool.clients) {
+            std.Result.Ok { value } => {
+                if value.is_closed() {
+                    redis.Client.close(move value)
+                    continue
+                }
+                return move value
+            }
+            std.Result.Err { .. } => {
+                return try { redis.Client.connect(pool.config)? } catch {
+                    e => fail badk_core.AdkError.new(comp, .Unavailable, "storage.redis.connect", "Redis connection failed: ${std.text.show(e)}")
+                }
+            }
+        }
+    }
+}
+
+/// Returns a healthy `redis.Client` back into the pool, or closes it if closed or full.
+pub fn RedisConnPool.release(pool: RedisConnPool, move client: redis.Client) needs { std.sys.Net, std.sys.Poll } {
+    if client.is_closed() {
+        redis.Client.close(move client)
+        return
+    }
+    match move std.sync.Channel.try_send<redis.Client>(pool.clients, move client) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => redis.Client.close(move item)
+            std.sync.SendError.Closed { item } => redis.Client.close(move item)
+        }
+    }
+}
+
+/// Drains and closes all idle Redis clients currently stored in the pool.
+pub fn RedisConnPool.drain_idle(pool: RedisConnPool) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match move std.sync.Channel.try_recv<redis.Client>(pool.clients) {
+            std.Result.Ok { value } => redis.Client.close(move value)
+            std.Result.Err { .. } => return
+        }
+    }
+}
+
+/// Closes the Redis pool and every idle client inside it.
+pub fn RedisConnPool.close(move pool: RedisConnPool) needs { std.sys.Net, std.sys.Poll } {
+    let clients = std.sync.Channel.into_vec<redis.Client>(move pool.clients)
+    for c in move clients {
+        redis.Client.close(move c)
+    }
+}
+
+/// Maps a `redis.Error` into a structured `badk_core.AdkError`.
+pub fn redis_map_error(err: redis.Error, comp: badk_core.ErrorComponent, code: view str, context: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(comp, .Unavailable, code.to_owned(), "${context}: ${std.text.show(err)}")
+}
+
+/// Redacts credentials in a Redis connection URL (userinfo password and `*password*` query params).
+pub fn redis_redact_url_credentials(url: view str) -> str {
+    let q_idx: Option<u64> = match (try url.find("?")) { .Ok(i) => .Some(i), .Err(_) => .None }
+    let base: view str = match q_idx { .Some(i) => url[0..i], .None => url }
+    let query_opt: Option<str> = match q_idx {
+        .Some(i) => {
+            let qs: view str = url[(i + 1)..url.len()]
+            .Some(qs.to_owned())
+        }
+        .None => .None
+    }
+
+    let out = match (try base.find("://")) {
+        .Ok(si) => {
+            let scheme: view str = base[0..si]
+            let rest: view str = base[(si + 3)..base.len()]
+            let auth_end: u64 = match (try rest.find("/")) { .Ok(p) => p, .Err(_) => rest.len() }
+            let authority: view str = rest[0..auth_end]
+            let path: view str = rest[auth_end..rest.len()]
+            let at_pos: Option<u64> = {
+                let found: Option<u64> = .None
+                let i: u64 = 0
+                while i < authority.len() {
+                    if authority.byte(i) == 64u8 { found = .Some(i) }
+                    i += 1
+                }
+                found
+            }
+            match at_pos {
+                .Some(ai) => {
+                    let userinfo: view str = authority[0..ai]
+                    let host: view str = authority[(ai + 1)..authority.len()]
+                    match (try userinfo.find(":")) {
+                        .Ok(ci) => {
+                            let user: view str = userinfo[0..ci]
+                            "${scheme}://${user}:[REDACTED]@${host}${path}"
+                        }
+                        .Err(_) => "${scheme}://[REDACTED]@${host}${path}"
+                    }
+                }
+                .None => base.to_owned()
+            }
+        }
+        .Err(_) => base.to_owned()
+    }
+
+    if query_opt is .Some(q) {
+        let parts = q.split("&")
+        let rebuilt: Vec<str> = []
+        let i: u64 = 0
+        while i < parts.len() {
+            let p = parts[i].clone()
+            match (try p.find("=")) {
+                .Ok(ei) => {
+                    let name: view str = p[0..ei]
+                    let lower = ascii_lower_str(name)
+                    if lower.contains("password") {
+                        rebuilt.push("${name}=[REDACTED]")
+                    } else {
+                        rebuilt.push(move p)
+                    }
+                }
+                .Err(_) => rebuilt.push(move p)
+            }
+            i += 1
+        }
+        "${out}?${std.text.join(rebuilt, "&")}"
+    } else {
+        out
+    }
+}
+
+priv fn ascii_lower_str(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.to_owned() }
 }

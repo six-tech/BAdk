@@ -1,0 +1,224 @@
+/// Run state transitions shared by MongoDB, Neo4j, Firestore, Redis, and KV run stores.
+/// Keeps every backend aligned with `badk_core.InMemoryRunStore`.
+namespace badk_session
+
+/// When `record` next becomes claimable, in microseconds:
+/// `MIN_TIMESTAMP_MS` for a queued run without delay, `MAX_TIMESTAMP_MS` for a finished run
+/// or one waiting for an untimed signal.
+pub fn ready_micros(record: badk_core.RunRecord) -> i64 {
+    match record.state {
+        .Queued => match record.not_before {
+            .Some(at) => timestamp_to_micros(at)
+            .None => badk_core.MIN_TIMESTAMP_MS
+        }
+        .Waiting => match record.not_before {
+            .Some(at) => timestamp_to_micros(at)
+            .None => badk_core.MAX_TIMESTAMP_MS
+        }
+        .Running => match record.lease_expires_at {
+            .Some(at) => timestamp_to_micros(at)
+            .None => badk_core.MIN_TIMESTAMP_MS
+        }
+        _ => badk_core.MAX_TIMESTAMP_MS
+    }
+}
+
+/// What a claim does with a candidate run, before considering its concurrency key.
+@derive(Copy, Eq, Hash)
+pub enum ClaimStep {
+    /// Not claimable at `now`.
+    NotReady
+    /// Claimable; `started` is 1 when starting a new attempt, 0 when resuming a wait.
+    Claim { started: u32 }
+    /// A recovery past `max_attempts`: the run fails instead.
+    Exhaust
+}
+
+/// Decides what a claim at `now` does with `record`, ignoring its concurrency key.
+pub fn claim_step(record: badk_core.RunRecord, now: badk_core.UtcTimestamp) -> ClaimStep {
+    match record.state {
+        .Queued => {
+            let ready = match record.not_before {
+                .None => true
+                .Some(at) => at.millis <= now.millis
+            }
+            if ready { .Claim { started: 1 } } else { .NotReady }
+        }
+        .Waiting => {
+            let ready = match record.not_before {
+                .Some(at) => at.millis <= now.millis
+                .None => false
+            }
+            if ready { .Claim { started: 0 } } else { .NotReady }
+        }
+        .Running => {
+            let expired = match record.lease_expires_at {
+                .None => true
+                .Some(at) => at.millis <= now.millis
+            }
+            if expired {
+                if record.attempt >= record.max_attempts {
+                    .Exhaust
+                } else {
+                    .Claim { started: 1 }
+                }
+            } else {
+                .NotReady
+            }
+        }
+        _ => .NotReady
+    }
+}
+
+priv fn touch_run(mut record: badk_core.RunRecord, now: badk_core.UtcTimestamp) {
+    record.updated_at = now
+    record.revision += 1
+}
+
+priv fn release_run_lease(mut record: badk_core.RunRecord) {
+    record.lease_owner = .None
+    record.lease_expires_at = .None
+}
+
+/// Claims `record` for `worker` until `expires_at`, returning the new fencing epoch.
+pub fn apply_claim(
+    mut record: badk_core.RunRecord,
+    started: u32,
+    worker: view str,
+    now: badk_core.UtcTimestamp,
+    expires_at: badk_core.UtcTimestamp,
+) -> u64 {
+    record.state = .Running
+    record.attempt += started
+    record.lease_epoch += 1
+    record.lease_owner = .Some(worker.to_owned())
+    record.lease_expires_at = .Some(expires_at)
+    record.heartbeat_at = .Some(now)
+    record.not_before = .None
+    touch_run(mut record, now)
+    record.lease_epoch
+}
+
+/// Fails a run whose lease expired after its last allowed attempt.
+pub fn apply_exhaust(mut record: badk_core.RunRecord, now: badk_core.UtcTimestamp) {
+    record.state = .Failed
+    record.error = .Some(
+        "attempts exhausted: the lease of attempt ${record.attempt} of ${record.max_attempts} expired",
+    )
+    release_run_lease(mut record)
+    touch_run(mut record, now)
+}
+
+/// Refuses a worker write unless `record` is `Running` at `epoch`.
+pub fn check_fence(record: badk_core.RunRecord, epoch: u64) -> () fails { badk_core.AdkError } {
+    if record.state != .Running || record.lease_epoch != epoch {
+        fail badk_core.run_stale_epoch_error(record.run_id, epoch)
+    }
+}
+
+/// Extends the lease on `record` (caller has verified `check_fence`).
+pub fn apply_heartbeat(
+    mut record: badk_core.RunRecord,
+    now: badk_core.UtcTimestamp,
+    expires_at: badk_core.UtcTimestamp,
+) {
+    record.lease_expires_at = .Some(expires_at)
+    record.heartbeat_at = .Some(now)
+    touch_run(mut record, now)
+}
+
+/// Records a checkpoint on `record` (caller has verified `check_fence`).
+pub fn apply_checkpoint(
+    mut record: badk_core.RunRecord,
+    now: badk_core.UtcTimestamp,
+    move checkpoint: badk_core.RunCheckpointRef,
+) {
+    record.checkpoint = .Some(checkpoint)
+    touch_run(mut record, now)
+}
+
+/// Parks `record` in `Waiting` state, honouring any early `wake_pending` flag.
+pub fn apply_wait(
+    mut record: badk_core.RunRecord,
+    now: badk_core.UtcTimestamp,
+    until: Option<badk_core.UtcTimestamp>,
+) {
+    record.state = .Waiting
+    record.not_before = if record.wake_pending {
+        .Some(now)
+    } else {
+        match until {
+            .Some(at) => .Some(stored_now(at))
+            .None => .None
+        }
+    }
+    record.wake_pending = false
+    release_run_lease(mut record)
+    touch_run(mut record, now)
+}
+
+/// Wakes a waiting run or records a pending wake on a running one; returns true if anything changed.
+pub fn apply_wake(mut record: badk_core.RunRecord, now: badk_core.UtcTimestamp) -> bool {
+    match record.state {
+        .Waiting => {
+            record.not_before = .Some(now)
+        }
+        .Running => {
+            record.wake_pending = true
+        }
+        _ => return false
+    }
+    touch_run(mut record, now)
+    true
+}
+
+/// Ends the current attempt according to `outcome` (caller has verified `check_fence`).
+pub fn apply_finish(
+    mut record: badk_core.RunRecord,
+    now: badk_core.UtcTimestamp,
+    move outcome: badk_core.RunOutcome,
+) {
+    match outcome {
+        .Completed { result } => {
+            record.state = .Completed
+            record.result = .Some(result)
+        }
+        .Failed { error, retryable, backoff_ms } => {
+            let retry = retryable && record.attempt < record.max_attempts && !record.cancel_requested
+            record.state = if retry { .Queued } else { .Failed }
+            if retry {
+                record.not_before = match backoff_ms {
+                    .Some(ms) => .Some(stored_now(now.add_millis_saturating(ms)))
+                    .None => .None
+                }
+            }
+            record.error = .Some(error)
+        }
+        .Cancelled => {
+            record.state = .Cancelled
+        }
+    }
+    record.wake_pending = false
+    release_run_lease(mut record)
+    touch_run(mut record, now)
+}
+
+/// Cancels a queued or waiting run, or flags a running one; returns true if anything changed.
+pub fn apply_cancel(mut record: badk_core.RunRecord, now: badk_core.UtcTimestamp) -> bool {
+    match record.state {
+        .Queued => {
+            record.state = .Cancelled
+            release_run_lease(mut record)
+        }
+        .Waiting => {
+            record.state = .Cancelled
+            release_run_lease(mut record)
+        }
+        .Running => {
+            record.cancel_requested = true
+        }
+        _ => return false
+    }
+    touch_run(mut record, now)
+    true
+}

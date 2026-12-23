@@ -1,0 +1,837 @@
+/// Contract, unit, pagination, concurrency, and GDPR subject-data conformance tests for
+/// `GcsArtifactService` against an in-process mock GCS JSON API over `GcsHttpTransport`.
+namespace badk_artifact
+
+priv struct MockGcsStoredObject {
+    priv data: Vec<u8>
+    priv content_type: Option<str>
+    priv metadata: Map<str, str>
+}
+
+priv struct MockGcsState {
+    priv objects: Map<str, MockGcsStoredObject>
+    priv page_size: u64
+    priv fail_status: Option<u16>
+}
+
+priv fn mock_gcs_state_new() -> MockGcsState {
+    MockGcsState { objects: Map.new(), page_size: 0, fail_status: .None }
+}
+
+priv fn mock_gcs_object_json(name: view str, obj: MockGcsStoredObject) -> badk_core.JsonValue {
+    let keys: Vec<str> = ["name", "size"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(name),
+        badk_core.JsonValue.from_str("${obj.data.len()}"),
+    ]
+    if obj.content_type is .Some(ct) {
+        keys.push("contentType")
+        vals.push(badk_core.JsonValue.from_str(ct))
+    }
+    if !obj.metadata.is_empty() {
+        let mk: Vec<str> = []
+        let mv: Vec<badk_core.JsonValue> = []
+        obj.metadata.for_each { k, v =>
+            mk.push(k.clone())
+            mv.push(badk_core.JsonValue.from_str(v))
+        }
+        keys.push("metadata")
+        vals.push(badk_core.JsonValue.from_entries(move mk, move mv))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+priv fn mock_find_subslice(haystack: [u8], needle: [u8], start_at: u64) -> Option<u64> {
+    if needle.len == 0 {
+        return .Some(start_at)
+    }
+    if start_at + needle.len > haystack.len {
+        return .None
+    }
+    let limit = haystack.len - needle.len
+    let i = start_at
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0
+        while j < needle.len {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mock_slice_copy(bytes: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(to - from)
+    let i = from
+    while i < to {
+        out.push(bytes[i])
+        i += 1
+    }
+    out
+}
+
+priv fn mock_header_value(headers: [(str, str)], name: view str) -> Option<str> {
+    let i: u64 = 0
+    while i < headers.len {
+        if headers[i].0 == name {
+            return .Some(headers[i].1.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mock_query_value(query: [(str, str)], name: view str) -> Option<str> {
+    let i: u64 = 0
+    while i < query.len {
+        if query[i].0 == name {
+            return .Some(query[i].1.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mock_percent_decode(encoded: view str) -> str {
+    let decoded: Vec<u8> = Vec.with_capacity(encoded.len())
+    let i: u64 = 0
+    while i < encoded.len() {
+        let b = encoded.byte(i)
+        if b == '%' && i + 2 < encoded.len() {
+            if parse_hex_nibble(encoded.byte(i + 1)) is .Some(hi) {
+                if parse_hex_nibble(encoded.byte(i + 2)) is .Some(lo) {
+                    decoded.push((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        decoded.push(b)
+        i += 1
+    }
+    try { std.text.from_utf8(decoded)? } catch { std.Malformed { .. } => encoded.to_owned() }
+}
+
+priv fn mock_parse_multipart_related(
+    headers: [(str, str)],
+    body: [u8],
+) -> (badk_core.JsonValue, Vec<u8>) fails { badk_core.AdkError } {
+    let ct = mock_header_value(headers, "Content-Type") ?? fail badk_core.AdkError.artifact("missing Content-Type")
+    let bpos = try { ct.find("boundary=")? } catch { std.NotFound { .. } => fail badk_core.AdkError.artifact("missing boundary") }
+    let boundary_view: view str = ct[(bpos + 9)..ct.len()]
+    let boundary = boundary_view.to_owned().trim()
+    let delim = std.bytes.of_str("--${boundary}")
+    let crlfcrlf = std.bytes.of_str("\r\n\r\n")
+    let parts: Vec<Vec<u8>> = []
+    let cursor: u64 = 0
+    loop () {
+        let .Some(start) = mock_find_subslice(body, delim.view_of(), cursor) else { break }
+        let after = start + delim.len()
+        if after + 2 <= body.len && body[after] == '-' && body[after + 1] == '-' {
+            break
+        }
+        let .Some(end) = mock_find_subslice(body, delim.view_of(), after) else { break }
+        let .Some(hdr_end) = mock_find_subslice(body, crlfcrlf.view_of(), after) else {
+            fail badk_core.AdkError.artifact("malformed multipart headers")
+        }
+        let content_start = hdr_end + 4
+        let content_end = if end >= 2 { end - 2 } else { end }
+        parts.push(mock_slice_copy(body, content_start, content_end))
+        cursor = end
+    }
+    if parts.len() != 2 {
+        fail badk_core.AdkError.artifact("expected 2 multipart parts, got ${parts.len()}")
+    }
+    let resource = try {
+        badk_core.JsonValue.parse_bytes(parts[0].view_of())?
+    } catch {
+        std.json.Bad { .. } => fail badk_core.AdkError.artifact("invalid multipart metadata JSON")
+    }
+    (resource, parts[1].clone())
+}
+
+priv fn mock_gcs_dispatch(
+    mut st: MockGcsState,
+    req: GcsHttpRequest,
+) -> GcsHttpResponse fails { badk_core.AdkError } {
+    if st.fail_status is .Some(code) {
+        return GcsHttpResponse {
+            status: code
+            headers: []
+            body: std.bytes.of_str("injected error ${code}")
+        }
+    }
+
+    // Upload: POST .../upload/storage/v1/b/{bucket}/o
+    if req.method == .Post && req.url.contains("/upload/storage/v1/b/") {
+        let (resource, data) = mock_parse_multipart_related(req.headers.view_of(), req.body.view_of())?
+        let name = match resource.get_cloned("name") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let content_type: Option<str> = match resource.get_cloned("contentType") {
+            .Some(v) => v.as_str()
+            .None => .None
+        }
+        let metadata: Map<str, str> = Map.new()
+        if resource.get_cloned("metadata") is .Some(mv) {
+            match mv.inner {
+                .Object { keys, values } => {
+                    let n = std.buf.len(keys)
+                    let i: u64 = 0
+                    while i < n {
+                        if std.buf.get(values, i).as_str() is .Some(val) {
+                            metadata.insert(std.buf.get(keys, i).clone(), move val)
+                        }
+                        i += 1
+                    }
+                }
+                _ => ()
+            }
+        }
+        let if_gen = mock_query_value(req.query.view_of(), "ifGenerationMatch")
+        if if_gen is .Some(gv) {
+            if gv == "0" && st.objects.contains(name) {
+                return GcsHttpResponse { status: 412, headers: [], body: [] }
+            }
+        }
+        let obj = MockGcsStoredObject { data, content_type, metadata }
+        let resp_json = mock_gcs_object_json(name, obj).encode()
+        st.objects.insert(move name, move obj)
+        return GcsHttpResponse { status: 200, headers: [], body: std.bytes.of_str(resp_json) }
+    }
+
+    // Health check: GET .../storage/v1/b/{bucket} (no /o suffix)
+    if req.method == .Get && !req.url.contains("/o") {
+        return GcsHttpResponse { status: 200, headers: [], body: std.bytes.of_str("{\"name\":\"test-bucket\"}") }
+    }
+
+    // List objects: GET .../storage/v1/b/{bucket}/o
+    if req.method == .Get && req.url.ends_with("/o") {
+        let prefix = mock_query_value(req.query.view_of(), "prefix") ?? ""
+        let matched_names: Vec<str> = []
+        st.objects.for_each { k, _ =>
+            if k.starts_with(prefix) {
+                matched_names.push(k.clone())
+            }
+        }
+        matched_names.sort()
+        let start_idx: u64 = match mock_query_value(req.query.view_of(), "pageToken") {
+            .Some(tok) => try { std.num.parse_u64(tok)? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            .None => 0u64
+        }
+        let end_idx = if st.page_size > 0 {
+            std.num.min(start_idx + st.page_size, matched_names.len())
+        } else {
+            matched_names.len()
+        }
+        let items: Vec<badk_core.JsonValue> = []
+        let i = start_idx
+        while i < end_idx {
+            let key = matched_names[i]
+            if st.objects.get_cloned(key) is .Some(obj) {
+                items.push(mock_gcs_object_json(key, obj))
+            }
+            i += 1
+        }
+        let rkeys: Vec<str> = ["items"]
+        let rvals: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_list(move items)]
+        if end_idx < matched_names.len() {
+            rkeys.push("nextPageToken")
+            rvals.push(badk_core.JsonValue.from_str("${end_idx}"))
+        }
+        let body = badk_core.JsonValue.from_entries(move rkeys, move rvals).encode()
+        return GcsHttpResponse { status: 200, headers: [], body: std.bytes.of_str(body) }
+    }
+
+    // Object URL: .../storage/v1/b/{bucket}/o/{percent_encoded_name}
+    let marker = "/o/"
+    let mpos = try { req.url.find(marker)? } catch {
+        std.NotFound { .. } => return GcsHttpResponse { status: 404, headers: [], body: [] }
+    }
+    let enc_name: view str = req.url[(mpos + 3)..req.url.len()]
+    let obj_name = mock_percent_decode(enc_name)
+
+    if req.method == .Delete {
+        if st.objects.remove(obj_name).is_some() {
+            return GcsHttpResponse { status: 204, headers: [], body: [] }
+        }
+        return GcsHttpResponse { status: 404, headers: [], body: [] }
+    }
+
+    if req.method == .Get {
+        let .Some(obj) = st.objects.get_cloned(obj_name) else {
+            return GcsHttpResponse { status: 404, headers: [], body: [] }
+        }
+        let alt = mock_query_value(req.query.view_of(), "alt")
+        if alt is .Some(av) {
+            if av == "media" {
+                let ct = obj.content_type.clone() ?? "application/octet-stream"
+                return GcsHttpResponse {
+                    status: 200
+                    headers: [("Content-Type", ct)]
+                    body: obj.data
+                }
+            }
+        }
+        let body = mock_gcs_object_json(obj_name, obj).encode()
+        return GcsHttpResponse { status: 200, headers: [], body: std.bytes.of_str(body) }
+    }
+
+    GcsHttpResponse { status: 405, headers: [], body: [] }
+}
+
+priv fn mock_gcs_send(
+    sh: std.sync.Shared<std.sync.Mutex<MockGcsState>>,
+    req: GcsHttpRequest,
+) -> GcsHttpResponse fails { badk_core.AdkError } {
+    let res: Result<GcsHttpResponse, badk_core.AdkError> = std.sync.Shared.with_mutex(sh, |mut st: MockGcsState| {
+        try mock_gcs_dispatch(mut st, req.clone())
+    })
+    res?
+}
+
+priv fn mock_gcs_keys(sh: std.sync.Shared<std.sync.Mutex<MockGcsState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(sh, |mut st: MockGcsState| {
+        let out: Vec<str> = []
+        st.objects.for_each { k, _ => out.push(k.clone()) }
+        out.sort()
+        out
+    })
+}
+
+priv fn mock_gcs_get_object(
+    sh: std.sync.Shared<std.sync.Mutex<MockGcsState>>,
+    name: str,
+) -> Option<MockGcsStoredObject> {
+    std.sync.Shared.with_mutex(sh, |mut st: MockGcsState| {
+        st.objects.get_cloned(name.clone())
+    })
+}
+
+priv fn mock_gcs_set_page_size(sh: std.sync.Shared<std.sync.Mutex<MockGcsState>>, page_size: u64) {
+    std.sync.Shared.with_mutex(sh, |mut st: MockGcsState| {
+        st.page_size = page_size
+    })
+}
+
+priv fn mock_gcs_set_fail_status(sh: std.sync.Shared<std.sync.Mutex<MockGcsState>>, status: Option<u16>) {
+    std.sync.Shared.with_mutex(sh, |mut st: MockGcsState| {
+        st.fail_status = status
+    })
+}
+
+priv layer MockGcsTransport(move state: std.sync.Shared<std.sync.Mutex<MockGcsState>>): GcsHttpTransport {
+    fn send(req: GcsHttpRequest) -> GcsHttpResponse fails { badk_core.AdkError } {
+        mock_gcs_send(state, req)?
+    }
+}
+
+priv fn gt_mock_service() -> GcsArtifactService {
+    GcsArtifactService.new("test-bucket")
+        .with_endpoint("http://127.0.0.1:0/")
+        .with_auth_header("Bearer test-key")
+}
+
+priv fn gt_save_req(app_name: view str, file_name: view str, move part: badk_core.Part) -> SaveRequest {
+    SaveRequest {
+        app_name: app_name.to_owned()
+        user_id: "user123"
+        session_id: "session456"
+        file_name: file_name.to_owned()
+        part
+        version: .None
+    }
+}
+
+priv fn gt_load_req(app_name: view str, file_name: view str, version: Option<i64>) -> LoadRequest {
+    LoadRequest {
+        app_name: app_name.to_owned()
+        user_id: "user123"
+        session_id: "session456"
+        file_name: file_name.to_owned()
+        version
+    }
+}
+
+priv fn gt_inline(data: Vec<u8>) -> badk_core.Part {
+    .InlineData {
+        mime_type: "image/png"
+        data: data.clone()
+        uri: .None
+        annotations: .None
+    }
+}
+
+// ===========================================================================
+// Upstream `adk-artifact/src/gcs.rs` unit tests (9 tests)
+// ===========================================================================
+
+test "test_blob_name_session_scoped_matches_adk_python" {
+    let name = GcsArtifactService.blob_name(ArtifactPath { app_name: "my-app", user_id: "user123", session_id: "session456", file_name: "report.pdf" }, 0)?
+    assert name == "my-app/user123/session456/report.pdf/0"
+}
+
+test "test_blob_name_user_namespace_matches_adk_python" {
+    let name = GcsArtifactService.blob_name(ArtifactPath { app_name: "my-app", user_id: "user123", session_id: "session456", file_name: "user:profile.png" }, 3)?
+    assert name == "my-app/user123/user/user:profile.png/3"
+}
+
+test "test_blob_name_engine_id_app_name" {
+    let name = GcsArtifactService.blob_name(ArtifactPath { app_name: "1234567890123456789", user_id: "user123", session_id: "session456", file_name: "chart.png" }, 7)?
+    assert name == "1234567890123456789/user123/session456/chart.png/7"
+}
+
+test "test_blob_name_allows_nested_filenames" {
+    let name = GcsArtifactService.blob_name(ArtifactPath { app_name: "app", user_id: "user", session_id: "session", file_name: "reports/q1.pdf" }, 2)?
+    assert name == "app/user/session/reports/q1.pdf/2"
+}
+
+test "test_blob_name_rejects_invalid_segments" {
+    let cases: Vec<ArtifactPath> = [
+        ArtifactPath { app_name: "", user_id: "user", session_id: "session", file_name: "file" },
+        ArtifactPath { app_name: "app/x", user_id: "user", session_id: "session", file_name: "file" },
+        ArtifactPath { app_name: "app", user_id: "..", session_id: "session", file_name: "file" },
+        ArtifactPath { app_name: "app", user_id: "user", session_id: "a/b", file_name: "file" },
+        ArtifactPath { app_name: "app", user_id: "user", session_id: "session", file_name: "" },
+        ArtifactPath { app_name: "app", user_id: "user", session_id: "session", file_name: "../etc/passwd" },
+        ArtifactPath { app_name: "app", user_id: "user", session_id: "session", file_name: "a//b" },
+        ArtifactPath { app_name: "app", user_id: "user", session_id: "session", file_name: "/leading" },
+        ArtifactPath { app_name: "app", user_id: "user", session_id: "session", file_name: "trailing/" },
+        ArtifactPath { app_name: "app", user_id: "user", session_id: "session", file_name: "back\\slash" },
+    ]
+    let i: u64 = 0
+    while i < cases.len() {
+        assert (try GcsArtifactService.blob_name(cases[i], 0)).is_err()
+        i += 1
+    }
+    assert i == cases.len()
+}
+
+test "test_parse_version_matches_adk_python" {
+    let prefix = "app/user/session/a/"
+    assert gcs_parse_version("app/user/session/a/3", prefix) == .Some(3)
+    assert gcs_parse_version("app/user/session/a/0", prefix) == .Some(0)
+    assert gcs_parse_version("app/user/session/a/b/3", prefix) == .None
+    assert gcs_parse_version("app/user/session/a/latest", prefix) == .None
+    assert gcs_parse_version("app/user/session/a/ 3", prefix) == .None
+    assert gcs_parse_version("app/user/session/a/1_0", prefix) == .None
+    assert gcs_parse_version("other/user/session/a/3", prefix) == .None
+}
+
+test "test_percent_encode_escapes_slashes_and_colons" {
+    assert gcs_percent_encode("app/user/user/user:profile.png/0") == "app%2Fuser%2Fuser%2Fuser%3Aprofile.png%2F0"
+    assert gcs_percent_encode("simple-name_1.bin~") == "simple-name_1.bin~"
+}
+
+test "test_multipart_body_boundary_never_collides" {
+    let data = std.bytes.of_str("payload with adk_gcs_artifact_boundary embedded")
+    let res = badk_core.JsonValue.from_entries(["name"], [badk_core.JsonValue.from_str("n")])
+    let (boundary, body) = gcs_multipart_related_body(res, .Some("text/plain"), data.view_of())
+    assert boundary.starts_with("adk_gcs_artifact_boundary")
+    assert boundary != "adk_gcs_artifact_boundary"
+    let closing = std.bytes.of_str("--${boundary}--\r\n")
+    assert gcs_contains_subslice(body.view_of(), closing.view_of())
+}
+
+test "test_plan_upload_rejects_non_data_parts" {
+    let part: badk_core.Part = .FunctionCall {
+        name: "f"
+        args: badk_core.JsonValue.empty_object()
+        id: .None
+        thought_signature: .None
+    }
+    assert (try gcs_plan_upload(part)).is_err()
+}
+
+// ===========================================================================
+// Upstream `adk-artifact/tests/gcs_tests.rs` parity
+// ===========================================================================
+
+test "test_mock_round_trip_save_load_list_versions_delete" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    let inspect = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move inspect)
+    provide { MockGcsTransport(move state) } {
+        let service = gt_mock_service()
+
+        let v0 = service.save(gt_save_req("my-app", "chart.png", gt_inline(std.bytes.of_str("v0"))))?
+        assert v0.version == 0
+        let v1 = service.save(gt_save_req("my-app", "chart.png", gt_inline(std.bytes.of_str("v1"))))?
+        assert v1.version == 1
+
+        let user_v0 = service.save(gt_save_req("my-app", "user:profile.png", gt_inline(std.bytes.of_str("me"))))?
+        assert user_v0.version == 0
+
+        assert mock_gcs_keys(inspect) == [
+            "my-app/user123/session456/chart.png/0",
+            "my-app/user123/session456/chart.png/1",
+            "my-app/user123/user/user:profile.png/0",
+        ]
+
+        assert service.load(gt_load_req("my-app", "chart.png", .None))?.part == gt_inline(std.bytes.of_str("v1"))
+        assert service.load(gt_load_req("my-app", "chart.png", .Some(0)))?.part == gt_inline(std.bytes.of_str("v0"))
+        assert service.load(gt_load_req("my-app", "user:profile.png", .None))?.part == gt_inline(std.bytes.of_str("me"))
+
+        let listed = service.list(ListRequest {
+            app_name: "my-app"
+            user_id: "user123"
+            session_id: "session456"
+        })?
+        assert listed.file_names == ["chart.png", "user:profile.png"]
+
+        // Versions come back ascending, matching adk-python.
+        let versions = service.versions(VersionsRequest {
+            app_name: "my-app"
+            user_id: "user123"
+            session_id: "session456"
+            file_name: "chart.png"
+        })?
+        assert versions.versions == [0i64, 1i64]
+
+        service.delete(DeleteRequest {
+            app_name: "my-app"
+            user_id: "user123"
+            session_id: "session456"
+            file_name: "chart.png"
+            version: .None
+        })?
+        assert mock_gcs_keys(inspect) == ["my-app/user123/user/user:profile.png/0"]
+
+        let missing = try service.load(gt_load_req("my-app", "chart.png", .None))
+        assert missing is .Err(e) && e.is_not_found()
+    }
+}
+
+test "test_mock_text_and_file_data_metadata_keys" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    let inspect = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move inspect)
+    provide { MockGcsTransport(move state) } {
+        let service = gt_mock_service()
+
+        let text_part: badk_core.Part = .Text { text: "hello artifact" }
+        let _ = service.save(gt_save_req("my-app", "notes.txt", text_part.clone()))?
+        assert service.load(gt_load_req("my-app", "notes.txt", .None))?.part == text_part
+
+        let file_part: badk_core.Part = .FileData {
+            mime_type: "video/mp4"
+            file_uri: "gs://other-bucket/video.mp4"
+            annotations: .None
+        }
+        let _ = service.save(gt_save_req("my-app", "video.mp4", file_part.clone()))?
+        assert service.load(gt_load_req("my-app", "video.mp4", .None))?.part == file_part
+
+        // Also verify displayName annotation round-trip on InlineData.
+        let ann_part: badk_core.Part = .InlineData {
+            mime_type: "image/png"
+            data: [1u8, 2u8, 3u8]
+            uri: .None
+            annotations: .Some(badk_core.JsonValue.from_entries(["displayName"], [badk_core.JsonValue.from_str("Hero Banner")]))
+        }
+        let _ = service.save(gt_save_req("my-app", "hero.png", ann_part.clone()))?
+        assert service.load(gt_load_req("my-app", "hero.png", .None))?.part == ann_part
+
+        let .Some(text_obj) = mock_gcs_get_object(inspect, "my-app/user123/session456/notes.txt/0") else { assert false; return () }
+        assert text_obj.metadata.get_cloned("adkIsText") == .Some("true")
+        assert text_obj.content_type == .Some("text/plain")
+
+        let .Some(file_obj) = mock_gcs_get_object(inspect, "my-app/user123/session456/video.mp4/0") else { assert false; return () }
+        assert file_obj.metadata.get_cloned("adkFileUri") == .Some("gs://other-bucket/video.mp4")
+        assert file_obj.metadata.get_cloned("adkFileMimeType") == .Some("video/mp4")
+        assert file_obj.data.is_empty()
+    }
+}
+
+test "test_engine_id_app_name_round_trips" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    let inspect = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move inspect)
+    provide { MockGcsTransport(move state) } {
+        let service = gt_mock_service()
+        let engine_id = "1234567890123456789"
+        let part = gt_inline(std.bytes.of_str("engine artifact"))
+        let saved = service.save(gt_save_req(engine_id, "output.png", part.clone()))?
+        assert saved.version == 0
+        assert service.load(gt_load_req(engine_id, "output.png", .Some(saved.version)))?.part == part
+        assert mock_gcs_get_object(inspect, "1234567890123456789/user123/session456/output.png/0").is_some()
+    }
+}
+
+test "test_gcs_concurrent_saves_each_store_a_distinct_version" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    let inspect = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move inspect)
+    let writers: u64 = 12
+    provide { std.tasks.PoolTasks } {
+        provide { MockGcsTransport(move state) } {
+            provide { GcsArtifactServiceLayer(gt_mock_service()) } {
+                let ch: std.sync.Channel<Result<SaveResponse, badk_core.AdkError>> = std.sync.Channel.new(writers)
+                defer std.sync.Channel.release(move ch)
+                let tx = ch.sink()
+                let barrier = std.sync.Barrier.new(writers)
+                scope {
+                    let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                    let w: u64 = 0
+                    while w < writers {
+                        let wid = w
+                        let t = fork {
+                            let _ = barrier.wait()
+                            let res: Result<SaveResponse, badk_core.AdkError> = try ArtifactBackend.save(gt_save_req("my-app", "race.png", gt_inline([wid.to_u8()])))
+                            let _ = tx.send(move res)
+                        }
+                        tasks.push_linear(move t)
+                        w += 1
+                    }
+                    for t in move tasks {
+                        t.join_ok()
+                    }
+                }
+                std.sync.Sink.release(move tx)
+                let returned: Vec<i64> = Vec.with_capacity(writers)
+                let i: u64 = 0
+                while i < writers {
+                    let res: Result<SaveResponse, badk_core.AdkError> = try { ch.recv()? } catch {
+                        std.sync.ChannelClosed { .. } => fail badk_core.AdkError.artifact("gcs concurrent save channel closed")
+                    }
+                    let saved = res?
+                    returned.push(saved.version)
+                    i += 1
+                }
+                returned.sort_by { a, b => cmp_i64_asc(a, b) }
+                let expected: Vec<i64> = []
+                let e: i64 = 0
+                while e < writers.to_i64() {
+                    expected.push(e)
+                    e += 1
+                }
+                assert returned == expected
+            }
+        }
+    }
+    let distinct: Set<u8> = Set.new()
+    let v: u64 = 0
+    while v < writers {
+        let .Some(obj) = mock_gcs_get_object(inspect, "my-app/user123/session456/race.png/${v}") else { assert false; break }
+        assert obj.data.len() == 1
+        let _ = distinct.insert(obj.data[0])
+        v += 1
+    }
+    assert distinct.len() == writers
+}
+
+test "test_gcs_explicit_existing_version_is_never_replaced" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    let inspect = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move inspect)
+    provide { MockGcsTransport(move state) } {
+        let service = gt_mock_service()
+        let _ = service.save(gt_save_req("my-app", "chart.png", gt_inline(std.bytes.of_str("original"))))?
+
+        let replace = SaveRequest {
+            app_name: "my-app"
+            user_id: "user123"
+            session_id: "session456"
+            file_name: "chart.png"
+            part: gt_inline(std.bytes.of_str("replacement"))
+            version: .Some(0)
+        }
+        let err_res = try service.save(replace)
+        assert err_res is .Err(e) && e.is_conflict() && e.code == "artifact.version_exists"
+        let .Some(stored) = mock_gcs_get_object(inspect, "my-app/user123/session456/chart.png/0") else { assert false; return () }
+        assert stored.data == std.bytes.of_str("original")
+    }
+}
+
+test "test_gcs_user_session_id_is_rejected" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    let inspect = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move inspect)
+    provide { MockGcsTransport(move state) } {
+        let service = gt_mock_service()
+        let names: Vec<str> = ["draft.png", "user:draft.png"]
+        let i: u64 = 0
+        while i < names.len() {
+            let res = try service.save(SaveRequest {
+                app_name: "my-app"
+                user_id: "user123"
+                session_id: "user"
+                file_name: names[i].clone()
+                part: gt_inline(std.bytes.of_str("x"))
+                version: .None
+            })
+            assert res is .Err(e) && e.code == "artifact.reserved_session_id"
+            i += 1
+        }
+        let list_res = try service.list(ListRequest {
+            app_name: "my-app"
+            user_id: "user123"
+            session_id: "user"
+        })
+        assert list_res is .Err(e) && e.code == "artifact.reserved_session_id"
+        assert mock_gcs_keys(inspect).is_empty()
+    }
+}
+
+test "test_missing_artifacts_and_invalid_names_share_the_local_codes" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    let inspect = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move inspect)
+    provide { MockGcsTransport(move state) } {
+        let service = gt_mock_service()
+        let _ = service.save(gt_save_req("my-app", "kept.png", gt_inline(std.bytes.of_str("x"))))?
+
+        assert (try service.load(gt_load_req("my-app", "absent.png", .None))) is .Err(e1) && e1.is_not_found() && e1.code == "artifact.not_found"
+        assert (try service.load(gt_load_req("my-app", "kept.png", .Some(9)))) is .Err(e2) && e2.is_not_found() && e2.code == "artifact.not_found"
+        assert (try service.versions(VersionsRequest {
+            app_name: "my-app"
+            user_id: "user123"
+            session_id: "session456"
+            file_name: "absent.png"
+        })) is .Err(e3) && e3.is_not_found() && e3.code == "artifact.not_found"
+
+        let bad_names: Vec<str> = ["../escape.png", "a/../b.png", "/rooted.png", ""]
+        let i: u64 = 0
+        while i < bad_names.len() {
+            let res = try service.load(gt_load_req("my-app", bad_names[i], .None))
+            assert res is .Err(e) && e.category == .InvalidInput && e.code == "artifact.invalid_name"
+            i += 1
+        }
+
+        let bad_sess = try service.load(LoadRequest {
+            app_name: "my-app"
+            user_id: "user123"
+            session_id: "../other"
+            file_name: "kept.png"
+            version: .None
+        })
+        assert bad_sess is .Err(e) && e.code == "artifact.invalid_identifier"
+        assert mock_gcs_keys(inspect).len() == 1
+    }
+}
+
+test "test_gcs_pagination_health_check_and_http_error_mapping" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    let ctrl = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move ctrl)
+    mock_gcs_set_page_size(ctrl, 2)
+    provide { MockGcsTransport(move state) } {
+        let service = gt_mock_service()
+        service.health_check()?
+        let i: u64 = 0
+        while i < 5 {
+            let _ = service.save(gt_save_req("my-app", "item-${i}.txt", .Text { text: "v${i}" }))?
+            i += 1
+        }
+        let listed = service.list(ListRequest {
+            app_name: "my-app"
+            user_id: "user123"
+            session_id: "session456"
+        })?
+        assert listed.file_names == ["item-0.txt", "item-1.txt", "item-2.txt", "item-3.txt", "item-4.txt"]
+
+        // Error status mapping (401, 403, 429, 503, 400).
+        mock_gcs_set_fail_status(ctrl, .Some(401))
+        assert (try service.health_check()) is .Err(e1) && e1.category == .Unauthorized && e1.code == "artifact.gcs.unauthorized" && e1.details.upstream_status_code == .Some(401)
+
+        mock_gcs_set_fail_status(ctrl, .Some(429))
+        assert (try service.health_check()) is .Err(e2) && e2.category == .RateLimited && e2.code == "artifact.gcs.rate_limited"
+
+        mock_gcs_set_fail_status(ctrl, .Some(503))
+        assert (try service.health_check()) is .Err(e3) && e3.category == .Unavailable && e3.code == "artifact.gcs.unavailable"
+
+        mock_gcs_set_fail_status(ctrl, .None)
+        service.health_check()?
+    }
+}
+
+priv layer GcsSubjectConformanceHarness: badk_core.SubjectDataStoreHarness needs { ArtifactBackend } {
+    fn open() -> badk_core.SubjectDataStoreHandle fails { badk_core.AdkError } {
+        badk_core.SubjectDataStoreHandle { id: std.sync.next_unique_id() }
+    }
+    fn close(handle: badk_core.SubjectDataStoreHandle) { let _ = handle }
+    fn seed(app_name: str, user_id: str) -> () fails { badk_core.AdkError } {
+        let _ = ArtifactBackend.save(SaveRequest {
+            app_name: app_name.clone()
+            user_id: user_id.clone()
+            session_id: "session456"
+            file_name: "reports/q1.txt"
+            part: .Text { text: "paid" }
+            version: .None
+        })?
+        let _ = ArtifactBackend.save(SaveRequest {
+            app_name: app_name.clone()
+            user_id: user_id.clone()
+            session_id: "session456"
+            file_name: "user:avatar.png"
+            part: gt_inline([1u8, 2u8, 3u8])
+            version: .None
+        })?
+    }
+    fn visible(app_name: str, user_id: str) -> u64 fails { badk_core.AdkError } {
+        let listed = ArtifactBackend.list(ListRequest {
+            app_name: app_name.clone()
+            user_id: user_id.clone()
+            session_id: "session456"
+        })?.file_names.len()
+        listed + ArtifactBackend.list_user(app_name, user_id)?.len()
+    }
+    fn export(handle: badk_core.SubjectDataStoreHandle, subj_scope: badk_core.SubjectScope) -> badk_core.JsonValue fails { badk_core.AdkError } {
+        let _ = handle
+        ArtifactBackendSubjectData.new().export(subj_scope)?
+    }
+    fn erase(handle: badk_core.SubjectDataStoreHandle, subj_scope: badk_core.SubjectScope) -> badk_core.StoreErasure fails { badk_core.AdkError } {
+        let _ = handle
+        ArtifactBackendSubjectData.new().erase(subj_scope)?
+    }
+}
+
+test "gcs_subject_data_store_conformance" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    provide { MockGcsTransport(move state) } {
+        provide { GcsArtifactServiceLayer(gt_mock_service()) } {
+            provide { GcsSubjectConformanceHarness } {
+                badk_core.run_subject_data_store_conformance()?
+            }
+        }
+    }
+}
+
+test "list_user_parses_nested_names_and_the_user_namespace" {
+    let state = std.sync.Shared.new_mutex(mock_gcs_state_new())
+    provide { MockGcsTransport(move state) } {
+        let service = gt_mock_service()
+        let _ = service.save(gt_save_req("app", "reports/q1.txt", .Text { text: "paid" }))?
+        let _ = service.save(gt_save_req("app", "user:avatar.png", gt_inline([1u8, 2u8, 3u8])))?
+        let listed = service.list_user("app", "user123")?
+        assert listed == [
+            UserArtifact {
+                session_id: .None
+                file_name: "user:avatar.png"
+                version: 0
+                mime_type: .Some("image/png")
+                size: 3
+            },
+            UserArtifact {
+                session_id: .Some("session456")
+                file_name: "reports/q1.txt"
+                version: 0
+                mime_type: .Some("text/plain")
+                size: 4
+            },
+        ]
+        assert service.delete_user("app", "user123")? == 2
+        assert service.list_user("app", "user123")?.is_empty()
+    }
+}

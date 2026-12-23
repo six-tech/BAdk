@@ -497,3 +497,1664 @@ pub fn load_graph_checkpoint(thread_id: view str, checkpoint_id: view str) -> Op
         _ => fail badk_core.AdkError.graph("failed to load graph checkpoint")
     }
 }
+
+// ===========================================================================
+// Full upstream `SqliteSessionStore` (ports `adk-session/src/sqlite.rs` 1,097 LOC)
+// ===========================================================================
+
+priv const SESS_SQL_CODE: str = "session.sqlite.storage"
+priv const SESS_REGISTRY_TABLE: str = "_adk_session_migrations"
+
+priv const SESS_MIGRATION_V1_SQL: str = """
+CREATE TABLE IF NOT EXISTS sessions (
+    app_name TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (app_name, user_id, session_id)
+);
+CREATE TABLE IF NOT EXISTS events (
+    id TEXT NOT NULL,
+    app_name TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    author TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    llm_response TEXT NOT NULL,
+    actions TEXT NOT NULL,
+    long_running_tool_ids TEXT NOT NULL,
+    PRIMARY KEY (id, app_name, user_id, session_id),
+    FOREIGN KEY (app_name, user_id, session_id)
+        REFERENCES sessions(app_name, user_id, session_id)
+        ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS app_states (
+    app_name TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_states (
+    app_name TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (app_name, user_id)
+);
+"""
+
+priv const SESS_MIGRATION_V2_SQL: str = "ALTER TABLE sessions ADD COLUMN initial_state TEXT;"
+
+priv const SESS_MIGRATION_V3_SQL: str = "CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events (app_name, user_id, session_id, timestamp);"
+
+priv fn session_sql_migrations() -> Vec<SqlMigrationStep> {
+    [
+        SqlMigrationStep {
+            version: 1
+            description: "create initial session tables"
+            sql: SESS_MIGRATION_V1_SQL
+        },
+        SqlMigrationStep {
+            version: 2
+            description: "record the session state each session was created with"
+            sql: SESS_MIGRATION_V2_SQL
+        },
+        SqlMigrationStep {
+            version: 3
+            description: "index events by session in read order"
+            sql: SESS_MIGRATION_V3_SQL
+        },
+    ]
+}
+
+priv fn parse_session_rfc3339_ms(raw: view str) -> Option<i64> {
+    let owned = raw.to_owned()
+    let norm = owned.replace("+00:00", "Z")
+    match badk_core.UtcTimestamp.parse_rfc3339(norm) {
+        .Some(ts) => .Some(ts.millis)
+        .None => {
+            let parsed: Option<i64> = try std.num.parse_i64(owned)
+            parsed
+        }
+    }
+}
+
+priv fn extract_session_tiers(
+    delta: Map<str, badk_core.JsonValue>,
+) -> (Map<str, badk_core.JsonValue>, Map<str, badk_core.JsonValue>, Map<str, badk_core.JsonValue>) {
+    let app_d: Map<str, badk_core.JsonValue> = Map.new()
+    let user_d: Map<str, badk_core.JsonValue> = Map.new()
+    let sess_d: Map<str, badk_core.JsonValue> = Map.new()
+    delta.for_each { k, v =>
+        if k.starts_with(badk_core.KEY_PREFIX_TEMP) {
+            ()
+        } else if k.starts_with(badk_core.KEY_PREFIX_APP) {
+            let bare: view str = k[badk_core.KEY_PREFIX_APP.len()..k.len()]
+            app_d.insert(bare.to_owned(), v.clone())
+        } else if k.starts_with(badk_core.KEY_PREFIX_USER) {
+            let bare: view str = k[badk_core.KEY_PREFIX_USER.len()..k.len()]
+            user_d.insert(bare.to_owned(), v.clone())
+        } else {
+            sess_d.insert(k.clone(), v.clone())
+        }
+    }
+    (app_d, user_d, sess_d)
+}
+
+priv fn merge_session_tiers(
+    app_state: Map<str, badk_core.JsonValue>,
+    user_state: Map<str, badk_core.JsonValue>,
+    stored_session_state: Map<str, badk_core.JsonValue>,
+) -> Map<str, badk_core.JsonValue> {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    // Strip any legacy app:/user:/temp: copies stored in older session rows.
+    let (_, _, clean_sess) = extract_session_tiers(stored_session_state)
+    clean_sess.for_each { k, v => out.insert(k.clone(), v.clone()) }
+    app_state.for_each { k, v => out.insert("app:${k}", v.clone()) }
+    user_state.for_each { k, v => out.insert("user:${k}", v.clone()) }
+    out
+}
+
+priv fn sess_encode_llm_response(resp: badk_core.LlmResponse) -> str {
+    let keys: Vec<str> = ["turn_complete", "interrupted"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_bool(resp.turn_complete),
+        badk_core.JsonValue.from_bool(resp.interrupted),
+    ]
+    if resp.content is .Some(c) {
+        keys.push("content")
+        vals.push(c.to_json_value())
+    }
+    if resp.error_code is .Some(ec) {
+        keys.push("error_code")
+        vals.push(badk_core.JsonValue.from_str(ec))
+    }
+    if resp.error_message is .Some(em) {
+        keys.push("error_message")
+        vals.push(badk_core.JsonValue.from_str(em))
+    }
+    if resp.model is .Some(m) {
+        keys.push("model")
+        vals.push(badk_core.JsonValue.from_str(m))
+    }
+    if resp.provider is .Some(p) {
+        keys.push("provider")
+        vals.push(badk_core.JsonValue.from_str(p))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals).encode()
+}
+
+priv fn sess_encode_actions(actions: badk_core.EventActions, active_agent: Option<str>) -> str {
+    let keys: Vec<str> = ["state_delta", "skip_summarization", "escalate"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.parse(encode_state_map(actions.state_delta)) ?? badk_core.JsonValue.empty_object(),
+        badk_core.JsonValue.from_bool(actions.skip_summarization),
+        badk_core.JsonValue.from_bool(actions.escalate),
+    ]
+    if actions.transfer_to_agent is .Some(t) {
+        keys.push("transfer_to_agent")
+        vals.push(badk_core.JsonValue.from_str(t))
+    }
+    if active_agent is .Some(a) {
+        keys.push("active_agent")
+        vals.push(badk_core.JsonValue.from_str(a))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals).encode()
+}
+
+priv fn sess_encode_str_list(items: Vec<str>) -> str {
+    let vals: Vec<badk_core.JsonValue> = Vec.with_capacity(items.len())
+    for s in items {
+        vals.push(badk_core.JsonValue.from_str(s))
+    }
+    badk_core.JsonValue.from_list(move vals).encode()
+}
+
+priv fn sess_decode_event_row(rs: bsqlite.RowSet, row: u64) -> Option<badk_core.Event> {
+    let ev_id = row_str(rs, row, 0)
+    let inv_id = row_str(rs, row, 1)
+    let branch = row_str(rs, row, 2)
+    let author = row_str(rs, row, 3)
+    let ts_raw = row_str(rs, row, 4)
+    let resp_raw = row_str(rs, row, 5)
+    let act_raw = row_str(rs, row, 6)
+    let tools_raw = row_str(rs, row, 7)
+
+    let .Some(ts_ms) = parse_session_rfc3339_ms(ts_raw) else {
+        return .None
+    }
+    let resp_jv = try { badk_core.JsonValue.parse(resp_raw)? } catch { std.json.Bad { .. } => return .None }
+    if !resp_jv.is_object() { return .None }
+    let act_jv = try { badk_core.JsonValue.parse(act_raw)? } catch { std.json.Bad { .. } => return .None }
+    if !act_jv.is_object() { return .None }
+    let tools_jv = try { badk_core.JsonValue.parse(tools_raw)? } catch { std.json.Bad { .. } => return .None }
+    let tool_ids: Vec<str> = []
+    if tools_jv.inner is .List { items } {
+        let i: u64 = 0
+        while i < std.buf.len(items) {
+            if std.buf.get(items, i).as_str() is .Some(s) {
+                tool_ids.push(move s)
+            }
+            i += 1
+        }
+    } else {
+        return .None
+    }
+
+    let content_opt: Option<badk_core.Content> = match resp_jv.get_cloned("content") {
+        .Some(cv) => if cv.is_null() {
+            .None
+        } else {
+            match (try badk_core.Content.from_json_value(cv)) {
+                .Ok(c) => .Some(move c)
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+    let turn_complete = (resp_jv.get_cloned("turn_complete") ?? badk_core.JsonValue.null()).as_bool() ?? false
+    let interrupted = (resp_jv.get_cloned("interrupted") ?? badk_core.JsonValue.null()).as_bool() ?? false
+    let error_code: Option<str> = match resp_jv.get_cloned("error_code") {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+    let error_message: Option<str> = match resp_jv.get_cloned("error_message") {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+    let model: Option<str> = match resp_jv.get_cloned("model") {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+    let provider: Option<str> = match resp_jv.get_cloned("provider") {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+
+    let state_delta: Map<str, badk_core.JsonValue> = Map.new()
+    if act_jv.get_cloned("state_delta") is .Some(sdv) {
+        if sdv.inner is .Object { keys, values } {
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                state_delta.insert(
+                    std.buf.get(keys, i).clone(),
+                    badk_core.JsonValue.from_raw(std.buf.get(values, i).clone()),
+                )
+                i += 1
+            }
+        }
+    }
+    let skip_sum = (act_jv.get_cloned("skip_summarization") ?? badk_core.JsonValue.null()).as_bool() ?? false
+    let escalate = (act_jv.get_cloned("escalate") ?? badk_core.JsonValue.null()).as_bool() ?? false
+    let transfer: Option<str> = match act_jv.get_cloned("transfer_to_agent") {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+    let active_agent: Option<str> = match act_jv.get_cloned("active_agent") {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+
+    let base_actions = badk_core.EventActions.empty()
+    let resp = badk_core.LlmResponse {
+        content: content_opt
+        usage_metadata: .None
+        finish_reason: .None
+        citation_metadata: .None
+        turn_complete
+        interrupted
+        error_code
+        error_message
+        provider_metadata: .None
+        interaction_id: .None
+        model
+        provider
+    }
+    .Some(badk_core.Event {
+        id: ev_id
+        timestamp_ms: ts_ms
+        invocation_id: inv_id
+        branch
+        author
+        active_agent
+        llm_response: resp.normalized_turn_complete()
+        actions: badk_core.EventActions {
+            state_delta
+            artifact_delta: base_actions.artifact_delta
+            skip_summarization: skip_sum
+            transfer_to_agent: transfer
+            escalate
+            tool_confirmation: .None
+            tool_confirmation_decision: .None
+            compaction: .None
+            route: .None
+            input_screened: false
+            workflow_positions: base_actions.workflow_positions
+            steering: .None
+            grounding_sources: base_actions.grounding_sources
+        }
+        long_running_tool_ids: tool_ids
+        llm_request: .None
+        event_metadata: Map.new()
+    })
+}
+
+priv fn sess_read_tiers_on_db(
+    mut db: bsqlite.Database,
+    app_name: view str,
+    user_id: view str,
+) -> (Map<str, badk_core.JsonValue>, Map<str, badk_core.JsonValue>) needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let r_app = db_query_params(
+        mut db,
+        "SELECT state FROM app_states WHERE app_name = ?1",
+        [bsqlite.OwnedVal.text(app_name.to_owned())],
+        .Session,
+        SESS_SQL_CODE,
+    )?
+    let app_state = if r_app.is_empty() { Map.new() } else { decode_state_map(row_str(r_app, 0, 0)) }
+    let r_user = db_query_params(
+        mut db,
+        "SELECT state FROM user_states WHERE app_name = ?1 AND user_id = ?2",
+        [bsqlite.OwnedVal.text(app_name.to_owned()), bsqlite.OwnedVal.text(user_id.to_owned())],
+        .Session,
+        SESS_SQL_CODE,
+    )?
+    let user_state = if r_user.is_empty() { Map.new() } else { decode_state_map(row_str(r_user, 0, 0)) }
+    (app_state, user_state)
+}
+
+priv fn sess_apply_tier_deltas_on_db(
+    mut db: bsqlite.Database,
+    app_name: view str,
+    user_id: view str,
+    app_delta: Map<str, badk_core.JsonValue>,
+    user_delta: Map<str, badk_core.JsonValue>,
+    now_iso: view str,
+) -> (Map<str, badk_core.JsonValue>, Map<str, badk_core.JsonValue>) needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (app_state, user_state) = sess_read_tiers_on_db(mut db, app_name, user_id)?
+    if !app_delta.is_empty() {
+        app_delta.for_each { k, v => app_state.insert(k.clone(), v.clone()) }
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO app_states (app_name, state, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT (app_name) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at",
+            [
+                bsqlite.OwnedVal.text(app_name.to_owned()),
+                bsqlite.OwnedVal.text(encode_state_map(app_state)),
+                bsqlite.OwnedVal.text(now_iso.to_owned()),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+    }
+    if !user_delta.is_empty() {
+        user_delta.for_each { k, v => user_state.insert(k.clone(), v.clone()) }
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO user_states (app_name, user_id, state, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (app_name, user_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at",
+            [
+                bsqlite.OwnedVal.text(app_name.to_owned()),
+                bsqlite.OwnedVal.text(user_id.to_owned()),
+                bsqlite.OwnedVal.text(encode_state_map(user_state)),
+                bsqlite.OwnedVal.text(now_iso.to_owned()),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+    }
+    (app_state, user_state)
+}
+
+priv fn sess_insert_event_on_db(
+    mut db: bsqlite.Database,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    ev: badk_core.Event,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let ts_iso = badk_core.UtcTimestamp.from_millis(ev.timestamp_ms).to_rfc3339()
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO events (id, app_name, user_id, session_id, invocation_id, branch, author, timestamp, llm_response, actions, long_running_tool_ids) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        [
+            bsqlite.OwnedVal.text(ev.id),
+            bsqlite.OwnedVal.text(app_name.to_owned()),
+            bsqlite.OwnedVal.text(user_id.to_owned()),
+            bsqlite.OwnedVal.text(session_id.to_owned()),
+            bsqlite.OwnedVal.text(ev.invocation_id),
+            bsqlite.OwnedVal.text(ev.branch),
+            bsqlite.OwnedVal.text(ev.author),
+            bsqlite.OwnedVal.text(ts_iso),
+            bsqlite.OwnedVal.text(sess_encode_llm_response(ev.llm_response)),
+            bsqlite.OwnedVal.text(sess_encode_actions(ev.actions, ev.active_agent)),
+            bsqlite.OwnedVal.text(sess_encode_str_list(ev.long_running_tool_ids)),
+        ],
+        .Session,
+        SESS_SQL_CODE,
+    )?
+}
+
+priv fn sess_apply_event_on_db(
+    mut db: bsqlite.Database,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    ev: badk_core.Event,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let cur = db_query_params(
+        mut db,
+        "SELECT state FROM sessions WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3",
+        [
+            bsqlite.OwnedVal.text(app_name.to_owned()),
+            bsqlite.OwnedVal.text(user_id.to_owned()),
+            bsqlite.OwnedVal.text(session_id.to_owned()),
+        ],
+        .Session,
+        SESS_SQL_CODE,
+    )?
+    if cur.is_empty() {
+        fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+    }
+    for k in ev.actions.state_delta.keys_view() {
+        let _ = try { badk_core.validate_state_key(k)? } catch {
+            _ => fail badk_core.AdkError.invalid_input(.Session, "session.invalid_state_key", "invalid state key: ${k}")
+        }
+    }
+    let ts_iso = badk_core.UtcTimestamp.from_millis(ev.timestamp_ms).to_rfc3339()
+    let (app_d, user_d, sess_d) = extract_session_tiers(ev.actions.state_delta)
+    let _ = sess_apply_tier_deltas_on_db(mut db, app_name, user_id, app_d, user_d, ts_iso)?
+    if sess_d.is_empty() {
+        let _ = db_exec_params(
+            mut db,
+            "UPDATE sessions SET updated_at = ?1 WHERE app_name = ?2 AND user_id = ?3 AND session_id = ?4",
+            [
+                bsqlite.OwnedVal.text(ts_iso),
+                bsqlite.OwnedVal.text(app_name.to_owned()),
+                bsqlite.OwnedVal.text(user_id.to_owned()),
+                bsqlite.OwnedVal.text(session_id.to_owned()),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+    } else {
+        let (_, _, session_state) = extract_session_tiers(decode_state_map(row_str(cur, 0, 0)))
+        sess_d.for_each { k, v => session_state.insert(k.clone(), v.clone()) }
+        let _ = db_exec_params(
+            mut db,
+            "UPDATE sessions SET state = ?1, updated_at = ?2 WHERE app_name = ?3 AND user_id = ?4 AND session_id = ?5",
+            [
+                bsqlite.OwnedVal.text(encode_state_map(session_state)),
+                bsqlite.OwnedVal.text(ts_iso),
+                bsqlite.OwnedVal.text(app_name.to_owned()),
+                bsqlite.OwnedVal.text(user_id.to_owned()),
+                bsqlite.OwnedVal.text(session_id.to_owned()),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+    }
+    // Strip temp: keys from persisted event state_delta
+    let clean_delta: Map<str, badk_core.JsonValue> = Map.new()
+    ev.actions.state_delta.for_each { k, v =>
+        if !k.starts_with(badk_core.KEY_PREFIX_TEMP) {
+            clean_delta.insert(k.clone(), v.clone())
+        }
+    }
+    let persisted = badk_core.Event {
+        id: ev.id.clone()
+        timestamp_ms: ev.timestamp_ms
+        invocation_id: ev.invocation_id.clone()
+        branch: ev.branch.clone()
+        author: ev.author.clone()
+        active_agent: ev.active_agent.clone()
+        llm_response: ev.llm_response.clone()
+        actions: badk_core.EventActions {
+            state_delta: clean_delta
+            artifact_delta: ev.actions.artifact_delta.clone()
+            skip_summarization: ev.actions.skip_summarization
+            transfer_to_agent: ev.actions.transfer_to_agent.clone()
+            escalate: ev.actions.escalate
+            tool_confirmation: ev.actions.tool_confirmation.clone()
+            tool_confirmation_decision: ev.actions.tool_confirmation_decision
+            compaction: ev.actions.compaction.clone()
+            route: ev.actions.route.clone()
+            input_screened: ev.actions.input_screened
+            workflow_positions: ev.actions.workflow_positions.clone()
+            steering: ev.actions.steering.clone()
+            grounding_sources: ev.actions.grounding_sources.clone()
+        }
+        long_running_tool_ids: ev.long_running_tool_ids.clone()
+        llm_request: ev.llm_request.clone()
+        event_metadata: ev.event_metadata.clone()
+    }
+    sess_insert_event_on_db(mut db, app_name, user_id, session_id, persisted)?
+}
+
+/// Full SQLite-backed session service supporting file + memory DBs, WAL + FULL sync, v1..v3
+/// forward-only migrations (upgrading 2.3.0 sqlx-0.8 fixtures), scoped state tiers, corrupt
+/// event skipping, rewind/fork/import/archive, and GDPR `SubjectDataStore` export/erasure.
+pub linear struct SqliteSessionStore {
+    priv pool: SqlitePool
+}
+
+/// Opens a `SqliteSessionStore` on a SQLite URL or file path. Call `migrate()` before use.
+pub fn SqliteSessionStore.new(url_or_path: view str) -> SqliteSessionStore needs { std.sys.Fs } fails { badk_core.AdkError } {
+    SqliteSessionStore { pool: SqlitePool.open(url_or_path)? }
+}
+
+/// Opens a fresh private in-memory `SqliteSessionStore`.
+pub fn SqliteSessionStore.open_memory() -> SqliteSessionStore fails { badk_core.AdkError } {
+    SqliteSessionStore { pool: SqlitePool.open_memory()? }
+}
+
+/// Wraps an existing `SqlitePool`.
+pub fn SqliteSessionStore.from_pool(move pool: SqlitePool) -> SqliteSessionStore {
+    SqliteSessionStore { pool }
+}
+
+/// Consumes this store and returns its underlying `SqlitePool`.
+pub fn SqliteSessionStore.into_pool(move me: SqliteSessionStore) -> SqlitePool {
+    let SqliteSessionStore { pool } = me
+    pool
+}
+
+/// Closes this store's underlying `SqlitePool`.
+pub fn SqliteSessionStore.close(move me: SqliteSessionStore) needs { std.sys.Fs } {
+    let SqliteSessionStore { pool } = me
+    pool.close()
+}
+
+/// Applies all pending session schema migrations (v1..v3) with baseline detection.
+pub fn SqliteSessionStore.migrate(me: SqliteSessionStore) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let steps = session_sql_migrations()
+    run_sqlite_migrations(me.pool, SESS_REGISTRY_TABLE, steps.view_of(), .Some("sessions"), .Session)?
+}
+
+/// Returns the highest applied migration version for this session database.
+pub fn SqliteSessionStore.schema_version(me: SqliteSessionStore) -> i64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    sqlite_schema_version(me.pool, SESS_REGISTRY_TABLE, .Session)?
+}
+
+/// Executes a raw query on this store's pool (for diagnostics, PRAGMA checks, and tests).
+pub fn SqliteSessionStore.query_raw(
+    me: SqliteSessionStore,
+    sql_text: view str,
+    params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.query(sql_text, params, .Session, SESS_SQL_CODE)?
+}
+
+/// Executes a raw statement on this store's pool (for tests and maintenance).
+pub fn SqliteSessionStore.exec_raw(
+    me: SqliteSessionStore,
+    sql_text: view str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.exec(sql_text, params, .Session, SESS_SQL_CODE)?
+}
+
+/// Creates a new session at `now_ms`, persisting `app:`, `user:`, and session tiers atomically.
+pub fn SqliteSessionStore.create_at(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    initial_state: Map<str, badk_core.JsonValue>,
+    now_ms: i64,
+) -> badk_core.SessionRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    for k in initial_state.keys_view() {
+        let _ = try { badk_core.validate_state_key(k)? } catch {
+            _ => fail badk_core.AdkError.invalid_input(.Session, "session.invalid_state_key", "invalid state key: ${k}")
+        }
+    }
+    let (app_d, user_d, sess_state) = extract_session_tiers(initial_state)
+    let now_iso = badk_core.UtcTimestamp.from_millis(now_ms).to_rfc3339()
+    let encoded = encode_state_map(sess_state)
+
+    me.pool.with_tx(.Session, SESS_SQL_CODE) { mut db =>
+        let exists = db_query_params(
+            mut db,
+            "SELECT 1 FROM sessions WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(id.session_id.to_str()),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        if !exists.is_empty() {
+            fail badk_core.AdkError.new(.Session, .Conflict, "session.already_exists", "session already exists")
+        }
+        let (app_state, user_state) = sess_apply_tier_deltas_on_db(
+            mut db,
+            id.app_name.as_str_view(),
+            id.user_id.as_str_view(),
+            app_d,
+            user_d,
+            now_iso,
+        )?
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO sessions (app_name, user_id, session_id, state, initial_state, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(id.session_id.to_str()),
+                bsqlite.OwnedVal.text(encoded.clone()),
+                bsqlite.OwnedVal.text(encoded),
+                bsqlite.OwnedVal.text(now_iso.clone()),
+                bsqlite.OwnedVal.text(now_iso),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        badk_core.SessionRecord {
+            identity: id.clone()
+            state: merge_session_tiers(app_state, user_state, sess_state)
+            events: badk_core.HistoryLog.new()
+            updated_at_ms: now_ms
+        }
+    }?
+}
+
+/// Creates a new session using host clock.
+pub fn SqliteSessionStore.create(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    initial_state: Map<str, badk_core.JsonValue>,
+) -> badk_core.SessionRecord needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    me.create_at(id, initial_state, badk_core.SystemClock.new().now_host().millis)?
+}
+
+/// Loads a session with optional `num_recent_events` and `after_ms` filters, merging current
+/// `app_states` and `user_states` (ignoring legacy copies in `sessions.state`) and skipping
+/// undecodable corrupt event rows.
+pub fn SqliteSessionStore.get_filtered(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    num_recent_events: Option<u64>,
+    after_ms: Option<i64>,
+) -> badk_core.SessionRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Session) { mut db =>
+        let srows = db_query_params(
+            mut db,
+            "SELECT state, updated_at FROM sessions WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(id.session_id.to_str()),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        if srows.is_empty() {
+            fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+        }
+        let stored_state = decode_state_map(row_str(srows, 0, 0))
+        let updated_ms = parse_session_rfc3339_ms(row_str(srows, 0, 1)) ?? 0
+        let (app_state, user_state) = sess_read_tiers_on_db(mut db, id.app_name.as_str_view(), id.user_id.as_str_view())?
+        let merged = merge_session_tiers(app_state, user_state, stored_state)
+
+        let ev_rows = db_query_params(
+            mut db,
+            "SELECT id, invocation_id, branch, author, timestamp, llm_response, actions, long_running_tool_ids FROM events WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3 ORDER BY timestamp ASC, rowid ASC",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(id.session_id.to_str()),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let decoded: Vec<badk_core.Event> = []
+        let i: u64 = 0
+        while i < ev_rows.len() {
+            if sess_decode_event_row(ev_rows, i) is .Some(ev) {
+                let keep = match after_ms {
+                    .Some(aft) => ev.timestamp_ms >= aft
+                    .None => true
+                }
+                if keep {
+                    decoded.push(move ev)
+                }
+            }
+            i += 1
+        }
+        let start_idx: u64 = match num_recent_events {
+            .Some(n) => if decoded.len() > n { decoded.len() - n } else { 0 }
+            .None => 0
+        }
+        let hist = badk_core.HistoryLog.new()
+        let j = start_idx
+        while j < decoded.len() {
+            hist.append(decoded[j].clone())
+            j += 1
+        }
+        badk_core.SessionRecord {
+            identity: id.clone()
+            state: merged
+            events: hist
+            updated_at_ms: updated_ms
+        }
+    }?
+}
+
+/// Loads a session with all events.
+pub fn SqliteSessionStore.get(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+) -> badk_core.SessionRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.get_filtered(id, .None, .None)?
+}
+
+/// Lists session summaries for `(app_name, user_id)` with optional `limit` and `offset`.
+pub fn SqliteSessionStore.list_paged(
+    me: SqliteSessionStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    limit: Option<u64>,
+    offset: Option<u64>,
+) -> Vec<badk_core.SessionSummary> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Session) { mut db =>
+        let counts: Map<str, u64> = Map.new()
+        let crows = db_query_params(
+            mut db,
+            "SELECT session_id, COUNT(*) FROM events WHERE app_name = ?1 AND user_id = ?2 GROUP BY session_id",
+            [bsqlite.OwnedVal.text(app_name.to_str()), bsqlite.OwnedVal.text(user_id.to_str())],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let ci: u64 = 0
+        while ci < crows.len() {
+            counts.insert(row_str(crows, ci, 0), row_i64(crows, ci, 1).to_u64())
+            ci += 1
+        }
+        let rows = db_query_params(
+            mut db,
+            "SELECT session_id, updated_at FROM sessions WHERE app_name = ?1 AND user_id = ?2 ORDER BY updated_at DESC, session_id DESC",
+            [bsqlite.OwnedVal.text(app_name.to_str()), bsqlite.OwnedVal.text(user_id.to_str())],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let off = offset ?? 0u64
+        let lim = limit ?? rows.len()
+        let out: Vec<badk_core.SessionSummary> = []
+        let i = off
+        while i < rows.len() && out.len() < lim {
+            let sid_raw = row_str(rows, i, 0)
+            let upd = parse_session_rfc3339_ms(row_str(rows, i, 1)) ?? 0
+            let cnt = counts.get_cloned(sid_raw.clone()) ?? 0
+            if (try badk_core.SessionId.from_str(sid_raw)) is .Ok(sid) {
+                out.push(badk_core.SessionSummary {
+                    identity: badk_core.AdkIdentity.new(app_name.clone(), user_id.clone(), move sid)
+                    event_count: cnt
+                    updated_at_ms: upd
+                })
+            }
+            i += 1
+        }
+        out
+    }?
+}
+
+/// Lists all session summaries for `(app_name, user_id)`.
+pub fn SqliteSessionStore.list(
+    me: SqliteSessionStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+) -> Vec<badk_core.SessionSummary> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.list_paged(app_name, user_id, .None, .None)?
+}
+
+/// Deletes a session and its events (preserving `app_states` and `user_states`).
+pub fn SqliteSessionStore.delete(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Session, SESS_SQL_CODE) { mut db =>
+        let _ = db_exec_params(
+            mut db,
+            "DELETE FROM events WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(id.session_id.to_str()),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let ch = db_exec_params(
+            mut db,
+            "DELETE FROM sessions WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(id.session_id.to_str()),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        if ch == 0 {
+            fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+        }
+    }?
+}
+
+/// Deletes all sessions, events, and `user_states` for `(app_name, user_id)` and returns
+/// the number of deleted sessions + user state rows.
+pub fn SqliteSessionStore.delete_all_sessions(
+    me: SqliteSessionStore,
+    app_name: view str,
+    user_id: view str,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Session, SESS_SQL_CODE) { mut db =>
+        let _ = db_exec_params(
+            mut db,
+            "DELETE FROM events WHERE app_name = ?1 AND user_id = ?2",
+            [bsqlite.OwnedVal.text(app_name.to_owned()), bsqlite.OwnedVal.text(user_id.to_owned())],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let sc = db_exec_params(
+            mut db,
+            "DELETE FROM sessions WHERE app_name = ?1 AND user_id = ?2",
+            [bsqlite.OwnedVal.text(app_name.to_owned()), bsqlite.OwnedVal.text(user_id.to_owned())],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let uc = db_exec_params(
+            mut db,
+            "DELETE FROM user_states WHERE app_name = ?1 AND user_id = ?2",
+            [bsqlite.OwnedVal.text(app_name.to_owned()), bsqlite.OwnedVal.text(user_id.to_owned())],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let total = (if sc > 0 { sc } else { 0 }) + (if uc > 0 { uc } else { 0 })
+        total.to_u64()
+    }?
+}
+
+/// Appends an event for an explicit `AdkIdentity` inside `BEGIN IMMEDIATE`.
+pub fn SqliteSessionStore.append_event(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    move ev: badk_core.Event,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Session, SESS_SQL_CODE) { mut db =>
+        sess_apply_event_on_db(
+            mut db,
+            id.app_name.as_str_view(),
+            id.user_id.as_str_view(),
+            id.session_id.as_str_view(),
+            ev.clone(),
+        )?
+    }?
+}
+
+/// Appends an event resolving `session_id` unambiguously (`session.not_found` if absent,
+/// `session.ambiguous_id` if multiple `(app_name, user_id)` pairs share `session_id`).
+pub fn SqliteSessionStore.append_event_by_session_id(
+    me: SqliteSessionStore,
+    session_id: view str,
+    move ev: badk_core.Event,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Session, SESS_SQL_CODE) { mut db =>
+        let rows = db_query_params(
+            mut db,
+            "SELECT app_name, user_id FROM sessions WHERE session_id = ?1",
+            [bsqlite.OwnedVal.text(session_id.to_owned())],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        if rows.is_empty() {
+            fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session '${session_id}' not found")
+        }
+        if rows.len() > 1 {
+            fail badk_core.AdkError.invalid_input(.Session, "session.ambiguous_id", "session_id '${session_id}' is ambiguous across multiple scopes")
+        }
+        let app_name = row_str(rows, 0, 0)
+        let user_id = row_str(rows, 0, 1)
+        sess_apply_event_on_db(mut db, app_name, user_id, session_id, ev.clone())?
+    }?
+}
+
+priv fn rebuild_session_state(
+    stored: Map<str, badk_core.JsonValue>,
+    initial_opt: Option<Map<str, badk_core.JsonValue>>,
+    all_events: [badk_core.Event],
+    keep_count: u64,
+) -> Map<str, badk_core.JsonValue> {
+    let base: Map<str, badk_core.JsonValue> = match initial_opt {
+        .Some(init) => {
+            let (_, _, clean_init) = extract_session_tiers(init)
+            clean_init
+        }
+        .None => {
+            // Legacy session without recorded `initial_state`: preserve keys never written by any event.
+            let written: Set<str> = Set.new()
+            let ei: u64 = 0
+            while ei < all_events.len {
+                let (_, _, sd) = extract_session_tiers(all_events[ei].actions.state_delta)
+                for k in sd.keys_view() {
+                    let _ = written.insert(k.clone())
+                }
+                ei += 1
+            }
+            let (_, _, clean_stored) = extract_session_tiers(stored)
+            let legacy_base: Map<str, badk_core.JsonValue> = Map.new()
+            clean_stored.for_each { k, v =>
+                if !written.contains(k.clone()) {
+                    legacy_base.insert(k.clone(), v.clone())
+                }
+            }
+            legacy_base
+        }
+    }
+    let k: u64 = 0
+    while k < keep_count && k < all_events.len {
+        let (_, _, sd) = extract_session_tiers(all_events[k].actions.state_delta)
+        sd.for_each { key, val => base.insert(key.clone(), val.clone()) }
+        k += 1
+    }
+    base
+}
+
+priv fn sess_rewind_to_count(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    target_event_id: Option<str>,
+    steps: Option<u64>,
+    now_ms: i64,
+) -> badk_core.SessionRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Session, SESS_SQL_CODE) { mut db =>
+        let app = id.app_name.to_str()
+        let user = id.user_id.to_str()
+        let sid = id.session_id.to_str()
+        let srows = db_query_params(
+            mut db,
+            "SELECT state, initial_state FROM sessions WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3",
+            [bsqlite.OwnedVal.text(app), bsqlite.OwnedVal.text(user), bsqlite.OwnedVal.text(sid)],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        if srows.is_empty() {
+            fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+        }
+        let stored = decode_state_map(row_str(srows, 0, 0))
+        let initial_opt: Option<Map<str, badk_core.JsonValue>> = match row_opt_str(srows, 0, 1) {
+            .Some(raw) => .Some(decode_state_map(raw))
+            .None => .None
+        }
+        let erows = db_query_params(
+            mut db,
+            "SELECT id, invocation_id, branch, author, timestamp, llm_response, actions, long_running_tool_ids, rowid FROM events WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3 ORDER BY timestamp ASC, rowid ASC",
+            [bsqlite.OwnedVal.text(app), bsqlite.OwnedVal.text(user), bsqlite.OwnedVal.text(sid)],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let events: Vec<badk_core.Event> = []
+        let seqs: Vec<i64> = []
+        let ts_strs: Vec<str> = []
+        let i: u64 = 0
+        while i < erows.len() {
+            if sess_decode_event_row(erows, i) is .Some(ev) {
+                events.push(move ev)
+                ts_strs.push(row_str(erows, i, 4))
+                seqs.push(row_i64(erows, i, 8))
+            }
+            i += 1
+        }
+        let keep_count: u64 = match target_event_id {
+            .Some(want) => {
+                let found: Option<u64> = .None
+                let k: u64 = 0
+                while k < events.len() {
+                    if events[k].id == want {
+                        found = .Some(k + 1)
+                        break
+                    }
+                    k += 1
+                }
+                found ?? fail badk_core.AdkError.new(.Session, .NotFound, "session.event_not_found", "event '${want}' not found")
+            }
+            .None => {
+                let n_steps = steps ?? 0u64
+                if n_steps > events.len() { 0 } else { events.len() - n_steps }
+            }
+        }
+        if keep_count == 0 {
+            let _ = db_exec_params(
+                mut db,
+                "DELETE FROM events WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3",
+                [bsqlite.OwnedVal.text(app), bsqlite.OwnedVal.text(user), bsqlite.OwnedVal.text(sid)],
+                .Session,
+                SESS_SQL_CODE,
+            )?
+        } else {
+            let last_idx = keep_count - 1
+            let last_ts = ts_strs[last_idx].clone()
+            let last_seq = seqs[last_idx]
+            let _ = db_exec_params(
+                mut db,
+                "DELETE FROM events WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3 AND (timestamp > ?4 OR (timestamp = ?5 AND rowid > ?6))",
+                [
+                    bsqlite.OwnedVal.text(app),
+                    bsqlite.OwnedVal.text(user),
+                    bsqlite.OwnedVal.text(sid),
+                    bsqlite.OwnedVal.text(last_ts),
+                    bsqlite.OwnedVal.text(last_ts),
+                    .Int(last_seq),
+                ],
+                .Session,
+                SESS_SQL_CODE,
+            )?
+        }
+        let rebuilt = rebuild_session_state(stored, initial_opt, events.view_of(), keep_count)
+        let now_iso = badk_core.UtcTimestamp.from_millis(now_ms).to_rfc3339()
+        let _ = db_exec_params(
+            mut db,
+            "UPDATE sessions SET state = ?1, updated_at = ?2 WHERE app_name = ?3 AND user_id = ?4 AND session_id = ?5",
+            [
+                bsqlite.OwnedVal.text(encode_state_map(rebuilt)),
+                bsqlite.OwnedVal.text(now_iso),
+                bsqlite.OwnedVal.text(app),
+                bsqlite.OwnedVal.text(user),
+                bsqlite.OwnedVal.text(sid),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let (app_state, user_state) = sess_read_tiers_on_db(mut db, app, user)?
+        let hist = badk_core.HistoryLog.new()
+        let k: u64 = 0
+        while k < keep_count {
+            hist.append(events[k].clone())
+            k += 1
+        }
+        badk_core.SessionRecord {
+            identity: id.clone()
+            state: merge_session_tiers(app_state, user_state, rebuilt)
+            events: hist
+            updated_at_ms: now_ms
+        }
+    }?
+}
+
+/// Rewinds `id` to keep events up to and including `target_event_id`, preserving earlier events
+/// that share the target timestamp via `(timestamp, rowid)` order and rebuilding session state.
+pub fn SqliteSessionStore.rewind(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    target_event_id: view str,
+) -> badk_core.SessionRecord needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let now_ms = badk_core.SystemClock.new().now_host().millis
+    sess_rewind_to_count(me, id, .Some(target_event_id.to_owned()), .None, now_ms)?
+}
+
+/// Rewinds `id` by removing the last `steps` events and rebuilding session state.
+pub fn SqliteSessionStore.rewind_steps(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    steps: u64,
+) -> badk_core.SessionRecord needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let now_ms = badk_core.SystemClock.new().now_host().millis
+    sess_rewind_to_count(me, id, .None, .Some(steps), now_ms)?
+}
+
+/// Imports a session with explicit `state`, `initial_state`, and `events` in one transaction.
+pub fn SqliteSessionStore.import_session(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    state: Map<str, badk_core.JsonValue>,
+    initial_state: Map<str, badk_core.JsonValue>,
+    events: Vec<badk_core.Event>,
+    now_ms: i64,
+) -> badk_core.SessionRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (_, _, clean_state) = extract_session_tiers(state)
+    let (_, _, clean_init) = extract_session_tiers(initial_state)
+    let updated_ms = if events.is_empty() { now_ms } else { events[events.len() - 1].timestamp_ms }
+    let created_iso = badk_core.UtcTimestamp.from_millis(now_ms).to_rfc3339()
+    let updated_iso = badk_core.UtcTimestamp.from_millis(updated_ms).to_rfc3339()
+
+    me.pool.with_tx(.Session, SESS_SQL_CODE) { mut db =>
+        let app = id.app_name.to_str()
+        let user = id.user_id.to_str()
+        let sid = id.session_id.to_str()
+        let exists = db_query_params(
+            mut db,
+            "SELECT 1 FROM sessions WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3",
+            [bsqlite.OwnedVal.text(app), bsqlite.OwnedVal.text(user), bsqlite.OwnedVal.text(sid)],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        if !exists.is_empty() {
+            fail badk_core.AdkError.new(.Session, .Conflict, "session.already_exists", "session already exists")
+        }
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO sessions (app_name, user_id, session_id, state, initial_state, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [
+                bsqlite.OwnedVal.text(app),
+                bsqlite.OwnedVal.text(user),
+                bsqlite.OwnedVal.text(sid),
+                bsqlite.OwnedVal.text(encode_state_map(clean_state)),
+                bsqlite.OwnedVal.text(encode_state_map(clean_init)),
+                bsqlite.OwnedVal.text(created_iso),
+                bsqlite.OwnedVal.text(updated_iso),
+            ],
+            .Session,
+            SESS_SQL_CODE,
+        )?
+        let hist = badk_core.HistoryLog.new()
+        for ev in events {
+            sess_insert_event_on_db(mut db, app, user, sid, ev.clone())?
+            hist.append(ev.clone())
+        }
+        let (app_state, user_state) = sess_read_tiers_on_db(mut db, app, user)?
+        badk_core.SessionRecord {
+            identity: id.clone()
+            state: merge_session_tiers(app_state, user_state, clean_state)
+            events: hist
+            updated_at_ms: updated_ms
+        }
+    }?
+}
+
+/// Forks `source_id` into `new_id`, keeping events up to `up_to_event_id` (or all events if `.None`).
+pub fn SqliteSessionStore.fork(
+    me: SqliteSessionStore,
+    source_id: badk_core.AdkIdentity,
+    new_id: badk_core.AdkIdentity,
+    up_to_event_id: Option<str>,
+) -> badk_core.SessionRecord needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let src = me.get(source_id)?
+    let all_evs = src.events.events_view()
+    let kept: Vec<badk_core.Event> = []
+    match up_to_event_id {
+        .Some(want) => {
+            let found = for ev in all_evs {
+                kept.push(ev.clone())
+                if ev.id == want {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                fail badk_core.AdkError.new(.Session, .NotFound, "session.event_not_found", "event '${want}' not found")
+            }
+        }
+        .None => {
+            for ev in all_evs {
+                kept.push(ev.clone())
+            }
+        }
+    }
+    let (_, _, clean_state) = extract_session_tiers(src.state)
+    let now_ms = badk_core.SystemClock.new().now_host().millis
+    me.import_session(new_id, clean_state, clean_state, kept, now_ms)?
+}
+
+/// Exports a portable JSON archive bundle of `id` (state + events).
+pub fn SqliteSessionStore.archive_export(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+) -> badk_core.JsonValue needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rec = me.get(id)?
+    let evs_json: Vec<badk_core.JsonValue> = []
+    for ev in rec.events.events_view() {
+        let ev_obj = badk_core.JsonValue.from_entries(
+            ["id", "timestampMs", "invocationId", "branch", "author", "llmResponse", "actions", "longRunningToolIds"],
+            [
+                badk_core.JsonValue.from_str(ev.id),
+                badk_core.JsonValue.from_i64(ev.timestamp_ms),
+                badk_core.JsonValue.from_str(ev.invocation_id),
+                badk_core.JsonValue.from_str(ev.branch),
+                badk_core.JsonValue.from_str(ev.author),
+                badk_core.JsonValue.parse(sess_encode_llm_response(ev.llm_response)) ?? badk_core.JsonValue.empty_object(),
+                badk_core.JsonValue.parse(sess_encode_actions(ev.actions, ev.active_agent)) ?? badk_core.JsonValue.empty_object(),
+                badk_core.JsonValue.parse(sess_encode_str_list(ev.long_running_tool_ids)) ?? badk_core.JsonValue.empty_array(),
+            ],
+        )
+        evs_json.push(move ev_obj)
+    }
+    let (_, _, clean_sess) = extract_session_tiers(rec.state)
+    let state_jv = badk_core.JsonValue.parse(encode_state_map(clean_sess)) ?? badk_core.JsonValue.empty_object()
+    badk_core.JsonValue.from_entries(
+        ["version", "appName", "userId", "sessionId", "updatedAtMs", "state", "events"],
+        [
+            badk_core.JsonValue.from_u64(1),
+            badk_core.JsonValue.from_str(id.app_name.to_str()),
+            badk_core.JsonValue.from_str(id.user_id.to_str()),
+            badk_core.JsonValue.from_str(id.session_id.to_str()),
+            badk_core.JsonValue.from_i64(rec.updated_at_ms),
+            state_jv,
+            badk_core.JsonValue.from_list(move evs_json),
+        ],
+    )
+}
+
+/// Restores a session from a JSON archive bundle produced by `archive_export`.
+pub fn SqliteSessionStore.archive_restore(
+    me: SqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    bundle: badk_core.JsonValue,
+) -> badk_core.SessionRecord needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let state_map: Map<str, badk_core.JsonValue> = match bundle.get_cloned("state") {
+        .Some(sv) => decode_state_map(sv.encode())
+        .None => Map.new()
+    }
+    let events: Vec<badk_core.Event> = []
+    if bundle.get_cloned("events") is .Some(ev_list) {
+        if ev_list.inner is .List { items } {
+            let i: u64 = 0
+            while i < std.buf.len(items) {
+                let item = badk_core.JsonValue.from_raw(std.buf.get(items, i).clone())
+                let ev_id = (item.get_cloned("id") ?? badk_core.JsonValue.null()).as_str() ?? "ev-${i}"
+                let ts_ms = (item.get_cloned("timestampMs") ?? badk_core.JsonValue.null()).as_i64() ?? 0
+                let inv_id = (item.get_cloned("invocationId") ?? badk_core.JsonValue.null()).as_str() ?? ""
+                let branch = (item.get_cloned("branch") ?? badk_core.JsonValue.null()).as_str() ?? ""
+                let author = (item.get_cloned("author") ?? badk_core.JsonValue.null()).as_str() ?? ""
+                let resp_jv = item.get_cloned("llmResponse") ?? badk_core.JsonValue.empty_object()
+                let act_jv = item.get_cloned("actions") ?? badk_core.JsonValue.empty_object()
+                let content_opt: Option<badk_core.Content> = match resp_jv.get_cloned("content") {
+                    .Some(cv) => match (try badk_core.Content.from_json_value(cv)) {
+                        .Ok(c) => .Some(move c)
+                        .Err(_) => .None
+                    }
+                    .None => .None
+                }
+                let turn_complete = (resp_jv.get_cloned("turn_complete") ?? badk_core.JsonValue.null()).as_bool() ?? false
+                let delta = match act_jv.get_cloned("state_delta") {
+                    .Some(sd) => decode_state_map(sd.encode())
+                    .None => Map.new()
+                }
+                let base_a = badk_core.EventActions.empty()
+                let resp = badk_core.LlmResponse {
+                    content: content_opt
+                    usage_metadata: .None
+                    finish_reason: .None
+                    citation_metadata: .None
+                    turn_complete
+                    interrupted: false
+                    error_code: .None
+                    error_message: .None
+                    provider_metadata: .None
+                    interaction_id: .None
+                    model: .None
+                    provider: .None
+                }
+                events.push(badk_core.Event {
+                    id: ev_id
+                    timestamp_ms: ts_ms
+                    invocation_id: inv_id
+                    branch
+                    author
+                    active_agent: .None
+                    llm_response: resp.normalized_turn_complete()
+                    actions: badk_core.EventActions {
+                        state_delta: delta
+                        artifact_delta: base_a.artifact_delta
+                        skip_summarization: false
+                        transfer_to_agent: .None
+                        escalate: false
+                        tool_confirmation: .None
+                        tool_confirmation_decision: .None
+                        compaction: .None
+                        route: .None
+                        input_screened: false
+                        workflow_positions: base_a.workflow_positions
+                        steering: .None
+                        grounding_sources: base_a.grounding_sources
+                    }
+                    long_running_tool_ids: []
+                    llm_request: .None
+                    event_metadata: Map.new()
+                })
+                i += 1
+            }
+        }
+    }
+    let now_ms = badk_core.SystemClock.new().now_host().millis
+    me.import_session(id, state_map, state_map, events, now_ms)?
+}
+
+/// GDPR subject export of all sessions owned by `subj_scope`.
+pub fn SqliteSessionStore.export_subject(
+    me: SqliteSessionStore,
+    subj_scope: badk_core.SubjectScope,
+) -> badk_core.JsonValue needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let uids = subj_scope.user_ids()
+    let items: Vec<badk_core.JsonValue> = []
+    for app in subj_scope.app_names {
+        if (try badk_core.AppName.from_str(app)) is .Ok(app_n) {
+            for uid in uids {
+                if (try badk_core.UserId.from_str(uid)) is .Ok(user_n) {
+                    let sums = me.list(app_n, user_n)?
+                    for s in sums {
+                        items.push(me.archive_export(s.identity)?)
+                    }
+                }
+            }
+        }
+    }
+    badk_core.JsonValue.from_list(move items)
+}
+
+/// GDPR subject erasure of all sessions, events, and `user_states` owned by `subj_scope`.
+pub fn SqliteSessionStore.erase_subject(
+    me: SqliteSessionStore,
+    subj_scope: badk_core.SubjectScope,
+) -> badk_core.StoreErasure needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let uids = subj_scope.user_ids()
+    let deleted: u64 = 0
+    for app in subj_scope.app_names {
+        for uid in uids {
+            deleted += me.delete_all_sessions(app, uid)?
+        }
+    }
+    badk_core.StoreErasure.deleted(deleted)
+}
+
+priv fn open_sqlite_session_ch(url_or_path: str) -> std.sync.Channel<SqliteSessionStore> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let st = SqliteSessionStore.new(url_or_path)?
+    errdefer st.close()
+    st.migrate()?
+    let ch: std.sync.Channel<SqliteSessionStore> = std.sync.Channel.new(1)
+    put_sqlite_session_ch(ch, move st)
+    ch
+}
+
+priv fn take_sqlite_session_ch(ch: std.sync.Channel<SqliteSessionStore>) -> SqliteSessionStore fails { badk_core.AdkError } {
+    ch.recv() ?? fail badk_core.AdkError.new(.Session, .Unavailable, "storage.sqlite.pool_closed", "SQLite session layer closed")
+}
+
+priv fn put_sqlite_session_ch(ch: std.sync.Channel<SqliteSessionStore>, move st: SqliteSessionStore) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<SqliteSessionStore>(ch, move st) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => item.close()
+            std.sync.SendError.Closed { item } => item.close()
+        }
+    }
+}
+
+priv fn close_sqlite_session_ch(move ch: std.sync.Channel<SqliteSessionStore>) needs { std.sys.Fs } {
+    let items = std.sync.Channel.into_vec<SqliteSessionStore>(move ch)
+    for st in move items { st.close() }
+}
+
+/// Shareable `badk_core.SessionService` layer backed by file or memory `SqliteSessionStore`.
+pub layer SqliteSessionStoreLayer(
+    url_or_path: str,
+): badk_core.SessionService needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let ch: std.sync.Channel<SqliteSessionStore> = open_sqlite_session_ch(url_or_path)?
+    defer close_sqlite_session_ch(move ch)
+    fn create(id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        let store = take_sqlite_session_ch(ch)?
+        defer put_sqlite_session_ch(ch, move store)
+        store.create(id, initial_state)?
+    }
+    fn get(id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        let store = take_sqlite_session_ch(ch)?
+        defer put_sqlite_session_ch(ch, move store)
+        store.get(id)?
+    }
+    fn list(app_name: badk_core.AppName, user_id: badk_core.UserId) -> Vec<badk_core.SessionSummary> fails { badk_core.AdkError } {
+        let store = take_sqlite_session_ch(ch)?
+        defer put_sqlite_session_ch(ch, move store)
+        store.list(app_name, user_id)?
+    }
+    fn delete(id: badk_core.AdkIdentity) fails { badk_core.AdkError } {
+        let store = take_sqlite_session_ch(ch)?
+        defer put_sqlite_session_ch(ch, move store)
+        store.delete(id)?
+    }
+    fn append_event(id: badk_core.AdkIdentity, move ev: badk_core.Event) fails { badk_core.AdkError } {
+        let store = take_sqlite_session_ch(ch)?
+        defer put_sqlite_session_ch(ch, move store)
+        store.append_event(id, move ev)?
+    }
+}
+
+/// Conformance harness layer verifying `SqliteSessionStore` against `badk_core.run_subject_data_store_conformance`.
+pub layer SqliteSessionSubjectDataHarness(
+    db_path: str,
+): badk_core.SubjectDataStoreHarness needs { std.sys.Fs, std.sys.Clock } {
+    fn open() -> badk_core.SubjectDataStoreHandle fails { badk_core.AdkError } {
+        let st = SqliteSessionStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        badk_core.SubjectDataStoreHandle { id: std.sync.next_unique_id() }
+    }
+    fn close(handle: badk_core.SubjectDataStoreHandle) {
+        let _ = handle
+    }
+    fn seed(app_name: str, user_id: str) -> () fails { badk_core.AdkError } {
+        let st = SqliteSessionStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        let app = try { badk_core.AppName.from_str(app_name)? } catch { _ => fail badk_core.AdkError.session("bad app") }
+        let user = try { badk_core.UserId.from_str(user_id)? } catch { _ => fail badk_core.AdkError.session("bad user") }
+        let sid = try { badk_core.SessionId.from_str("s-${std.sync.next_unique_id()}")? } catch { _ => fail badk_core.AdkError.session("bad sid") }
+        let id = badk_core.AdkIdentity.new(move app, move user, move sid)
+        let init: Map<str, badk_core.JsonValue> = Map.new()
+        init.insert("user:profile", badk_core.JsonValue.from_str("seeded"))
+        init.insert("topic", badk_core.JsonValue.from_str("gdpr"))
+        let _ = st.create(id, init)?
+    }
+    fn visible(app_name: str, user_id: str) -> u64 fails { badk_core.AdkError } {
+        let st = SqliteSessionStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        let app = try { badk_core.AppName.from_str(app_name)? } catch { _ => fail badk_core.AdkError.session("bad app") }
+        let user = try { badk_core.UserId.from_str(user_id)? } catch { _ => fail badk_core.AdkError.session("bad user") }
+        st.list(app, user)?.len()
+    }
+    fn export(handle: badk_core.SubjectDataStoreHandle, subj_scope: badk_core.SubjectScope) -> badk_core.JsonValue fails { badk_core.AdkError } {
+        let _ = handle
+        let st = SqliteSessionStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        st.export_subject(subj_scope)?
+    }
+    fn erase(handle: badk_core.SubjectDataStoreHandle, subj_scope: badk_core.SubjectScope) -> badk_core.StoreErasure fails { badk_core.AdkError } {
+        let _ = handle
+        let st = SqliteSessionStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        st.erase_subject(subj_scope)?
+    }
+}
+
+// ===========================================================================
+// File + Memory `SqliteArtifactStore`
+// ===========================================================================
+
+priv const ART_REGISTRY_TABLE: str = "_adk_artifact_migrations"
+priv const ART_MIGRATION_V1_SQL: str = """
+CREATE TABLE IF NOT EXISTS badk_artifacts (
+    app_name TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    part_json TEXT NOT NULL,
+    PRIMARY KEY (app_name, user_id, scope_id, filename, version)
+);
+"""
+
+/// File- or memory-backed SQLite versioned artifact store.
+pub linear struct SqliteArtifactStore {
+    priv pool: SqlitePool
+}
+
+/// Opens a `SqliteArtifactStore` on a SQLite URL or file path.
+pub fn SqliteArtifactStore.new(url_or_path: view str) -> SqliteArtifactStore needs { std.sys.Fs } fails { badk_core.AdkError } {
+    SqliteArtifactStore { pool: SqlitePool.open(url_or_path)? }
+}
+
+/// Closes this `SqliteArtifactStore`.
+pub fn SqliteArtifactStore.close(move me: SqliteArtifactStore) needs { std.sys.Fs } {
+    let SqliteArtifactStore { pool } = me
+    pool.close()
+}
+
+/// Applies the artifact table migration.
+pub fn SqliteArtifactStore.migrate(me: SqliteArtifactStore) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let steps: Vec<SqlMigrationStep> = [
+        SqlMigrationStep { version: 1, description: "create badk_artifacts table", sql: ART_MIGRATION_V1_SQL },
+    ]
+    run_sqlite_migrations(me.pool, ART_REGISTRY_TABLE, steps.view_of(), .Some("badk_artifacts"), .Artifact)?
+}
+
+/// Saves a new immutable 1-indexed artifact version.
+pub fn SqliteArtifactStore.save(
+    me: SqliteArtifactStore,
+    id: badk_core.AdkIdentity,
+    filename: view str,
+    part: badk_core.Part,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (scope, clean) = badk_artifact.parse_artifact_key(filename)?
+    let sid = art_scope_id(id, scope)
+    me.pool.with_tx(.Artifact, "artifact.sqlite.storage") { mut db =>
+        let r = db_query_params(
+            mut db,
+            "SELECT COALESCE(MAX(version), 0) FROM badk_artifacts WHERE app_name=?1 AND user_id=?2 AND scope_id=?3 AND filename=?4",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(sid.clone()),
+                bsqlite.OwnedVal.text(clean.clone()),
+            ],
+            .Artifact,
+            "artifact.sqlite.storage",
+        )?
+        let next_v = ((if r.is_empty() { 0i64 } else { row_i64(r, 0, 0) }) + 1).to_u64()
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO badk_artifacts(app_name, user_id, scope_id, filename, version, part_json) VALUES(?1,?2,?3,?4,?5,?6)",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(sid),
+                bsqlite.OwnedVal.text(clean),
+                .Int(next_v.to_i64()),
+                bsqlite.OwnedVal.text(part.to_json_value().encode()),
+            ],
+            .Artifact,
+            "artifact.sqlite.storage",
+        )?
+        next_v
+    }?
+}
+
+/// Loads a specific version (or latest when `.None`) of `filename`.
+pub fn SqliteArtifactStore.load(
+    me: SqliteArtifactStore,
+    id: badk_core.AdkIdentity,
+    filename: view str,
+    version: Option<u64>,
+) -> badk_core.Part needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (scope, clean) = badk_artifact.parse_artifact_key(filename)?
+    let sid = art_scope_id(id, scope)
+    let r = match version {
+        .Some(v) => me.pool.query(
+            "SELECT part_json FROM badk_artifacts WHERE app_name=?1 AND user_id=?2 AND scope_id=?3 AND filename=?4 AND version=?5",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(sid),
+                bsqlite.OwnedVal.text(clean),
+                .Int(v.to_i64()),
+            ],
+            .Artifact,
+            "artifact.sqlite.storage",
+        )?
+        .None => me.pool.query(
+            "SELECT part_json FROM badk_artifacts WHERE app_name=?1 AND user_id=?2 AND scope_id=?3 AND filename=?4 ORDER BY version DESC LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(id.app_name.to_str()),
+                bsqlite.OwnedVal.text(id.user_id.to_str()),
+                bsqlite.OwnedVal.text(sid),
+                bsqlite.OwnedVal.text(clean),
+            ],
+            .Artifact,
+            "artifact.sqlite.storage",
+        )?
+    }
+    if r.is_empty() {
+        fail badk_core.AdkError.new(.Artifact, .NotFound, "artifact.not_found", "artifact not found")
+    }
+    let jv = try { badk_core.JsonValue.parse(row_str(r, 0, 0))? } catch {
+        _ => fail badk_core.AdkError.artifact("corrupt artifact JSON")
+    }
+    badk_core.Part.from_json_value(jv)?
+}
+
+/// Lists all artifact filenames visible to `id`.
+pub fn SqliteArtifactStore.list(
+    me: SqliteArtifactStore,
+    id: badk_core.AdkIdentity,
+) -> Vec<str> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let r = me.pool.query(
+        "SELECT DISTINCT scope_id, filename FROM badk_artifacts WHERE app_name=?1 AND user_id=?2 AND (scope_id=?3 OR scope_id='__USER__') ORDER BY filename ASC",
+        [
+            bsqlite.OwnedVal.text(id.app_name.to_str()),
+            bsqlite.OwnedVal.text(id.user_id.to_str()),
+            bsqlite.OwnedVal.text(id.session_id.to_str()),
+        ],
+        .Artifact,
+        "artifact.sqlite.storage",
+    )?
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < r.len() {
+        let s = row_str(r, i, 0)
+        let f = row_str(r, i, 1)
+        out.push(if s == "__USER__" { "user:${f}" } else { f })
+        i += 1
+    }
+    out
+}
+
+/// Deletes all versions of `filename`.
+pub fn SqliteArtifactStore.delete(
+    me: SqliteArtifactStore,
+    id: badk_core.AdkIdentity,
+    filename: view str,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (scope, clean) = badk_artifact.parse_artifact_key(filename)?
+    let sid = art_scope_id(id, scope)
+    let ch = me.pool.exec(
+        "DELETE FROM badk_artifacts WHERE app_name=?1 AND user_id=?2 AND scope_id=?3 AND filename=?4",
+        [
+            bsqlite.OwnedVal.text(id.app_name.to_str()),
+            bsqlite.OwnedVal.text(id.user_id.to_str()),
+            bsqlite.OwnedVal.text(sid),
+            bsqlite.OwnedVal.text(clean),
+        ],
+        .Artifact,
+        "artifact.sqlite.storage",
+    )?
+    if ch == 0 {
+        fail badk_core.AdkError.new(.Artifact, .NotFound, "artifact.not_found", "artifact not found")
+    }
+}
+
+priv fn open_sqlite_artifact_ch(url_or_path: str) -> std.sync.Channel<SqliteArtifactStore> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let st = SqliteArtifactStore.new(url_or_path)?
+    errdefer st.close()
+    st.migrate()?
+    let ch: std.sync.Channel<SqliteArtifactStore> = std.sync.Channel.new(1)
+    put_sqlite_artifact_ch(ch, move st)
+    ch
+}
+
+priv fn take_sqlite_artifact_ch(ch: std.sync.Channel<SqliteArtifactStore>) -> SqliteArtifactStore fails { badk_core.AdkError } {
+    ch.recv() ?? fail badk_core.AdkError.new(.Artifact, .Unavailable, "storage.sqlite.pool_closed", "SQLite artifact layer closed")
+}
+
+priv fn put_sqlite_artifact_ch(ch: std.sync.Channel<SqliteArtifactStore>, move st: SqliteArtifactStore) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<SqliteArtifactStore>(ch, move st) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => item.close()
+            std.sync.SendError.Closed { item } => item.close()
+        }
+    }
+}
+
+priv fn close_sqlite_artifact_ch(move ch: std.sync.Channel<SqliteArtifactStore>) needs { std.sys.Fs } {
+    let items = std.sync.Channel.into_vec<SqliteArtifactStore>(move ch)
+    for st in move items { st.close() }
+}
+
+/// Shareable `badk_core.ArtifactService` layer backed by `SqliteArtifactStore`.
+pub layer SqliteArtifactStoreLayer(
+    url_or_path: str,
+): badk_core.ArtifactService needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let ch: std.sync.Channel<SqliteArtifactStore> = open_sqlite_artifact_ch(url_or_path)?
+    defer close_sqlite_artifact_ch(move ch)
+    fn save(id: badk_core.AdkIdentity, filename: str, part: badk_core.Part) -> u64 fails { badk_core.AdkError } {
+        let store = take_sqlite_artifact_ch(ch)?
+        defer put_sqlite_artifact_ch(ch, move store)
+        store.save(id, filename, part)?
+    }
+    fn load(id: badk_core.AdkIdentity, filename: str, version: Option<u64>) -> badk_core.Part fails { badk_core.AdkError } {
+        let store = take_sqlite_artifact_ch(ch)?
+        defer put_sqlite_artifact_ch(ch, move store)
+        store.load(id, filename, version)?
+    }
+    fn list(id: badk_core.AdkIdentity) -> Vec<str> fails { badk_core.AdkError } {
+        let store = take_sqlite_artifact_ch(ch)?
+        defer put_sqlite_artifact_ch(ch, move store)
+        store.list(id)?
+    }
+    fn delete(id: badk_core.AdkIdentity, filename: str) fails { badk_core.AdkError } {
+        let store = take_sqlite_artifact_ch(ch)?
+        defer put_sqlite_artifact_ch(ch, move store)
+        store.delete(id, filename)?
+    }
+}

@@ -1,0 +1,1260 @@
+/// Full SQLite & KV conformance and parity test suite for `badk_storage`.
+///
+/// Covers:
+/// - ALL 13 `badk_core` durable store conformance suites (+ `run_approval_service_conformance`) on file-backed SQLite
+/// - `sqlite_tests.rs` (CRUD, tiers, corrupt event skip, legacy tier strip, rewind, fork, archive, WAL/FULL sync, index)
+/// - `sqlite_action_ledger_tests.rs` (round-trip, write-once, restart survival)
+/// - `spend_ledger_sqlite.rs` (concurrent cap contention, restart survival, expiry, unreserved spend)
+/// - `encrypted_rewrap_sqlite.rs` (session + approval key rotation, old key refusal, zero plaintext on disk)
+/// - `concurrent_migrate_tests.rs` (8 concurrent tasks migrating session & memory DBs)
+/// - `unpolled_writes.rs` (concurrent interleaved writes across all SQLite stores without lock starvation)
+/// - `upgrade_from_sqlx_0_8.rs` (2.3.0 session & memory SQLite schema upgrade fixtures)
+/// - `adk-memory/src/sqlite.rs` tests (FTS5 syntax safety, Porter overlap, project isolation, expiry, import_json)
+/// - Real `pkg/kv` conformance & durability tests (`KvSessionStore`, `KvMemoryStore`, `KvArtifactStore`)
+namespace badk_storage
+
+priv fn p_id(app: view str, user: view str, sess: view str) -> badk_core.AdkIdentity fails { badk_core.AdkError } {
+    let a = try { badk_core.AppName.from_str(app)? } catch { _ => fail badk_core.AdkError.session("bad app") }
+    let u = try { badk_core.UserId.from_str(user)? } catch { _ => fail badk_core.AdkError.session("bad user") }
+    let s = try { badk_core.SessionId.from_str(sess)? } catch { _ => fail badk_core.AdkError.session("bad sess") }
+    badk_core.AdkIdentity.new(move a, move u, move s)
+}
+
+priv fn p_event(id: view str, inv: view str, author: view str, text: view str, ts_ms: i64, delta: Map<str, badk_core.JsonValue>) -> badk_core.Event {
+    let base_a = badk_core.EventActions.empty()
+    let resp = badk_core.LlmResponse {
+        content: .Some(badk_core.Content.with_text(.User, text))
+        usage_metadata: .None
+        finish_reason: .None
+        citation_metadata: .None
+        turn_complete: true
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: .None
+        interaction_id: .None
+        model: .None
+        provider: .None
+    }
+    badk_core.Event {
+        id: id.to_owned()
+        timestamp_ms: ts_ms
+        invocation_id: inv.to_owned()
+        branch: ""
+        author: author.to_owned()
+        active_agent: .None
+        llm_response: resp.normalized_turn_complete()
+        actions: badk_core.EventActions {
+            state_delta: delta.clone()
+            artifact_delta: base_a.artifact_delta
+            skip_summarization: false
+            transfer_to_agent: .None
+            escalate: false
+            tool_confirmation: .None
+            tool_confirmation_decision: .None
+            compaction: .None
+            route: .None
+            input_screened: false
+            workflow_positions: base_a.workflow_positions
+            steering: .None
+            grounding_sources: base_a.grounding_sources
+        }
+        long_running_tool_ids: []
+        llm_request: .None
+        event_metadata: Map.new()
+    }
+}
+
+priv fn bytes_contain_ascii(haystack: [u8], needle: view str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    let nl = nb.len()
+    if nl == 0 || nl > haystack.len {
+        return false
+    }
+    let limit = haystack.len - nl
+    let i: u64 = 0
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0
+        while j < nl {
+            if haystack[i + j] != nb[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn read_db_and_wal_bytes(db_path: view str) -> Vec<u8> needs { std.sys.Fs } {
+    let out: Vec<u8> = (try std.sys.Fs.read(db_path.to_owned())).ok() ?? []
+    let wal_path = "${db_path}-wal"
+    if (try std.sys.Fs.read(wal_path)).ok() is .Some(more) {
+        for b in more { out.push(b) }
+    }
+    out
+}
+
+// ===========================================================================
+// PART 1: ALL 13 `badk_core` DURABLE STORE CONFORMANCE SUITES ON SQLITE
+//         (+ `run_approval_service_conformance` + both session & memory SubjectDataStore)
+// ===========================================================================
+
+priv fn expect_test_ok(res: Result<(), badk_core.AdkError>) needs { std.sys.Stdio } fails { badk_core.AdkError } {
+    if res is .Err(e) {
+        std.sys.Stdio.eprintln("ADK_TEST_ERROR [${e.code}]: ${e.message}")
+        fail e.clone()
+    }
+}
+
+test "sqlite conformance 1/13: ActionLedger passes badk_core.run_action_ledger_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_act_")?
+        let db = std.path.join(tmp.path(), "action_ledger.db")
+        let res = try {
+            provide { SqliteActionLedgerHarness(db) } {
+                badk_core.run_action_ledger_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 2/13: ApprovalStore passes badk_core.run_approval_store_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_apr_")?
+        let db = std.path.join(tmp.path(), "approval_store.db")
+        let res = try {
+            provide { SqliteApprovalStoreHarness(db) } {
+                badk_core.run_approval_store_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 2b/13: ApprovalStore passes badk_core.run_approval_service_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_aprs_")?
+        let db = std.path.join(tmp.path(), "approval_service.db")
+        let res = try {
+            provide { SqliteApprovalStoreHarness(db) } {
+                badk_core.run_approval_service_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 3/13: AuditLogStore passes badk_core.run_audit_log_store_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_aud_")?
+        let db = std.path.join(tmp.path(), "audit_log.db")
+        let res = try {
+            provide { SqliteAuditLogStoreHarness(db) } {
+                badk_core.run_audit_log_store_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 4/13: BudgetLedger passes badk_core.run_budget_ledger_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_bdg_")?
+        let db = std.path.join(tmp.path(), "budget_ledger.db")
+        let res = try {
+            provide { SqliteBudgetLedgerHarness(db) } {
+                badk_core.run_budget_ledger_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 5/13: ConsentStore passes badk_core.run_consent_store_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_con_")?
+        let db = std.path.join(tmp.path(), "consent_store.db")
+        let res = try {
+            provide { SqliteConsentStoreHarness(db) } {
+                badk_core.run_consent_store_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 6/13: GovernanceStateStore passes badk_core.run_governance_state_store_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_gov_")?
+        let db = std.path.join(tmp.path(), "governance_state.db")
+        let res = try {
+            provide { SqliteGovernanceStateStoreHarness(db) } {
+                badk_core.run_governance_state_store_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 7/13: LeaseStore passes badk_core.run_lease_store_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_lse_")?
+        let db = std.path.join(tmp.path(), "lease_store.db")
+        let res = try {
+            provide { SqliteLeaseStoreHarness(db) } {
+                badk_core.run_lease_store_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 8/13: DurableRunStore passes badk_core.run_run_store_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_run_")?
+        let db = std.path.join(tmp.path(), "run_store.db")
+        let res = try {
+            provide { SqliteRunStoreHarness(db) } {
+                badk_core.run_run_store_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 9/13: ScheduleStore passes badk_core.run_schedule_store_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_sch_")?
+        let db = std.path.join(tmp.path(), "schedule_store.db")
+        let res = try {
+            provide { SqliteScheduleStoreHarness(db) } {
+                badk_core.run_schedule_store_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 10/13: SpendLedger passes badk_core.run_spend_ledger_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_spd_")?
+        let db = std.path.join(tmp.path(), "spend_ledger.db")
+        let res = try {
+            provide { SqliteSpendLedgerHarness(db) } {
+                badk_core.run_spend_ledger_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 11/13: SubjectRegistry passes badk_core.run_subject_registry_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_srg_")?
+        let db = std.path.join(tmp.path(), "subject_registry.db")
+        let res = try {
+            provide { SqliteSubjectRegistryHarness(db) } {
+                badk_core.run_subject_registry_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 12/13: SubjectDataStore (sessions + memory) passes badk_core.run_subject_data_store_conformance" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_sds_")?
+        let db_s = std.path.join(tmp.path(), "sds_sessions.db")
+        let db_m = std.path.join(tmp.path(), "sds_memory.db")
+        let res = try {
+            provide { SqliteSessionSubjectDataHarness(db_s) } {
+                badk_core.run_subject_data_store_conformance()?
+            }
+            provide { SqliteMemorySubjectDataHarness(db_m) } {
+                badk_core.run_subject_data_store_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite conformance 13/13: TurnJournal passes badk_core.run_turn_journal_conformance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_trn_")?
+        let db = std.path.join(tmp.path(), "turn_journal.db")
+        let res = try {
+            provide { SqliteTurnJournalHarness(db) } {
+                badk_core.run_turn_journal_conformance()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+// ===========================================================================
+// PART 2: `sqlite_tests.rs` PARITY (session CRUD, tiers, corrupt event, rewind,
+//         fork, archive, WAL/FULL sync, index, file-backed conformance)
+// ===========================================================================
+
+test "sqlite_tests: file-backed SqliteSessionStoreLayer passes badk_session conformance suite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_sconf_")?
+        let db = std.path.join(tmp.path(), "sessions.db")
+        let res = try {
+            provide { SqliteSessionStoreLayer(db) } {
+                badk_session.run_session_conformance_tests()?
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "sqlite_tests: tiers, recreate cleanup, corrupt event skip, legacy tier strip, rewind, fork, archive, typed errors" {
+    provide { std.sys.Host } {
+        let store = SqliteSessionStore.open_memory()?
+        defer store.close()
+        store.migrate()?
+        assert store.schema_version()? == 3
+
+        // Index verification
+        let idx = store.query_raw(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events' AND name = 'idx_events_session_ts'",
+            [],
+        )?
+        assert idx.len() == 1 && row_str(idx, 0, 0) == "idx_events_session_ts"
+
+        let id1 = p_id("test_app", "user1", "session1")?
+        let _ = store.create_at(id1, Map.new(), 1000)?
+        let delta: Map<str, badk_core.JsonValue> = Map.new()
+        delta.insert("result", badk_core.JsonValue.from_str("ok"))
+        delta.insert("app:locale", badk_core.JsonValue.from_str("en-US"))
+        delta.insert("user:name", badk_core.JsonValue.from_str("Alice"))
+        delta.insert("temp:scratch", badk_core.JsonValue.from_str("do-not-persist"))
+        store.append_event_by_session_id("session1", p_event("ev-1", "inv-1", "agent", "hi", 2000, delta))?
+
+        let after = store.get(id1)?
+        assert after.events.len() == 1
+        assert after.state.get_cloned("result") == .Some(badk_core.JsonValue.from_str("ok"))
+        assert after.state.get_cloned("app:locale") == .Some(badk_core.JsonValue.from_str("en-US"))
+        assert after.state.get_cloned("user:name") == .Some(badk_core.JsonValue.from_str("Alice"))
+        assert !after.state.contains("temp:scratch")
+        assert after.updated_at_ms == 2000
+
+        // Delete cleans up events when recreating same session id
+        store.delete(id1)?
+        assert (try store.get(id1)) is .Err(e) && e.category == .NotFound
+        let _ = store.create_at(id1, Map.new(), 3000)?
+        assert store.get(id1)?.events.len() == 0
+
+        // Corrupt undecodable event is skipped without hiding valid events
+        store.append_event(id1, p_event("event-kept", "inv-k", "user", "kept", 4000, Map.new()))?
+        store.append_event(id1, p_event("event-corrupt", "inv-c", "user", "corrupt", 5000, Map.new()))?
+        let _ = store.exec_raw("UPDATE events SET actions = 'not json' WHERE id = 'event-corrupt'", [])?
+        let got_clean = store.get(id1)?
+        assert got_clean.events.len() == 1
+        assert got_clean.events.events_view()[0].id == "event-kept"
+
+        // Legacy tier copies stored inside sessions.state are ignored in favor of current tiers
+        let init_t: Map<str, badk_core.JsonValue> = Map.new()
+        init_t.insert("app:theme", badk_core.JsonValue.from_str("dark"))
+        init_t.insert("topic", badk_core.JsonValue.from_str("blood"))
+        let id2 = p_id("test_app", "user1", "session2")?
+        let _ = store.create_at(id2, init_t, 6000)?
+        let _ = store.exec_raw(
+            "UPDATE sessions SET state = ?1 WHERE session_id = 'session2'",
+            [bsqlite.OwnedVal.text("{\"app:theme\":\"light\",\"app:retired\":true,\"user:name\":\"old\",\"topic\":\"blood\"}")],
+        )?
+        let s2 = store.get(id2)?
+        assert s2.state.get_cloned("app:theme") == .Some(badk_core.JsonValue.from_str("dark"))
+        assert !s2.state.contains("app:retired")
+        assert s2.state.get_cloned("user:name") == .Some(badk_core.JsonValue.from_str("Alice"))
+        assert s2.state.get_cloned("topic") == .Some(badk_core.JsonValue.from_str("blood"))
+
+        // Rewind of a legacy session without recorded initial_state
+        let leg_id = p_id("app", "u1", "legacy")?
+        let leg_init: Map<str, badk_core.JsonValue> = Map.new()
+        leg_init.insert("tier", badk_core.JsonValue.from_str("gold"))
+        leg_init.insert("mode", badk_core.JsonValue.from_str("initial"))
+        let _ = store.create_at(leg_id, leg_init, 7000)?
+        let _ = store.exec_raw("UPDATE sessions SET initial_state = NULL WHERE session_id = 'legacy'", [])?
+        let d1: Map<str, badk_core.JsonValue> = Map.new()
+        d1.insert("mode", badk_core.JsonValue.from_str("changed"))
+        let d2: Map<str, badk_core.JsonValue> = Map.new()
+        d2.insert("step", badk_core.JsonValue.from_i64(1))
+        store.append_event(leg_id, p_event("l1", "inv", "u", "a", 7100, d1))?
+        store.append_event(leg_id, p_event("l2", "inv", "u", "b", 7200, d2))?
+        let rewound = store.rewind_steps(leg_id, 2)?
+        assert rewound.state.get_cloned("tier") == .Some(badk_core.JsonValue.from_str("gold"))
+        assert rewound.state.get_cloned("mode").is_none()
+        assert rewound.state.get_cloned("step").is_none()
+
+        // Rewind keeps earlier events that share the target timestamp
+        let tied_id = p_id("app", "u1", "tied")?
+        let _ = store.create_at(tied_id, Map.new(), 8000)?
+        let ti: i64 = 0
+        while ti < 4 {
+            let td: Map<str, badk_core.JsonValue> = Map.new()
+            td.insert("n", badk_core.JsonValue.from_i64(ti))
+            store.append_event(tied_id, p_event("t-${ti}", "inv", "u", "m${ti}", 9000, td))?
+            ti += 1
+        }
+        let rw_tied = store.rewind(tied_id, "t-2")?
+        assert rw_tied.events.len() == 3
+        assert rw_tied.state.get_cloned("n") == .Some(badk_core.JsonValue.from_i64(2))
+
+        // Fork and archive export/restore round-trip
+        let forked_id = p_id("app", "u1", "forked")?
+        let forked = store.fork(tied_id, forked_id, .Some("t-1"))?
+        assert forked.events.len() == 2
+        let bundle = store.archive_export(forked_id)?
+        let restored_id = p_id("app", "u1", "restored")?
+        let restored = store.archive_restore(restored_id, bundle)?
+        assert restored.events.len() == 2
+
+        // Typed append_event_by_session_id errors: missing & ambiguous
+        let miss = try store.append_event_by_session_id("missing-id", p_event("x", "i", "u", "t", 1, Map.new()))
+        assert miss is .Err(e) && e.category == .NotFound && e.code == "session.not_found"
+        let _ = store.create_at(p_id("app", "alice", "shared")?, Map.new(), 100)?
+        let _ = store.create_at(p_id("app", "bob", "shared")?, Map.new(), 100)?
+        let amb = try store.append_event_by_session_id("shared", p_event("x", "i", "u", "t", 1, Map.new()))
+        assert amb is .Err(e) && e.category == .InvalidInput && e.code == "session.ambiguous_id"
+    }
+}
+
+test "sqlite_tests: file database persists across reopen and enables foreign keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_wal_")?
+        let db_path = std.path.join(tmp.path(), "sessions.db")
+        let res = try {
+            let id = p_id("file_app", "u1", "s1")?
+            {
+                let s1 = SqliteSessionStore.new(db_path)?
+                defer s1.close()
+                s1.migrate()?
+                // Foreign keys enforced: orphan event insert for absent session fails
+                let orphan = try s1.exec_raw(
+                    "INSERT INTO events (id, app_name, user_id, session_id, invocation_id, branch, author, timestamp, llm_response, actions, long_running_tool_ids) VALUES ('bad', 'file_app', 'u1', 'missing', 'inv', '', 'user', '2026-01-01T00:00:00Z', '{}', '{}', '[]')",
+                    [],
+                )
+                assert orphan is .Err(_)
+                let _ = s1.create_at(id, Map.new(), 1234)?
+                s1.append_event(id, p_event("e1", "inv1", "user", "persisted on disk", 2345, Map.new()))?
+            }
+
+            let s2 = SqliteSessionStore.new(db_path)?
+            defer s2.close()
+            let loaded = s2.get(id)?
+            assert loaded.events.len() == 1
+            assert loaded.events.events_view()[0].id == "e1"
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+// ===========================================================================
+// PART 3: `sqlite_action_ledger_tests.rs` & `spend_ledger_sqlite.rs`
+// ===========================================================================
+
+test "sqlite_action_ledger_tests: round-trip, write-once errors, and restart survival" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_actt_")?
+        let db_path = std.path.join(tmp.path(), "ledger.db")
+        let res = try {
+            let args = badk_core.JsonValue.from_entries(["amount"], [badk_core.JsonValue.from_u64(50)])
+            let rec = badk_core.ActionRecord.new("k1", "pay", args, .NonIdempotent, 1700000000000)
+
+            {
+                let l1 = SqliteActionLedger.new(db_path)?
+                defer l1.close()
+                l1.migrate()?
+                l1.begin(rec)?
+                let dup = try l1.begin(rec)
+                assert dup is .Err(e) && e.code == "tool.action_ledger.duplicate_key"
+
+                let crash_rec = badk_core.ActionRecord.new("crash-key", "pay", args, .NonIdempotent, 1700000000100)
+                l1.begin(crash_rec)?
+
+                let out = badk_core.ActionOutcome.succeeded("fnv1a128:ab")
+                l1.complete_at("k1", out, 1700000000500)?
+                let again = try l1.complete_at("k1", out, 1700000000600)
+                assert again is .Err(e) && e.code == "tool.action_ledger.already_completed"
+                let miss = try l1.complete_at("absent", out, 1700000000700)
+                assert miss is .Err(e) && e.category == .NotFound
+            }
+            let out = badk_core.ActionOutcome.succeeded("fnv1a128:ab")
+
+            // Reopen from disk — crash-key survives uncompleted, k1 survives completed
+            let l2 = SqliteActionLedger.new(db_path)?
+            defer l2.close()
+            l2.migrate()?
+            let .Some(crashed) = l2.get("crash-key")? else { assert false; return }
+            assert !crashed.is_completed()
+            let .Some(done_rec) = l2.get("k1")? else { assert false; return }
+            assert done_rec.is_completed() && done_rec.outcome == .Some(out)
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "spend_ledger_sqlite: concurrent cap contention, restart survival, expiry, and unreserved spend" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_spdt_")?
+        let db_path = std.path.join(tmp.path(), "spend.db")
+        let res = try {
+            let base = badk_core.UtcTimestamp.from_ymd_hms(2026, 10, 15, 12, 0, 0) ?? badk_core.UtcTimestamp.epoch()
+            {
+                let init_l = SqliteSpendLedger.new(db_path)?
+                defer init_l.close()
+                init_l.migrate()?
+            }
+
+            // 24 concurrent reservations of 100 against cap of 1000 => exactly 10 granted
+            let granted = std.sync.Atomic.new(0u64)
+            let refused = std.sync.Atomic.new(0u64)
+            let gate = new_sqlite_gate()
+            defer close_sqlite_gate(move gate)
+            let job_ch: std.sync.Channel<(str, u64)> = std.sync.Channel.new(24)
+            let j: u64 = 0
+            while j < 24 {
+                let _ = job_ch.try_send((db_path.clone(), j))
+                j += 1
+            }
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                let i: u64 = 0
+                while i < 24 {
+                    let t = fork {
+                        if (try job_ch.recv()).ok() is .Some(job) {
+                            let (p, idx) = job
+                            lock_sqlite_gate(gate)
+                            defer unlock_sqlite_gate(gate)
+                            let lim = badk_core.SpendLimits.new().limit(badk_core.SpendKey.org("acme").per(.Day), 1000)
+                            if (try SqliteSpendLedger.new(p)) is .Ok(led) {
+                                let led2 = led.with_limits(lim)
+                                let key = badk_core.SpendKey.org("acme").with_agent("agent-${idx % 4}")
+                                match (try led2.reserve_at(key, 100, base)) {
+                                    .Ok(_) => { let _ = granted.fetch_add(1, .SeqCst) }
+                                    .Err(err) => {
+                                        if err.code == badk_core.SPEND_LIMIT_EXCEEDED_CODE {
+                                            let _ = refused.fetch_add(1, .SeqCst)
+                                        }
+                                    }
+                                }
+                                led2.close()
+                            }
+                        }
+                    }
+                    tasks.push_linear(move t)
+                    i += 1
+                }
+                tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            }
+            job_ch.release()
+            assert granted.load(.SeqCst) == 10
+            assert refused.load(.SeqCst) == 14
+
+            // Expiry + late commit + unreserved spend past cap
+            let db2 = std.path.join(tmp.path(), "spend2.db")
+            let k = badk_core.SpendKey.org("beta").with_agent("desk").with_vendor("openai")
+            let bcap = badk_core.SpendLimits.new().limit(badk_core.SpendKey.org("beta").per(.Day), 100)
+            let later = base.add_secs_saturating(61)
+            {
+                let s1 = SqliteSpendLedger.new(db2)?.with_limits(bcap.clone()).with_reservation_ttl_ms(60000)
+                defer s1.close()
+                s1.migrate()?
+                let abandoned = s1.reserve_at(k, 100, base)?
+                assert (try s1.reserve_at(k, 1, base)) is .Err(e) && e.code == badk_core.SPEND_LIMIT_EXCEEDED_CODE
+                let next_h = s1.reserve_at(k, 100, later)?
+                s1.release(next_h)?
+                assert (try s1.release(next_h)) is .Err(e) && e.code == badk_core.SPEND_UNKNOWN_RESERVATION_CODE
+                s1.commit_at(abandoned, 120, later)?
+                s1.commit_unreserved_at(k, 35, later)?
+            }
+
+            let s2 = SqliteSpendLedger.new(db2)?.with_limits(bcap)
+            defer s2.close()
+            assert s2.spent_at(badk_core.SpendKey.org("beta"), .Day, later)? == 155
+            assert (try s2.reserve_at(k, 0, later)) is .Err(e) && e.code == badk_core.SPEND_LIMIT_EXCEEDED_CODE
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+// ===========================================================================
+// PART 4: `encrypted_rewrap_sqlite.rs` PARITY (session + approval key rotation)
+// ===========================================================================
+
+test "encrypted_rewrap_sqlite: sessions reseal under new key (4 -> 0), old key fails, zero plaintext on disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_rewrap_s_")?
+        let db_path = std.path.join(tmp.path(), "enc_sessions.db")
+        let res = try {
+            let k1 = StorageEncryptionKey.filled(1)
+            let k2 = StorageEncryptionKey.filled(2)
+            let id = p_id("rewrap-app", "alice", "s1")?
+
+            {
+                let mig = SqliteSessionStore.new(db_path)?
+                defer mig.close()
+                mig.migrate()?
+            }
+            {
+                let inner1 = SqliteSessionStore.new(db_path)?
+                let under_old = EncryptedSqliteSessionStore.new(move inner1, k1, [])
+                defer under_old.close()
+                let init: Map<str, badk_core.JsonValue> = Map.new()
+                init.insert("plan", badk_core.JsonValue.from_str("secret-plan"))
+                init.insert("user:name", badk_core.JsonValue.from_str("Alice Example"))
+                init.insert("app:flag", badk_core.JsonValue.from_str("hidden-flag"))
+                let _ = under_old.create(id, init)?
+                let ed: Map<str, badk_core.JsonValue> = Map.new()
+                ed.insert("step", badk_core.JsonValue.from_str("secret-step"))
+                under_old.append_event(id, p_event("ev-1", "inv-1", "model", "the launch code is 42", 1700000001000, ed))?
+            }
+
+            {
+                let inner2 = SqliteSessionStore.new(db_path)?
+                let rotated = EncryptedSqliteSessionStore.new(move inner2, k2, [k1])
+                defer rotated.close()
+                assert rotated.rewrap_sqlite()? == 4
+                assert rotated.rewrap_sqlite()? == 0
+            }
+
+            {
+                let inner3 = SqliteSessionStore.new(db_path)?
+                let only_new = EncryptedSqliteSessionStore.new(move inner3, k2, [])
+                defer only_new.close()
+                let got = only_new.get(id)?
+                assert got.state.get_cloned("plan") == .Some(badk_core.JsonValue.from_str("secret-plan"))
+                assert got.state.get_cloned("step") == .Some(badk_core.JsonValue.from_str("secret-step"))
+                assert got.state.get_cloned("user:name") == .Some(badk_core.JsonValue.from_str("Alice Example"))
+                assert got.state.get_cloned("app:flag") == .Some(badk_core.JsonValue.from_str("hidden-flag"))
+                assert got.events.len() == 1
+            }
+
+            {
+                let inner4 = SqliteSessionStore.new(db_path)?
+                let only_old = EncryptedSqliteSessionStore.new(move inner4, k1, [])
+                defer only_old.close()
+                assert (try only_old.get(id)) is .Err(e) && e.code == SESSION_ENCRYPTION_DECRYPT_FAILED_CODE
+            }
+
+            let disk = read_db_and_wal_bytes(db_path)
+            assert bytes_contain_ascii(disk.view_of(), STORAGE_ENVELOPE_PREFIX)
+            for secret in ["secret-plan", "Alice Example", "hidden-flag", "launch code", "secret-step"] {
+                assert !bytes_contain_ascii(disk.view_of(), secret)
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "encrypted_rewrap_sqlite: approvals reseal under new key (3 -> 0), old key fails, zero plaintext on disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_rewrap_a_")?
+        let db_path = std.path.join(tmp.path(), "enc_approvals.db")
+        let res = try {
+            let k1 = StorageEncryptionKey.filled(1)
+            let k2 = StorageEncryptionKey.filled(2)
+            let sc = badk_core.ApprovalScope.new("rewrap-app", "alice", "s1")
+            let held_args = badk_core.JsonValue.from_entries(["command"], [badk_core.JsonValue.from_str("rm -rf build-secret")])
+            let held = badk_core.ToolConfirmationRequest.new_bare("bash", held_args).with_function_call_id("call-1")
+            let dec_args = badk_core.JsonValue.from_entries(["path"], [badk_core.JsonValue.from_str("a")])
+            let decided = badk_core.ToolConfirmationRequest.new_bare("write_file", dec_args)
+
+            {
+                let mig = SqliteApprovalStore.new(db_path)?
+                defer mig.close()
+                mig.migrate()?
+            }
+            {
+                let inner1 = SqliteApprovalStore.new(db_path)?
+                let under_old = EncryptedSqliteApprovalStore.new(move inner1, k1, [])
+                defer under_old.close()
+                under_old.record_pending(sc, held.fingerprint(), held, 1000)?
+                let edited = badk_core.JsonValue.from_entries(["content"], [badk_core.JsonValue.from_str("edited-secret")])
+                let appr = badk_core.ToolApproval.approve().with_edited_args(edited).with_message("approver-note")
+                under_old.decide(sc, decided.fingerprint(), appr)?
+                let req = badk_core.ApprovalRequest.new(
+                    "req-1",
+                    sc.clone(),
+                    held,
+                    badk_core.ApprovalPolicy.new([badk_core.ApproverSelector.human("alice")]),
+                    1000,
+                )
+                let _ = under_old.create_request(req)?
+            }
+
+            {
+                let inner2 = SqliteApprovalStore.new(db_path)?
+                let rotated = EncryptedSqliteApprovalStore.new(move inner2, k2, [k1])
+                defer rotated.close()
+                assert rotated.rewrap_sqlite()? == 3
+                assert rotated.rewrap_sqlite()? == 0
+            }
+
+            {
+                let inner3 = SqliteApprovalStore.new(db_path)?
+                let only_new = EncryptedSqliteApprovalStore.new(move inner3, k2, [])
+                defer only_new.close()
+                let pend = only_new.pending(sc)?
+                assert pend.len() == 1 && pend[0].request == held
+                let .Some(taken) = only_new.take_approval(sc, decided.fingerprint(), 2000)? else { assert false; return }
+                assert taken.message == .Some("approver-note")
+                assert only_new.get_request("req-1")?.is_some()
+            }
+
+            {
+                let inner4 = SqliteApprovalStore.new(db_path)?
+                let only_old = EncryptedSqliteApprovalStore.new(move inner4, k1, [])
+                defer only_old.close()
+                assert (try only_old.pending(sc)) is .Err(e) && e.code == SESSION_ENCRYPTION_DECRYPT_FAILED_CODE
+                assert (try only_old.get_request("req-1")) is .Err(e) && e.code == SESSION_ENCRYPTION_DECRYPT_FAILED_CODE
+            }
+
+            let disk = read_db_and_wal_bytes(db_path)
+            assert bytes_contain_ascii(disk.view_of(), STORAGE_ENVELOPE_PREFIX)
+            for secret in ["rm -rf build-secret", "approver-note", "edited-secret"] {
+                assert !bytes_contain_ascii(disk.view_of(), secret)
+            }
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+// ===========================================================================
+// PART 5: `concurrent_migrate_tests.rs` & `unpolled_writes.rs` PARITY
+// ===========================================================================
+
+test "concurrent_migrate_tests: 8 concurrent tasks migrate session and memory SQLite files cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_cmig_")?
+        let sess_db = std.path.join(tmp.path(), "cmig_sess.db")
+        let mem_db = std.path.join(tmp.path(), "cmig_mem.db")
+        let res = try {
+            let errs = std.sync.Atomic.new(0u64)
+            let s_gate = new_sqlite_gate()
+            defer close_sqlite_gate(move s_gate)
+            let m_gate = new_sqlite_gate()
+            defer close_sqlite_gate(move m_gate)
+            let job_ch: std.sync.Channel<(str, str)> = std.sync.Channel.new(8)
+            let j: u64 = 0
+            while j < 8 {
+                let _ = job_ch.try_send((sess_db.clone(), mem_db.clone()))
+                j += 1
+            }
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                let i: u64 = 0
+                while i < 8 {
+                    let t = fork {
+                        if (try job_ch.recv()).ok() is .Some(pair) {
+                            let (sp, mp) = pair
+                            {
+                                lock_sqlite_gate(s_gate)
+                                defer unlock_sqlite_gate(s_gate)
+                                match (try SqliteSessionStore.new(sp)) {
+                                    .Ok(st) => {
+                                        if (try st.migrate()) is .Err(_) { let _ = errs.fetch_add(1, .SeqCst) }
+                                        st.close()
+                                    }
+                                    .Err(_) => { let _ = errs.fetch_add(1, .SeqCst) }
+                                }
+                            }
+                            {
+                                lock_sqlite_gate(m_gate)
+                                defer unlock_sqlite_gate(m_gate)
+                                match (try SqliteMemoryStore.new(mp)) {
+                                    .Ok(mt) => {
+                                        if (try mt.migrate()) is .Err(_) { let _ = errs.fetch_add(1, .SeqCst) }
+                                        mt.close()
+                                    }
+                                    .Err(_) => { let _ = errs.fetch_add(1, .SeqCst) }
+                                }
+                            }
+                        }
+                    }
+                    tasks.push_linear(move t)
+                    i += 1
+                }
+                tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            }
+            job_ch.release()
+            assert errs.load(.SeqCst) == 0
+
+            let s = SqliteSessionStore.new(sess_db)?
+            defer s.close()
+            assert s.schema_version()? == 3
+            let sreg = s.query_raw("SELECT version FROM _adk_session_migrations ORDER BY version ASC", [])?
+            assert sreg.len() == 3 && row_i64(sreg, 0, 0) == 1 && row_i64(sreg, 1, 0) == 2 && row_i64(sreg, 2, 0) == 3
+
+            let m = SqliteMemoryStore.new(mem_db)?
+            defer m.close()
+            assert m.schema_version()? == 3
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "unpolled_writes: concurrent multi-store writes on one SQLite file never starve or lose writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_unpolled_")?
+        let db = std.path.join(tmp.path(), "shared_stores.db")
+        let res = try {
+            let sid = p_id("unpolled", "u1", "s1")?
+            {
+                let s0 = SqliteSessionStore.new(db)?
+                defer s0.close()
+                s0.migrate()?
+                let _ = s0.create_at(sid, Map.new(), 1000)?
+            }
+            {
+                let a0 = SqliteActionLedger.new(db)?
+                defer a0.close()
+                a0.migrate()?
+            }
+            {
+                let t0 = SqliteTurnJournal.new(db)?
+                defer t0.close()
+                t0.migrate()?
+            }
+            {
+                let r0 = SqliteRunStore.new(db)?
+                defer r0.close()
+                r0.migrate()?
+            }
+
+            let errs = std.sync.Atomic.new(0u64)
+            let gate = new_sqlite_gate()
+            defer close_sqlite_gate(move gate)
+            let job_ch: std.sync.Channel<(str, u64)> = std.sync.Channel.new(16)
+            let j: u64 = 0
+            while j < 16 {
+                let _ = job_ch.try_send((db.clone(), j))
+                j += 1
+            }
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                let i: u64 = 0
+                while i < 16 {
+                    let t = fork {
+                        if (try job_ch.recv()).ok() is .Some(job) {
+                            let (p, idx) = job
+                            lock_sqlite_gate(gate)
+                            defer unlock_sqlite_gate(gate)
+                            let lane = idx % 4
+                            if lane == 0 {
+                                if (try SqliteSessionStore.new(p)) is .Ok(st) {
+                                    if (try p_id("unpolled", "u1", "s1")) is .Ok(id) {
+                                        let ev = p_event("ev-${idx}", "inv", "u", "ok", 2000 + idx.to_i64(), Map.new())
+                                        if (try st.append_event(id, move ev)) is .Err(_) { let _ = errs.fetch_add(1, .SeqCst) }
+                                    }
+                                    st.close()
+                                }
+                            } else if lane == 1 {
+                                if (try SqliteActionLedger.new(p)) is .Ok(al) {
+                                    let rec = badk_core.ActionRecord.new("act-${idx}", "tool", badk_core.JsonValue.empty_object(), .Idempotent, 2000)
+                                    if (try al.begin(rec)) is .Err(_) { let _ = errs.fetch_add(1, .SeqCst) }
+                                    al.close()
+                                }
+                            } else if lane == 2 {
+                                if (try SqliteTurnJournal.new(p)) is .Ok(tj) {
+                                    let tk = badk_core.TurnKey.new("sc", "t-${idx}", "sha256:d")
+                                    if (try tj.claim(tk, 2000)) is .Err(_) { let _ = errs.fetch_add(1, .SeqCst) }
+                                    tj.close()
+                                }
+                            } else {
+                                if (try SqliteRunStore.new(p)) is .Ok(rs) {
+                                    let nr = badk_core.NewRun.new("q", badk_core.RunTarget.new("app", "u", "ag"), badk_core.JsonValue.empty_object())
+                                    if (try rs.enqueue_at(move nr, badk_core.UtcTimestamp.from_millis(2000))) is .Err(_) { let _ = errs.fetch_add(1, .SeqCst) }
+                                    rs.close()
+                                }
+                            }
+                        }
+                    }
+                    tasks.push_linear(move t)
+                    i += 1
+                }
+                tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            }
+            job_ch.release()
+            assert errs.load(.SeqCst) == 0
+
+            let sv = SqliteSessionStore.new(db)?
+            defer sv.close()
+            assert sv.get(sid)?.events.len() == 4
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+// ===========================================================================
+// PART 6: `upgrade_from_sqlx_0_8.rs` PARITY (2.3.0 session & memory fixtures)
+// ===========================================================================
+
+priv const SQLX_0_8_SESSION_FIXTURE: str = """
+CREATE TABLE _adk_session_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL);
+INSERT INTO _adk_session_migrations VALUES(1,'create initial session tables','2026-10-14T10:40:47.040949+00:00');
+CREATE TABLE sessions (app_name TEXT NOT NULL, user_id TEXT NOT NULL, session_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (app_name, user_id, session_id));
+INSERT INTO sessions VALUES('upgrade_app','upgrade_user','upgrade_session','{"user:name":"O''Brien","turns":2,"app:plan":"team","topic":"tides"}','2026-10-14T10:40:47.041875+00:00','2026-10-14T10:40:47.044655+00:00');
+CREATE TABLE events (id TEXT NOT NULL, app_name TEXT NOT NULL, user_id TEXT NOT NULL, session_id TEXT NOT NULL, invocation_id TEXT NOT NULL, branch TEXT NOT NULL, author TEXT NOT NULL, timestamp TEXT NOT NULL, llm_response TEXT NOT NULL, actions TEXT NOT NULL, long_running_tool_ids TEXT NOT NULL, PRIMARY KEY (id, app_name, user_id, session_id), FOREIGN KEY (app_name, user_id, session_id) REFERENCES sessions(app_name, user_id, session_id) ON DELETE CASCADE);
+INSERT INTO events VALUES('event-0','upgrade_app','upgrade_user','upgrade_session','invocation-1','','user','2026-10-14T10:40:47.043233+00:00','{"content":{"role":"user","parts":[{"text":"When is high tide?"}]},"usage_metadata":null,"finish_reason":null,"partial":false,"turn_complete":false,"interrupted":false,"error_code":null,"error_message":null}','{"state_delta":{"turns":1},"artifact_delta":{},"skip_summarization":false,"transfer_to_agent":null,"escalate":false}','[]');
+INSERT INTO events VALUES('event-1','upgrade_app','upgrade_user','upgrade_session','invocation-1','','assistant','2026-10-14T10:40:47.044655+00:00','{"content":{"role":"assistant","parts":[{"text":"High tide is at 06:12."}]},"usage_metadata":null,"finish_reason":null,"partial":false,"turn_complete":false,"interrupted":false,"error_code":null,"error_message":null}','{"state_delta":{"turns":2},"artifact_delta":{},"skip_summarization":false,"transfer_to_agent":null,"escalate":false}','[]');
+CREATE TABLE app_states (app_name TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at TEXT NOT NULL);
+INSERT INTO app_states VALUES('upgrade_app','{"plan":"team"}','2026-10-14T10:40:47.044655+00:00');
+CREATE TABLE user_states (app_name TEXT NOT NULL, user_id TEXT NOT NULL, state TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (app_name, user_id));
+INSERT INTO user_states VALUES('upgrade_app','upgrade_user','{"name":"O''Brien"}','2026-10-14T10:40:47.044655+00:00');
+"""
+
+test "upgrade_from_sqlx_0_8: 2.3.0 SQLite session fixture upgrades cleanly to v3" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_upg_s_")?
+        let db_path = std.path.join(tmp.path(), "upgrade_session.db")
+        let res = try {
+            {
+                let pool = SqlitePool.open_file(db_path)?
+                defer pool.close()
+                pool.exec_script(SQLX_0_8_SESSION_FIXTURE, .Session, "test.fixture")?
+            }
+
+            let svc = SqliteSessionStore.new(db_path)?
+            defer svc.close()
+            svc.migrate()?
+            svc.migrate()?
+            assert svc.schema_version()? == 3
+
+            let id = p_id("upgrade_app", "upgrade_user", "upgrade_session")?
+            let got = svc.get(id)?
+            assert got.events.len() == 2
+            assert got.state.get_cloned("app:plan") == .Some(badk_core.JsonValue.from_str("team"))
+            assert got.state.get_cloned("user:name") == .Some(badk_core.JsonValue.from_str("O'Brien"))
+            assert got.state.get_cloned("topic") == .Some(badk_core.JsonValue.from_str("tides"))
+            assert got.state.get_cloned("turns") == .Some(badk_core.JsonValue.from_i64(2))
+
+            let delta: Map<str, badk_core.JsonValue> = Map.new()
+            delta.insert("turns", badk_core.JsonValue.from_i64(3))
+            svc.append_event(id, p_event("event-2", "invocation-2", "user", "And low tide?", 1791974450000, delta))?
+            let got2 = svc.get(id)?
+            assert got2.events.len() == 3
+            assert got2.state.get_cloned("turns") == .Some(badk_core.JsonValue.from_i64(3))
+
+            // New session inherits 2.3.0 app and user state
+            let new_id = p_id("upgrade_app", "upgrade_user", "after_upgrade")?
+            let created = svc.create_at(new_id, Map.new(), 1791974460000)?
+            assert created.state.get_cloned("app:plan") == .Some(badk_core.JsonValue.from_str("team"))
+            assert created.state.get_cloned("user:name") == .Some(badk_core.JsonValue.from_str("O'Brien"))
+
+            let reg = svc.query_raw("SELECT version FROM _adk_session_migrations ORDER BY version ASC", [])?
+            assert reg.len() == 3 && row_i64(reg, 0, 0) == 1 && row_i64(reg, 1, 0) == 2 && row_i64(reg, 2, 0) == 3
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+priv const SQLX_0_8_MEMORY_FIXTURE: str = """
+CREATE TABLE _adk_memory_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL);
+INSERT INTO _adk_memory_migrations VALUES(1,'create memory_entries table, FTS5 virtual table, and sync triggers','2026-10-14T10:40:47.048707+00:00');
+INSERT INTO _adk_memory_migrations VALUES(2,'add project_id column and index','2026-10-14T10:40:47.049961+00:00');
+CREATE TABLE memory_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, app_name TEXT NOT NULL, user_id TEXT NOT NULL, session_id TEXT NOT NULL, content TEXT NOT NULL, content_text TEXT NOT NULL, author TEXT NOT NULL, timestamp TEXT NOT NULL, project_id TEXT);
+CREATE INDEX idx_memory_app_user ON memory_entries(app_name, user_id);
+CREATE INDEX idx_memory_project_id ON memory_entries(project_id);
+CREATE VIRTUAL TABLE memory_entries_fts USING fts5(content_text, content='memory_entries', content_rowid='id');
+INSERT INTO memory_entries VALUES(1,'upgrade_app','upgrade_user','upgrade_session','{"role":"user","parts":[{"text":"O''Brien prefers the harbour at high tide"}]}','O''Brien prefers the harbour at high tide','user','2026-01-02T03:04:05Z',NULL);
+INSERT INTO memory_entries_fts(rowid, content_text) VALUES(1, 'O''Brien prefers the harbour at high tide');
+"""
+
+test "upgrade_from_sqlx_0_8: 2.3.0 SQLite memory fixture upgrades cleanly to v3" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_upg_m_")?
+        let db_path = std.path.join(tmp.path(), "upgrade_memory.db")
+        let res = try {
+            {
+                let pool = SqlitePool.open_file(db_path)?
+                defer pool.close()
+                pool.exec_script(SQLX_0_8_MEMORY_FIXTURE, .Memory, "test.fixture")?
+            }
+
+            let svc = SqliteMemoryStore.new(db_path)?
+            defer svc.close()
+            svc.migrate()?
+            svc.migrate()?
+            assert svc.schema_version()? == 3
+
+            let found = svc.search_at(SqliteMemorySearchRequest {
+                app_name: "upgrade_app"
+                user_id: "upgrade_user"
+                query: "harbour"
+                limit: .Some(10)
+                min_score: .None
+                project_id: .None
+            }, 1791974450000)?
+            assert found.entries.len() == 1
+            assert !found.entries[0].id.is_empty()
+
+            let e2 = badk_core.MemoryEntry {
+                id: "after-1"
+                content: badk_core.Content.with_text(.User, "The harbour master logs every tide")
+                author: "user"
+                timestamp_ms: 1791974460000
+                metadata: Map.new()
+            }
+            svc.add_session_at("upgrade_app", "upgrade_user", "after_upgrade", [move e2], .None, 1791974460000)?
+            let both = svc.search_at(SqliteMemorySearchRequest {
+                app_name: "upgrade_app"
+                user_id: "upgrade_user"
+                query: "harbour"
+                limit: .Some(10)
+                min_score: .None
+                project_id: .None
+            }, 1791974460000)?
+            assert both.entries.len() == 2
+
+            let del_cnt = svc.delete_session("upgrade_app", "upgrade_user", "upgrade_session")?
+            assert del_cnt == 1
+            let after_del = svc.search_at(SqliteMemorySearchRequest {
+                app_name: "upgrade_app"
+                user_id: "upgrade_user"
+                query: "harbour"
+                limit: .Some(10)
+                min_score: .None
+                project_id: .None
+            }, 1791974460000)?
+            assert after_del.entries.len() == 1
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+// ===========================================================================
+// PART 7: `adk-memory/src/sqlite.rs` PARITY (FTS5, expiry, projects, import_json)
+// ===========================================================================
+
+test "sqlite_memory: fts5_match_query, ordinary/operator text, project isolation, expiry, and import_json" {
+    assert fts5_match_query("what's my name?") == .Some("\"what's\" \"my\" \"name?\"")
+    assert fts5_match_query("rust AND programming OR NOT NEAR") == .Some("\"rust\" \"programming\"")
+    assert fts5_match_query("say \"hi") == .Some("\"say\" \"\"\"hi\"")
+    assert fts5_match_query("rust* ^start col:value (x)") == .Some("\"rust*\" \"^start\" \"col:value\" \"(x)\"")
+    for empty_q in ["", "   ", "?", "*", "AND", "OR NOT", "\""] {
+        assert fts5_match_query(empty_q).is_none()
+    }
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_sql_mem_")?
+        let db = std.path.join(tmp.path(), "memory.db")
+        let res = try {
+            // Passes shared badk_memory conformance suite
+            provide { SqliteMemoryStoreLayer(db.clone()) } {
+                badk_memory.run_memory_conformance_tests()?
+            }
+
+            let svc = SqliteMemoryStore.open_memory()?.with_default_ttl_ms(60000)
+            defer svc.close()
+            svc.migrate()?
+            svc.health_check()?
+            assert svc.supports_project_scoping()
+
+            let t0: i64 = 1700000000000
+            svc.add_session_at("app", "u1", "s1", [
+                badk_core.MemoryEntry { id: "g1", content: badk_core.Content.with_text(.User, "what's my name? It is Alice"), author: "user", timestamp_ms: t0, metadata: Map.new() },
+                badk_core.MemoryEntry { id: "g2", content: badk_core.Content.with_text(.User, "rust programming is fun"), author: "user", timestamp_ms: t0 + 100, metadata: Map.new() },
+            ], .None, t0)?
+            svc.add_session_to_project_at(
+                SqliteMemoryProjectScope { app_name: "app", user_id: "u1", project_id: "proj-a" },
+                "s1",
+                [
+                    badk_core.MemoryEntry { id: "p1", content: badk_core.Content.with_text(.User, "project alpha deadline rust"), author: "user", timestamp_ms: t0 + 200, metadata: Map.new() },
+                ],
+                .None,
+                t0,
+            )?
+            svc.add_session_to_project_at(
+                SqliteMemoryProjectScope { app_name: "app", user_id: "u1", project_id: "proj-b" },
+                "s1",
+                [
+                    badk_core.MemoryEntry { id: "p2", content: badk_core.Content.with_text(.User, "project beta secret rust"), author: "user", timestamp_ms: t0 + 300, metadata: Map.new() },
+                ],
+                .None,
+                t0,
+            )?
+
+            // FTS5 operator queries never fail
+            for q in ["*", "?", "AND", "OR", "NOT rust", "rust OR python", "\"unbalanced", "NEAR(rust fun)", "(rust", "-rust +fun"] {
+                let _ = svc.search_at(SqliteMemorySearchRequest {
+                    app_name: "app", user_id: "u1", query: q.clone(), limit: .Some(10), min_score: .None, project_id: .None
+                }, t0 + 1000)?
+            }
+
+            // Project isolation: proj-a sees global g2 + proj-a p1, never proj-b p2
+            let pa = svc.search_at(SqliteMemorySearchRequest {
+                app_name: "app", user_id: "u1", query: "rust", limit: .Some(10), min_score: .None, project_id: .Some("proj-a")
+            }, t0 + 1000)?
+            assert pa.entries.len() == 2
+            for e in pa.entries { assert e.id != "p2" }
+
+            // Delete entries in project & global
+            assert svc.delete_entries_in_project(
+                SqliteMemoryProjectScope { app_name: "app", user_id: "u1", project_id: "proj-a" },
+                "project deadline",
+            )? == 1
+            assert svc.delete_entries("app", "u1", "what's my name?")? == 1
+            assert svc.delete_project("app", "u1", "proj-b")? == 1
+
+            // Expiry: after TTL (t0 + 60000), g2 is invisible and purged by purge_expired_at
+            let expired_search = svc.search_at(SqliteMemorySearchRequest {
+                app_name: "app", user_id: "u1", query: "rust", limit: .Some(10), min_score: .None, project_id: .None
+            }, t0 + 60001)?
+            assert expired_search.entries.is_empty()
+            assert svc.purge_expired_at(t0 + 60001)? == 1
+
+            // import_json round-trip
+            let jf = std.path.join(tmp.path(), "import.json")
+            try { std.sys.write_text(jf, "[{\"content\":\"imported harbour note\",\"author\":\"user\",\"app_name\":\"imp\",\"user_id\":\"u9\"}]")? } catch {
+                _ => fail badk_core.AdkError.memory("write_text failed")
+            }
+            assert svc.import_json(jf)? == 1
+            assert svc.export_user("imp", "u9")?.len() == 1
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+// ===========================================================================
+// PART 8: REAL `pkg/kv` CONFORMANCE & RESTART DURABILITY TESTS
+// ===========================================================================
+
+test "kv_store: KvSessionLayer passes badk_session conformance and persists across reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_kv_sess_")?
+        let dir1 = std.path.join(tmp.path(), "conf_sess")
+        let dir2 = std.path.join(tmp.path(), "restart_sess")
+        let res = try {
+            provide { KvSessionLayer(dir1) } {
+                badk_session.run_session_conformance_tests()?
+            }
+            let id = p_id("kv_app", "u1", "s1")?
+            {
+                let st1 = KvSessionStore.open(dir2)?
+                defer st1.close()
+                let init: Map<str, badk_core.JsonValue> = Map.new()
+                init.insert("app:env", badk_core.JsonValue.from_str("prod"))
+                init.insert("user:tier", badk_core.JsonValue.from_str("pro"))
+                init.insert("topic", badk_core.JsonValue.from_str("kv"))
+                let _ = st1.create(id, init)?
+                st1.append_event(id, p_event("e1", "inv1", "user", "hello kv", 5000, Map.new()))?
+            }
+
+            let st2 = KvSessionStore.open(dir2)?
+            defer st2.close()
+            let loaded = st2.get(id)?
+            assert loaded.events.len() == 1
+            assert loaded.state.get_cloned("app:env") == .Some(badk_core.JsonValue.from_str("prod"))
+            assert loaded.state.get_cloned("user:tier") == .Some(badk_core.JsonValue.from_str("pro"))
+            assert loaded.state.get_cloned("topic") == .Some(badk_core.JsonValue.from_str("kv"))
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "kv_store: KvMemoryLayer passes badk_memory conformance, multi-word overlap, project/expiry, and restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_kv_mem_")?
+        let dir1 = std.path.join(tmp.path(), "conf_mem")
+        let dir2 = std.path.join(tmp.path(), "restart_mem")
+        let res = try {
+            provide { KvMemoryLayer(dir1) } {
+                badk_memory.run_memory_conformance_tests()?
+            }
+            let app = try { badk_core.AppName.from_str("kv_mem")? } catch { _ => fail badk_core.AdkError.memory("bad app") }
+            let u1 = try { badk_core.UserId.from_str("u1")? } catch { _ => fail badk_core.AdkError.memory("bad u1") }
+            {
+                let m1 = KvMemoryStore.open(dir2)?
+                defer m1.close()
+                m1.add_entries_scoped(app, u1, [
+                    badk_core.MemoryEntry { id: "e1", content: badk_core.Content.with_text(.User, "refund processed quickly"), author: "user", timestamp_ms: 100, metadata: Map.new() },
+                    badk_core.MemoryEntry { id: "e2", content: badk_core.Content.with_text(.User, "only processing here"), author: "user", timestamp_ms: 200, metadata: Map.new() },
+                ], .None, .Some(10000))?
+                m1.add_entries_scoped(app, u1, [
+                    badk_core.MemoryEntry { id: "p1", content: badk_core.Content.with_text(.User, "project scoped refund"), author: "user", timestamp_ms: 300, metadata: Map.new() },
+                ], .Some("proj-1"), .None)?
+            }
+
+            let m2 = KvMemoryStore.open(dir2)?
+            defer m2.close()
+            let r1 = m2.search_scoped(app, u1, "processing refund", .None, 10, .Some(5000))?
+            assert r1.entries.len() == 2
+            assert r1.entries[0].id == "e1"
+            assert r1.entries[1].id == "e2"
+            let r_proj = m2.search_scoped(app, u1, "refund", .Some("proj-1"), 10, .Some(5000))?
+            assert r_proj.entries.len() == 2
+            let r_exp = m2.search_scoped(app, u1, "refund", .None, 10, .Some(20000))?
+            assert r_exp.entries.is_empty()
+            assert m2.delete_user(app, u1)? == 3
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}
+
+test "kv_store: KvArtifactLayer and KvArtifactStore versioned CRUD, user: sharing, and restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badk_kv_art_")?
+        let dir = std.path.join(tmp.path(), "art_db")
+        let res = try {
+            let s1 = p_id("art_app", "u1", "s1")?
+            let s2 = p_id("art_app", "u1", "s2")?
+            provide { KvArtifactLayer(dir.clone()) } {
+                assert badk_core.ArtifactService.save(s1, "notes.txt", .Text { text: "v1" })? == 1
+                assert badk_core.ArtifactService.save(s1, "notes.txt", .Text { text: "v2" })? == 2
+                assert badk_core.ArtifactService.save(s1, "user:cfg.json", .Text { text: "shared1" })? == 1
+                assert badk_core.ArtifactService.load(s1, "notes.txt", .Some(1))? == .Text { text: "v1" }
+                assert badk_core.ArtifactService.load(s1, "notes.txt", .None)? == .Text { text: "v2" }
+                assert badk_core.ArtifactService.load(s2, "user:cfg.json", .None)? == .Text { text: "shared1" }
+                assert (try badk_core.ArtifactService.load(s2, "notes.txt", .None)) is .Err(e) && e.category == .NotFound
+                assert (try badk_core.ArtifactService.save(s1, "../escape.txt", .Text { text: "bad" })) is .Err(e) && e.category == .InvalidInput
+                let listed = badk_core.ArtifactService.list(s1)?
+                assert listed == ["notes.txt", "user:cfg.json"]
+            }
+
+            // Reopen from disk and verify versions + delete
+            let st = KvArtifactStore.open(dir)?
+            defer st.close()
+            assert st.list_versions(s1, "notes.txt")? == [1u64, 2u64]
+            assert st.load(s2, "user:cfg.json", .Some(1))? == .Text { text: "shared1" }
+            st.delete(s1, "notes.txt")?
+            assert (try st.load(s1, "notes.txt", .None)) is .Err(e) && e.category == .NotFound
+        }
+        let _ = try tmp.close()
+        expect_test_ok(res)?
+    }
+}

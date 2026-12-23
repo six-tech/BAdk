@@ -1,0 +1,1033 @@
+/// SQLite-backed `badk_core.SubjectRegistry` and `badk_core.ConsentStore` ported from
+/// `adk-session/src/subject_sql.rs`, with full `badk_core` conformance harness layers.
+namespace badk_storage
+
+priv const SUBJECT_SQL_CODE: str = "session.subject_store.storage"
+priv const SUBJECT_REGISTRY_TABLE: str = "_adk_subject_migrations"
+
+priv const SUBJECT_MIGRATION_V1_SQL: str = """
+CREATE TABLE IF NOT EXISTS adk_subjects (
+    subject_key TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    pseudonym TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL,
+    linked_to TEXT,
+    linked_to_subject TEXT,
+    linked_at_us BIGINT,
+    created_at_us BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS adk_subjects_linked_to ON adk_subjects (linked_to);
+CREATE TABLE IF NOT EXISTS adk_consent_records (
+    id TEXT PRIMARY KEY,
+    subject_key TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    granted_at_us BIGINT NOT NULL,
+    expires_at_us BIGINT,
+    revoked_at_us BIGINT,
+    evidence TEXT
+);
+CREATE INDEX IF NOT EXISTS adk_consent_records_subject
+    ON adk_consent_records (subject_key, granted_at_us, id);
+"""
+
+priv fn subject_sql_migrations() -> Vec<SqlMigrationStep> {
+    [
+        SqlMigrationStep {
+            version: 1
+            description: "create subject registry and consent tables"
+            sql: SUBJECT_MIGRATION_V1_SQL
+        },
+    ]
+}
+
+priv fn subject_key(subject: badk_core.SubjectRef) -> str {
+    "${subject.kind.as_str_view()}:${subject.id}"
+}
+
+priv fn decode_subject_json(raw: view str, col: view str) -> badk_core.SubjectRef fails { badk_core.AdkError } {
+    let jv = try { badk_core.JsonValue.parse(raw)? } catch {
+        _ => fail durable_storage_error(SUBJECT_SQL_CODE, "column '${col}' is corrupt JSON")
+    }
+    try { badk_core.SubjectRef.from_json_value(jv)? } catch {
+        _ => fail durable_storage_error(SUBJECT_SQL_CODE, "column '${col}' is not a valid SubjectRef")
+    }
+}
+
+priv fn decode_subject_row(rs: bsqlite.RowSet, row: u64) -> badk_core.SubjectRecord fails { badk_core.AdkError } {
+    let subj = decode_subject_json(row_str(rs, row, 0), "subject")?
+    let pseudonym = row_str(rs, row, 1)
+    let state_s = row_str(rs, row, 2)
+    let state = badk_core.SubjectState.from_str(state_s)
+        ?? fail durable_storage_error(SUBJECT_SQL_CODE, "column 'state' is corrupt: ${state_s}")
+    let linked_to: Option<badk_core.SubjectRef> = match row_opt_str(rs, row, 3) {
+        .Some(raw) => .Some(decode_subject_json(raw, "linked_to_subject")?)
+        .None => .None
+    }
+    let linked_at: Option<badk_core.UtcTimestamp> = match row_opt_i64(rs, row, 4) {
+        .Some(us) => .Some(durable_from_micros(SUBJECT_SQL_CODE, "linked_at_us", us)?)
+        .None => .None
+    }
+    let created_at = durable_from_micros(SUBJECT_SQL_CODE, "created_at_us", row_i64(rs, row, 5))?
+    badk_core.SubjectRecord {
+        subject: subj
+        pseudonym
+        state
+        linked_to
+        linked_at
+        created_at
+    }
+}
+
+priv fn decode_consent_row(rs: bsqlite.RowSet, row: u64) -> badk_core.ConsentRecord fails { badk_core.AdkError } {
+    let id = row_str(rs, row, 0)
+    let subj = decode_subject_json(row_str(rs, row, 1), "subject")?
+    let purpose = badk_core.ConsentPurpose.from_str(row_str(rs, row, 2))
+    let policy_version = row_str(rs, row, 3)
+    let granted_at = durable_from_micros(SUBJECT_SQL_CODE, "granted_at_us", row_i64(rs, row, 4))?
+    let expires_at: Option<badk_core.UtcTimestamp> = match row_opt_i64(rs, row, 5) {
+        .Some(us) => .Some(durable_from_micros(SUBJECT_SQL_CODE, "expires_at_us", us)?)
+        .None => .None
+    }
+    let revoked_at: Option<badk_core.UtcTimestamp> = match row_opt_i64(rs, row, 6) {
+        .Some(us) => .Some(durable_from_micros(SUBJECT_SQL_CODE, "revoked_at_us", us)?)
+        .None => .None
+    }
+    let evidence: Option<badk_core.ConsentEvidence> = match row_opt_str(rs, row, 7) {
+        .Some(raw) => {
+            let jv = try { badk_core.JsonValue.parse(raw)? } catch {
+                _ => fail durable_storage_error(SUBJECT_SQL_CODE, "column 'evidence' is corrupt JSON")
+            }
+            let ev = try { badk_core.ConsentEvidence.from_json_value(jv)? } catch {
+                _ => fail durable_storage_error(SUBJECT_SQL_CODE, "column 'evidence' is invalid")
+            }
+            .Some(move ev)
+        }
+        .None => .None
+    }
+    badk_core.ConsentRecord {
+        id
+        subject: subj
+        purpose
+        policy_version
+        granted_at
+        expires_at
+        revoked_at
+        evidence
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SqliteSubjectRegistry`
+// ---------------------------------------------------------------------------
+
+/// SQLite-backed `badk_core.SubjectRegistry`.
+pub linear struct SqliteSubjectRegistry {
+    priv pool: SqlitePool
+}
+
+/// Connects to a SQLite database URL or path for subject registry storage.
+/// Call `migrate()` before first use.
+pub fn SqliteSubjectRegistry.new(url_or_path: view str) -> SqliteSubjectRegistry needs { std.sys.Fs } fails { badk_core.AdkError } {
+    SqliteSubjectRegistry { pool: SqlitePool.open(url_or_path)? }
+}
+
+/// Opens a fresh private in-memory `SqliteSubjectRegistry`.
+pub fn SqliteSubjectRegistry.open_memory() -> SqliteSubjectRegistry fails { badk_core.AdkError } {
+    SqliteSubjectRegistry { pool: SqlitePool.open_memory()? }
+}
+
+/// Wraps an existing `SqlitePool`.
+pub fn SqliteSubjectRegistry.from_pool(move pool: SqlitePool) -> SqliteSubjectRegistry {
+    SqliteSubjectRegistry { pool }
+}
+
+/// Consumes this registry and returns its underlying `SqlitePool`.
+pub fn SqliteSubjectRegistry.into_pool(move me: SqliteSubjectRegistry) -> SqlitePool {
+    let SqliteSubjectRegistry { pool } = me
+    pool
+}
+
+/// Closes this registry's underlying `SqlitePool`.
+pub fn SqliteSubjectRegistry.close(move me: SqliteSubjectRegistry) needs { std.sys.Fs } {
+    let SqliteSubjectRegistry { pool } = me
+    pool.close()
+}
+
+/// Applies the subject registry & consent schema migrations.
+pub fn SqliteSubjectRegistry.migrate(me: SqliteSubjectRegistry) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let steps = subject_sql_migrations()
+    run_sqlite_migrations(me.pool, SUBJECT_REGISTRY_TABLE, steps.view_of(), .None, .Session)?
+}
+
+/// Returns the current schema version of the subject tables.
+pub fn SqliteSubjectRegistry.schema_version(me: SqliteSubjectRegistry) -> i64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    sqlite_schema_version(me.pool, SUBJECT_REGISTRY_TABLE, .Session)?
+}
+
+priv fn sreg_get_on_db(
+    mut db: bsqlite.Database,
+    subject: badk_core.SubjectRef,
+) -> Option<badk_core.SubjectRecord> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rows = db_query_params(
+        mut db,
+        "SELECT subject, pseudonym, state, linked_to_subject, linked_at_us, created_at_us FROM adk_subjects WHERE subject_key = ?1",
+        [bsqlite.OwnedVal.text(subject_key(subject))],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_subject_row(rows, 0)?)
+}
+
+priv fn sreg_insert_if_absent_on_db(
+    mut db: bsqlite.Database,
+    subject: badk_core.SubjectRef,
+    now: badk_core.UtcTimestamp,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (_, created_at_us) = durable_micros(now)
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO adk_subjects (subject_key, subject, pseudonym, state, created_at_us) VALUES (?1, ?2, ?3, 'active', ?4) ON CONFLICT (subject_key) DO NOTHING",
+        [
+            bsqlite.OwnedVal.text(subject_key(subject)),
+            bsqlite.OwnedVal.text(subject.to_json_value().encode()),
+            bsqlite.OwnedVal.text(badk_core.new_pseudonym()),
+            .Int(created_at_us),
+        ],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+}
+
+/// Returns the registered record for `subject`, or `.None`.
+pub fn SqliteSubjectRegistry.get(
+    me: SqliteSubjectRegistry,
+    subject: badk_core.SubjectRef,
+) -> Option<badk_core.SubjectRecord> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Session) { mut db =>
+        sreg_get_on_db(mut db, subject)?
+    }?
+}
+
+/// Registers `subject` once at `now` if absent, returning its record.
+pub fn SqliteSubjectRegistry.ensure_at(
+    me: SqliteSubjectRegistry,
+    subject: badk_core.SubjectRef,
+    now: badk_core.UtcTimestamp,
+) -> badk_core.SubjectRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Session, SUBJECT_SQL_CODE) { mut db =>
+        sreg_insert_if_absent_on_db(mut db, subject, now)?
+        match sreg_get_on_db(mut db, subject)? {
+            .Some(rec) => rec
+            .None => fail durable_storage_error(SUBJECT_SQL_CODE, "subject was written but did not read back")
+        }
+    }?
+}
+
+/// Registers `subject` once using host clock if absent, returning its record.
+pub fn SqliteSubjectRegistry.ensure(
+    me: SqliteSubjectRegistry,
+    subject: badk_core.SubjectRef,
+) -> badk_core.SubjectRecord needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    me.ensure_at(subject, badk_core.SystemClock.new().now_host())?
+}
+
+/// Resolves `pseudonym` back to its `SubjectRef`, if registered.
+pub fn SqliteSubjectRegistry.by_pseudonym(
+    me: SqliteSubjectRegistry,
+    pseudonym: view str,
+) -> Option<badk_core.SubjectRef> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rows = me.pool.query(
+        "SELECT subject FROM adk_subjects WHERE pseudonym = ?1",
+        [bsqlite.OwnedVal.text(pseudonym.to_owned())],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_subject_json(row_str(rows, 0, 0), "subject")?)
+}
+
+/// Links `visitor` to `identified` at `now` (one-time link, blocked if either is `Erasing`).
+pub fn SqliteSubjectRegistry.link_at(
+    me: SqliteSubjectRegistry,
+    visitor: badk_core.SubjectRef,
+    identified: badk_core.SubjectRef,
+    now: badk_core.UtcTimestamp,
+) -> badk_core.SubjectRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    badk_core.validate_link(visitor, identified)?
+    me.pool.with_tx(.Session, SUBJECT_SQL_CODE) { mut db =>
+        if sreg_get_on_db(mut db, visitor)? is .Some(vr) {
+            if vr.state == .Erasing {
+                fail badk_core.erasing_error(visitor)
+            }
+            if vr.linked_to.is_some() {
+                fail badk_core.link_consumed_error()
+            }
+        }
+        if sreg_get_on_db(mut db, identified)? is .Some(ir) {
+            if ir.state == .Erasing {
+                fail badk_core.erasing_error(identified)
+            }
+        }
+        sreg_insert_if_absent_on_db(mut db, identified, now)?
+        sreg_insert_if_absent_on_db(mut db, visitor, now)?
+        let (_, linked_at_us) = durable_micros(now)
+        let changed = db_exec_params(
+            mut db,
+            "UPDATE adk_subjects SET linked_to = ?1, linked_to_subject = ?2, linked_at_us = ?3 WHERE subject_key = ?4 AND linked_to IS NULL AND state = 'active'",
+            [
+                bsqlite.OwnedVal.text(subject_key(identified)),
+                bsqlite.OwnedVal.text(identified.to_json_value().encode()),
+                .Int(linked_at_us),
+                bsqlite.OwnedVal.text(subject_key(visitor)),
+            ],
+            .Session,
+            SUBJECT_SQL_CODE,
+        )?
+        let rec = match sreg_get_on_db(mut db, visitor)? {
+            .Some(r) => r
+            .None => fail durable_storage_error(SUBJECT_SQL_CODE, "visitor was written but did not read back")
+        }
+        if changed == 0 {
+            if rec.state == .Erasing {
+                fail badk_core.erasing_error(visitor)
+            } else {
+                fail badk_core.link_consumed_error()
+            }
+        }
+        rec
+    }?
+}
+
+/// Links `visitor` to `identified` using host clock.
+pub fn SqliteSubjectRegistry.link(
+    me: SqliteSubjectRegistry,
+    visitor: badk_core.SubjectRef,
+    identified: badk_core.SubjectRef,
+) -> badk_core.SubjectRecord needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    me.link_at(visitor, identified, badk_core.SystemClock.new().now_host())?
+}
+
+/// Returns every visitor linked to `identified`, sorted ascending by `subject_key`.
+pub fn SqliteSubjectRegistry.linked(
+    me: SqliteSubjectRegistry,
+    identified: badk_core.SubjectRef,
+) -> Vec<badk_core.SubjectRef> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rows = me.pool.query(
+        "SELECT subject FROM adk_subjects WHERE linked_to = ?1 ORDER BY subject_key ASC",
+        [bsqlite.OwnedVal.text(subject_key(identified))],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+    let out: Vec<badk_core.SubjectRef> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(decode_subject_json(row_str(rows, i, 0), "subject")?)
+        i += 1
+    }
+    out
+}
+
+/// Sets the lifecycle `state` of `subject` at `now` (inserting it if absent).
+pub fn SqliteSubjectRegistry.set_state_at(
+    me: SqliteSubjectRegistry,
+    subject: badk_core.SubjectRef,
+    state: badk_core.SubjectState,
+    now: badk_core.UtcTimestamp,
+) -> badk_core.SubjectRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Session, SUBJECT_SQL_CODE) { mut db =>
+        let (_, created_at_us) = durable_micros(now)
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO adk_subjects (subject_key, subject, pseudonym, state, created_at_us) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (subject_key) DO UPDATE SET state = excluded.state",
+            [
+                bsqlite.OwnedVal.text(subject_key(subject)),
+                bsqlite.OwnedVal.text(subject.to_json_value().encode()),
+                bsqlite.OwnedVal.text(badk_core.new_pseudonym()),
+                bsqlite.OwnedVal.text(state.as_str_view().to_owned()),
+                .Int(created_at_us),
+            ],
+            .Session,
+            SUBJECT_SQL_CODE,
+        )?
+        match sreg_get_on_db(mut db, subject)? {
+            .Some(rec) => rec
+            .None => fail durable_storage_error(SUBJECT_SQL_CODE, "subject was written but did not read back")
+        }
+    }?
+}
+
+/// Sets the lifecycle `state` of `subject` using host clock.
+pub fn SqliteSubjectRegistry.set_state(
+    me: SqliteSubjectRegistry,
+    subject: badk_core.SubjectRef,
+    state: badk_core.SubjectState,
+) -> badk_core.SubjectRecord needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    me.set_state_at(subject, state, badk_core.SystemClock.new().now_host())?
+}
+
+/// Forgets `subject`, its pseudonym, and its link, returning true if a row was removed.
+pub fn SqliteSubjectRegistry.remove(
+    me: SqliteSubjectRegistry,
+    subject: badk_core.SubjectRef,
+) -> bool needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let ch = me.pool.exec(
+        "DELETE FROM adk_subjects WHERE subject_key = ?1",
+        [bsqlite.OwnedVal.text(subject_key(subject))],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+    ch > 0
+}
+
+priv fn open_sqlite_sreg_ch(url_or_path: str) -> std.sync.Channel<SqliteSubjectRegistry> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let reg = SqliteSubjectRegistry.new(url_or_path)?
+    errdefer reg.close()
+    reg.migrate()?
+    let ch: std.sync.Channel<SqliteSubjectRegistry> = std.sync.Channel.new(1)
+    put_sqlite_sreg_ch(ch, move reg)
+    ch
+}
+
+priv fn take_sqlite_sreg_ch(ch: std.sync.Channel<SqliteSubjectRegistry>) -> SqliteSubjectRegistry fails { badk_core.AdkError } {
+    ch.recv() ?? fail durable_storage_error(SUBJECT_SQL_CODE, "SQLite subject registry layer closed")
+}
+
+priv fn put_sqlite_sreg_ch(ch: std.sync.Channel<SqliteSubjectRegistry>, move reg: SqliteSubjectRegistry) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<SqliteSubjectRegistry>(ch, move reg) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => item.close()
+            std.sync.SendError.Closed { item } => item.close()
+        }
+    }
+}
+
+priv fn close_sqlite_sreg_ch(move ch: std.sync.Channel<SqliteSubjectRegistry>) needs { std.sys.Fs } {
+    let items = std.sync.Channel.into_vec<SqliteSubjectRegistry>(move ch)
+    for reg in move items { reg.close() }
+}
+
+/// Shareable service layer exposing `SqliteSubjectRegistry` as `badk_core.SubjectRegistry`.
+pub layer SqliteSubjectRegistryLayer(
+    url_or_path: str,
+): badk_core.SubjectRegistry needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let ch: std.sync.Channel<SqliteSubjectRegistry> = open_sqlite_sreg_ch(url_or_path)?
+    defer close_sqlite_sreg_ch(move ch)
+    fn get(subject: badk_core.SubjectRef) -> Option<badk_core.SubjectRecord> fails { badk_core.AdkError } {
+        let reg = take_sqlite_sreg_ch(ch)?
+        defer put_sqlite_sreg_ch(ch, move reg)
+        reg.get(subject)?
+    }
+    fn ensure(subject: badk_core.SubjectRef) -> badk_core.SubjectRecord fails { badk_core.AdkError } {
+        let reg = take_sqlite_sreg_ch(ch)?
+        defer put_sqlite_sreg_ch(ch, move reg)
+        reg.ensure(subject)?
+    }
+    fn by_pseudonym(pseudonym: str) -> Option<badk_core.SubjectRef> fails { badk_core.AdkError } {
+        let reg = take_sqlite_sreg_ch(ch)?
+        defer put_sqlite_sreg_ch(ch, move reg)
+        reg.by_pseudonym(pseudonym)?
+    }
+    fn link(visitor: badk_core.SubjectRef, identified: badk_core.SubjectRef) -> badk_core.SubjectRecord fails { badk_core.AdkError } {
+        let reg = take_sqlite_sreg_ch(ch)?
+        defer put_sqlite_sreg_ch(ch, move reg)
+        reg.link(visitor, identified)?
+    }
+    fn linked(identified: badk_core.SubjectRef) -> Vec<badk_core.SubjectRef> fails { badk_core.AdkError } {
+        let reg = take_sqlite_sreg_ch(ch)?
+        defer put_sqlite_sreg_ch(ch, move reg)
+        reg.linked(identified)?
+    }
+    fn set_state(subject: badk_core.SubjectRef, state: badk_core.SubjectState) -> badk_core.SubjectRecord fails { badk_core.AdkError } {
+        let reg = take_sqlite_sreg_ch(ch)?
+        defer put_sqlite_sreg_ch(ch, move reg)
+        reg.set_state(subject, state)?
+    }
+    fn remove(subject: badk_core.SubjectRef) -> bool fails { badk_core.AdkError } {
+        let reg = take_sqlite_sreg_ch(ch)?
+        defer put_sqlite_sreg_ch(ch, move reg)
+        reg.remove(subject)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SqliteConsentStore`
+// ---------------------------------------------------------------------------
+
+/// SQLite-backed `badk_core.ConsentStore`.
+pub linear struct SqliteConsentStore {
+    priv pool: SqlitePool
+}
+
+/// Connects to a SQLite database URL or path for consent storage.
+/// Call `migrate()` before first use.
+pub fn SqliteConsentStore.new(url_or_path: view str) -> SqliteConsentStore needs { std.sys.Fs } fails { badk_core.AdkError } {
+    SqliteConsentStore { pool: SqlitePool.open(url_or_path)? }
+}
+
+/// Opens a fresh private in-memory `SqliteConsentStore`.
+pub fn SqliteConsentStore.open_memory() -> SqliteConsentStore fails { badk_core.AdkError } {
+    SqliteConsentStore { pool: SqlitePool.open_memory()? }
+}
+
+/// Wraps an existing `SqlitePool`.
+pub fn SqliteConsentStore.from_pool(move pool: SqlitePool) -> SqliteConsentStore {
+    SqliteConsentStore { pool }
+}
+
+/// Consumes this consent store and returns its underlying `SqlitePool`.
+pub fn SqliteConsentStore.into_pool(move me: SqliteConsentStore) -> SqlitePool {
+    let SqliteConsentStore { pool } = me
+    pool
+}
+
+/// Closes this consent store's underlying `SqlitePool`.
+pub fn SqliteConsentStore.close(move me: SqliteConsentStore) needs { std.sys.Fs } {
+    let SqliteConsentStore { pool } = me
+    pool.close()
+}
+
+/// Applies the subject & consent schema migrations.
+pub fn SqliteConsentStore.migrate(me: SqliteConsentStore) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let steps = subject_sql_migrations()
+    run_sqlite_migrations(me.pool, SUBJECT_REGISTRY_TABLE, steps.view_of(), .None, .Session)?
+}
+
+/// Stores `record`, failing with `consent.conflict` if `record.id` already exists.
+pub fn SqliteConsentStore.grant(
+    me: SqliteConsentStore,
+    move record: badk_core.ConsentRecord,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (_, granted_us) = durable_micros(record.granted_at)
+    let expires_us: Option<i64> = match record.expires_at {
+        .Some(t) => .Some(durable_micros(t).1)
+        .None => .None
+    }
+    let revoked_us: Option<i64> = match record.revoked_at {
+        .Some(t) => .Some(durable_micros(t).1)
+        .None => .None
+    }
+    let ev_json: Option<str> = match record.evidence {
+        .Some(e) => .Some(e.to_json_value().encode())
+        .None => .None
+    }
+    let inserted = me.pool.exec(
+        "INSERT INTO adk_consent_records (id, subject_key, subject, purpose, policy_version, granted_at_us, expires_at_us, revoked_at_us, evidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT (id) DO NOTHING",
+        [
+            bsqlite.OwnedVal.text(record.id),
+            bsqlite.OwnedVal.text(subject_key(record.subject)),
+            bsqlite.OwnedVal.text(record.subject.to_json_value().encode()),
+            bsqlite.OwnedVal.text(record.purpose.as_str_view().to_owned()),
+            bsqlite.OwnedVal.text(record.policy_version),
+            .Int(granted_us),
+            opt_int_val(expires_us),
+            opt_int_val(revoked_us),
+            opt_text_val(ev_json),
+        ],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+    if inserted == 0 {
+        fail badk_core.consent_conflict_error(record.id)
+    }
+}
+
+/// Returns the consent record with `id`, if present.
+pub fn SqliteConsentStore.get(
+    me: SqliteConsentStore,
+    id: view str,
+) -> Option<badk_core.ConsentRecord> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rows = me.pool.query(
+        "SELECT id, subject, purpose, policy_version, granted_at_us, expires_at_us, revoked_at_us, evidence FROM adk_consent_records WHERE id = ?1",
+        [bsqlite.OwnedVal.text(id.to_owned())],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_consent_row(rows, 0)?)
+}
+
+/// Returns every consent record of `subject`, oldest grant first (ties broken by `id`).
+pub fn SqliteConsentStore.for_subject(
+    me: SqliteConsentStore,
+    subject: badk_core.SubjectRef,
+) -> Vec<badk_core.ConsentRecord> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rows = me.pool.query(
+        "SELECT id, subject, purpose, policy_version, granted_at_us, expires_at_us, revoked_at_us, evidence FROM adk_consent_records WHERE subject_key = ?1 ORDER BY granted_at_us ASC, id ASC",
+        [bsqlite.OwnedVal.text(subject_key(subject))],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+    let out: Vec<badk_core.ConsentRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(decode_consent_row(rows, i)?)
+        i += 1
+    }
+    out
+}
+
+/// Revokes record `id` at `at` (preserving its first revocation time if already revoked).
+pub fn SqliteConsentStore.revoke(
+    me: SqliteConsentStore,
+    id: view str,
+    at: badk_core.UtcTimestamp,
+) -> Option<badk_core.ConsentRecord> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (_, at_us) = durable_micros(at)
+    let _ = me.pool.exec(
+        "UPDATE adk_consent_records SET revoked_at_us = ?1 WHERE id = ?2 AND revoked_at_us IS NULL",
+        [.Int(at_us), bsqlite.OwnedVal.text(id.to_owned())],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+    me.get(id)?
+}
+
+/// Revokes every record of `subject` live at `at` for `purpose` (or all purposes when `.None`).
+pub fn SqliteConsentStore.revoke_purpose(
+    me: SqliteConsentStore,
+    subject: badk_core.SubjectRef,
+    purpose: Option<badk_core.ConsentPurpose>,
+    at: badk_core.UtcTimestamp,
+) -> Vec<badk_core.ConsentRecord> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let existing = me.for_subject(subject)?
+    let revoked: Vec<badk_core.ConsentRecord> = []
+    let i: u64 = 0
+    while i < existing.len() {
+        let rec = existing[i]
+        let matches_purpose = match purpose {
+            .None => true
+            .Some(p) => rec.purpose == p
+        }
+        if rec.is_live(at) && matches_purpose {
+            if me.revoke(rec.id, at)? is .Some(r) {
+                revoked.push(move r)
+            }
+        }
+        i += 1
+    }
+    revoked
+}
+
+/// Returns the most recent consent record of `subject` live at `at` for `purpose`.
+pub fn SqliteConsentStore.live(
+    me: SqliteConsentStore,
+    subject: badk_core.SubjectRef,
+    purpose: badk_core.ConsentPurpose,
+    at: badk_core.UtcTimestamp,
+) -> Option<badk_core.ConsentRecord> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let records = me.for_subject(subject)?
+    let i = records.len()
+    while i > 0 {
+        i -= 1
+        if records[i].purpose == purpose && records[i].is_live(at) {
+            return .Some(records[i].clone())
+        }
+    }
+    .None
+}
+
+/// Erases every consent record belonging to `subject` and returns how many were removed.
+pub fn SqliteConsentStore.erase(
+    me: SqliteConsentStore,
+    subject: badk_core.SubjectRef,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let ch = me.pool.exec(
+        "DELETE FROM adk_consent_records WHERE subject_key = ?1",
+        [bsqlite.OwnedVal.text(subject_key(subject))],
+        .Session,
+        SUBJECT_SQL_CODE,
+    )?
+    if ch < 0 { 0 } else { ch.to_u64() }
+}
+
+priv fn open_sqlite_consent_ch(url_or_path: str) -> std.sync.Channel<SqliteConsentStore> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let store = SqliteConsentStore.new(url_or_path)?
+    errdefer store.close()
+    store.migrate()?
+    let ch: std.sync.Channel<SqliteConsentStore> = std.sync.Channel.new(1)
+    put_sqlite_consent_ch(ch, move store)
+    ch
+}
+
+priv fn take_sqlite_consent_ch(ch: std.sync.Channel<SqliteConsentStore>) -> SqliteConsentStore fails { badk_core.AdkError } {
+    ch.recv() ?? fail durable_storage_error(SUBJECT_SQL_CODE, "SQLite consent store layer closed")
+}
+
+priv fn put_sqlite_consent_ch(ch: std.sync.Channel<SqliteConsentStore>, move store: SqliteConsentStore) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<SqliteConsentStore>(ch, move store) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => item.close()
+            std.sync.SendError.Closed { item } => item.close()
+        }
+    }
+}
+
+priv fn close_sqlite_consent_ch(move ch: std.sync.Channel<SqliteConsentStore>) needs { std.sys.Fs } {
+    let items = std.sync.Channel.into_vec<SqliteConsentStore>(move ch)
+    for store in move items { store.close() }
+}
+
+/// Shareable service layer exposing `SqliteConsentStore` as `badk_core.ConsentStore`.
+pub layer SqliteConsentStoreLayer(
+    url_or_path: str,
+): badk_core.ConsentStore needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let ch: std.sync.Channel<SqliteConsentStore> = open_sqlite_consent_ch(url_or_path)?
+    defer close_sqlite_consent_ch(move ch)
+    fn grant(move record: badk_core.ConsentRecord) fails { badk_core.AdkError } {
+        let store = take_sqlite_consent_ch(ch)?
+        defer put_sqlite_consent_ch(ch, move store)
+        store.grant(move record)?
+    }
+    fn get(id: str) -> Option<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let store = take_sqlite_consent_ch(ch)?
+        defer put_sqlite_consent_ch(ch, move store)
+        store.get(id)?
+    }
+    fn for_subject(subject: badk_core.SubjectRef) -> Vec<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let store = take_sqlite_consent_ch(ch)?
+        defer put_sqlite_consent_ch(ch, move store)
+        store.for_subject(subject)?
+    }
+    fn revoke(id: str, at: badk_core.UtcTimestamp) -> Option<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let store = take_sqlite_consent_ch(ch)?
+        defer put_sqlite_consent_ch(ch, move store)
+        store.revoke(id, at)?
+    }
+    fn erase(subject: badk_core.SubjectRef) -> u64 fails { badk_core.AdkError } {
+        let store = take_sqlite_consent_ch(ch)?
+        defer put_sqlite_consent_ch(ch, move store)
+        store.erase(subject)?
+    }
+    fn revoke_purpose(
+        subject: badk_core.SubjectRef,
+        purpose: Option<badk_core.ConsentPurpose>,
+        at: badk_core.UtcTimestamp,
+    ) -> Vec<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let store = take_sqlite_consent_ch(ch)?
+        defer put_sqlite_consent_ch(ch, move store)
+        store.revoke_purpose(subject, purpose, at)?
+    }
+    fn live(
+        subject: badk_core.SubjectRef,
+        purpose: badk_core.ConsentPurpose,
+        at: badk_core.UtcTimestamp,
+    ) -> Option<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let store = take_sqlite_consent_ch(ch)?
+        defer put_sqlite_consent_ch(ch, move store)
+        store.live(subject, purpose, at)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance Harness Layers for `badk_core.run_subject_registry_conformance`
+// and `badk_core.run_consent_store_conformance`
+// ---------------------------------------------------------------------------
+
+priv struct SqliteSregHarnessState {
+    priv db_path: str
+    priv clocks: Map<u64, i64>
+    priv handle_clocks: Map<u64, u64>
+}
+
+priv fn sreg_h_create_clock(
+    st: std.sync.Mutex<SqliteSregHarnessState>,
+    initial: badk_core.UtcTimestamp,
+) -> badk_core.ConformanceClockId {
+    let cid = std.sync.next_unique_id()
+    st.with { mut s => s.clocks.insert(cid, initial.millis) }
+    badk_core.ConformanceClockId { id: cid }
+}
+
+priv fn sreg_h_advance_clock(
+    st: std.sync.Mutex<SqliteSregHarnessState>,
+    clock: badk_core.ConformanceClockId,
+    by_ms: u64,
+) {
+    st.with { mut s =>
+        let cur = s.clocks.get_cloned(clock.id) ?? 0
+        s.clocks.insert(clock.id, badk_core.saturating_add_i64_u64(cur, by_ms))
+    }
+}
+
+priv fn sreg_h_clock_now(
+    st: std.sync.Mutex<SqliteSregHarnessState>,
+    clock: badk_core.ConformanceClockId,
+) -> badk_core.UtcTimestamp {
+    let ms = st.with { mut s => s.clocks.get_cloned(clock.id) ?? 0 }
+    badk_core.UtcTimestamp.from_millis(ms)
+}
+
+priv fn sreg_h_open(
+    st: std.sync.Mutex<SqliteSregHarnessState>,
+    clock: badk_core.ConformanceClockId,
+) -> badk_core.SubjectRegistryHandle needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let path = st.with { mut s => s.db_path.clone() }
+    let reg = SqliteSubjectRegistry.new(path)?
+    defer reg.close()
+    reg.migrate()?
+    let hid = std.sync.next_unique_id()
+    st.with { mut s => s.handle_clocks.insert(hid, clock.id) }
+    badk_core.SubjectRegistryHandle { id: hid }
+}
+
+priv fn sreg_h_close(
+    st: std.sync.Mutex<SqliteSregHarnessState>,
+    handle: badk_core.SubjectRegistryHandle,
+) {
+    st.with { mut s => let _ = s.handle_clocks.remove(handle.id) }
+}
+
+priv fn sreg_h_lookup(
+    st: std.sync.Mutex<SqliteSregHarnessState>,
+    handle: badk_core.SubjectRegistryHandle,
+) -> (str, badk_core.UtcTimestamp) fails { badk_core.AdkError } {
+    let res: Option<(str, i64)> = st.with { mut s =>
+        match s.handle_clocks.get_cloned(handle.id) {
+            .Some(cid) => {
+                let ms = s.clocks.get_cloned(cid) ?? 0
+                .Some((s.db_path.clone(), ms))
+            }
+            .None => .None
+        }
+    }
+    match res {
+        .Some(pair) => (pair.0, badk_core.UtcTimestamp.from_millis(pair.1))
+        .None => fail durable_storage_error(SUBJECT_SQL_CODE, "unknown SqliteSubjectRegistryHandle")
+    }
+}
+
+priv fn make_sreg_harness_state(db_path: str) -> std.sync.Mutex<SqliteSregHarnessState> {
+    std.sync.Mutex.new(SqliteSregHarnessState {
+        db_path: db_path.clone()
+        clocks: Map.new()
+        handle_clocks: Map.new()
+    })
+}
+
+/// File-backed SQLite conformance harness layer for `badk_core.run_subject_registry_conformance`.
+pub layer SqliteSubjectRegistryHarness(
+    db_path: str,
+): badk_core.SubjectRegistryHarness needs { std.sys.Fs } {
+    let state: std.sync.Mutex<SqliteSregHarnessState> = make_sreg_harness_state(db_path)
+    let gate: std.sync.Channel<u64> = new_sqlite_gate()
+    defer close_sqlite_gate(move gate)
+    fn create_clock(initial: badk_core.UtcTimestamp) -> badk_core.ConformanceClockId {
+        sreg_h_create_clock(state, initial)
+    }
+    fn clock_advance_ms(clock: badk_core.ConformanceClockId, by_ms: u64) {
+        sreg_h_advance_clock(state, clock, by_ms)
+    }
+    fn clock_now(clock: badk_core.ConformanceClockId) -> badk_core.UtcTimestamp {
+        sreg_h_clock_now(state, clock)
+    }
+    fn open(clock: badk_core.ConformanceClockId) -> badk_core.SubjectRegistryHandle fails { badk_core.AdkError } {
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        sreg_h_open(state, clock)?
+    }
+    fn close(handle: badk_core.SubjectRegistryHandle) {
+        sreg_h_close(state, handle)
+    }
+    fn get(handle: badk_core.SubjectRegistryHandle, subject: badk_core.SubjectRef) -> Option<badk_core.SubjectRecord> fails { badk_core.AdkError } {
+        let (path, _) = sreg_h_lookup(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let reg = SqliteSubjectRegistry.new(path)?
+        defer reg.close()
+        reg.get(subject)?
+    }
+    fn ensure(handle: badk_core.SubjectRegistryHandle, subject: badk_core.SubjectRef) -> badk_core.SubjectRecord fails { badk_core.AdkError } {
+        let (path, now) = sreg_h_lookup(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let reg = SqliteSubjectRegistry.new(path)?
+        defer reg.close()
+        reg.ensure_at(subject, now)?
+    }
+    fn by_pseudonym(handle: badk_core.SubjectRegistryHandle, pseudonym: str) -> Option<badk_core.SubjectRef> fails { badk_core.AdkError } {
+        let (path, _) = sreg_h_lookup(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let reg = SqliteSubjectRegistry.new(path)?
+        defer reg.close()
+        reg.by_pseudonym(pseudonym)?
+    }
+    fn link(
+        handle: badk_core.SubjectRegistryHandle,
+        visitor: badk_core.SubjectRef,
+        identified: badk_core.SubjectRef,
+    ) -> badk_core.SubjectRecord fails { badk_core.AdkError } {
+        let (path, now) = sreg_h_lookup(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let reg = SqliteSubjectRegistry.new(path)?
+        defer reg.close()
+        reg.link_at(visitor, identified, now)?
+    }
+    fn linked(handle: badk_core.SubjectRegistryHandle, identified: badk_core.SubjectRef) -> Vec<badk_core.SubjectRef> fails { badk_core.AdkError } {
+        let (path, _) = sreg_h_lookup(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let reg = SqliteSubjectRegistry.new(path)?
+        defer reg.close()
+        reg.linked(identified)?
+    }
+    fn set_state(
+        handle: badk_core.SubjectRegistryHandle,
+        subject: badk_core.SubjectRef,
+        st_val: badk_core.SubjectState,
+    ) -> badk_core.SubjectRecord fails { badk_core.AdkError } {
+        let (path, now) = sreg_h_lookup(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let reg = SqliteSubjectRegistry.new(path)?
+        defer reg.close()
+        reg.set_state_at(subject, st_val, now)?
+    }
+    fn remove(handle: badk_core.SubjectRegistryHandle, subject: badk_core.SubjectRef) -> bool fails { badk_core.AdkError } {
+        let (path, _) = sreg_h_lookup(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let reg = SqliteSubjectRegistry.new(path)?
+        defer reg.close()
+        reg.remove(subject)?
+    }
+}
+
+priv struct SqliteConsentHarnessState {
+    priv db_path: str
+    priv handles: Set<u64>
+}
+
+priv fn consent_h_open(
+    st: std.sync.Mutex<SqliteConsentHarnessState>,
+) -> badk_core.ConsentStoreHandle needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let path = st.with { mut s => s.db_path.clone() }
+    let store = SqliteConsentStore.new(path)?
+    defer store.close()
+    store.migrate()?
+    let hid = std.sync.next_unique_id()
+    st.with { mut s => let _ = s.handles.insert(hid) }
+    badk_core.ConsentStoreHandle { id: hid }
+}
+
+priv fn consent_h_close(
+    st: std.sync.Mutex<SqliteConsentHarnessState>,
+    handle: badk_core.ConsentStoreHandle,
+) {
+    st.with { mut s => let _ = s.handles.remove(handle.id) }
+}
+
+priv fn consent_h_path(
+    st: std.sync.Mutex<SqliteConsentHarnessState>,
+    handle: badk_core.ConsentStoreHandle,
+) -> str fails { badk_core.AdkError } {
+    let opt: Option<str> = st.with { mut s =>
+        if s.handles.contains(handle.id) { .Some(s.db_path.clone()) } else { .None }
+    }
+    match opt {
+        .Some(p) => p
+        .None => fail durable_storage_error(SUBJECT_SQL_CODE, "unknown SqliteConsentStoreHandle")
+    }
+}
+
+priv fn make_consent_harness_state(db_path: str) -> std.sync.Mutex<SqliteConsentHarnessState> {
+    std.sync.Mutex.new(SqliteConsentHarnessState {
+        db_path: db_path.clone()
+        handles: Set.new()
+    })
+}
+
+/// File-backed SQLite conformance harness layer for `badk_core.run_consent_store_conformance`.
+pub layer SqliteConsentStoreHarness(
+    db_path: str,
+): badk_core.ConsentStoreHarness needs { std.sys.Fs } {
+    let state: std.sync.Mutex<SqliteConsentHarnessState> = make_consent_harness_state(db_path)
+    let gate: std.sync.Channel<u64> = new_sqlite_gate()
+    defer close_sqlite_gate(move gate)
+    fn open() -> badk_core.ConsentStoreHandle fails { badk_core.AdkError } {
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        consent_h_open(state)?
+    }
+    fn close(handle: badk_core.ConsentStoreHandle) {
+        consent_h_close(state, handle)
+    }
+    fn grant(handle: badk_core.ConsentStoreHandle, move record: badk_core.ConsentRecord) -> () fails { badk_core.AdkError } {
+        let path = consent_h_path(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let store = SqliteConsentStore.new(path)?
+        defer store.close()
+        store.grant(move record)?
+    }
+    fn get(handle: badk_core.ConsentStoreHandle, id: str) -> Option<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let path = consent_h_path(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let store = SqliteConsentStore.new(path)?
+        defer store.close()
+        store.get(id)?
+    }
+    fn for_subject(handle: badk_core.ConsentStoreHandle, subject: badk_core.SubjectRef) -> Vec<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let path = consent_h_path(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let store = SqliteConsentStore.new(path)?
+        defer store.close()
+        store.for_subject(subject)?
+    }
+    fn revoke(handle: badk_core.ConsentStoreHandle, id: str, at: badk_core.UtcTimestamp) -> Option<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let path = consent_h_path(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let store = SqliteConsentStore.new(path)?
+        defer store.close()
+        store.revoke(id, at)?
+    }
+    fn revoke_purpose(
+        handle: badk_core.ConsentStoreHandle,
+        subject: badk_core.SubjectRef,
+        purpose: Option<badk_core.ConsentPurpose>,
+        at: badk_core.UtcTimestamp,
+    ) -> Vec<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let path = consent_h_path(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let store = SqliteConsentStore.new(path)?
+        defer store.close()
+        store.revoke_purpose(subject, purpose, at)?
+    }
+    fn live(
+        handle: badk_core.ConsentStoreHandle,
+        subject: badk_core.SubjectRef,
+        purpose: badk_core.ConsentPurpose,
+        at: badk_core.UtcTimestamp,
+    ) -> Option<badk_core.ConsentRecord> fails { badk_core.AdkError } {
+        let path = consent_h_path(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let store = SqliteConsentStore.new(path)?
+        defer store.close()
+        store.live(subject, purpose, at)?
+    }
+    fn erase(handle: badk_core.ConsentStoreHandle, subject: badk_core.SubjectRef) -> u64 fails { badk_core.AdkError } {
+        let path = consent_h_path(state, handle)?
+        lock_sqlite_gate(gate)
+        defer unlock_sqlite_gate(gate)
+        let store = SqliteConsentStore.new(path)?
+        defer store.close()
+        store.erase(subject)?
+    }
+}

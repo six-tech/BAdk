@@ -44,3 +44,790 @@ pub layer TestNoopCipherLayer: Cipher {
         body.to_owned()
     }
 }
+
+// ===========================================================================
+// Envelope Encryption & SQLite Key Rotation (`rewrap_sqlite`)
+// NOTE: Uses Blood 0.0.19 `std.crypto.sha256` / `std.crypto.hmac_sha256`, which are
+// pre-alpha and unaudited. Keep production key management behind an audited `Cipher` seam.
+// ===========================================================================
+
+/// Wire prefix identifying sealed storage envelopes (matching upstream `adk-enc:v1:`).
+pub const STORAGE_ENVELOPE_PREFIX: str = "adk-enc:v1:"
+
+/// Error code returned when no configured encryption key can authenticate/decrypt a sealed payload.
+pub const SESSION_ENCRYPTION_DECRYPT_FAILED_CODE: str = "session.encryption.decrypt_failed"
+
+/// 32-byte symmetric key material for pre-alpha storage envelope sealing and key rotation.
+@derive(Copy, Eq)
+pub struct StorageEncryptionKey {
+    pub bytes: [u8; 32]
+}
+
+/// Constructs a `StorageEncryptionKey` from 32 raw bytes.
+pub fn StorageEncryptionKey.from_bytes(bytes: [u8; 32]) -> StorageEncryptionKey {
+    StorageEncryptionKey { bytes }
+}
+
+/// Constructs a deterministic test key filled with `byte` (for key-rotation tests).
+pub fn StorageEncryptionKey.filled(byte: u8) -> StorageEncryptionKey {
+    StorageEncryptionKey { bytes: [byte; 32] }
+}
+
+priv fn cipher_hex_nibble(n: u8) -> u8 {
+    let v = n & 0x0f
+    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+priv fn cipher_parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn cipher_hex_encode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len * 2)
+    let i: u64 = 0
+    while i < data.len {
+        let b = data[i]
+        out.push_byte(cipher_hex_nibble(b >> 4))
+        out.push_byte(cipher_hex_nibble(b & 0x0f))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn cipher_hex_decode(raw: view str) -> Option<Vec<u8>> {
+    if raw.len() % 2 != 0 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2)
+    let i: u64 = 0
+    while i < raw.len() {
+        let .Some(hi) = cipher_parse_hex_nibble(raw.byte(i)) else { return .None }
+        let .Some(lo) = cipher_parse_hex_nibble(raw.byte(i + 1)) else { return .None }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    .Some(out)
+}
+
+priv fn cipher_xor_keystream(key: [u8; 32], nonce: [u8; 16], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len)
+    let block_idx: u64 = 0
+    let pos: u64 = 0
+    while pos < data.len {
+        let ctr = std.bytes.Bytes.with_capacity(24)
+        ctr.push_bytes(nonce)
+        ctr.push_u64_be(block_idx)
+        let pad = std.crypto.hmac_sha256(key, ctr.view_of())
+        let j: u64 = 0
+        while j < 32 && pos < data.len {
+            out.push(data[pos] ^ pad[j])
+            j += 1
+            pos += 1
+        }
+        block_idx += 1
+    }
+    out
+}
+
+priv fn cipher_compute_mac(key: [u8; 32], nonce: [u8; 16], ct: [u8]) -> [u8; 32] {
+    let msg = std.bytes.Bytes.with_capacity(16 + ct.len)
+    msg.push_bytes(nonce)
+    msg.push_bytes(ct)
+    std.crypto.hmac_sha256(key, msg.view_of())
+}
+
+priv fn cipher_ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < 32 {
+        diff = diff | (a[i] ^ b[i])
+        i += 1
+    }
+    diff == 0
+}
+
+priv fn decrypt_failed_error(msg: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(.Session, .Unauthorized, SESSION_ENCRYPTION_DECRYPT_FAILED_CODE, msg)
+}
+
+/// Seals `plaintext` into an authenticated `"adk-enc:v1:<hex>"` envelope under `key`.
+pub fn seal_storage_string(key: StorageEncryptionKey, plaintext: view str) -> str {
+    let uid = std.sync.next_unique_id()
+    let n_in = std.bytes.Bytes.with_capacity(16)
+    n_in.push_u64_be(uid)
+    n_in.push_u64_be(plaintext.len())
+    let h = std.crypto.sha256(n_in.view_of())
+    let nonce: [u8; 16] = [
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+        h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15],
+    ]
+    let pt_bytes = std.bytes.of_str(plaintext)
+    let ct = cipher_xor_keystream(key.bytes, nonce, pt_bytes.view_of())
+    let mac = cipher_compute_mac(key.bytes, nonce, ct.view_of())
+    let payload = std.bytes.Bytes.with_capacity(16 + 32 + ct.len())
+    payload.push_bytes(nonce)
+    payload.push_bytes(mac)
+    payload.push_bytes(ct.view_of())
+    let hex = cipher_hex_encode(payload.view_of())
+    "${STORAGE_ENVELOPE_PREFIX}${hex}"
+}
+
+priv fn try_open_with_single_key(key: StorageEncryptionKey, sealed: view str) -> Option<str> {
+    if !sealed.starts_with(STORAGE_ENVELOPE_PREFIX) {
+        return .None
+    }
+    let body: view str = sealed[STORAGE_ENVELOPE_PREFIX.len()..sealed.len()]
+    let .Some(raw) = cipher_hex_decode(body) else {
+        return .None
+    }
+    if raw.len() < 48 {
+        return .None
+    }
+    let nonce: [u8; 16] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    let tag: [u8; 32] = [
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
+        raw[40], raw[41], raw[42], raw[43], raw[44], raw[45], raw[46], raw[47],
+    ]
+    let ct_slice = raw.view_of()[48..raw.len()]
+    let expected = cipher_compute_mac(key.bytes, nonce, ct_slice)
+    if !cipher_ct_eq_32(tag, expected) {
+        return .None
+    }
+    let pt = cipher_xor_keystream(key.bytes, nonce, ct_slice)
+    match (try std.text.from_utf8(pt)) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+/// Opens a sealed `"adk-enc:v1:..."` envelope using `primary`, falling back to `previous` keys.
+/// Returns `(plaintext, used_previous_key)`. Fails with `session.encryption.decrypt_failed` if
+/// none of the keys open the envelope.
+pub fn open_storage_string(
+    primary: StorageEncryptionKey,
+    previous: [StorageEncryptionKey],
+    sealed: view str,
+) -> (str, bool) fails { badk_core.AdkError } {
+    if try_open_with_single_key(primary, sealed) is .Some(pt) {
+        return (pt, false)
+    }
+    let i: u64 = 0
+    while i < previous.len {
+        if try_open_with_single_key(previous[i], sealed) is .Some(pt) {
+            return (pt, true)
+        }
+        i += 1
+    }
+    fail decrypt_failed_error("failed to decrypt storage envelope with configured keys")
+}
+
+priv fn seal_state_map_values(
+    key: StorageEncryptionKey,
+    m: Map<str, badk_core.JsonValue>,
+) -> Map<str, badk_core.JsonValue> {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    m.for_each { k, v =>
+        let sealed = seal_storage_string(key, v.encode())
+        out.insert(k.clone(), badk_core.JsonValue.from_str(sealed))
+    }
+    out
+}
+
+priv fn open_state_map_values(
+    primary: StorageEncryptionKey,
+    previous: [StorageEncryptionKey],
+    m: Map<str, badk_core.JsonValue>,
+) -> Map<str, badk_core.JsonValue> fails { badk_core.AdkError } {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    for k in m.keys_view() {
+        if m.get_cloned(k.clone()) is .Some(v) {
+            let sealed = v.as_str() ?? fail decrypt_failed_error("state value for '${k}' is not an envelope")
+            let (pt, _) = open_storage_string(primary, previous, sealed)?
+            let parsed = try { badk_core.JsonValue.parse(pt)? } catch {
+                _ => fail decrypt_failed_error("decrypted state value for '${k}' is not JSON")
+            }
+            out.insert(k.clone(), move parsed)
+        }
+    }
+    out
+}
+
+priv fn rewrap_json_map_values(
+    primary: StorageEncryptionKey,
+    previous: [StorageEncryptionKey],
+    raw_json: view str,
+) -> (str, bool) fails { badk_core.AdkError } {
+    let m = decode_state_map(raw_json)
+    let changed = false
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    for k in m.keys_view() {
+        if m.get_cloned(k.clone()) is .Some(v) {
+            let s = v.as_str() ?? ""
+            if s.starts_with(STORAGE_ENVELOPE_PREFIX) {
+                let (pt, was_prev) = open_storage_string(primary, previous, s)?
+                if was_prev {
+                    changed = true
+                    out.insert(k.clone(), badk_core.JsonValue.from_str(seal_storage_string(primary, pt)))
+                } else {
+                    out.insert(k.clone(), v)
+                }
+            } else {
+                out.insert(k.clone(), v)
+            }
+        }
+    }
+    (encode_state_map(out), changed)
+}
+
+/// Encrypted SQLite session wrapper sealing state tiers and event content under `primary`
+/// (with `previous` fallback keys and `rewrap_sqlite()` key rotation).
+pub linear struct EncryptedSqliteSessionStore {
+    priv inner: SqliteSessionStore
+    priv primary: StorageEncryptionKey
+    priv previous: Vec<StorageEncryptionKey>
+}
+
+/// Wraps `inner` with `primary` encryption key and `previous` rotation keys.
+pub fn EncryptedSqliteSessionStore.new(
+    move inner: SqliteSessionStore,
+    primary: StorageEncryptionKey,
+    move previous: Vec<StorageEncryptionKey>,
+) -> EncryptedSqliteSessionStore {
+    EncryptedSqliteSessionStore { inner, primary, previous }
+}
+
+/// Consumes this wrapper and closes its underlying `SqliteSessionStore`.
+pub fn EncryptedSqliteSessionStore.close(move me: EncryptedSqliteSessionStore) needs { std.sys.Fs } {
+    let EncryptedSqliteSessionStore { inner, primary, previous } = me
+    let _ = primary
+    let _ = previous
+    inner.close()
+}
+
+/// Creates a session with every state value sealed before hitting SQLite.
+pub fn EncryptedSqliteSessionStore.create(
+    me: EncryptedSqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    initial_state: Map<str, badk_core.JsonValue>,
+) -> badk_core.SessionRecord needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let sealed = seal_state_map_values(me.primary, initial_state)
+    let raw = me.inner.create(id, sealed)?
+    let opened = open_state_map_values(me.primary, me.previous.view_of(), raw.state)?
+    badk_core.SessionRecord {
+        identity: raw.identity
+        state: opened
+        events: raw.events
+        updated_at_ms: raw.updated_at_ms
+    }
+}
+
+/// Appends an event with its content and state deltas sealed under `primary`.
+pub fn EncryptedSqliteSessionStore.append_event(
+    me: EncryptedSqliteSessionStore,
+    id: badk_core.AdkIdentity,
+    move ev: badk_core.Event,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let sealed_content: Option<badk_core.Content> = match ev.llm_response.content {
+        .Some(c) => {
+            let env = seal_storage_string(me.primary, c.to_json_value().encode())
+            .Some(badk_core.Content.with_text(.Model, env))
+        }
+        .None => .None
+    }
+    let sealed_delta = seal_state_map_values(me.primary, ev.actions.state_delta)
+    let sealed_ev = badk_core.Event {
+        id: ev.id
+        timestamp_ms: ev.timestamp_ms
+        invocation_id: ev.invocation_id
+        branch: ev.branch
+        author: ev.author
+        active_agent: ev.active_agent
+        llm_response: badk_core.LlmResponse {
+            content: sealed_content
+            usage_metadata: ev.llm_response.usage_metadata
+            finish_reason: ev.llm_response.finish_reason
+            citation_metadata: ev.llm_response.citation_metadata
+            turn_complete: ev.llm_response.turn_complete
+            interrupted: ev.llm_response.interrupted
+            error_code: ev.llm_response.error_code
+            error_message: ev.llm_response.error_message
+            provider_metadata: ev.llm_response.provider_metadata
+            interaction_id: ev.llm_response.interaction_id
+            model: ev.llm_response.model
+            provider: ev.llm_response.provider
+        }
+        actions: badk_core.EventActions {
+            state_delta: sealed_delta
+            artifact_delta: ev.actions.artifact_delta
+            skip_summarization: ev.actions.skip_summarization
+            transfer_to_agent: ev.actions.transfer_to_agent
+            escalate: ev.actions.escalate
+            tool_confirmation: ev.actions.tool_confirmation
+            tool_confirmation_decision: ev.actions.tool_confirmation_decision
+            compaction: ev.actions.compaction
+            route: ev.actions.route
+            input_screened: ev.actions.input_screened
+            workflow_positions: ev.actions.workflow_positions
+            steering: ev.actions.steering
+            grounding_sources: ev.actions.grounding_sources
+        }
+        long_running_tool_ids: ev.long_running_tool_ids
+        llm_request: ev.llm_request
+        event_metadata: ev.event_metadata
+    }
+    me.inner.append_event(id, move sealed_ev)?
+}
+
+/// Loads and decrypts a session (state tiers and event contents).
+pub fn EncryptedSqliteSessionStore.get(
+    me: EncryptedSqliteSessionStore,
+    id: badk_core.AdkIdentity,
+) -> badk_core.SessionRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let raw = me.inner.get(id)?
+    let state = open_state_map_values(me.primary, me.previous.view_of(), raw.state)?
+    let hist = badk_core.HistoryLog.new()
+    for ev in raw.events.events_view() {
+        let dec_content: Option<badk_core.Content> = match ev.llm_response.content {
+            .Some(c) => {
+                if !c.parts.is_empty() {
+                    match c.parts[0] {
+                        .Text { text } => {
+                            let (pt, _) = open_storage_string(me.primary, me.previous.view_of(), text)?
+                            let jv = try { badk_core.JsonValue.parse(pt)? } catch {
+                                _ => fail decrypt_failed_error("decrypted event content is not JSON")
+                            }
+                            .Some(badk_core.Content.from_json_value(jv)?)
+                        }
+                        _ => .Some(c.clone())
+                    }
+                } else {
+                    .Some(c.clone())
+                }
+            }
+            .None => .None
+        }
+        let dec_delta = open_state_map_values(me.primary, me.previous.view_of(), ev.actions.state_delta)?
+        hist.append(badk_core.Event {
+            id: ev.id.clone()
+            timestamp_ms: ev.timestamp_ms
+            invocation_id: ev.invocation_id.clone()
+            branch: ev.branch.clone()
+            author: ev.author.clone()
+            active_agent: ev.active_agent.clone()
+            llm_response: badk_core.LlmResponse {
+                content: dec_content
+                usage_metadata: ev.llm_response.usage_metadata.clone()
+                finish_reason: ev.llm_response.finish_reason
+                citation_metadata: ev.llm_response.citation_metadata.clone()
+                turn_complete: ev.llm_response.turn_complete
+                interrupted: ev.llm_response.interrupted
+                error_code: ev.llm_response.error_code.clone()
+                error_message: ev.llm_response.error_message.clone()
+                provider_metadata: ev.llm_response.provider_metadata.clone()
+                interaction_id: ev.llm_response.interaction_id.clone()
+                model: ev.llm_response.model.clone()
+                provider: ev.llm_response.provider.clone()
+            }
+            actions: badk_core.EventActions {
+                state_delta: dec_delta
+                artifact_delta: ev.actions.artifact_delta.clone()
+                skip_summarization: ev.actions.skip_summarization
+                transfer_to_agent: ev.actions.transfer_to_agent.clone()
+                escalate: ev.actions.escalate
+                tool_confirmation: ev.actions.tool_confirmation.clone()
+                tool_confirmation_decision: ev.actions.tool_confirmation_decision
+                compaction: ev.actions.compaction.clone()
+                route: ev.actions.route.clone()
+                input_screened: ev.actions.input_screened
+                workflow_positions: ev.actions.workflow_positions.clone()
+                steering: ev.actions.steering.clone()
+                grounding_sources: ev.actions.grounding_sources.clone()
+            }
+            long_running_tool_ids: ev.long_running_tool_ids.clone()
+            llm_request: ev.llm_request.clone()
+            event_metadata: ev.event_metadata.clone()
+        })
+    }
+    badk_core.SessionRecord {
+        identity: raw.identity
+        state
+        events: hist
+        updated_at_ms: raw.updated_at_ms
+    }
+}
+
+/// Re-seals every row in `sessions`, `events`, `app_states`, and `user_states` encrypted under a
+/// previous key with `me.primary`, returning the total number of rewrapped rows.
+pub fn EncryptedSqliteSessionStore.rewrap_sqlite(
+    me: EncryptedSqliteSessionStore,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rewrapped: u64 = 0
+    // 1. sessions (state + initial_state)
+    let srows = me.inner.query_raw("SELECT app_name, user_id, session_id, state, initial_state FROM sessions", [])?
+    let si: u64 = 0
+    while si < srows.len() {
+        let app = row_str(srows, si, 0)
+        let user = row_str(srows, si, 1)
+        let sid = row_str(srows, si, 2)
+        let (new_st, ch1) = rewrap_json_map_values(me.primary, me.previous.view_of(), row_str(srows, si, 3))?
+        let init_opt = row_opt_str(srows, si, 4)
+        let ch2 = false
+        let new_init: Option<str> = match init_opt {
+            .Some(raw_i) => {
+                let (ni, c) = rewrap_json_map_values(me.primary, me.previous.view_of(), raw_i)?
+                ch2 = c
+                .Some(ni)
+            }
+            .None => .None
+        }
+        if ch1 || ch2 {
+            let _ = me.inner.exec_raw(
+                "UPDATE sessions SET state = ?1, initial_state = ?2 WHERE app_name = ?3 AND user_id = ?4 AND session_id = ?5",
+                [
+                    bsqlite.OwnedVal.text(new_st),
+                    opt_text_val(new_init),
+                    bsqlite.OwnedVal.text(app),
+                    bsqlite.OwnedVal.text(user),
+                    bsqlite.OwnedVal.text(sid),
+                ],
+            )?
+            rewrapped += 1
+        }
+        si += 1
+    }
+    // 2. events (llm_response content + actions state_delta)
+    let erows = me.inner.query_raw("SELECT id, app_name, user_id, session_id, llm_response, actions FROM events", [])?
+    let ei: u64 = 0
+    while ei < erows.len() {
+        let eid = row_str(erows, ei, 0)
+        let app = row_str(erows, ei, 1)
+        let user = row_str(erows, ei, 2)
+        let sid = row_str(erows, ei, 3)
+        let resp_raw = row_str(erows, ei, 4)
+        let act_raw = row_str(erows, ei, 5)
+        let ev_changed = false
+        let new_resp = resp_raw.clone()
+        if (try badk_core.JsonValue.parse(resp_raw)) is .Ok(rjv) {
+            if rjv.get_cloned("content") is .Some(cv) {
+                if (try badk_core.Content.from_json_value(cv)) is .Ok(c) {
+                    if !c.parts.is_empty() {
+                        if c.parts[0] is .Text { text } {
+                            if text.starts_with(STORAGE_ENVELOPE_PREFIX) {
+                                let (pt, was_prev) = open_storage_string(me.primary, me.previous.view_of(), text)?
+                                if was_prev {
+                                    ev_changed = true
+                                    let resealed = seal_storage_string(me.primary, pt)
+                                    let nc = badk_core.Content.with_text(.Model, resealed)
+                                    let tc = (rjv.get_cloned("turn_complete") ?? badk_core.JsonValue.null()).as_bool() ?? false
+                                    let intr = (rjv.get_cloned("interrupted") ?? badk_core.JsonValue.null()).as_bool() ?? false
+                                    new_resp = badk_core.JsonValue.from_entries(
+                                        ["turn_complete", "interrupted", "content"],
+                                        [badk_core.JsonValue.from_bool(tc), badk_core.JsonValue.from_bool(intr), nc.to_json_value()],
+                                    ).encode()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let new_act = act_raw.clone()
+        if (try badk_core.JsonValue.parse(act_raw)) is .Ok(ajv) {
+            if ajv.get_cloned("state_delta") is .Some(sdv) {
+                let (nsd, ch_sd) = rewrap_json_map_values(me.primary, me.previous.view_of(), sdv.encode())?
+                if ch_sd {
+                    ev_changed = true
+                    let skip = (ajv.get_cloned("skip_summarization") ?? badk_core.JsonValue.null()).as_bool() ?? false
+                    let esc = (ajv.get_cloned("escalate") ?? badk_core.JsonValue.null()).as_bool() ?? false
+                    let sd_jv = badk_core.JsonValue.parse(nsd) ?? badk_core.JsonValue.empty_object()
+                    new_act = badk_core.JsonValue.from_entries(
+                        ["state_delta", "skip_summarization", "escalate"],
+                        [sd_jv, badk_core.JsonValue.from_bool(skip), badk_core.JsonValue.from_bool(esc)],
+                    ).encode()
+                }
+            }
+        }
+        if ev_changed {
+            let _ = me.inner.exec_raw(
+                "UPDATE events SET llm_response = ?1, actions = ?2 WHERE id = ?3 AND app_name = ?4 AND user_id = ?5 AND session_id = ?6",
+                [
+                    bsqlite.OwnedVal.text(new_resp),
+                    bsqlite.OwnedVal.text(new_act),
+                    bsqlite.OwnedVal.text(eid),
+                    bsqlite.OwnedVal.text(app),
+                    bsqlite.OwnedVal.text(user),
+                    bsqlite.OwnedVal.text(sid),
+                ],
+            )?
+            rewrapped += 1
+        }
+        ei += 1
+    }
+    // 3. app_states
+    let arows = me.inner.query_raw("SELECT app_name, state FROM app_states", [])?
+    let ai: u64 = 0
+    while ai < arows.len() {
+        let app = row_str(arows, ai, 0)
+        let (new_st, ch) = rewrap_json_map_values(me.primary, me.previous.view_of(), row_str(arows, ai, 1))?
+        if ch {
+            let _ = me.inner.exec_raw(
+                "UPDATE app_states SET state = ?1 WHERE app_name = ?2",
+                [bsqlite.OwnedVal.text(new_st), bsqlite.OwnedVal.text(app)],
+            )?
+            rewrapped += 1
+        }
+        ai += 1
+    }
+    // 4. user_states
+    let urows = me.inner.query_raw("SELECT app_name, user_id, state FROM user_states", [])?
+    let ui: u64 = 0
+    while ui < urows.len() {
+        let app = row_str(urows, ui, 0)
+        let user = row_str(urows, ui, 1)
+        let (new_st, ch) = rewrap_json_map_values(me.primary, me.previous.view_of(), row_str(urows, ui, 2))?
+        if ch {
+            let _ = me.inner.exec_raw(
+                "UPDATE user_states SET state = ?1 WHERE app_name = ?2 AND user_id = ?3",
+                [bsqlite.OwnedVal.text(new_st), bsqlite.OwnedVal.text(app), bsqlite.OwnedVal.text(user)],
+            )?
+            rewrapped += 1
+        }
+        ui += 1
+    }
+    rewrapped
+}
+
+/// Encrypted SQLite approval wrapper sealing pending requests, decisions, and approval requests
+/// under `primary` (with `previous` fallback keys and `rewrap_sqlite()` key rotation).
+pub linear struct EncryptedSqliteApprovalStore {
+    priv inner: SqliteApprovalStore
+    priv primary: StorageEncryptionKey
+    priv previous: Vec<StorageEncryptionKey>
+}
+
+/// Wraps `inner` with `primary` encryption key and `previous` rotation keys.
+pub fn EncryptedSqliteApprovalStore.new(
+    move inner: SqliteApprovalStore,
+    primary: StorageEncryptionKey,
+    move previous: Vec<StorageEncryptionKey>,
+) -> EncryptedSqliteApprovalStore {
+    EncryptedSqliteApprovalStore { inner, primary, previous }
+}
+
+/// Closes the underlying `SqliteApprovalStore`.
+pub fn EncryptedSqliteApprovalStore.close(move me: EncryptedSqliteApprovalStore) needs { std.sys.Fs } {
+    let EncryptedSqliteApprovalStore { inner, primary, previous } = me
+    let _ = primary
+    let _ = previous
+    inner.close()
+}
+
+priv fn approval_fp_row_key(fingerprint: view str) -> str {
+    let tagged = "adk-enc-fp:v1:${fingerprint}"
+    let digest = std.crypto.sha256(std.bytes.of_str(tagged).view_of())
+    let hex_chars: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(69)
+    out.push_str("encfp:")
+    let i: u64 = 0
+    while i < 32 {
+        let b = digest[i]
+        out.push_byte(hex_chars[((b >> 4) & 0x0f).to_u64()])
+        out.push_byte(hex_chars[(b & 0x0f).to_u64()])
+        i += 1
+    }
+    out.to_str() ?? "encfp:err"
+}
+
+/// Records a pending call with its serialized request payload sealed under `primary`
+/// and its lookup fingerprint hashed so no plaintext tool arguments appear on disk.
+pub fn EncryptedSqliteApprovalStore.record_pending(
+    me: EncryptedSqliteApprovalStore,
+    req_scope: badk_core.ApprovalScope,
+    fingerprint: view str,
+    request: badk_core.ToolConfirmationRequest,
+    now_ms: i64,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let sealed = seal_storage_string(me.primary, encode_tool_confirmation_request(request))
+    let fp_key = approval_fp_row_key(fingerprint)
+    let _ = me.inner.exec_raw(
+        "INSERT INTO adk_approval_pending (scope_key, fingerprint, request_json, evidence_json, acting_json, requested_at_ms) VALUES (?1, ?2, ?3, '[]', NULL, ?4) ON CONFLICT (scope_key, fingerprint) DO NOTHING",
+        [
+            bsqlite.OwnedVal.text(req_scope.key()),
+            bsqlite.OwnedVal.text(fp_key),
+            bsqlite.OwnedVal.text(sealed),
+            .Int(now_ms),
+        ],
+    )?
+}
+
+/// Loads and decrypts all pending calls in `req_scope`.
+pub fn EncryptedSqliteApprovalStore.pending(
+    me: EncryptedSqliteApprovalStore,
+    req_scope: badk_core.ApprovalScope,
+) -> Vec<badk_core.PendingApproval> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rows = me.inner.query_raw(
+        "SELECT fingerprint, request_json, requested_at_ms FROM adk_approval_pending WHERE scope_key = ?1 ORDER BY requested_at_ms ASC, rowid ASC",
+        [bsqlite.OwnedVal.text(req_scope.key())],
+    )?
+    let out: Vec<badk_core.PendingApproval> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        let (pt, _) = open_storage_string(me.primary, me.previous.view_of(), row_str(rows, i, 1))?
+        let req = decode_tool_confirmation_request(pt)?
+        out.push(badk_core.PendingApproval {
+            fingerprint: req.fingerprint()
+            request: req
+            requested_at_ms: row_i64(rows, i, 2)
+            evidence_items: []
+            acting: .None
+        })
+        i += 1
+    }
+    out
+}
+
+/// Records an encrypted `ToolApproval` decision under `(req_scope, fingerprint)`.
+pub fn EncryptedSqliteApprovalStore.decide(
+    me: EncryptedSqliteApprovalStore,
+    req_scope: badk_core.ApprovalScope,
+    fingerprint: view str,
+    approval: badk_core.ToolApproval,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let sk = req_scope.key()
+    let fp_key = approval_fp_row_key(fingerprint)
+    let sealed = seal_storage_string(me.primary, approval.to_json_value().encode())
+    let _ = me.inner.exec_raw(
+        "DELETE FROM adk_approval_pending WHERE scope_key = ?1 AND fingerprint = ?2",
+        [bsqlite.OwnedVal.text(sk), bsqlite.OwnedVal.text(fp_key)],
+    )?
+    let _ = me.inner.exec_raw(
+        "INSERT INTO adk_approval_decisions (scope_key, fingerprint, approval_json) VALUES (?1, ?2, ?3) ON CONFLICT (scope_key, fingerprint) DO UPDATE SET approval_json = excluded.approval_json",
+        [bsqlite.OwnedVal.text(sk), bsqlite.OwnedVal.text(fp_key), bsqlite.OwnedVal.text(sealed)],
+    )?
+}
+
+/// Takes and decrypts a live `ToolApproval` for `(req_scope, fingerprint)`.
+pub fn EncryptedSqliteApprovalStore.take_approval(
+    me: EncryptedSqliteApprovalStore,
+    req_scope: badk_core.ApprovalScope,
+    fingerprint: view str,
+    now_ms: i64,
+) -> Option<badk_core.ToolApproval> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let sk = req_scope.key()
+    let fp_key = approval_fp_row_key(fingerprint)
+    let rows = me.inner.query_raw(
+        "SELECT approval_json FROM adk_approval_decisions WHERE scope_key = ?1 AND fingerprint = ?2",
+        [bsqlite.OwnedVal.text(sk), bsqlite.OwnedVal.text(fp_key)],
+    )?
+    if rows.is_empty() { return .None }
+    let (pt, _) = open_storage_string(me.primary, me.previous.view_of(), row_str(rows, 0, 0))?
+    let _ = me.inner.exec_raw(
+        "DELETE FROM adk_approval_decisions WHERE scope_key = ?1 AND fingerprint = ?2",
+        [bsqlite.OwnedVal.text(sk), bsqlite.OwnedVal.text(fp_key)],
+    )?
+    let jv = parse_json_or_err(pt, SESSION_ENCRYPTION_DECRYPT_FAILED_CODE, "approval_json")?
+    let appr = badk_core.ToolApproval.from_json_value(jv)?
+    if appr.is_live(now_ms) { .Some(appr) } else { .None }
+}
+
+/// Stores an encrypted `ApprovalRequest` once (idempotent on `id`).
+pub fn EncryptedSqliteApprovalStore.create_request(
+    me: EncryptedSqliteApprovalStore,
+    request: badk_core.ApprovalRequest,
+) -> badk_core.ApprovalRequest needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let sealed = seal_storage_string(me.primary, request.to_json_value().encode())
+    let _ = me.inner.exec_raw(
+        "INSERT INTO adk_approval_requests (id, version, created_at_ms, request_json) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (id) DO NOTHING",
+        [
+            bsqlite.OwnedVal.text(request.id),
+            .Int(request.version.to_i64()),
+            .Int(request.created_at_ms),
+            bsqlite.OwnedVal.text(sealed),
+        ],
+    )?
+    match me.get_request(request.id)? {
+        .Some(r) => r
+        .None => fail decrypt_failed_error("created encrypted approval request did not read back")
+    }
+}
+
+/// Loads and decrypts an `ApprovalRequest` by `id`.
+pub fn EncryptedSqliteApprovalStore.get_request(
+    me: EncryptedSqliteApprovalStore,
+    id: view str,
+) -> Option<badk_core.ApprovalRequest> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rows = me.inner.query_raw(
+        "SELECT request_json FROM adk_approval_requests WHERE id = ?1",
+        [bsqlite.OwnedVal.text(id.to_owned())],
+    )?
+    if rows.is_empty() { return .None }
+    let (pt, _) = open_storage_string(me.primary, me.previous.view_of(), row_str(rows, 0, 0))?
+    let jv = parse_json_or_err(pt, SESSION_ENCRYPTION_DECRYPT_FAILED_CODE, "request_json")?
+    .Some(badk_core.ApprovalRequest.from_json_value(jv)?)
+}
+
+/// Re-seals every row in `adk_approval_pending`, `adk_approval_decisions`, and
+/// `adk_approval_requests` encrypted under a previous key with `me.primary`, returning count.
+pub fn EncryptedSqliteApprovalStore.rewrap_sqlite(
+    me: EncryptedSqliteApprovalStore,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rewrapped: u64 = 0
+    let prows = me.inner.query_raw("SELECT scope_key, fingerprint, request_json FROM adk_approval_pending", [])?
+    let pi: u64 = 0
+    while pi < prows.len() {
+        let sk = row_str(prows, pi, 0)
+        let fp = row_str(prows, pi, 1)
+        let (pt, was_prev) = open_storage_string(me.primary, me.previous.view_of(), row_str(prows, pi, 2))?
+        if was_prev {
+            let _ = me.inner.exec_raw(
+                "UPDATE adk_approval_pending SET request_json = ?1 WHERE scope_key = ?2 AND fingerprint = ?3",
+                [bsqlite.OwnedVal.text(seal_storage_string(me.primary, pt)), bsqlite.OwnedVal.text(sk), bsqlite.OwnedVal.text(fp)],
+            )?
+            rewrapped += 1
+        }
+        pi += 1
+    }
+    let drows = me.inner.query_raw("SELECT scope_key, fingerprint, approval_json FROM adk_approval_decisions", [])?
+    let di: u64 = 0
+    while di < drows.len() {
+        let sk = row_str(drows, di, 0)
+        let fp = row_str(drows, di, 1)
+        let (pt, was_prev) = open_storage_string(me.primary, me.previous.view_of(), row_str(drows, di, 2))?
+        if was_prev {
+            let _ = me.inner.exec_raw(
+                "UPDATE adk_approval_decisions SET approval_json = ?1 WHERE scope_key = ?2 AND fingerprint = ?3",
+                [bsqlite.OwnedVal.text(seal_storage_string(me.primary, pt)), bsqlite.OwnedVal.text(sk), bsqlite.OwnedVal.text(fp)],
+            )?
+            rewrapped += 1
+        }
+        di += 1
+    }
+    let rrows = me.inner.query_raw("SELECT id, request_json FROM adk_approval_requests", [])?
+    let ri: u64 = 0
+    while ri < rrows.len() {
+        let rid = row_str(rrows, ri, 0)
+        let (pt, was_prev) = open_storage_string(me.primary, me.previous.view_of(), row_str(rrows, ri, 1))?
+        if was_prev {
+            let _ = me.inner.exec_raw(
+                "UPDATE adk_approval_requests SET request_json = ?1 WHERE id = ?2",
+                [bsqlite.OwnedVal.text(seal_storage_string(me.primary, pt)), bsqlite.OwnedVal.text(rid)],
+            )?
+            rewrapped += 1
+        }
+        ri += 1
+    }
+    rewrapped
+}

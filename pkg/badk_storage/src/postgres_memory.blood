@@ -1,0 +1,525 @@
+/// Real PostgreSQL (`pkg/pg`) `MemoryService` with full-text `tsvector`/GIN search,
+/// pgvector + halfvec (>2000 dims) DDL generation, TTL expiry, project isolation,
+/// advisory-locked migrations, and GDPR `SubjectDataStore` export/erasure.
+namespace badk_storage
+
+/// Registry table tracking applied PostgreSQL memory schema migrations.
+pub const PG_MEMORY_REGISTRY_TABLE: str = "_adk_memory_migrations"
+
+/// Maximum dimensions for direct pgvector `vector` HNSW/IVFFlat indexing.
+pub const PGVECTOR_MAX_DIRECT_INDEX_DIMS: u64 = 2000
+
+/// Maximum dimensions for pgvector `halfvec` expression indexing.
+pub const PGVECTOR_MAX_HALFVEC_INDEX_DIMS: u64 = 4000
+
+/// pgvector index algorithm for PostgreSQL memory embeddings.
+@derive(Copy, Eq)
+pub enum PgVectorIndexType {
+    Hnsw { m: u32, ef_construction: u32 }
+    IvfFlat { lists: u32 }
+    None
+}
+
+/// Default HNSW vector index parameters (`m = 16`, `ef_construction = 64`).
+pub fn PgVectorIndexType.default() -> PgVectorIndexType {
+    .Hnsw { m: 16, ef_construction: 64 }
+}
+
+/// Configuration for `PgMemoryStore`.
+/// `enable_pgvector` defaults to `false` so standard PostgreSQL (`postgres:17-alpine`) runs
+/// full-text `tsvector`/GIN search cleanly without requiring the external `vector` extension.
+@derive(Copy, Eq)
+pub struct PgMemoryConfig {
+    pub enable_pgvector: bool
+    pub embedding_dims: u64
+    pub vector_index: PgVectorIndexType
+    pub default_ttl_ms: Option<i64>
+}
+
+/// Default `PgMemoryConfig` (vanilla PostgreSQL `tsvector` FTS, no default TTL).
+pub fn PgMemoryConfig.default() -> PgMemoryConfig {
+    PgMemoryConfig {
+        enable_pgvector: false,
+        embedding_dims: 1536,
+        vector_index: PgVectorIndexType.default(),
+        default_ttl_ms: .None,
+    }
+}
+
+/// Returns true when `dims` exceeds `PGVECTOR_MAX_DIRECT_INDEX_DIMS` and requires `halfvec`.
+pub fn pg_memory_needs_halfvec(dims: u64) -> bool {
+    dims > PGVECTOR_MAX_DIRECT_INDEX_DIMS
+}
+
+/// Returns the advisory lock key used by `PgMemoryStore.migrate` (FNV-1a of `_adk_memory_migrations`).
+pub fn pg_memory_advisory_lock_key() -> i64 {
+    pg_advisory_lock_key(PG_MEMORY_REGISTRY_TABLE)
+}
+
+/// Builds the v1 PostgreSQL memory migration SQL (supporting both vanilla `tsvector` and pgvector/halfvec).
+pub fn pg_memory_build_v1_sql(config: PgMemoryConfig) -> str fails { badk_core.AdkError } {
+    let dims = if config.embedding_dims == 0 { 1536u64 } else { config.embedding_dims }
+    let use_halfvec = pg_memory_needs_halfvec(dims)
+    if config.enable_pgvector && use_halfvec && dims > PGVECTOR_MAX_HALFVEC_INDEX_DIMS {
+        if config.vector_index != .None {
+            fail badk_core.AdkError.invalid_input(
+                .Memory,
+                "memory.pg.embedding_dims_too_large",
+                "embedding dimension ${dims} exceeds pgvector halfvec index limit of ${PGVECTOR_MAX_HALFVEC_INDEX_DIMS}",
+            )
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    if config.enable_pgvector {
+        out.push_str("CREATE EXTENSION IF NOT EXISTS vector;\n")
+        out.push_str("CREATE TABLE IF NOT EXISTS memory_entries (\n")
+        out.push_str("    id BIGSERIAL PRIMARY KEY,\n")
+        out.push_str("    app_name TEXT NOT NULL,\n")
+        out.push_str("    user_id TEXT NOT NULL,\n")
+        out.push_str("    session_id TEXT NOT NULL,\n")
+        out.push_str("    content JSONB NOT NULL,\n")
+        out.push_str("    author TEXT NOT NULL,\n")
+        out.push_str("    timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n")
+        out.push_str("    timestamp_ms BIGINT NOT NULL DEFAULT 0,\n")
+        out.push_str("    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,\n")
+        out.push_str("    embedding vector(${dims}),\n")
+        out.push_str("    search_text TSVECTOR\n")
+        out.push_str(");\n")
+        match config.vector_index {
+            .Hnsw { m, ef_construction } => {
+                if use_halfvec {
+                    out.push_str("CREATE INDEX IF NOT EXISTS idx_memory_embedding ON memory_entries USING hnsw ((embedding::halfvec(${dims})) halfvec_cosine_ops) WITH (m = ${m}, ef_construction = ${ef_construction});\n")
+                } else {
+                    out.push_str("CREATE INDEX IF NOT EXISTS idx_memory_embedding ON memory_entries USING hnsw (embedding vector_cosine_ops) WITH (m = ${m}, ef_construction = ${ef_construction});\n")
+                }
+            }
+            .IvfFlat { lists } => {
+                if use_halfvec {
+                    out.push_str("CREATE INDEX IF NOT EXISTS idx_memory_embedding ON memory_entries USING ivfflat ((embedding::halfvec(${dims})) halfvec_cosine_ops) WITH (lists = ${lists});\n")
+                } else {
+                    out.push_str("CREATE INDEX IF NOT EXISTS idx_memory_embedding ON memory_entries USING ivfflat (embedding vector_cosine_ops) WITH (lists = ${lists});\n")
+                }
+            }
+            .None => ()
+        }
+    } else {
+        out.push_str("CREATE TABLE IF NOT EXISTS memory_entries (\n")
+        out.push_str("    id BIGSERIAL PRIMARY KEY,\n")
+        out.push_str("    app_name TEXT NOT NULL,\n")
+        out.push_str("    user_id TEXT NOT NULL,\n")
+        out.push_str("    session_id TEXT NOT NULL,\n")
+        out.push_str("    content JSONB NOT NULL,\n")
+        out.push_str("    author TEXT NOT NULL,\n")
+        out.push_str("    timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n")
+        out.push_str("    timestamp_ms BIGINT NOT NULL DEFAULT 0,\n")
+        out.push_str("    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,\n")
+        out.push_str("    search_text TSVECTOR\n")
+        out.push_str(");\n")
+    }
+    out.push_str("CREATE INDEX IF NOT EXISTS idx_memory_app_user ON memory_entries(app_name, user_id);\n")
+    out.push_str("CREATE INDEX IF NOT EXISTS idx_memory_search_text ON memory_entries USING gin(search_text);\n")
+    try { out.to_str()? } catch { _ => fail badk_core.AdkError.memory("failed to build memory v1 SQL") }
+}
+
+/// V2 migration SQL: add `project_id` column and composite index.
+pub const PG_MEMORY_V2_SQL: str = """
+ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS project_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_memory_app_user_project ON memory_entries(app_name, user_id, project_id);
+"""
+
+/// V3 migration SQL: add `memory_id`, `expires_at_ms`, and indexes.
+pub const PG_MEMORY_V3_SQL: str = """
+ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS memory_id TEXT;
+ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS expires_at_ms BIGINT;
+UPDATE memory_entries SET memory_id = id::text WHERE memory_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_memory_app_user_memory_id ON memory_entries(app_name, user_id, memory_id);
+CREATE INDEX IF NOT EXISTS idx_memory_expires_at_ms ON memory_entries(expires_at_ms) WHERE expires_at_ms IS NOT NULL;
+"""
+
+/// Builds the full v1/v2/v3 migration step list for `PgMemoryStore`.
+pub fn pg_memory_migrations(config: PgMemoryConfig) -> Vec<PgMigrationStep> fails { badk_core.AdkError } {
+    let v1 = pg_memory_build_v1_sql(config)?
+    [
+        PgMigrationStep { version: 1, description: "create memory_entries table with tsvector index", sql: move v1 },
+        PgMigrationStep { version: 2, description: "add project_id column and composite index", sql: PG_MEMORY_V2_SQL },
+        PgMigrationStep { version: 3, description: "add memory_id and expires_at_ms columns", sql: PG_MEMORY_V3_SQL },
+    ]
+}
+
+/// Schema detection report for PostgreSQL memory storage.
+@derive(Copy, Eq)
+pub struct PgMemorySchemaReport {
+    pub schema_version: i64
+    pub has_memory_entries_table: bool
+    pub has_project_id_column: bool
+    pub has_memory_id_column: bool
+    pub has_expires_at_ms_column: bool
+}
+
+/// Real PostgreSQL-backed memory store over `pkg/pg`.
+pub struct PgMemoryStore {
+    pub pool: PgConnPool
+    pub config: PgMemoryConfig
+}
+
+/// Connects to PostgreSQL from a URL and constructs a `PgMemoryStore`.
+pub fn PgMemoryStore.connect(url: view str) -> PgMemoryStore fails { badk_core.AdkError } {
+    PgMemoryStore { pool: PgConnPool.open_url(url)?, config: PgMemoryConfig.default() }
+}
+
+/// Wraps an existing `PgConnPool` with custom `PgMemoryConfig`.
+pub fn PgMemoryStore.from_pool(pool: PgConnPool, config: PgMemoryConfig) -> PgMemoryStore {
+    PgMemoryStore { pool: pool.fork_pool(), config }
+}
+
+/// Sets a default TTL in milliseconds for entries without an explicit `expires_at_ms` metadata key.
+pub fn PgMemoryStore.with_default_ttl_ms(move store: PgMemoryStore, ttl_ms: i64) -> PgMemoryStore {
+    PgMemoryStore {
+        pool: store.pool,
+        config: PgMemoryConfig {
+            enable_pgvector: store.config.enable_pgvector,
+            embedding_dims: store.config.embedding_dims,
+            vector_index: store.config.vector_index,
+            default_ttl_ms: .Some(ttl_ms),
+        },
+    }
+}
+
+/// Runs advisory-locked forward-only PostgreSQL memory migrations.
+pub fn PgMemoryStore.migrate(store: PgMemoryStore) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let steps = pg_memory_migrations(store.config)?
+    pg_run_migrations_locked(store.pool, PG_MEMORY_REGISTRY_TABLE, steps.view_of(), .Some("memory_entries"), .Memory)?
+}
+
+/// Returns the highest applied memory schema migration version.
+pub fn PgMemoryStore.schema_version(store: PgMemoryStore) -> i64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    pg_schema_version(store.pool, PG_MEMORY_REGISTRY_TABLE, .Memory)?
+}
+
+/// Inspects the current PostgreSQL schema for memory tables and columns.
+pub fn PgMemoryStore.detect_schema(store: PgMemoryStore) -> PgMemorySchemaReport
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let ver = store.schema_version()?
+    let conn = store.pool.acquire(.Memory)?
+    let res = try {
+        let q_tbl = "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1)"
+        let q_col = "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2)"
+        let has_t = pg_cell_bool(pg_conn_query(mut conn, q_tbl, [pg.Param.text("memory_entries")], .Memory)?, 0, 0)
+        let has_p = pg_cell_bool(pg_conn_query(mut conn, q_col, [pg.Param.text("memory_entries"), pg.Param.text("project_id")], .Memory)?, 0, 0)
+        let has_m = pg_cell_bool(pg_conn_query(mut conn, q_col, [pg.Param.text("memory_entries"), pg.Param.text("memory_id")], .Memory)?, 0, 0)
+        let has_x = pg_cell_bool(pg_conn_query(mut conn, q_col, [pg.Param.text("memory_entries"), pg.Param.text("expires_at_ms")], .Memory)?, 0, 0)
+        PgMemorySchemaReport {
+            schema_version: ver,
+            has_memory_entries_table: has_t,
+            has_project_id_column: has_p,
+            has_memory_id_column: has_m,
+            has_expires_at_ms_column: has_x,
+        }
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+priv fn memory_entry_expires_at_ms(entry: badk_core.MemoryEntry, default_ttl_ms: Option<i64>, now_ms: i64) -> Option<i64> {
+    if entry.metadata.get_view("expires_at_ms") is .Some(v) {
+        if v.as_i64() is .Some(ts) { return .Some(ts) }
+    }
+    match default_ttl_ms {
+        .Some(ttl) => .Some(now_ms + ttl)
+        .None => .None
+    }
+}
+
+/// Inserts memory entries into PostgreSQL with optional `project_id` and `session_id` isolation.
+pub fn PgMemoryStore.add_entries_scoped(
+    store: PgMemoryStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    session_id: view str,
+    project_id: Option<view str>,
+    entries: Vec<badk_core.MemoryEntry>,
+) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    if entries.is_empty() { return }
+    let now_ms = storage_wall_now_ms()
+    let app_s = app_name.to_str()
+    let user_s = user_id.to_str()
+    let proj_opt: Option<str> = match project_id { .Some(p) => .Some(p.to_owned()), .None => .None }
+    let conn = store.pool.acquire(.Memory)?
+    let res = try {
+        let _ = pg_conn_simple(mut conn, "BEGIN", .Memory)?
+        let tx_res = try {
+            let i: u64 = 0
+            while i < entries.len() {
+                let e = entries[i].clone()
+                let plain = badk_memory.content_to_plain_text(e.content)
+                let stemmed = badk_memory.stemmed_text(plain)
+                let combined_search = if stemmed.is_empty() { plain.clone() } else { "${plain} ${stemmed}" }
+                let content_json = pg_to_jsonb(e.content.to_json_value()).encode()
+                let meta_json = pg_encode_state_map(e.metadata)
+                let exp_opt = memory_entry_expires_at_ms(e, store.config.default_ttl_ms, now_ms)
+                let mem_id = if e.id.is_empty() { "mem_${now_ms}_${i}" } else { e.id.clone() }
+                let _ = pg_conn_exec(
+                    mut conn,
+                    "INSERT INTO memory_entries (app_name, user_id, session_id, content, author, timestamp, timestamp_ms, metadata, search_text, project_id, memory_id, expires_at_ms) VALUES ($1, $2, $3, $4::jsonb, $5, to_timestamp($6::double precision / 1000.0), $7::bigint, $8::jsonb, to_tsvector('simple', $9), $10, $11, $12::bigint)",
+                    [
+                        pg.Param.text(app_s),
+                        pg.Param.text(user_s),
+                        pg.Param.text(session_id.to_owned()),
+                        pg.Param.text(content_json),
+                        pg.Param.text(e.author),
+                        pg_i64_param(e.timestamp_ms),
+                        pg_i64_param(e.timestamp_ms),
+                        pg.Param.text(meta_json),
+                        pg.Param.text(combined_search),
+                        pg_opt_text_param(proj_opt),
+                        pg.Param.text(mem_id),
+                        pg_opt_i64_param(exp_opt),
+                    ],
+                    .Memory,
+                )?
+                i += 1
+            }
+            let _ = pg_conn_simple(mut conn, "COMMIT", .Memory)?
+        }
+        if tx_res is .Err(e) {
+            pg_rollback_best_effort(mut conn, .Memory)
+            fail e.clone()
+        }
+        tx_res?
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Inserts global (non-project-scoped) memory entries.
+pub fn PgMemoryStore.add_entries(
+    store: PgMemoryStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    entries: Vec<badk_core.MemoryEntry>,
+) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    store.add_entries_scoped(app_name, user_id, "default", .None, entries)?
+}
+
+/// Searches PostgreSQL memory entries using `tsvector` + Porter-stemmed OR-tsquery ranking,
+/// filtering expired entries (`expires_at_ms > now_ms`) and enforcing project isolation.
+pub fn PgMemoryStore.search_scoped(
+    store: PgMemoryStore,
+    req: badk_core.MemorySearchRequest,
+    project_id: Option<view str>,
+    now_ms: i64,
+) -> badk_core.MemorySearchResponse
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let tokens = badk_memory.tokenize_and_stem(req.query)
+    if tokens.is_empty() {
+        return badk_core.MemorySearchResponse { entries: [] }
+    }
+    let ts_parts: Vec<str> = []
+    let ti: u64 = 0
+    while ti < tokens.len() {
+        if !tokens[ti].is_empty() {
+            ts_parts.push(tokens[ti].clone())
+        }
+        ti += 1
+    }
+    if ts_parts.is_empty() {
+        return badk_core.MemorySearchResponse { entries: [] }
+    }
+    let or_query = std.text.join(ts_parts, " | ")
+    let limit: i64 = if req.limit == 0 { 10 } else { req.limit.to_i64() }
+
+    let conn = store.pool.acquire(.Memory)?
+    let res = try {
+        let rows = match project_id {
+            .None => pg_conn_query(
+                mut conn,
+                "SELECT memory_id, content::text, author, timestamp_ms, metadata::text, ts_rank(search_text, to_tsquery('simple', $3)) AS rank FROM memory_entries WHERE app_name = $1 AND user_id = $2 AND project_id IS NULL AND (expires_at_ms IS NULL OR expires_at_ms > $4::bigint) AND search_text @@ to_tsquery('simple', $3) ORDER BY rank DESC, timestamp_ms DESC LIMIT $5::bigint",
+                [
+                    pg.Param.text(req.app_name.to_str()),
+                    pg.Param.text(req.user_id.to_str()),
+                    pg.Param.text(or_query),
+                    pg_i64_param(now_ms),
+                    pg_i64_param(limit),
+                ],
+                .Memory,
+            )?
+            .Some(pid) => pg_conn_query(
+                mut conn,
+                "SELECT memory_id, content::text, author, timestamp_ms, metadata::text, ts_rank(search_text, to_tsquery('simple', $3)) AS rank FROM memory_entries WHERE app_name = $1 AND user_id = $2 AND (project_id IS NULL OR project_id = $6) AND (expires_at_ms IS NULL OR expires_at_ms > $4::bigint) AND search_text @@ to_tsquery('simple', $3) ORDER BY rank DESC, timestamp_ms DESC LIMIT $5::bigint",
+                [
+                    pg.Param.text(req.app_name.to_str()),
+                    pg.Param.text(req.user_id.to_str()),
+                    pg.Param.text(or_query),
+                    pg_i64_param(now_ms),
+                    pg_i64_param(limit),
+                    pg.Param.text(pid.to_owned()),
+                ],
+                .Memory,
+            )?
+        }
+        let entries: Vec<badk_core.MemoryEntry> = []
+        let i: u64 = 0
+        while i < rows.rows.len() {
+            let content = match (try badk_core.JsonValue.parse(pg_cell_str(rows, i, 1))) {
+                .Ok(jv) => match (try badk_core.Content.from_json_value(pg_from_jsonb(jv))) {
+                    .Ok(c) => move c
+                    .Err(_) => badk_core.Content.with_text(.User, "")
+                }
+                .Err(_) => badk_core.Content.with_text(.User, "")
+            }
+            entries.push(badk_core.MemoryEntry {
+                id: pg_cell_str(rows, i, 0),
+                content,
+                author: pg_cell_str(rows, i, 2),
+                timestamp_ms: pg_cell_i64(rows, i, 3),
+                metadata: pg_decode_state_map(pg_cell_str(rows, i, 4)),
+            })
+            i += 1
+        }
+        badk_core.MemorySearchResponse { entries }
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Searches global memories at current wall-clock time.
+pub fn PgMemoryStore.search(store: PgMemoryStore, req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    store.search_scoped(req, .None, storage_wall_now_ms())?
+}
+
+/// Purges all expired memory rows (`expires_at_ms <= now_ms`) and returns deleted count.
+pub fn PgMemoryStore.purge_expired(store: PgMemoryStore, now_ms: i64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let conn = store.pool.acquire(.Memory)?
+    let res = try {
+        pg_conn_exec(
+            mut conn,
+            "DELETE FROM memory_entries WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= $1::bigint",
+            [pg_i64_param(now_ms)],
+            .Memory,
+        )?.to_u64()
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// Deletes all memories for `(app_name, user_id)`.
+pub fn PgMemoryStore.delete_user(store: PgMemoryStore, app_name: view str, user_id: view str) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let conn = store.pool.acquire(.Memory)?
+    let res = try {
+        pg_conn_exec(
+            mut conn,
+            "DELETE FROM memory_entries WHERE app_name = $1 AND user_id = $2",
+            [pg.Param.text(app_name.to_owned()), pg.Param.text(user_id.to_owned())],
+            .Memory,
+        )?.to_u64()
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// GDPR export of all PostgreSQL memory entries belonging to `subj_scope`.
+pub fn PgMemoryStore.export_subject(store: PgMemoryStore, subj_scope: badk_core.SubjectScope) -> badk_core.JsonValue
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let user_ids = subj_scope.user_ids()
+    let items: Vec<badk_core.JsonValue> = []
+    let conn = store.pool.acquire(.Memory)?
+    let res = try {
+        let ai: u64 = 0
+        while ai < subj_scope.app_names.len() {
+            let app = subj_scope.app_names[ai].clone()
+            let ui: u64 = 0
+            while ui < user_ids.len() {
+                let uid = user_ids[ui].clone()
+                let rows = pg_conn_query(
+                    mut conn,
+                    "SELECT memory_id, session_id, content::text, author, timestamp_ms, project_id FROM memory_entries WHERE app_name = $1 AND user_id = $2 ORDER BY id ASC",
+                    [pg.Param.text(app), pg.Param.text(uid)],
+                    .Memory,
+                )?
+                let ri: u64 = 0
+                while ri < rows.rows.len() {
+                    let cjv = try { pg_from_jsonb(badk_core.JsonValue.parse(pg_cell_str(rows, ri, 2))?) } catch {
+                        std.json.Bad { .. } => badk_core.JsonValue.null()
+                    }
+                    let ks: Vec<str> = ["app_name", "user_id", "memory_id", "session_id", "content", "author", "timestamp_ms", "project_id"]
+                    let vs: Vec<badk_core.JsonValue> = [
+                        badk_core.JsonValue.from_str(app),
+                        badk_core.JsonValue.from_str(uid),
+                        badk_core.JsonValue.from_str(pg_cell_str(rows, ri, 0)),
+                        badk_core.JsonValue.from_str(pg_cell_str(rows, ri, 1)),
+                        move cjv,
+                        badk_core.JsonValue.from_str(pg_cell_str(rows, ri, 3)),
+                        badk_core.JsonValue.from_i64(pg_cell_i64(rows, ri, 4)),
+                        match pg_cell_opt_str(rows, ri, 5) { .Some(p) => badk_core.JsonValue.from_str(p), .None => badk_core.JsonValue.null() },
+                    ]
+                    items.push(badk_core.JsonValue.from_entries(move ks, move vs))
+                    ri += 1
+                }
+                ui += 1
+            }
+            ai += 1
+        }
+        badk_core.JsonValue.from_list(move items)
+    }
+    store.pool.release(move conn)
+    res?
+}
+
+/// GDPR hard erasure of all PostgreSQL memory entries belonging to `subj_scope`.
+pub fn PgMemoryStore.erase_subject(store: PgMemoryStore, subj_scope: badk_core.SubjectScope) -> badk_core.StoreErasure
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let user_ids = subj_scope.user_ids()
+    let deleted: u64 = 0
+    let ai: u64 = 0
+    while ai < subj_scope.app_names.len() {
+        let ui: u64 = 0
+        while ui < user_ids.len() {
+            deleted += store.delete_user(subj_scope.app_names[ai], user_ids[ui])?
+            ui += 1
+        }
+        ai += 1
+    }
+    badk_core.StoreErasure { deleted, retained: 0, completes_by: .None }
+}
+
+/// Shareable `badk_core.MemoryService` layer backed by real live PostgreSQL (`pkg/pg`).
+pub layer PgMemoryLayer(store: PgMemoryStore): badk_core.MemoryService
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn add_entries(app_name: badk_core.AppName, user_id: badk_core.UserId, entries: Vec<badk_core.MemoryEntry>) fails { badk_core.AdkError } {
+        store.add_entries(app_name, user_id, entries)?
+    }
+    fn search(req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse fails { badk_core.AdkError } {
+        store.search(req)?
+    }
+}

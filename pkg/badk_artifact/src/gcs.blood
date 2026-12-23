@@ -1,0 +1,1020 @@
+/// Google Cloud Storage (GCS) artifact backend (`GcsArtifactService`) over the pure
+/// `GcsHttpTransport` seam (`caps: []`), blob-name compatible with adk-python 2.6.3.
+///
+/// Layout:
+/// - Session-scoped: `{app_name}/{user_id}/{session_id}/{filename}/{version}`
+/// - User-namespaced (`user:` prefix): `{app_name}/{user_id}/user/{filename}/{version}`
+/// - Auto-assigned versions start at `0` and increment by `1`, matching adk-python.
+/// - Every upload sets `ifGenerationMatch=0` to guarantee immutable versions and race-safe
+///   concurrent saves.
+namespace badk_artifact
+
+/// Default GCS JSON API endpoint.
+pub const GCS_DEFAULT_ENDPOINT: str = "https://storage.googleapis.com"
+
+/// The blob-name segment `user:` artifacts are stored under instead of a session id.
+pub const GCS_USER_NAMESPACE_SEGMENT: str = USER_SCOPE_SESSION_ID
+
+/// GCS object metadata key carrying an inline data part's `displayName` annotation.
+pub const GCS_DISPLAY_NAME_METADATA_KEY: str = "adkDisplayName"
+
+/// GCS object metadata key flagging a stored `Part.Text` artifact.
+pub const GCS_IS_TEXT_METADATA_KEY: str = "adkIsText"
+
+/// GCS object metadata key carrying a `Part.FileData` URI reference.
+pub const GCS_FILE_URI_METADATA_KEY: str = "adkFileUri"
+
+/// GCS object metadata key carrying a `Part.FileData` MIME type.
+pub const GCS_FILE_MIME_TYPE_METADATA_KEY: str = "adkFileMimeType"
+
+/// How many versions taken by concurrent saves one save steps past before failing with Conflict.
+priv const GCS_MAX_SAVE_ATTEMPTS: u64 = 64
+
+/// HTTP method used by `GcsHttpTransport`.
+@derive(Copy, Eq, Hash)
+pub enum GcsHttpMethod {
+    Get
+    Post
+    Delete
+}
+
+/// Outbound HTTP request constructed by `GcsArtifactService`.
+@derive(Eq)
+pub struct GcsHttpRequest {
+    pub method: GcsHttpMethod
+    pub url: str
+    pub query: Vec<(str, str)>
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Raw HTTP response returned by `GcsHttpTransport`.
+@derive(Eq)
+pub struct GcsHttpResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Pure shareable HTTP transport seam for `GcsArtifactService` (`caps: []`).
+///
+/// Host adapters wire `pkg/http` + GCP ADC auth headers here without adding network
+/// capabilities to `badk_artifact`.
+pub shareable service GcsHttpTransport {
+    fn send(req: GcsHttpRequest) -> GcsHttpResponse fails { badk_core.AdkError }
+}
+
+/// One object returned by the GCS JSON API.
+@derive(Eq)
+pub struct GcsObjectResource {
+    pub name: str
+    pub content_type: Option<str>
+    pub metadata: Map<str, str>
+    pub size: Option<str>
+}
+
+/// Upload payload derived from a `badk_core.Part`.
+@derive(Eq)
+pub struct GcsUploadPlan {
+    pub content_type: Option<str>
+    pub metadata: Map<str, str>
+    pub data: Vec<u8>
+}
+
+priv struct GcsListObjectsResponse {
+    priv items: Vec<GcsObjectResource>
+    priv next_page_token: Option<str>
+}
+
+priv fn gcs_internal_error(message: view str) -> badk_core.AdkError {
+    badk_core.AdkError.internal(.Artifact, "artifact.gcs.internal", message).with_provider("gcs")
+}
+
+priv fn gcs_invalid_input(message: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(.Artifact, .InvalidInput, "artifact.gcs.invalid_input", message)
+        .with_provider("gcs")
+}
+
+priv fn gcs_not_found_error(message: view str) -> badk_core.AdkError {
+    badk_core.AdkError.not_found(.Artifact, "artifact.gcs.not_found", message).with_provider("gcs")
+}
+
+priv fn gcs_auth_error(message: view str) -> badk_core.AdkError {
+    badk_core.AdkError.unauthorized(.Artifact, "artifact.gcs.unauthorized", message)
+        .with_provider("gcs")
+}
+
+/// Maps a non-2xx GCS HTTP status code and response body into a structured `AdkError`.
+pub fn gcs_http_error(status: u16, context: view str, body: view str) -> badk_core.AdkError {
+    let excerpt = if body.len() <= 512 {
+        body.to_owned()
+    } else {
+        let cut = body.floor_char_boundary(512)
+        let sub: view str = body[0..cut]
+        sub.to_owned()
+    }
+    let message = "gcs ${context} failed with status ${status}: ${excerpt}"
+    let err = if status == 404 {
+        gcs_not_found_error(message)
+    } else if status == 401 || status == 403 {
+        gcs_auth_error(message)
+    } else if status == 429 {
+        badk_core.AdkError.rate_limited(.Artifact, "artifact.gcs.rate_limited", message)
+            .with_provider("gcs")
+    } else if status >= 500 && status <= 599 {
+        badk_core.AdkError.unavailable(.Artifact, "artifact.gcs.unavailable", message)
+            .with_provider("gcs")
+    } else {
+        gcs_internal_error(message)
+    }
+    err.with_upstream_status(status)
+}
+
+priv fn gcs_file_has_user_namespace(file_name: view str) -> bool {
+    file_name.starts_with(USER_ARTIFACT_PREFIX)
+}
+
+priv fn gcs_validate_path_segment(segment: view str, field: view str) -> () fails { badk_core.AdkError } {
+    if segment.is_empty() || segment.contains("/") || segment == "." || segment == ".." {
+        fail invalid_identifier(
+            field,
+            segment,
+            "must be a non-empty path segment without '/' that is not '.' or '..'",
+        ).with_provider("gcs")
+    }
+}
+
+priv fn gcs_validate_session_id(session_id: view str) -> () fails { badk_core.AdkError } {
+    gcs_validate_path_segment(session_id, "session_id")?
+    try {
+        check_session_id(session_id)?
+    } catch {
+        err => fail err.with_provider("gcs")
+    }
+}
+
+/// Validates a GCS artifact filename (nested `/` allowed; empty segments, `.`, `..`, and `\` forbidden).
+priv fn gcs_validate_file_name(file_name: view str) -> () fails { badk_core.AdkError } {
+    let valid = !file_name.is_empty()
+        && !file_name.starts_with("/")
+        && !file_name.ends_with("/")
+        && !file_name.contains("\\")
+    if valid {
+        let parts = file_name.to_owned().split("/")
+        let i: u64 = 0
+        while i < parts.len() {
+            let c = parts[i]
+            if c.is_empty() || c == "." || c == ".." {
+                valid = false
+                break
+            }
+            i += 1
+        }
+    }
+    if !valid {
+        fail invalid_file_name(
+            file_name,
+            "empty components, traversal patterns, and backslashes are not allowed",
+        ).with_provider("gcs")
+    }
+}
+
+/// Extracts the version number from a blob name under `prefix`, matching adk-python 2.6.3.
+///
+/// Nested artifacts (`{prefix}sub/3`) and non-digit suffixes (`latest`, ` 3`, `1_0`) return `.None`.
+pub fn gcs_parse_version(blob_name: view str, prefix: view str) -> Option<i64> {
+    if !blob_name.starts_with(prefix) {
+        return .None
+    }
+    let suffix: view str = blob_name[prefix.len()..blob_name.len()]
+    if suffix.is_empty() || suffix.contains("/") {
+        return .None
+    }
+    let i: u64 = 0
+    while i < suffix.len() {
+        let b = suffix.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1
+    }
+    try { .Some(std.num.parse_i64(suffix.to_owned())?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Percent-encodes every byte outside RFC 3986 unreserved (`A-Z a-z 0-9 - . _ ~`).
+pub fn gcs_percent_encode(input: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+            || b == '_'
+            || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble(b >> 4))
+            out.push_byte(hex_upper_nibble(b & 0x0F))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns true if `haystack` contains the contiguous byte slice `needle`.
+pub fn gcs_contains_subslice(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > haystack.len {
+        return false
+    }
+    let limit = haystack.len - needle.len
+    let i: u64 = 0
+    while i <= limit {
+        let matched = true
+        let j: u64 = 0
+        while j < needle.len {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Builds a `multipart/related` request body (JSON metadata part + binary media part),
+/// choosing a boundary guaranteed not to occur in either part.
+pub fn gcs_multipart_related_body(
+    resource: badk_core.JsonValue,
+    content_type: Option<view str>,
+    data: [u8],
+) -> (str, Vec<u8>) {
+    let resource_json = std.bytes.of_str(resource.encode())
+    let boundary: str = "adk_gcs_artifact_boundary"
+    while gcs_contains_subslice(data, std.bytes.of_str(boundary).view_of())
+        || gcs_contains_subslice(resource_json.view_of(), std.bytes.of_str(boundary).view_of())
+    {
+        boundary.push("x")
+    }
+    let media_ct: view str = match content_type {
+        .Some(ct) => ct
+        .None => "application/octet-stream"
+    }
+    let buf = std.bytes.Bytes.with_capacity(data.len + resource_json.len() + 256)
+    buf.push_str("--")
+    buf.push_str(boundary)
+    buf.push_str("\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n")
+    buf.push_bytes(resource_json.view_of())
+    buf.push_str("\r\n--")
+    buf.push_str(boundary)
+    buf.push_str("\r\nContent-Type: ")
+    buf.push_str(media_ct)
+    buf.push_str("\r\n\r\n")
+    buf.push_bytes(data)
+    buf.push_str("\r\n--")
+    buf.push_str(boundary)
+    buf.push_str("--\r\n")
+    (boundary, std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Builds the upload plan (content type, metadata map, bytes) for a `badk_core.Part`.
+///
+/// Only `Part.Text`, `Part.InlineData`, and `Part.FileData` are supported by GCS.
+pub fn gcs_plan_upload(part: badk_core.Part) -> GcsUploadPlan fails { badk_core.AdkError } {
+    match part {
+        .InlineData { mime_type, data, annotations, .. } => {
+            let metadata: Map<str, str> = Map.new()
+            if annotations is .Some(ann) {
+                if ann.get_cloned("displayName") is .Some(dn) {
+                    if dn.as_str_view() is .Some(name) {
+                        metadata.insert(GCS_DISPLAY_NAME_METADATA_KEY.clone(), name.to_owned())
+                    }
+                }
+            }
+            GcsUploadPlan {
+                content_type: .Some(mime_type.clone())
+                metadata
+                data: data.clone()
+            }
+        }
+        .Text { text } => {
+            let metadata: Map<str, str> = Map.new()
+            metadata.insert(GCS_IS_TEXT_METADATA_KEY.clone(), "true")
+            GcsUploadPlan {
+                content_type: .Some("text/plain")
+                metadata
+                data: std.bytes.of_str(text)
+            }
+        }
+        .FileData { mime_type, file_uri, .. } => {
+            if file_uri.is_empty() {
+                fail gcs_invalid_input("artifact file_data must have a file_uri")
+            }
+            let metadata: Map<str, str> = Map.new()
+            metadata.insert(GCS_FILE_URI_METADATA_KEY.clone(), file_uri.clone())
+            let content_type: Option<str> = if mime_type.is_empty() {
+                .None
+            } else {
+                metadata.insert(GCS_FILE_MIME_TYPE_METADATA_KEY.clone(), mime_type.clone())
+                .Some(mime_type.clone())
+            }
+            GcsUploadPlan { content_type, metadata, data: [] }
+        }
+        .Thinking { .. } => fail gcs_invalid_input("artifact must be text, inline data, or file data")
+        .FunctionCall { .. } => fail gcs_invalid_input("artifact must be text, inline data, or file data")
+        .FunctionResponse { .. } => fail gcs_invalid_input("artifact must be text, inline data, or file data")
+        .ServerToolCall { .. } => fail gcs_invalid_input("artifact must be text, inline data, or file data")
+        .ServerToolResponse { .. } => fail gcs_invalid_input("artifact must be text, inline data, or file data")
+        .Resource { .. } => fail gcs_invalid_input("artifact must be text, inline data, or file data")
+    }
+}
+
+/// Reconstructs a `badk_core.Part` from a GCS `GcsObjectResource` and optional downloaded bytes.
+pub fn gcs_reconstruct_part(
+    object: GcsObjectResource,
+    data: Option<Vec<u8>>,
+) -> badk_core.Part fails { badk_core.AdkError } {
+    let file_uri_opt: Option<str> = match object.metadata.get_cloned(GCS_FILE_URI_METADATA_KEY) {
+        .Some(u) => if !u.is_empty() { .Some(u) } else { .None }
+        .None => match object.metadata.get_cloned("file_uri") {
+            .Some(u) => if !u.is_empty() { .Some(u) } else { .None }
+            .None => .None
+        }
+    }
+    if file_uri_opt is .Some(file_uri) {
+        let mime_type: str = match object.metadata.get_cloned(GCS_FILE_MIME_TYPE_METADATA_KEY) {
+            .Some(m) => m
+            .None => object.content_type.clone() ?? ""
+        }
+        return .FileData { mime_type, file_uri, annotations: .None }
+    }
+    let bytes: Vec<u8> = match data {
+        .Some(b) => b.clone()
+        .None => []
+    }
+    let is_text = match object.metadata.get_view(GCS_IS_TEXT_METADATA_KEY) {
+        .Some(v) => v == "true"
+        .None => false
+    }
+    if is_text {
+        let text = try {
+            std.text.from_utf8(bytes)?
+        } catch {
+            std.Malformed { .. } => fail gcs_internal_error("gcs text artifact is not valid UTF-8")
+        }
+        return .Text { text }
+    }
+    let annotations: Option<badk_core.JsonValue> = match object.metadata.get_cloned(GCS_DISPLAY_NAME_METADATA_KEY) {
+        .Some(dn) => .Some(badk_core.JsonValue.from_entries(["displayName"], [badk_core.JsonValue.from_str(dn)]))
+        .None => .None
+    }
+    let mime_type = object.content_type.clone() ?? "application/octet-stream"
+    .InlineData { mime_type, data: bytes, uri: .None, annotations }
+}
+
+priv fn gcs_parse_object_resource(jv: badk_core.JsonValue) -> GcsObjectResource fails { badk_core.AdkError } {
+    let .Some(nv) = jv.get_cloned("name") else {
+        fail gcs_internal_error("gcs object resource missing name")
+    }
+    let .Some(name) = nv.as_str() else {
+        fail gcs_internal_error("gcs object resource name is not a string")
+    }
+    let content_type: Option<str> = match jv.get_cloned("contentType") {
+        .Some(cv) => cv.as_str()
+        .None => .None
+    }
+    let size: Option<str> = match jv.get_cloned("size") {
+        .Some(sv) => sv.as_str()
+        .None => .None
+    }
+    let metadata: Map<str, str> = Map.new()
+    if jv.get_cloned("metadata") is .Some(mv) {
+        match mv.inner {
+            .Object { keys, values } => {
+                let n = std.buf.len(keys)
+                let i: u64 = 0
+                while i < n {
+                    let k = std.buf.get(keys, i)
+                    if std.buf.get(values, i).as_str() is .Some(val) {
+                        metadata.insert(k.clone(), move val)
+                    }
+                    i += 1
+                }
+            }
+            _ => ()
+        }
+    }
+    GcsObjectResource { name, content_type, metadata, size }
+}
+
+priv fn gcs_parse_list_response(body: [u8]) -> GcsListObjectsResponse fails { badk_core.AdkError } {
+    let jv = try {
+        badk_core.JsonValue.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => fail gcs_internal_error("gcs list objects response was not valid JSON")
+    }
+    let items: Vec<GcsObjectResource> = []
+    if jv.get_cloned("items") is .Some(iv) {
+        match iv.inner {
+            .List { items: raw_items } => {
+                let n = std.buf.len(raw_items)
+                let i: u64 = 0
+                while i < n {
+                    let elem = badk_core.JsonValue.from_raw(std.buf.get(raw_items, i).clone())
+                    items.push(gcs_parse_object_resource(elem)?)
+                    i += 1
+                }
+            }
+            .Null => ()
+            _ => fail gcs_internal_error("gcs list objects items was not an array")
+        }
+    }
+    let next_page_token: Option<str> = match jv.get_cloned("nextPageToken") {
+        .Some(tv) => tv.as_str()
+        .None => .None
+    }
+    GcsListObjectsResponse { items, next_page_token }
+}
+
+priv fn gcs_response_body_text(body: [u8]) -> str {
+    try { std.text.from_utf8_slice(body)? } catch {
+        std.Malformed { .. } => "<non-utf8 response body (${body.len} bytes)>"
+    }
+}
+
+priv fn gcs_split_once_slash(s: view str) -> Option<(str, str)> {
+    let pos = try { s.find("/")? } catch { std.NotFound { .. } => return .None }
+    let left: view str = s[0..pos]
+    let right: view str = s[(pos + 1)..s.len()]
+    .Some((left.to_owned(), right.to_owned()))
+}
+
+priv fn gcs_rsplit_once_slash(s: view str) -> Option<(str, str)> {
+    let last_pos: Option<u64> = .None
+    let from: u64 = 0
+    while from < s.len() {
+        let found = try { s.find_from("/", from)? } catch { std.NotFound { .. } => break }
+        last_pos = .Some(found)
+        from = found + 1
+    }
+    let .Some(pos) = last_pos else { return .None }
+    let left: view str = s[0..pos]
+    let right: view str = s[(pos + 1)..s.len()]
+    .Some((left.to_owned(), right.to_owned()))
+}
+
+priv struct GcsUserObjectEntry {
+    priv object: GcsObjectResource
+    priv session_id: Option<str>
+    priv file_name: str
+    priv version: i64
+}
+
+priv fn cmp_gcs_user_entry(a: GcsUserObjectEntry, b: GcsUserObjectEntry) -> Ordering {
+    let c1 = cmp_opt_str(a.session_id, b.session_id)
+    if c1 != .Equal { return c1 }
+    let c2 = cmp_str_bytes(a.file_name, b.file_name)
+    if c2 != .Equal { return c2 }
+    cmp_i64_asc(a.version, b.version)
+}
+
+/// Artifact storage backed by a Google Cloud Storage bucket over `GcsHttpTransport`.
+@derive(Eq)
+pub struct GcsArtifactService {
+    pub bucket: str
+    pub endpoint: str
+    pub auth_header: Option<str>
+}
+
+/// Creates a `GcsArtifactService` targeting `bucket` at `GCS_DEFAULT_ENDPOINT`.
+pub fn GcsArtifactService.new(bucket: view str) -> GcsArtifactService {
+    GcsArtifactService {
+        bucket: bucket.to_owned()
+        endpoint: GCS_DEFAULT_ENDPOINT
+        auth_header: .None
+    }
+}
+
+/// Overrides the GCS API origin (e.g. for a local emulator or mock server), stripping trailing `/`.
+pub fn GcsArtifactService.with_endpoint(
+    move me: GcsArtifactService,
+    endpoint: view str,
+) -> GcsArtifactService {
+    let ep = endpoint.to_owned()
+    while ep.ends_with("/") {
+        let sub: view str = ep[0..(ep.len() - 1)]
+        ep = sub.to_owned()
+    }
+    GcsArtifactService {
+        bucket: me.bucket
+        endpoint: ep
+        auth_header: me.auth_header
+    }
+}
+
+/// Configures an optional `Authorization` header value added to every outbound request.
+pub fn GcsArtifactService.with_auth_header(
+    move me: GcsArtifactService,
+    header_value: view str,
+) -> GcsArtifactService {
+    GcsArtifactService {
+        bucket: me.bucket
+        endpoint: me.endpoint
+        auth_header: .Some(header_value.to_owned())
+    }
+}
+
+/// Returns the blob-name prefix (without trailing `/{version}`), matching adk-python 2.6.3.
+pub fn GcsArtifactService.blob_prefix(
+    path: ArtifactPath,
+) -> str fails { badk_core.AdkError } {
+    gcs_validate_path_segment(path.app_name, "app_name")?
+    gcs_validate_path_segment(path.user_id, "user_id")?
+    gcs_validate_session_id(path.session_id)?
+    gcs_validate_file_name(path.file_name)?
+    if gcs_file_has_user_namespace(path.file_name) {
+        return "${path.app_name}/${path.user_id}/${GCS_USER_NAMESPACE_SEGMENT}/${path.file_name}"
+    }
+    "${path.app_name}/${path.user_id}/${path.session_id}/${path.file_name}"
+}
+
+/// Returns the full blob name `{prefix}/{version}`, matching adk-python 2.6.3.
+pub fn GcsArtifactService.blob_name(
+    path: ArtifactPath,
+    version: i64,
+) -> str fails { badk_core.AdkError } {
+    let prefix = GcsArtifactService.blob_prefix(path)?
+    "${prefix}/${version}"
+}
+
+priv fn gcs_objects_url(me: GcsArtifactService) -> str {
+    "${me.endpoint}/storage/v1/b/${gcs_percent_encode(me.bucket)}/o"
+}
+
+priv fn gcs_object_url(me: GcsArtifactService, blob_name: view str) -> str {
+    "${gcs_objects_url(me)}/${gcs_percent_encode(blob_name)}"
+}
+
+priv fn gcs_upload_url(me: GcsArtifactService) -> str {
+    "${me.endpoint}/upload/storage/v1/b/${gcs_percent_encode(me.bucket)}/o"
+}
+
+priv fn gcs_base_headers(me: GcsArtifactService) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    if me.auth_header is .Some(auth) {
+        headers.push(("Authorization", auth.clone()))
+    }
+    headers
+}
+
+priv fn gcs_list_objects(
+    me: GcsArtifactService,
+    prefix: view str,
+) -> Vec<GcsObjectResource> needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let items: Vec<GcsObjectResource> = []
+    let page_token: Option<str> = .None
+    loop () {
+        let query: Vec<(str, str)> = [("prefix", prefix.to_owned())]
+        if page_token is .Some(tok) {
+            query.push(("pageToken", tok.clone()))
+        }
+        let resp = GcsHttpTransport.send(GcsHttpRequest {
+            method: .Get
+            url: gcs_objects_url(me)
+            query
+            headers: gcs_base_headers(me)
+            body: []
+        })?
+        if resp.status < 200 || resp.status >= 300 {
+            fail gcs_http_error(resp.status, "list objects", gcs_response_body_text(resp.body.view_of()))
+        }
+        let page = gcs_parse_list_response(resp.body.view_of())?
+        let i: u64 = 0
+        while i < page.items.len() {
+            items.push(page.items[i].clone())
+            i += 1
+        }
+        match page.next_page_token {
+            .Some(tok) => if !tok.is_empty() {
+                page_token = .Some(tok)
+            } else {
+                break
+            }
+            .None => break
+        }
+    }
+    items
+}
+
+priv fn gcs_list_versions(
+    me: GcsArtifactService,
+    path: ArtifactPath,
+) -> Vec<i64> needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let prefix = "${GcsArtifactService.blob_prefix(path)?}/"
+    let objects = gcs_list_objects(me, prefix)?
+    let versions: Vec<i64> = []
+    let i: u64 = 0
+    while i < objects.len() {
+        if gcs_parse_version(objects[i].name, prefix) is .Some(v) {
+            versions.push(v)
+        }
+        i += 1
+    }
+    versions.sort_by { a, b => cmp_i64_asc(a, b) }
+    versions
+}
+
+priv fn gcs_get_object(
+    me: GcsArtifactService,
+    blob_name: view str,
+) -> Option<GcsObjectResource> needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let resp = GcsHttpTransport.send(GcsHttpRequest {
+        method: .Get
+        url: gcs_object_url(me, blob_name)
+        query: []
+        headers: gcs_base_headers(me)
+        body: []
+    })?
+    if resp.status == 404 {
+        return .None
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcs_http_error(resp.status, "get object", gcs_response_body_text(resp.body.view_of()))
+    }
+    let jv = try {
+        badk_core.JsonValue.parse_bytes(resp.body.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail gcs_internal_error("gcs object resource was not valid JSON")
+    }
+    .Some(gcs_parse_object_resource(jv)?)
+}
+
+priv fn gcs_download_object(
+    me: GcsArtifactService,
+    blob_name: view str,
+) -> Vec<u8> needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let resp = GcsHttpTransport.send(GcsHttpRequest {
+        method: .Get
+        url: gcs_object_url(me, blob_name)
+        query: [("alt", "media")]
+        headers: gcs_base_headers(me)
+        body: []
+    })?
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcs_http_error(resp.status, "download object", gcs_response_body_text(resp.body.view_of()))
+    }
+    resp.body
+}
+
+priv fn gcs_create_object(
+    me: GcsArtifactService,
+    blob_name: view str,
+    content_type: Option<str>,
+    metadata: Map<str, str>,
+    data: [u8],
+) -> bool needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let rkeys: Vec<str> = ["name"]
+    let rvals: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str(blob_name)]
+    if content_type is .Some(ct) {
+        rkeys.push("contentType")
+        rvals.push(badk_core.JsonValue.from_str(ct))
+    }
+    if !metadata.is_empty() {
+        let mkeys: Vec<str> = []
+        let mvals: Vec<badk_core.JsonValue> = []
+        metadata.for_each { k, v =>
+            mkeys.push(k.clone())
+            mvals.push(badk_core.JsonValue.from_str(v))
+        }
+        rkeys.push("metadata")
+        rvals.push(badk_core.JsonValue.from_entries(move mkeys, move mvals))
+    }
+    let resource = badk_core.JsonValue.from_entries(move rkeys, move rvals)
+    let ct_view: Option<view str> = match content_type {
+        .Some(ct) => .Some(ct)
+        .None => .None
+    }
+    let (boundary, body) = gcs_multipart_related_body(resource, ct_view, data)
+    let headers = gcs_base_headers(me)
+    headers.push(("Content-Type", "multipart/related; boundary=${boundary}"))
+    let resp = GcsHttpTransport.send(GcsHttpRequest {
+        method: .Post
+        url: gcs_upload_url(me)
+        query: [("uploadType", "multipart"), ("ifGenerationMatch", "0")]
+        headers
+        body
+    })?
+    if resp.status == 412 {
+        return false
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcs_http_error(resp.status, "upload object", gcs_response_body_text(resp.body.view_of()))
+    }
+    true
+}
+
+priv fn gcs_delete_object(
+    me: GcsArtifactService,
+    blob_name: view str,
+) -> () needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let resp = GcsHttpTransport.send(GcsHttpRequest {
+        method: .Delete
+        url: gcs_object_url(me, blob_name)
+        query: []
+        headers: gcs_base_headers(me)
+        body: []
+    })?
+    if resp.status == 404 || (resp.status >= 200 && resp.status < 300) {
+        return ()
+    }
+    fail gcs_http_error(resp.status, "delete object", gcs_response_body_text(resp.body.view_of()))
+}
+
+priv fn gcs_user_objects(
+    me: GcsArtifactService,
+    app_name: view str,
+    user_id: view str,
+) -> Vec<GcsUserObjectEntry> needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    gcs_validate_path_segment(app_name, "app_name")?
+    gcs_validate_path_segment(user_id, "user_id")?
+    let prefix = "${app_name}/${user_id}/"
+    let objects = gcs_list_objects(me, prefix)?
+    let found: Vec<GcsUserObjectEntry> = []
+    let i: u64 = 0
+    while i < objects.len() {
+        let obj = objects[i]
+        if obj.name.starts_with(prefix) {
+            let tail: view str = obj.name[prefix.len()..obj.name.len()]
+            if gcs_split_once_slash(tail) is .Some((scope, rest)) {
+                if gcs_rsplit_once_slash(rest) is .Some((file_name, ver_str)) {
+                    let parsed_ver: Option<i64> = try { .Some(std.num.parse_i64(ver_str)?) } catch {
+                        std.Malformed { .. } => .None
+                        std.Overflow { .. } => .None
+                    }
+                    if parsed_ver is .Some(version) {
+                        let session_id: Option<str> = if scope == GCS_USER_NAMESPACE_SEGMENT {
+                            .None
+                        } else {
+                            .Some(scope)
+                        }
+                        found.push(GcsUserObjectEntry {
+                            object: obj.clone()
+                            session_id
+                            file_name
+                            version
+                        })
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    found.sort_by { a, b => cmp_gcs_user_entry(a, b) }
+    found
+}
+
+/// Saves an artifact to GCS with `ifGenerationMatch=0`, starting auto-versions at `0`.
+pub fn GcsArtifactService.save(
+    me: GcsArtifactService,
+    req: SaveRequest,
+) -> SaveResponse needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let plan = gcs_plan_upload(req.part)?
+    let path = ArtifactPath {
+        app_name: req.app_name.clone()
+        user_id: req.user_id.clone()
+        session_id: req.session_id.clone()
+        file_name: req.file_name.clone()
+    }
+    let version: i64 = match req.version {
+        .Some(v) => v
+        .None => {
+            let existing = gcs_list_versions(me, path)?
+            if existing.is_empty() { 0 } else { existing[existing.len() - 1] + 1 }
+        }
+    }
+    let attempt: u64 = 0
+    while attempt < GCS_MAX_SAVE_ATTEMPTS {
+        let blob_name = GcsArtifactService.blob_name(path, version)?
+        if gcs_create_object(me, blob_name, plan.content_type, plan.metadata, plan.data.view_of())? {
+            return SaveResponse { version }
+        }
+        if req.version.is_some() {
+            fail version_exists(req.file_name, version).with_provider("gcs")
+        }
+        version += 1
+        attempt += 1
+    }
+    fail badk_core.AdkError.new(
+        .Artifact,
+        .Conflict,
+        "artifact.save_contended",
+        "artifact '${req.file_name}' gained ${GCS_MAX_SAVE_ATTEMPTS} versions while this save ran; retry the save",
+    ).with_provider("gcs")
+}
+
+/// Loads a specific version (or the latest version) of an artifact from GCS.
+pub fn GcsArtifactService.load(
+    me: GcsArtifactService,
+    req: LoadRequest,
+) -> LoadResponse needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let path = ArtifactPath {
+        app_name: req.app_name.clone()
+        user_id: req.user_id.clone()
+        session_id: req.session_id.clone()
+        file_name: req.file_name.clone()
+    }
+    let version: i64 = match req.version {
+        .Some(v) => v
+        .None => {
+            let existing = gcs_list_versions(me, path)?
+            if existing.is_empty() {
+                fail artifact_not_found(req.file_name, .None).with_provider("gcs")
+            }
+            existing[existing.len() - 1]
+        }
+    }
+    let blob_name = GcsArtifactService.blob_name(path, version)?
+    let .Some(object) = gcs_get_object(me, blob_name)? else {
+        fail artifact_not_found(req.file_name, req.version).with_provider("gcs")
+    }
+    let is_uri_ref = object.metadata.contains(GCS_FILE_URI_METADATA_KEY)
+        || object.metadata.contains("file_uri")
+    let data: Option<Vec<u8>> = if is_uri_ref {
+        .None
+    } else {
+        .Some(gcs_download_object(me, blob_name)?)
+    }
+    LoadResponse { part: gcs_reconstruct_part(object, data)? }
+}
+
+/// Deletes a specific version or all versions of an artifact from GCS (idempotent).
+pub fn GcsArtifactService.delete(
+    me: GcsArtifactService,
+    req: DeleteRequest,
+) -> () needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let path = ArtifactPath {
+        app_name: req.app_name.clone()
+        user_id: req.user_id.clone()
+        session_id: req.session_id.clone()
+        file_name: req.file_name.clone()
+    }
+    let versions: Vec<i64> = match req.version {
+        .Some(v) => [v]
+        .None => gcs_list_versions(me, path)?
+    }
+    let i: u64 = 0
+    while i < versions.len() {
+        let blob_name = GcsArtifactService.blob_name(path, versions[i])?
+        gcs_delete_object(me, blob_name)?
+        i += 1
+    }
+}
+
+/// Lists all artifact filenames in the session (including `user:` namespace), sorted.
+pub fn GcsArtifactService.list(
+    me: GcsArtifactService,
+    req: ListRequest,
+) -> ListResponse needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    gcs_validate_path_segment(req.app_name, "app_name")?
+    gcs_validate_path_segment(req.user_id, "user_id")?
+    gcs_validate_session_id(req.session_id)?
+    let seen: Set<str> = Set.new()
+    let prefixes: Vec<str> = [
+        "${req.app_name}/${req.user_id}/${req.session_id}/",
+        "${req.app_name}/${req.user_id}/${GCS_USER_NAMESPACE_SEGMENT}/",
+    ]
+    let pi: u64 = 0
+    while pi < prefixes.len() {
+        let pfx = prefixes[pi]
+        let objects = gcs_list_objects(me, pfx)?
+        let oi: u64 = 0
+        while oi < objects.len() {
+            let name = objects[oi].name
+            if name.starts_with(pfx) {
+                let suffix: view str = name[pfx.len()..name.len()]
+                if gcs_rsplit_once_slash(suffix) is .Some((file_name, _)) {
+                    let _ = seen.insert(move file_name)
+                }
+            }
+            oi += 1
+        }
+        pi += 1
+    }
+    let out: Vec<str> = Vec.with_capacity(seen.len())
+    for item in seen.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    ListResponse { file_names: out }
+}
+
+/// Lists all available versions of an artifact in ascending order, matching adk-python.
+pub fn GcsArtifactService.versions(
+    me: GcsArtifactService,
+    req: VersionsRequest,
+) -> VersionsResponse needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let path = ArtifactPath {
+        app_name: req.app_name.clone()
+        user_id: req.user_id.clone()
+        session_id: req.session_id.clone()
+        file_name: req.file_name.clone()
+    }
+    let versions = gcs_list_versions(me, path)?
+    if versions.is_empty() {
+        fail artifact_not_found(req.file_name, .None).with_provider("gcs")
+    }
+    VersionsResponse { versions }
+}
+
+/// Lists every stored version of every artifact of `user_id` in `app_name`.
+pub fn GcsArtifactService.list_user(
+    me: GcsArtifactService,
+    app_name: view str,
+    user_id: view str,
+) -> Vec<UserArtifact> needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let entries = gcs_user_objects(me, app_name, user_id)?
+    let out: Vec<UserArtifact> = Vec.with_capacity(entries.len())
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        let mime_type: Option<str> = match e.object.metadata.get_cloned(GCS_FILE_MIME_TYPE_METADATA_KEY) {
+            .Some(m) => .Some(m)
+            .None => e.object.content_type.clone()
+        }
+        let size: u64 = match e.object.size {
+            .Some(sz) => try { std.num.parse_u64(sz)? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            .None => 0u64
+        }
+        out.push(UserArtifact {
+            session_id: e.session_id.clone()
+            file_name: e.file_name.clone()
+            version: e.version
+            mime_type
+            size
+        })
+        i += 1
+    }
+    out
+}
+
+/// Deletes every version of every artifact of `user_id` in `app_name`, returning count deleted.
+pub fn GcsArtifactService.delete_user(
+    me: GcsArtifactService,
+    app_name: view str,
+    user_id: view str,
+) -> u64 needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let entries = gcs_user_objects(me, app_name, user_id)?
+    let i: u64 = 0
+    while i < entries.len() {
+        gcs_delete_object(me, entries[i].object.name)?
+        i += 1
+    }
+    entries.len()
+}
+
+/// Verifies bucket reachability via `GET /storage/v1/b/{bucket}`.
+pub fn GcsArtifactService.health_check(
+    me: GcsArtifactService,
+) -> () needs { GcsHttpTransport } fails { badk_core.AdkError } {
+    let url = "${me.endpoint}/storage/v1/b/${gcs_percent_encode(me.bucket)}"
+    let resp = GcsHttpTransport.send(GcsHttpRequest {
+        method: .Get
+        url
+        query: []
+        headers: gcs_base_headers(me)
+        body: []
+    })?
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcs_http_error(resp.status, "health check", gcs_response_body_text(resp.body.view_of()))
+    }
+}
+
+/// Shareable `ArtifactBackend` layer wrapping `GcsArtifactService` over `GcsHttpTransport`.
+pub layer GcsArtifactServiceLayer(move service: GcsArtifactService): ArtifactBackend needs { GcsHttpTransport } {
+    fn save(req: SaveRequest) -> SaveResponse fails { badk_core.AdkError } { service.save(req)? }
+    fn load(req: LoadRequest) -> LoadResponse fails { badk_core.AdkError } { service.load(req)? }
+    fn delete(req: DeleteRequest) -> () fails { badk_core.AdkError } { service.delete(req)? }
+    fn list(req: ListRequest) -> ListResponse fails { badk_core.AdkError } { service.list(req)? }
+    fn versions(req: VersionsRequest) -> VersionsResponse fails { badk_core.AdkError } { service.versions(req)? }
+    fn list_user(app_name: str, user_id: str) -> Vec<UserArtifact> fails { badk_core.AdkError } { service.list_user(app_name, user_id)? }
+    fn delete_user(app_name: str, user_id: str) -> u64 fails { badk_core.AdkError } { service.delete_user(app_name, user_id)? }
+    fn health_check() -> () fails { badk_core.AdkError } { service.health_check()? }
+}

@@ -1,0 +1,714 @@
+/// Shared SQL encoding, `SqlitePool` (cap-1 `Channel<bsqlite.Database>`, ZERO `with_receiver`),
+/// and forward-only SQLite schema migration runner ported from `adk-session/src/durable_sql.rs`
+/// and `adk-session/src/migration.rs`.
+namespace badk_storage
+
+/// Default busy timeout (30 seconds) matching upstream `adk-session/src/sqlite.rs`.
+pub const SQLITE_BUSY_TIMEOUT_NS: i64 = 30000000000
+
+/// Maximum retry attempts when a concurrent file-database handle returns `bsqlite.Error.Busy`.
+priv const SQLITE_BUSY_RETRIES: u64 = 256
+
+/// Builds the `Unavailable` error a durable store returns when its database fails.
+pub fn durable_storage_error(code: view str, message: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(.Session, .Unavailable, code, message)
+}
+
+/// Returns `instant` and its stored microsecond representation (`millis * 1000`).
+pub fn durable_micros(instant: badk_core.UtcTimestamp) -> (badk_core.UtcTimestamp, i64) {
+    let us = instant.millis * 1000
+    (badk_core.UtcTimestamp.from_millis(us / 1000), us)
+}
+
+/// Reads a stored microsecond timestamp back into a `badk_core.UtcTimestamp`.
+pub fn durable_from_micros(
+    code: view str,
+    column: view str,
+    us: i64,
+) -> badk_core.UtcTimestamp fails { badk_core.AdkError } {
+    let ms = us / 1000
+    if ms < badk_core.MIN_TIMESTAMP_MS || ms > badk_core.MAX_TIMESTAMP_MS {
+        fail durable_storage_error(code, "column '${column}' is out of range: ${us}")
+    }
+    badk_core.UtcTimestamp.from_millis(ms)
+}
+
+/// Computes `now + ttl_ms` as `(UtcTimestamp, i64_micros)`, refusing zero or overflowing TTLs
+/// with `ttl_code`.
+pub fn durable_deadline(
+    now: badk_core.UtcTimestamp,
+    ttl_ms: u64,
+    ttl_code: view str,
+) -> (badk_core.UtcTimestamp, i64) fails { badk_core.AdkError } {
+    let ts = badk_core.lease_deadline(now, ttl_ms, ttl_code)?
+    durable_micros(ts)
+}
+
+/// Converts an unsigned counter to its `BIGINT` (`i64`) form.
+pub fn durable_to_i64(code: view str, value: u64) -> i64 fails { badk_core.AdkError } {
+    if value > 9223372036854775807u64 {
+        fail durable_storage_error(code, "${value} does not fit in a BIGINT column")
+    }
+    value.to_i64()
+}
+
+/// Reads a non-negative `BIGINT` counter into a `u64`.
+pub fn durable_to_u64(
+    code: view str,
+    column: view str,
+    value: i64,
+) -> u64 fails { badk_core.AdkError } {
+    if value < 0 {
+        fail durable_storage_error(code, "column '${column}' is negative: ${value}")
+    }
+    value.to_u64()
+}
+
+/// Reads a `BIGINT` counter that must fit in a `u32`.
+pub fn durable_to_u32(
+    code: view str,
+    column: view str,
+    value: i64,
+) -> u32 fails { badk_core.AdkError } {
+    if value < 0 || value > 4294967295i64 {
+        fail durable_storage_error(code, "column '${column}' is out of range: ${value}")
+    }
+    value.to_u64().to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Shareable `SqlitePool` (cap-1 `Channel<bsqlite.Database>`, ZERO `with_receiver`)
+// ---------------------------------------------------------------------------
+
+/// Shareable SQLite connection pool wrapping a `bsqlite.Database` in a cap-1 bounded
+/// `std.sync.Channel` (no `Channel.with_receiver`). Supports both in-memory and file-backed
+/// databases (with `foreign_keys = ON`, `synchronous = FULL`, `journal_mode = WAL`, and 30s
+/// busy timeout).
+pub linear struct SqlitePool {
+    priv ch: std.sync.Channel<bsqlite.Database>
+    priv in_memory: bool
+    priv db_path: str
+}
+
+/// Parses a SQLite URL (`":memory:"`, `"sqlite::memory:"`, `"sqlite://path?mode=rwc"`,
+/// `"sqlite:path"`, or raw filesystem path) into `(is_in_memory, clean_path)`.
+pub fn parse_sqlite_url(raw: view str) -> (bool, str) {
+    let trimmed = raw.trim()
+    let body: str = if trimmed.starts_with("sqlite://") {
+        let rest: view str = trimmed[9..trimmed.len()]
+        rest.to_owned()
+    } else if trimmed.starts_with("sqlite:") {
+        let rest: view str = trimmed[7..trimmed.len()]
+        rest.to_owned()
+    } else {
+        trimmed
+    }
+    let path_part: str = body.clone()
+    let query_part: str = ""
+    if (try body.find("?")) is .Ok(qpos) {
+        let p: view str = body[0..qpos]
+        let q: view str = body[(qpos + 1)..body.len()]
+        path_part = p.to_owned()
+        query_part = q.to_owned()
+    }
+    if path_part == ":memory:" || path_part.is_empty() {
+        return (true, ":memory:")
+    }
+    if !query_part.is_empty() {
+        for param in query_part.split("&") {
+            if param == "mode=memory" {
+                return (true, ":memory:")
+            }
+        }
+    }
+    (false, path_part)
+}
+
+/// Returns true if this pool holds an in-memory SQLite database.
+pub fn SqlitePool.is_in_memory(pool: SqlitePool) -> bool {
+    pool.in_memory
+}
+
+/// Returns the file path or `":memory:"` this pool was opened on.
+pub fn SqlitePool.path(pool: SqlitePool) -> view str {
+    pool.db_path
+}
+
+priv fn configure_sqlite_db(mut db: bsqlite.Database, is_file: bool) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    db.set_busy_timeout(std.time.Duration { ns: SQLITE_BUSY_TIMEOUT_NS })
+    let _ = try { db.exec("PRAGMA foreign_keys = ON")? } catch {
+        _ => fail badk_core.AdkError.session("failed to enable sqlite foreign keys")
+    }
+    if is_file {
+        let _ = try { let _ = db.exec("PRAGMA synchronous = FULL")?; true } catch {
+            bsqlite.Error.Sql { .. } => false
+            bsqlite.Error.Unsupported { .. } => false
+            err => fail map_bsqlite_err(err, .Session, "storage.sqlite.pragma", "PRAGMA synchronous failed")
+        }
+        let _ = try { let _ = db.query("PRAGMA journal_mode = WAL")?; true } catch {
+            bsqlite.Error.Sql { .. } => false
+            bsqlite.Error.Unsupported { .. } => false
+            err => fail map_bsqlite_err(err, .Session, "storage.sqlite.pragma", "PRAGMA journal_mode failed")
+        }
+    }
+}
+
+/// Opens a fresh private in-memory `SqlitePool` (no host `Fs` capability required).
+pub fn SqlitePool.open_memory() -> SqlitePool fails { badk_core.AdkError } {
+    provide { std.sys.Fs.Empty } {
+        let db = try { bsqlite.Database.open_memory_rw()? } catch {
+            _ => fail badk_core.AdkError.session("failed to open in-memory bsqlite database")
+        }
+        let cfg = try configure_sqlite_db(mut db, false)
+        if cfg is .Err(e) {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+        let ch: std.sync.Channel<bsqlite.Database> = std.sync.Channel.new(1u64)
+        pool_put_raw(ch, move db)
+        SqlitePool { ch, in_memory: true, db_path: ":memory:" }
+    }
+}
+
+/// Opens (or creates) a file-backed `SqlitePool` at `path` with WAL mode, `synchronous = FULL`,
+/// `foreign_keys = ON`, and 30s busy timeout.
+pub fn SqlitePool.open_file(path: view str) -> SqlitePool needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let clean = path.to_owned()
+    let db = try { bsqlite.Database.open_rw(clean)? } catch {
+        _ => fail badk_core.AdkError.new(
+            .Session,
+            .Unavailable,
+            "storage.sqlite.open_failed",
+            "failed to open SQLite database at '${clean}'",
+        )
+    }
+    let cfg = try configure_sqlite_db(mut db, true)
+    if cfg is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    let ch: std.sync.Channel<bsqlite.Database> = std.sync.Channel.new(1u64)
+    pool_put_raw(ch, move db)
+    SqlitePool { ch, in_memory: false, db_path: clean }
+}
+
+/// Opens a `SqlitePool` from either a SQLite URL (`sqlite::memory:`, `sqlite://file.db?mode=rwc`,
+/// `:memory:`) or a direct filesystem path.
+pub fn SqlitePool.open(url_or_path: view str) -> SqlitePool needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (mem, clean) = parse_sqlite_url(url_or_path)
+    if mem {
+        SqlitePool.open_memory()?
+    } else {
+        SqlitePool.open_file(clean)?
+    }
+}
+
+/// Closes a `SqlitePool`, flushing and closing the underlying `bsqlite.Database`.
+pub fn SqlitePool.close(move pool: SqlitePool) needs { std.sys.Fs } {
+    let SqlitePool { ch, in_memory, db_path } = pool
+    let _ = in_memory
+    let _ = db_path
+    let dbs = std.sync.Channel.into_vec<bsqlite.Database>(move ch)
+    for db in move dbs {
+        bsqlite.Database.close(move db)
+    }
+}
+
+/// Closes an in-memory `SqlitePool` without requiring host `std.sys.Fs`.
+pub fn SqlitePool.close_memory(move pool: SqlitePool) {
+    let SqlitePool { ch, in_memory, db_path } = pool
+    let _ = in_memory
+    let _ = db_path
+    provide { std.sys.Fs.Empty } {
+        let dbs = std.sync.Channel.into_vec<bsqlite.Database>(move ch)
+        for db in move dbs {
+            bsqlite.Database.close(move db)
+        }
+    }
+}
+
+/// Creates a shareable single-writer file gate (`Channel<u64>(1)`, ZERO `with_receiver`)
+/// to serialize concurrent file-handle opens/commits against the same `bsqlite` database path.
+pub fn new_sqlite_gate() -> std.sync.Channel<u64> {
+    let ch: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let _ = ch.try_send(1)
+    ch
+}
+
+/// Acquires the single-writer file gate.
+pub fn lock_sqlite_gate(gate: std.sync.Channel<u64>) {
+    let _ = gate.recv() catch { std.sync.ChannelClosed { .. } => 0 }
+}
+
+/// Releases the single-writer file gate.
+pub fn unlock_sqlite_gate(gate: std.sync.Channel<u64>) {
+    let _ = gate.try_send(1)
+}
+
+/// Closes and releases a single-writer file gate.
+pub fn close_sqlite_gate(move gate: std.sync.Channel<u64>) {
+    gate.release()
+}
+
+priv fn pool_put_raw(ch: std.sync.Channel<bsqlite.Database>, move db: bsqlite.Database) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<bsqlite.Database>(ch, move db) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => bsqlite.Database.close(move item)
+            std.sync.SendError.Closed { item } => bsqlite.Database.close(move item)
+        }
+    }
+}
+
+/// Borrows the pooled `bsqlite.Database` handle (caller MUST return it via `pool_put_db`).
+pub fn pool_take_db(
+    pool: SqlitePool,
+    comp: badk_core.ErrorComponent,
+) -> bsqlite.Database fails { badk_core.AdkError } {
+    pool.ch.recv() ?? fail badk_core.AdkError.new(
+        comp,
+        .Unavailable,
+        "storage.sqlite.pool_closed",
+        "SQLite connection pool is closed",
+    )
+}
+
+/// Returns a `bsqlite.Database` handle back to `pool`.
+pub fn pool_put_db(pool: SqlitePool, move db: bsqlite.Database) needs { std.sys.Fs } {
+    pool_put_raw(pool.ch, move db)
+}
+
+priv fn map_bsqlite_err(
+    err: bsqlite.Error,
+    comp: badk_core.ErrorComponent,
+    code: view str,
+    context: view str,
+) -> badk_core.AdkError {
+    let cat: badk_core.ErrorCategory = match err {
+        .Constraint => .Conflict
+        .NotFound => .NotFound
+        .Busy => .Unavailable
+        .Io => .Unavailable
+        _ => .Internal
+    }
+    let detail = std.text.show(err)
+    badk_core.AdkError.new(comp, cat, code, "${context}: ${detail}")
+}
+
+/// Executes a parameterized SQL statement on an acquired `bsqlite.Database`, retrying on `Busy`.
+pub fn db_exec_params(
+    mut db: bsqlite.Database,
+    sql_text: view str,
+    params: [bsqlite.OwnedVal],
+    comp: badk_core.ErrorComponent,
+    code: view str,
+) -> i64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let attempt: u64 = 0
+    loop () {
+        match (try db.exec_params(sql_text.to_owned(), params)) {
+            .Ok(n) => return n
+            .Err(err) => {
+                if err == .Busy && attempt < SQLITE_BUSY_RETRIES {
+                    attempt += 1
+                    continue
+                }
+                fail map_bsqlite_err(err, comp, code, "SQLite exec failed")
+            }
+        }
+    }
+}
+
+/// Executes a multi-statement SQL script on an acquired `bsqlite.Database`, retrying on `Busy`.
+pub fn db_exec_script(
+    mut db: bsqlite.Database,
+    sql_text: view str,
+    comp: badk_core.ErrorComponent,
+    code: view str,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let attempt: u64 = 0
+    loop () {
+        match (try db.exec(sql_text.to_owned())) {
+            .Ok(_) => return
+            .Err(err) => {
+                if err == .Busy && attempt < SQLITE_BUSY_RETRIES {
+                    attempt += 1
+                    continue
+                }
+                fail map_bsqlite_err(err, comp, code, "SQLite script failed")
+            }
+        }
+    }
+}
+
+/// Queries rows from an acquired `bsqlite.Database`, retrying on `Busy`.
+pub fn db_query_params(
+    mut db: bsqlite.Database,
+    sql_text: view str,
+    params: [bsqlite.OwnedVal],
+    comp: badk_core.ErrorComponent,
+    code: view str,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let attempt: u64 = 0
+    loop () {
+        match (try db.query_params(sql_text.to_owned(), params)) {
+            .Ok(rows) => return rows
+            .Err(err) => {
+                if err == .Busy && attempt < SQLITE_BUSY_RETRIES {
+                    attempt += 1
+                    continue
+                }
+                fail map_bsqlite_err(err, comp, code, "SQLite query failed")
+            }
+        }
+    }
+}
+
+/// Executes a `RETURNING` statement on an acquired `bsqlite.Database`, retrying on `Busy`.
+pub fn db_returning_params(
+    mut db: bsqlite.Database,
+    sql_text: view str,
+    params: [bsqlite.OwnedVal],
+    comp: badk_core.ErrorComponent,
+    code: view str,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let attempt: u64 = 0
+    loop () {
+        match (try db.returning_params(sql_text.to_owned(), params)) {
+            .Ok(rows) => return rows
+            .Err(err) => {
+                if err == .Busy && attempt < SQLITE_BUSY_RETRIES {
+                    attempt += 1
+                    continue
+                }
+                fail map_bsqlite_err(err, comp, code, "SQLite returning query failed")
+            }
+        }
+    }
+}
+
+/// Runs `body` with exclusive access to the pool's `bsqlite.Database` (outside an explicit tx).
+pub fn SqlitePool.with_db<T>(
+    pool: SqlitePool,
+    comp: badk_core.ErrorComponent,
+    body: (mut bsqlite.Database) -> T fails E,
+) -> T needs { std.sys.Fs } fails { badk_core.AdkError, E } {
+    let db = pool_take_db(pool, comp)?
+    defer pool_put_db(pool, move db)
+    body(mut db)?
+}
+
+/// Runs `body` inside a `BEGIN IMMEDIATE` transaction on `pool`, retrying `BEGIN IMMEDIATE` on
+/// `bsqlite.Error.Busy` and always returning the `bsqlite.Database` handle to the pool.
+pub fn SqlitePool.with_tx<T>(
+    pool: SqlitePool,
+    comp: badk_core.ErrorComponent,
+    code: view str,
+    body: (mut bsqlite.Database) -> T fails E,
+) -> T needs { std.sys.Fs } fails { badk_core.AdkError, E } {
+    let db = pool_take_db(pool, comp)?
+    let committed = false
+    defer {
+        if !committed && db.is_in_transaction() {
+            let _ = try db.exec("ROLLBACK")
+        }
+        pool_put_db(pool, move db)
+    }
+    let attempt: u64 = 0
+    loop () {
+        match (try db.exec("BEGIN IMMEDIATE")) {
+            .Ok(_) => break
+            .Err(err) => {
+                if err == .Busy && attempt < SQLITE_BUSY_RETRIES {
+                    attempt += 1
+                    continue
+                }
+                fail map_bsqlite_err(err, comp, code, "SQLite BEGIN IMMEDIATE failed")
+            }
+        }
+    }
+    let val = body(mut db)?
+    let c_attempt: u64 = 0
+    loop () {
+        match (try db.exec("COMMIT")) {
+            .Ok(_) => break
+            .Err(err) => {
+                if err == .Busy && c_attempt < SQLITE_BUSY_RETRIES {
+                    c_attempt += 1
+                    continue
+                }
+                fail map_bsqlite_err(err, comp, code, "SQLite COMMIT failed")
+            }
+        }
+    }
+    committed = true
+    val
+}
+
+/// Executes a parameterized SQL statement on `pool`.
+pub fn SqlitePool.exec(
+    pool: SqlitePool,
+    sql_text: view str,
+    params: [bsqlite.OwnedVal],
+    comp: badk_core.ErrorComponent,
+    code: view str,
+) -> i64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let db = pool_take_db(pool, comp)?
+    let res = try db_exec_params(mut db, sql_text, params, comp, code)
+    pool_put_db(pool, move db)
+    res?
+}
+
+/// Executes a multi-statement SQL script on `pool`.
+pub fn SqlitePool.exec_script(
+    pool: SqlitePool,
+    sql_text: view str,
+    comp: badk_core.ErrorComponent,
+    code: view str,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let db = pool_take_db(pool, comp)?
+    let res = try db_exec_script(mut db, sql_text, comp, code)
+    pool_put_db(pool, move db)
+    res?
+}
+
+/// Runs a parameterized query on `pool`.
+pub fn SqlitePool.query(
+    pool: SqlitePool,
+    sql_text: view str,
+    params: [bsqlite.OwnedVal],
+    comp: badk_core.ErrorComponent,
+    code: view str,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let db = pool_take_db(pool, comp)?
+    let res = try db_query_params(mut db, sql_text, params, comp, code)
+    pool_put_db(pool, move db)
+    res?
+}
+
+// ---------------------------------------------------------------------------
+// RowSet & OwnedVal helpers
+// ---------------------------------------------------------------------------
+
+/// Reads a required text cell from `rs` (empty string if NULL).
+pub fn row_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+/// Reads an optional text cell from `rs` (`None` if NULL).
+pub fn row_opt_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rs.cell(row, col) {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+}
+
+/// Reads an `i64` cell from `rs` (`0` if NULL).
+pub fn row_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+}
+
+/// Reads an optional `i64` cell from `rs` (`None` if NULL).
+pub fn row_opt_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rs.cell(row, col) {
+        .Some(v) => if v.is_null() { .None } else { v.as_i64() }
+        .None => .None
+    }
+}
+
+/// Converts an `Option<str>` to a `bsqlite.OwnedVal`.
+pub fn opt_text_val(opt: Option<str>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => .Null
+    }
+}
+
+/// Converts an `Option<i64>` to a `bsqlite.OwnedVal`.
+pub fn opt_int_val(opt: Option<i64>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(n) => .Int(n)
+        .None => .Null
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forward-only SQLite migration runner (ports `adk-session/src/migration.rs`)
+// ---------------------------------------------------------------------------
+
+/// One forward-only SQLite schema migration step.
+@derive(Eq)
+pub struct SqlMigrationStep {
+    pub version: i64
+    pub description: str
+    pub sql: str
+}
+
+/// Validates that `name` is an ASCII SQL identifier (<= 63 bytes, starts with letter or `_`).
+pub fn validate_migration_registry_table(name: view str) -> () fails { badk_core.AdkError } {
+    let n = name.len()
+    if n == 0 || n > 63 {
+        fail badk_core.AdkError.invalid_input(
+            .Session,
+            "storage.migration.invalid_registry",
+            "invalid migration registry table '${name}': length must be 1..=63",
+        )
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !first_ok {
+        fail badk_core.AdkError.invalid_input(
+            .Session,
+            "storage.migration.invalid_registry",
+            "invalid migration registry table '${name}': must start with ASCII letter or '_'",
+        )
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok {
+            fail badk_core.AdkError.invalid_input(
+                .Session,
+                "storage.migration.invalid_registry",
+                "invalid migration registry table '${name}': contains invalid character",
+            )
+        }
+        i += 1
+    }
+}
+
+/// Applies all pending forward-only SQLite `steps`, tracking applied versions in `registry_table`.
+///
+/// Supports baseline detection (`baseline_table`: if registry is empty but the table already
+/// exists, records step 1 as applied without re-running it) and concurrent migrators (each step
+/// re-checks inside `BEGIN IMMEDIATE`).
+pub fn run_sqlite_migrations(
+    pool: SqlitePool,
+    registry_table: view str,
+    steps: [SqlMigrationStep],
+    baseline_table: Option<str>,
+    comp: badk_core.ErrorComponent,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    validate_migration_registry_table(registry_table)?
+    let create_sql = "CREATE TABLE IF NOT EXISTS ${registry_table} (version INTEGER PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL)"
+    let code = "storage.sqlite.migration"
+
+    // Step 1-3: Create registry table, check max applied, and record baseline if detected,
+    // all serialized inside `BEGIN IMMEDIATE` so concurrent migrators never race.
+    let max_applied: i64 = pool.with_tx(comp, code) { mut db =>
+        db_exec_script(mut db, create_sql, comp, code)?
+        let rmax = db_query_params(
+            mut db,
+            "SELECT COALESCE(MAX(version), 0) FROM ${registry_table}",
+            [],
+            comp,
+            code,
+        )?
+        let cur_max = if rmax.is_empty() { 0i64 } else { row_i64(rmax, 0, 0) }
+        if cur_max == 0 && steps.len > 0 {
+            if baseline_table is .Some(btable) {
+                let rbase = db_query_params(
+                    mut db,
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [bsqlite.OwnedVal.text(btable.clone())],
+                    comp,
+                    code,
+                )?
+                if !rbase.is_empty() && row_i64(rbase, 0, 0) > 0 {
+                    let s0 = steps[0]
+                    let _ = db_exec_params(
+                        mut db,
+                        "INSERT INTO ${registry_table} (version, description, applied_at) VALUES (?1, ?2, ?3) ON CONFLICT (version) DO NOTHING",
+                        [
+                            .Int(s0.version),
+                            bsqlite.OwnedVal.text(s0.description.clone()),
+                            bsqlite.OwnedVal.text("1970-01-01T00:00:00Z"),
+                        ],
+                        comp,
+                        code,
+                    )?
+                    cur_max = s0.version
+                }
+            }
+        }
+        cur_max
+    }?
+
+    let max_compiled: i64 = if steps.len == 0 { 0 } else { steps[steps.len - 1].version }
+    if max_applied > max_compiled {
+        fail badk_core.AdkError.new(
+            comp,
+            .Internal,
+            code,
+            "schema version mismatch: database is at v${max_applied} but code only knows up to v${max_compiled}",
+        )
+    }
+
+    let i: u64 = 0
+    while i < steps.len {
+        let step = steps[i]
+        if step.version > max_applied {
+            pool.with_tx(comp, code) { mut db =>
+                let chk = db_query_params(
+                    mut db,
+                    "SELECT COUNT(*) FROM ${registry_table} WHERE version = ?1",
+                    [.Int(step.version)],
+                    comp,
+                    code,
+                )?
+                if !chk.is_empty() && row_i64(chk, 0, 0) > 0 {
+                    return
+                }
+                db_exec_script(mut db, step.sql, comp, code)?
+                let _ = db_exec_params(
+                    mut db,
+                    "INSERT INTO ${registry_table} (version, description, applied_at) VALUES (?1, ?2, ?3)",
+                    [
+                        .Int(step.version),
+                        bsqlite.OwnedVal.text(step.description.clone()),
+                        bsqlite.OwnedVal.text("1970-01-01T00:00:00Z"),
+                    ],
+                    comp,
+                    code,
+                )?
+            }?
+        }
+        i += 1
+    }
+}
+
+/// Returns the highest applied migration version recorded in `registry_table`, or `0` if the
+/// table does not exist or is empty.
+pub fn sqlite_schema_version(
+    pool: SqlitePool,
+    registry_table: view str,
+    comp: badk_core.ErrorComponent,
+) -> i64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    validate_migration_registry_table(registry_table)?
+    let code = "storage.sqlite.migration"
+    let chk = pool.query(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [bsqlite.OwnedVal.text(registry_table.to_owned())],
+        comp,
+        code,
+    )?
+    if chk.is_empty() || row_i64(chk, 0, 0) == 0 {
+        return 0
+    }
+    let rows = pool.query(
+        "SELECT COALESCE(MAX(version), 0) FROM ${registry_table}",
+        [],
+        comp,
+        code,
+    )?
+    if rows.is_empty() { 0 } else { row_i64(rows, 0, 0) }
+}

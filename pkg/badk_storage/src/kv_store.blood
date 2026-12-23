@@ -1,0 +1,1155 @@
+/// Real `pkg/kv` persistence implementations: `KvSessionStore`, `KvMemoryStore`, and
+/// `KvArtifactStore` (with `SessionService`, `MemoryService`, and `ArtifactService` layers).
+///
+/// Wraps `kv.KvDb` in a cap-1 bounded `std.sync.Channel<kv.KvDb>` (ZERO `Channel.with_receiver`),
+/// uses atomic `kv.WriteBatch` updates, and uses `\x1f`-delimited ordered key prefixes.
+namespace badk_storage
+
+priv const KV_SEP: str = "\u{001f}"
+
+/// Shareable pool wrapping a `kv.KvDb` handle in a cap-1 `std.sync.Channel`.
+pub linear struct KvPool {
+    priv ch: std.sync.Channel<kv.KvDb>
+    priv dir: str
+}
+
+priv fn map_kv_err(
+    err: kv.Error,
+    comp: badk_core.ErrorComponent,
+    code: view str,
+    context: view str,
+) -> badk_core.AdkError {
+    let cat: badk_core.ErrorCategory = match err {
+        .NotFound => .NotFound
+        .InvalidOption => .InvalidInput
+        .KeyTooLarge => .InvalidInput
+        .Io => .Unavailable
+        .Locked => .Unavailable
+        _ => .Internal
+    }
+    let detail = std.text.show(err)
+    badk_core.AdkError.new(comp, cat, code, "${context}: ${detail}")
+}
+
+priv fn kv_pool_put_raw(ch: std.sync.Channel<kv.KvDb>, move db: kv.KvDb) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<kv.KvDb>(ch, move db) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => kv.KvDb.close_quiet(move item)
+            std.sync.SendError.Closed { item } => kv.KvDb.close_quiet(move item)
+        }
+    }
+}
+
+/// Opens (or creates) a `KvPool` rooted at directory `dir`.
+pub fn KvPool.open(dir: view str, comp: badk_core.ErrorComponent) -> KvPool needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let path = dir.to_owned()
+    let db = try { kv.KvDb.open(path)? } catch {
+        err => fail map_kv_err(err, comp, "storage.kv.open_failed", "failed to open kv db at '${path}'")
+    }
+    let ch: std.sync.Channel<kv.KvDb> = std.sync.Channel.new(1u64)
+    kv_pool_put_raw(ch, move db)
+    KvPool { ch, dir: path }
+}
+
+/// Returns the directory path backing this `KvPool`.
+pub fn KvPool.dir(pool: KvPool) -> view str {
+    pool.dir
+}
+
+/// Closes this `KvPool` and its underlying `kv.KvDb`.
+pub fn KvPool.close(move pool: KvPool) needs { std.sys.Fs } {
+    let KvPool { ch, dir } = pool
+    let _ = dir
+    let dbs = std.sync.Channel.into_vec<kv.KvDb>(move ch)
+    for db in move dbs {
+        kv.KvDb.close_quiet(move db)
+    }
+}
+
+priv fn kv_pool_take(pool: KvPool, comp: badk_core.ErrorComponent) -> kv.KvDb fails { badk_core.AdkError } {
+    pool.ch.recv() ?? fail badk_core.AdkError.new(comp, .Unavailable, "storage.kv.pool_closed", "kv pool closed")
+}
+
+/// Runs `body` with exclusive mutable access to the underlying `kv.KvDb`.
+pub fn KvPool.with_db<T>(
+    pool: KvPool,
+    comp: badk_core.ErrorComponent,
+    body: (mut kv.KvDb) -> T fails E,
+) -> T needs { std.sys.Fs } fails { badk_core.AdkError, E } {
+    let db = kv_pool_take(pool, comp)?
+    defer kv_pool_put_raw(pool.ch, move db)
+    body(mut db)?
+}
+
+priv fn kv_pad_u64(n: u64) -> str {
+    let raw = "${n}"
+    let out = std.bytes.Bytes.with_capacity(20)
+    let pad = if raw.len() < 20 { 20 - raw.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_str(raw)
+    out.to_str() ?? raw
+}
+
+priv fn kv_str_bytes(s: view str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn kv_bytes_to_str(bs: [u8], comp: badk_core.ErrorComponent) -> str fails { badk_core.AdkError } {
+    try { std.text.from_utf8_slice(bs)? } catch {
+        _ => fail badk_core.AdkError.new(comp, .Internal, "storage.kv.corrupt_utf8", "stored kv payload is not valid UTF-8")
+    }
+}
+
+priv fn kv_get_str(
+    mut db: kv.KvDb,
+    key: view str,
+    comp: badk_core.ErrorComponent,
+) -> Option<str> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let kb = kv_str_bytes(key)
+    let raw = try { db.get(kb.view_of())? } catch {
+        err => fail map_kv_err(err, comp, "storage.kv.get_failed", "kv get failed")
+    }
+    match raw {
+        .Some(bs) => .Some(kv_bytes_to_str(bs.view_of(), comp)?)
+        .None => .None
+    }
+}
+
+priv fn kv_scan_prefix(
+    db: kv.KvDb,
+    prefix: view str,
+    comp: badk_core.ErrorComponent,
+) -> Vec<kv.Entry> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let pb = kv_str_bytes(prefix)
+    try { db.scan_prefix(pb.view_of())? } catch {
+        err => fail map_kv_err(err, comp, "storage.kv.scan_failed", "kv scan_prefix failed")
+    }
+}
+
+priv fn kv_commit_batch(
+    mut db: kv.KvDb,
+    batch: kv.WriteBatch,
+    comp: badk_core.ErrorComponent,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    try { db.write_batch(batch)? } catch {
+        err => fail map_kv_err(err, comp, "storage.kv.write_failed", "kv write_batch failed")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `KvSessionStore` + `KvSessionLayer`
+// ---------------------------------------------------------------------------
+
+priv fn kv_sess_meta_key(id: badk_core.AdkIdentity) -> str {
+    "s${KV_SEP}${id.app_name.as_str_view()}${KV_SEP}${id.user_id.as_str_view()}${KV_SEP}${id.session_id.as_str_view()}"
+}
+
+priv fn kv_sess_user_prefix(app_name: badk_core.AppName, user_id: badk_core.UserId) -> str {
+    "s${KV_SEP}${app_name.as_str_view()}${KV_SEP}${user_id.as_str_view()}${KV_SEP}"
+}
+
+priv fn kv_ev_prefix(id: badk_core.AdkIdentity) -> str {
+    "e${KV_SEP}${id.app_name.as_str_view()}${KV_SEP}${id.user_id.as_str_view()}${KV_SEP}${id.session_id.as_str_view()}${KV_SEP}"
+}
+
+priv fn kv_ev_key(id: badk_core.AdkIdentity, seq: u64) -> str {
+    let pfx = kv_ev_prefix(id)
+    let pad = kv_pad_u64(seq)
+    "${pfx}${pad}"
+}
+
+priv fn kv_app_state_prefix(app_name: badk_core.AppName) -> str {
+    "a${KV_SEP}${app_name.as_str_view()}${KV_SEP}"
+}
+
+priv fn kv_user_state_prefix(app_name: badk_core.AppName, user_id: badk_core.UserId) -> str {
+    "u${KV_SEP}${app_name.as_str_view()}${KV_SEP}${user_id.as_str_view()}${KV_SEP}"
+}
+
+priv fn kv_sess_state_prefix(id: badk_core.AdkIdentity) -> str {
+    "t${KV_SEP}${id.app_name.as_str_view()}${KV_SEP}${id.user_id.as_str_view()}${KV_SEP}${id.session_id.as_str_view()}${KV_SEP}"
+}
+
+priv fn kv_encode_event(ev: badk_core.Event) -> str {
+    let keys: Vec<str> = ["id", "timestampMs", "invocationId", "branch", "author", "turnComplete"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(ev.id),
+        badk_core.JsonValue.from_i64(ev.timestamp_ms),
+        badk_core.JsonValue.from_str(ev.invocation_id),
+        badk_core.JsonValue.from_str(ev.branch),
+        badk_core.JsonValue.from_str(ev.author),
+        badk_core.JsonValue.from_bool(ev.llm_response.turn_complete),
+    ]
+    if ev.active_agent is .Some(a) {
+        keys.push("activeAgent")
+        vals.push(badk_core.JsonValue.from_str(a))
+    }
+    if ev.llm_response.content is .Some(c) {
+        keys.push("content")
+        vals.push(c.to_json_value())
+    }
+    if !ev.actions.state_delta.is_empty() {
+        let dk: buf<str> = std.buf.new()
+        let dv: buf<std.json.Value> = std.buf.new()
+        ev.actions.state_delta.for_each { k, v =>
+            std.buf.push(mut dk, k.clone())
+            std.buf.push(mut dv, v.inner.clone())
+        }
+        keys.push("stateDelta")
+        vals.push(badk_core.JsonValue.from_raw(.Object { keys: dk, values: dv }))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals).encode()
+}
+
+priv fn kv_decode_event(raw: view str) -> Option<badk_core.Event> {
+    let jv = try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    let id = (jv.get_cloned("id") ?? badk_core.JsonValue.null()).as_str() ?? ""
+    let ts = (jv.get_cloned("timestampMs") ?? badk_core.JsonValue.null()).as_i64() ?? 0
+    let inv = (jv.get_cloned("invocationId") ?? badk_core.JsonValue.null()).as_str() ?? ""
+    let branch = (jv.get_cloned("branch") ?? badk_core.JsonValue.null()).as_str() ?? ""
+    let author = (jv.get_cloned("author") ?? badk_core.JsonValue.null()).as_str() ?? ""
+    let turn_complete = (jv.get_cloned("turnComplete") ?? badk_core.JsonValue.null()).as_bool() ?? false
+    let active_agent: Option<str> = match jv.get_cloned("activeAgent") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let content_opt: Option<badk_core.Content> = match jv.get_cloned("content") {
+        .Some(cv) => match (try badk_core.Content.from_json_value(cv)) {
+            .Ok(c) => .Some(move c)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+    let state_delta: Map<str, badk_core.JsonValue> = Map.new()
+    if jv.get_cloned("stateDelta") is .Some(dv) {
+        if dv.inner is .Object { keys, values } {
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                state_delta.insert(
+                    std.buf.get(keys, i).clone(),
+                    badk_core.JsonValue.from_raw(std.buf.get(values, i).clone()),
+                )
+                i += 1
+            }
+        }
+    }
+    let base_actions = badk_core.EventActions.empty()
+    let resp = badk_core.LlmResponse {
+        content: content_opt
+        usage_metadata: .None
+        finish_reason: .None
+        citation_metadata: .None
+        turn_complete
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: .None
+        interaction_id: .None
+        model: .None
+        provider: .None
+    }
+    .Some(badk_core.Event {
+        id
+        timestamp_ms: ts
+        invocation_id: inv
+        branch
+        author
+        active_agent
+        llm_response: resp.normalized_turn_complete()
+        actions: badk_core.EventActions {
+            state_delta
+            artifact_delta: base_actions.artifact_delta
+            skip_summarization: false
+            transfer_to_agent: .None
+            escalate: false
+            tool_confirmation: .None
+            tool_confirmation_decision: .None
+            compaction: .None
+            route: .None
+            input_screened: false
+            workflow_positions: base_actions.workflow_positions
+            steering: .None
+            grounding_sources: base_actions.grounding_sources
+        }
+        long_running_tool_ids: []
+        llm_request: .None
+        event_metadata: Map.new()
+    })
+}
+
+priv fn kv_stage_state_delta(
+    mut batch: kv.WriteBatch,
+    id: badk_core.AdkIdentity,
+    delta: Map<str, badk_core.JsonValue>,
+) -> () fails { badk_core.AdkError } {
+    for k in delta.keys_view() {
+        let sc = try { badk_core.validate_state_key(k)? } catch {
+            _ => fail badk_core.AdkError.invalid_input(.Session, "session.invalid_state_key", "invalid state key: ${k}")
+        }
+        if sc.is_persistent() {
+            if delta.get_view(k.clone()) is .Some(v) {
+                let pfx: str = match sc {
+                    .App => kv_app_state_prefix(id.app_name)
+                    .User => kv_user_state_prefix(id.app_name, id.user_id)
+                    .Session => kv_sess_state_prefix(id)
+                    .Temp => ""
+                }
+                let full_key = "${pfx}${k}"
+                let kb = kv_str_bytes(full_key)
+                let vb = kv_str_bytes(v.to_owned().encode())
+                batch.put(kb.view_of(), vb.view_of())
+            }
+        }
+    }
+}
+
+priv fn kv_load_scoped_state(
+    db: kv.KvDb,
+    id: badk_core.AdkIdentity,
+) -> Map<str, badk_core.JsonValue> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    let prefixes: Vec<str> = [
+        kv_app_state_prefix(id.app_name),
+        kv_user_state_prefix(id.app_name, id.user_id),
+        kv_sess_state_prefix(id),
+    ]
+    for pfx in prefixes {
+        let entries = kv_scan_prefix(db, pfx, .Session)?
+        for e in entries {
+            let ks = kv_bytes_to_str(e.key.view_of(), .Session)?
+            let tail: view str = ks[pfx.len()..ks.len()]
+            let vs = kv_bytes_to_str(e.value.view_of(), .Session)?
+            if (try badk_core.JsonValue.parse(vs)) is .Ok(jv) {
+                out.insert(tail.to_owned(), move jv)
+            }
+        }
+    }
+    out
+}
+
+priv fn kv_encode_sess_meta(updated_at_ms: i64, next_seq: u64) -> str {
+    badk_core.JsonValue.from_entries(
+        ["updatedAtMs", "nextSeq"],
+        [badk_core.JsonValue.from_i64(updated_at_ms), badk_core.JsonValue.from_u64(next_seq)],
+    ).encode()
+}
+
+priv fn kv_decode_sess_meta(raw: view str) -> (i64, u64) {
+    let jv = try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => return (1, 0) }
+    let updated = (jv.get_cloned("updatedAtMs") ?? badk_core.JsonValue.null()).as_i64() ?? 1
+    let seq = (jv.get_cloned("nextSeq") ?? badk_core.JsonValue.null()).as_u64() ?? 0
+    (updated, seq)
+}
+
+/// Real `pkg/kv`-backed session store supporting full CRUD, scoped state tiers (`app:`, `user:`,
+/// session; dropping `temp:`), ordered event history, and crash-safe restart persistence.
+pub linear struct KvSessionStore {
+    priv pool: KvPool
+}
+
+/// Opens a `KvSessionStore` in directory `dir`.
+pub fn KvSessionStore.open(dir: view str) -> KvSessionStore needs { std.sys.Fs } fails { badk_core.AdkError } {
+    KvSessionStore { pool: KvPool.open(dir, .Session)? }
+}
+
+/// Closes this `KvSessionStore`.
+pub fn KvSessionStore.close(move me: KvSessionStore) needs { std.sys.Fs } {
+    let KvSessionStore { pool } = me
+    pool.close()
+}
+
+/// Creates a new session, rejecting duplicate identities and invalid state keys.
+pub fn KvSessionStore.create(
+    me: KvSessionStore,
+    id: badk_core.AdkIdentity,
+    initial_state: Map<str, badk_core.JsonValue>,
+) -> badk_core.SessionRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Session) { mut db =>
+        for k in initial_state.keys_view() {
+            let _ = try { badk_core.validate_state_key(k)? } catch {
+                _ => fail badk_core.AdkError.invalid_input(.Session, "session.invalid_state_key", "invalid state key: ${k}")
+            }
+        }
+        let mk = kv_sess_meta_key(id)
+        if kv_get_str(mut db, mk, .Session)?.is_some() {
+            fail badk_core.AdkError.new(.Session, .Conflict, "session.already_exists", "session already exists")
+        }
+        let batch = kv.WriteBatch.new()
+        let mkb = kv_str_bytes(mk)
+        let mvb = kv_str_bytes(kv_encode_sess_meta(1, 0))
+        batch.put(mkb.view_of(), mvb.view_of())
+        kv_stage_state_delta(mut batch, id, initial_state)?
+        kv_commit_batch(mut db, batch, .Session)?
+        let state = kv_load_scoped_state(db, id)?
+        badk_core.SessionRecord {
+            identity: id.clone()
+            state
+            events: badk_core.HistoryLog.new()
+            updated_at_ms: 1
+        }
+    }?
+}
+
+/// Loads a session with merged state tiers and chronologically ordered events.
+pub fn KvSessionStore.get(
+    me: KvSessionStore,
+    id: badk_core.AdkIdentity,
+) -> badk_core.SessionRecord needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Session) { mut db =>
+        let mk = kv_sess_meta_key(id)
+        let .Some(meta_raw) = kv_get_str(mut db, mk, .Session)? else {
+            fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+        }
+        let (updated_at_ms, _) = kv_decode_sess_meta(meta_raw)
+        let state = kv_load_scoped_state(db, id)?
+        let ev_rows = kv_scan_prefix(db, kv_ev_prefix(id), .Session)?
+        let hist = badk_core.HistoryLog.new()
+        for row in ev_rows {
+            let raw = kv_bytes_to_str(row.value.view_of(), .Session)?
+            if kv_decode_event(raw) is .Some(ev) {
+                hist.append(move ev)
+            }
+        }
+        badk_core.SessionRecord { identity: id.clone(), state, events: hist, updated_at_ms }
+    }?
+}
+
+/// Lists session summaries for `(app_name, user_id)`.
+pub fn KvSessionStore.list(
+    me: KvSessionStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+) -> Vec<badk_core.SessionSummary> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Session) { mut db =>
+        let pfx = kv_sess_user_prefix(app_name, user_id)
+        let rows = kv_scan_prefix(db, pfx, .Session)?
+        let out: Vec<badk_core.SessionSummary> = []
+        for row in rows {
+            let ks = kv_bytes_to_str(row.key.view_of(), .Session)?
+            let sid_raw: view str = ks[pfx.len()..ks.len()]
+            let meta_raw = kv_bytes_to_str(row.value.view_of(), .Session)?
+            let (updated_at_ms, _) = kv_decode_sess_meta(meta_raw)
+            if (try badk_core.SessionId.from_str(sid_raw)) is .Ok(sid) {
+                let ident = badk_core.AdkIdentity.new(app_name.clone(), user_id.clone(), move sid)
+                let evs = kv_scan_prefix(db, kv_ev_prefix(ident), .Session)?
+                out.push(badk_core.SessionSummary {
+                    identity: ident
+                    event_count: evs.len()
+                    updated_at_ms
+                })
+            }
+        }
+        out
+    }?
+}
+
+/// Deletes a session, its events, and its session-scoped state (preserving `app:` and `user:` tiers).
+pub fn KvSessionStore.delete(
+    me: KvSessionStore,
+    id: badk_core.AdkIdentity,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Session) { mut db =>
+        let mk = kv_sess_meta_key(id)
+        if kv_get_str(mut db, mk, .Session)?.is_none() {
+            fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+        }
+        let batch = kv.WriteBatch.new()
+        let mkb = kv_str_bytes(mk)
+        batch.delete(mkb.view_of())
+        let evs = kv_scan_prefix(db, kv_ev_prefix(id), .Session)?
+        for e in evs {
+            batch.delete(e.key.view_of())
+        }
+        let sts = kv_scan_prefix(db, kv_sess_state_prefix(id), .Session)?
+        for s in sts {
+            batch.delete(s.key.view_of())
+        }
+        kv_commit_batch(mut db, batch, .Session)?
+    }?
+}
+
+/// Appends an event and atomically applies its persistent `state_delta` tiers.
+pub fn KvSessionStore.append_event(
+    me: KvSessionStore,
+    id: badk_core.AdkIdentity,
+    move ev: badk_core.Event,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Session) { mut db =>
+        let mk = kv_sess_meta_key(id)
+        let .Some(meta_raw) = kv_get_str(mut db, mk, .Session)? else {
+            fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+        }
+        let (_, seq) = kv_decode_sess_meta(meta_raw)
+        let batch = kv.WriteBatch.new()
+        kv_stage_state_delta(mut batch, id, ev.actions.state_delta)?
+        let ek = kv_ev_key(id, seq)
+        let ekb = kv_str_bytes(ek)
+        let evb = kv_str_bytes(kv_encode_event(ev))
+        batch.put(ekb.view_of(), evb.view_of())
+        let mkb = kv_str_bytes(mk)
+        let mvb = kv_str_bytes(kv_encode_sess_meta(ev.timestamp_ms, seq + 1))
+        batch.put(mkb.view_of(), mvb.view_of())
+        kv_commit_batch(mut db, batch, .Session)?
+    }?
+}
+
+priv fn open_kv_session_ch(dir: str) -> std.sync.Channel<KvSessionStore> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let store = KvSessionStore.open(dir)?
+    let ch: std.sync.Channel<KvSessionStore> = std.sync.Channel.new(1)
+    put_kv_session_ch(ch, move store)
+    ch
+}
+
+priv fn take_kv_session_ch(ch: std.sync.Channel<KvSessionStore>) -> KvSessionStore fails { badk_core.AdkError } {
+    ch.recv() ?? fail badk_core.AdkError.new(.Session, .Unavailable, "storage.kv.pool_closed", "KV session layer closed")
+}
+
+priv fn put_kv_session_ch(ch: std.sync.Channel<KvSessionStore>, move store: KvSessionStore) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<KvSessionStore>(ch, move store) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => item.close()
+            std.sync.SendError.Closed { item } => item.close()
+        }
+    }
+}
+
+priv fn close_kv_session_ch(move ch: std.sync.Channel<KvSessionStore>) needs { std.sys.Fs } {
+    let items = std.sync.Channel.into_vec<KvSessionStore>(move ch)
+    for store in move items { store.close() }
+}
+
+/// Shareable `badk_core.SessionService` layer backed by `KvSessionStore`.
+pub layer KvSessionLayer(
+    dir: str,
+): badk_core.SessionService needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let ch: std.sync.Channel<KvSessionStore> = open_kv_session_ch(dir)?
+    defer close_kv_session_ch(move ch)
+    fn create(id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        let store = take_kv_session_ch(ch)?
+        defer put_kv_session_ch(ch, move store)
+        store.create(id, initial_state)?
+    }
+    fn get(id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        let store = take_kv_session_ch(ch)?
+        defer put_kv_session_ch(ch, move store)
+        store.get(id)?
+    }
+    fn list(app_name: badk_core.AppName, user_id: badk_core.UserId) -> Vec<badk_core.SessionSummary> fails { badk_core.AdkError } {
+        let store = take_kv_session_ch(ch)?
+        defer put_kv_session_ch(ch, move store)
+        store.list(app_name, user_id)?
+    }
+    fn delete(id: badk_core.AdkIdentity) fails { badk_core.AdkError } {
+        let store = take_kv_session_ch(ch)?
+        defer put_kv_session_ch(ch, move store)
+        store.delete(id)?
+    }
+    fn append_event(id: badk_core.AdkIdentity, move ev: badk_core.Event) fails { badk_core.AdkError } {
+        let store = take_kv_session_ch(ch)?
+        defer put_kv_session_ch(ch, move store)
+        store.append_event(id, move ev)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `KvMemoryStore` + `KvMemoryLayer`
+// ---------------------------------------------------------------------------
+
+priv fn kv_mem_entry_key(app_name: badk_core.AppName, user_id: badk_core.UserId, entry_id: view str) -> str {
+    "m${KV_SEP}${app_name.as_str_view()}${KV_SEP}${user_id.as_str_view()}${KV_SEP}${entry_id}"
+}
+
+priv fn kv_mem_user_prefix(app_name: badk_core.AppName, user_id: badk_core.UserId) -> str {
+    "m${KV_SEP}${app_name.as_str_view()}${KV_SEP}${user_id.as_str_view()}${KV_SEP}"
+}
+
+priv fn kv_mem_post_key(app_name: badk_core.AppName, user_id: badk_core.UserId, stem: view str, entry_id: view str) -> str {
+    "i${KV_SEP}${app_name.as_str_view()}${KV_SEP}${user_id.as_str_view()}${KV_SEP}${stem}${KV_SEP}${entry_id}"
+}
+
+priv fn kv_mem_post_prefix(app_name: badk_core.AppName, user_id: badk_core.UserId, stem: view str) -> str {
+    "i${KV_SEP}${app_name.as_str_view()}${KV_SEP}${user_id.as_str_view()}${KV_SEP}${stem}${KV_SEP}"
+}
+
+priv fn kv_mem_user_post_prefix(app_name: badk_core.AppName, user_id: badk_core.UserId) -> str {
+    "i${KV_SEP}${app_name.as_str_view()}${KV_SEP}${user_id.as_str_view()}${KV_SEP}"
+}
+
+priv fn kv_unique_stems(text: view str) -> Vec<str> {
+    let raw = badk_memory.tokenize_and_stem(text)
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for s in raw {
+        if seen.insert(s.clone()) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn kv_encode_mem_entry(
+    entry: badk_core.MemoryEntry,
+    stems: Vec<str>,
+    project_id: Option<str>,
+    expires_at_ms: Option<i64>,
+) -> str {
+    let stem_vals: Vec<badk_core.JsonValue> = Vec.with_capacity(stems.len())
+    for s in stems {
+        stem_vals.push(badk_core.JsonValue.from_str(s))
+    }
+    let mk: buf<str> = std.buf.new()
+    let mv: buf<std.json.Value> = std.buf.new()
+    entry.metadata.for_each { k, v =>
+        std.buf.push(mut mk, k.clone())
+        std.buf.push(mut mv, v.inner.clone())
+    }
+    let keys: Vec<str> = ["id", "author", "timestampMs", "content", "metadata", "stems"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(entry.id),
+        badk_core.JsonValue.from_str(entry.author),
+        badk_core.JsonValue.from_i64(entry.timestamp_ms),
+        entry.content.to_json_value(),
+        badk_core.JsonValue.from_raw(.Object { keys: mk, values: mv }),
+        badk_core.JsonValue.from_list(move stem_vals),
+    ]
+    if project_id is .Some(pid) {
+        keys.push("projectId")
+        vals.push(badk_core.JsonValue.from_str(pid))
+    }
+    if expires_at_ms is .Some(exp) {
+        keys.push("expiresAtMs")
+        vals.push(badk_core.JsonValue.from_i64(exp))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals).encode()
+}
+
+priv struct KvDecodedMem {
+    priv entry: badk_core.MemoryEntry
+    priv stems: Vec<str>
+    priv project_id: Option<str>
+    priv expires_at_ms: Option<i64>
+}
+
+priv fn kv_decode_mem_entry(raw: view str) -> Option<KvDecodedMem> {
+    let jv = try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    let id = (jv.get_cloned("id") ?? badk_core.JsonValue.null()).as_str() ?? ""
+    let author = (jv.get_cloned("author") ?? badk_core.JsonValue.null()).as_str() ?? ""
+    let ts = (jv.get_cloned("timestampMs") ?? badk_core.JsonValue.null()).as_i64() ?? 0
+    let cv = jv.get_cloned("content") ?? return .None
+    let content = match (try badk_core.Content.from_json_value(cv)) {
+        .Ok(c) => c
+        .Err(_) => return .None
+    }
+    let metadata: Map<str, badk_core.JsonValue> = Map.new()
+    if jv.get_cloned("metadata") is .Some(mv) {
+        if mv.inner is .Object { keys, values } {
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                metadata.insert(
+                    std.buf.get(keys, i).clone(),
+                    badk_core.JsonValue.from_raw(std.buf.get(values, i).clone()),
+                )
+                i += 1
+            }
+        }
+    }
+    let stems: Vec<str> = []
+    if jv.get_cloned("stems") is .Some(sv) {
+        if sv.inner is .List { items } {
+            let i: u64 = 0
+            while i < std.buf.len(items) {
+                if std.buf.get(items, i).as_str() is .Some(st) {
+                    stems.push(move st)
+                }
+                i += 1
+            }
+        }
+    }
+    let project_id: Option<str> = match jv.get_cloned("projectId") {
+        .Some(pv) => pv.as_str()
+        .None => .None
+    }
+    let expires_at_ms: Option<i64> = match jv.get_cloned("expiresAtMs") {
+        .Some(ev) => ev.as_i64()
+        .None => .None
+    }
+    .Some(KvDecodedMem {
+        entry: badk_core.MemoryEntry { id, content, author, timestamp_ms: ts, metadata }
+        stems
+        project_id
+        expires_at_ms
+    })
+}
+
+/// Real `pkg/kv`-backed memory store with inverted Porter-stem index, multi-word overlap
+/// ranking, project scoping, and optional expiry.
+pub linear struct KvMemoryStore {
+    priv pool: KvPool
+}
+
+/// Opens a `KvMemoryStore` in directory `dir`.
+pub fn KvMemoryStore.open(dir: view str) -> KvMemoryStore needs { std.sys.Fs } fails { badk_core.AdkError } {
+    KvMemoryStore { pool: KvPool.open(dir, .Memory)? }
+}
+
+/// Closes this `KvMemoryStore`.
+pub fn KvMemoryStore.close(move me: KvMemoryStore) needs { std.sys.Fs } {
+    let KvMemoryStore { pool } = me
+    pool.close()
+}
+
+/// Upserts `entries` with optional `project_id` and `expires_at_ms`, maintaining the inverted
+/// Porter-stem posting index atomically.
+pub fn KvMemoryStore.add_entries_scoped(
+    me: KvMemoryStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    entries: Vec<badk_core.MemoryEntry>,
+    project_id: Option<str>,
+    expires_at_ms: Option<i64>,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Memory) { mut db =>
+        let batch = kv.WriteBatch.new()
+        for e in entries {
+            let ek = kv_mem_entry_key(app_name, user_id, e.id)
+            if kv_get_str(mut db, ek, .Memory)? is .Some(old_raw) {
+                if kv_decode_mem_entry(old_raw) is .Some(old) {
+                    for old_stem in old.stems {
+                        let pk = kv_mem_post_key(app_name, user_id, old_stem, e.id)
+                        let pkb = kv_str_bytes(pk)
+                        batch.delete(pkb.view_of())
+                    }
+                }
+            }
+            let plain = badk_memory.content_to_plain_text(e.content)
+            let stems = kv_unique_stems(plain)
+            let ekb = kv_str_bytes(ek)
+            let evb = kv_str_bytes(kv_encode_mem_entry(e, stems, project_id.clone(), expires_at_ms))
+            batch.put(ekb.view_of(), evb.view_of())
+            let one = kv_str_bytes("1")
+            for st in stems {
+                let pk = kv_mem_post_key(app_name, user_id, st, e.id)
+                let pkb = kv_str_bytes(pk)
+                batch.put(pkb.view_of(), one.view_of())
+            }
+        }
+        kv_commit_batch(mut db, batch, .Memory)?
+    }?
+}
+
+/// Upserts `entries` for `(app_name, user_id)` into the global (unscoped) memory namespace.
+pub fn KvMemoryStore.add_entries(
+    me: KvMemoryStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    entries: Vec<badk_core.MemoryEntry>,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.add_entries_scoped(app_name, user_id, entries, .None, .None)?
+}
+
+/// Searches memory entries by Porter-stemmed multi-word overlap, filtering by optional
+/// `project_id` and `now_ms` expiry, ranked by `(overlap DESC, timestamp_ms DESC)`.
+pub fn KvMemoryStore.search_scoped(
+    me: KvMemoryStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    query: view str,
+    project_id: Option<str>,
+    limit: u64,
+    now_ms: Option<i64>,
+) -> badk_core.MemorySearchResponse needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let qstems = kv_unique_stems(query)
+    if qstems.is_empty() || limit == 0 {
+        return badk_core.MemorySearchResponse { entries: [] }
+    }
+    me.pool.with_db(.Memory) { mut db =>
+        let counts: Map<str, i64> = Map.new()
+        let ids: Vec<str> = []
+        for st in qstems {
+            let pfx = kv_mem_post_prefix(app_name, user_id, st)
+            let rows = kv_scan_prefix(db, pfx, .Memory)?
+            for row in rows {
+                let ks = kv_bytes_to_str(row.key.view_of(), .Memory)?
+                let eid_view: view str = ks[pfx.len()..ks.len()]
+                let eid = eid_view.to_owned()
+                if counts.get_cloned(eid.clone()) is .Some(c) {
+                    counts.insert(eid, c + 1)
+                } else {
+                    counts.insert(eid.clone(), 1)
+                    ids.push(move eid)
+                }
+            }
+        }
+        let matched: Vec<badk_core.MemoryEntry> = []
+        let overlaps: Vec<i64> = []
+        for eid in ids {
+            let ek = kv_mem_entry_key(app_name, user_id, eid)
+            if kv_get_str(mut db, ek, .Memory)? is .Some(raw) {
+                if kv_decode_mem_entry(raw) is .Some(dec) {
+                    let proj_ok = match dec.project_id {
+                        .None => true
+                        .Some(ep) => match project_id {
+                            .Some(qp) => ep == qp
+                            .None => false
+                        }
+                    }
+                    let exp_ok = match (dec.expires_at_ms, now_ms) {
+                        (.Some(exp), .Some(now)) => exp > now
+                        _ => true
+                    }
+                    if proj_ok && exp_ok {
+                        matched.push(dec.entry)
+                        overlaps.push(counts.get_cloned(eid) ?? 1)
+                    }
+                }
+            }
+        }
+        let n = matched.len()
+        let order: Vec<u64> = Vec.with_capacity(n)
+        let oi: u64 = 0
+        while oi < n {
+            order.push(oi)
+            oi += 1
+        }
+        let a: u64 = 0
+        while a < n {
+            let b = a + 1
+            while b < n {
+                let ia = order[a]
+                let ib = order[b]
+                let swap = overlaps[ib] > overlaps[ia]
+                    || (overlaps[ib] == overlaps[ia] && matched[ib].timestamp_ms > matched[ia].timestamp_ms)
+                if swap {
+                    order[a] = ib
+                    order[b] = ia
+                }
+                b += 1
+            }
+            a += 1
+        }
+        let take = std.num.min(limit, n)
+        let out: Vec<badk_core.MemoryEntry> = Vec.with_capacity(take)
+        let k: u64 = 0
+        while k < take {
+            out.push(matched[order[k]].clone())
+            k += 1
+        }
+        badk_core.MemorySearchResponse { entries: out }
+    }?
+}
+
+/// Searches memory entries matching `badk_core.MemorySearchRequest`.
+pub fn KvMemoryStore.search(
+    me: KvMemoryStore,
+    req: badk_core.MemorySearchRequest,
+) -> badk_core.MemorySearchResponse needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.search_scoped(req.app_name, req.user_id, req.query, .None, req.limit, .None)?
+}
+
+/// Deletes all memory entries and postings for `(app_name, user_id)` and returns deleted entry count.
+pub fn KvMemoryStore.delete_user(
+    me: KvMemoryStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Memory) { mut db =>
+        let batch = kv.WriteBatch.new()
+        let entries = kv_scan_prefix(db, kv_mem_user_prefix(app_name, user_id), .Memory)?
+        let count = entries.len()
+        for e in entries {
+            batch.delete(e.key.view_of())
+        }
+        let posts = kv_scan_prefix(db, kv_mem_user_post_prefix(app_name, user_id), .Memory)?
+        for p in posts {
+            batch.delete(p.key.view_of())
+        }
+        kv_commit_batch(mut db, batch, .Memory)?
+        count
+    }?
+}
+
+priv fn open_kv_memory_ch(dir: str) -> std.sync.Channel<KvMemoryStore> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let store = KvMemoryStore.open(dir)?
+    let ch: std.sync.Channel<KvMemoryStore> = std.sync.Channel.new(1)
+    put_kv_memory_ch(ch, move store)
+    ch
+}
+
+priv fn take_kv_memory_ch(ch: std.sync.Channel<KvMemoryStore>) -> KvMemoryStore fails { badk_core.AdkError } {
+    ch.recv() ?? fail badk_core.AdkError.new(.Memory, .Unavailable, "storage.kv.pool_closed", "KV memory layer closed")
+}
+
+priv fn put_kv_memory_ch(ch: std.sync.Channel<KvMemoryStore>, move store: KvMemoryStore) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<KvMemoryStore>(ch, move store) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => item.close()
+            std.sync.SendError.Closed { item } => item.close()
+        }
+    }
+}
+
+priv fn close_kv_memory_ch(move ch: std.sync.Channel<KvMemoryStore>) needs { std.sys.Fs } {
+    let items = std.sync.Channel.into_vec<KvMemoryStore>(move ch)
+    for store in move items { store.close() }
+}
+
+/// Shareable `badk_core.MemoryService` layer backed by `KvMemoryStore`.
+pub layer KvMemoryLayer(
+    dir: str,
+): badk_core.MemoryService needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let ch: std.sync.Channel<KvMemoryStore> = open_kv_memory_ch(dir)?
+    defer close_kv_memory_ch(move ch)
+    fn add_entries(app_name: badk_core.AppName, user_id: badk_core.UserId, entries: Vec<badk_core.MemoryEntry>) fails { badk_core.AdkError } {
+        let store = take_kv_memory_ch(ch)?
+        defer put_kv_memory_ch(ch, move store)
+        store.add_entries(app_name, user_id, entries)?
+    }
+    fn search(req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse fails { badk_core.AdkError } {
+        let store = take_kv_memory_ch(ch)?
+        defer put_kv_memory_ch(ch, move store)
+        store.search(req)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `KvArtifactStore` + `KvArtifactLayer`
+// ---------------------------------------------------------------------------
+
+priv fn kv_art_scope_id(id: badk_core.AdkIdentity, scope: badk_artifact.ArtifactScope) -> str {
+    if scope == .User { "__USER__" } else { id.session_id.to_str() }
+}
+
+priv fn kv_art_latest_key(id: badk_core.AdkIdentity, scope_id: view str, clean: view str) -> str {
+    "l${KV_SEP}${id.app_name.as_str_view()}${KV_SEP}${id.user_id.as_str_view()}${KV_SEP}${scope_id}${KV_SEP}${clean}"
+}
+
+priv fn kv_art_latest_prefix(id: badk_core.AdkIdentity, scope_id: view str) -> str {
+    "l${KV_SEP}${id.app_name.as_str_view()}${KV_SEP}${id.user_id.as_str_view()}${KV_SEP}${scope_id}${KV_SEP}"
+}
+
+priv fn kv_art_ver_prefix(id: badk_core.AdkIdentity, scope_id: view str, clean: view str) -> str {
+    "v${KV_SEP}${id.app_name.as_str_view()}${KV_SEP}${id.user_id.as_str_view()}${KV_SEP}${scope_id}${KV_SEP}${clean}${KV_SEP}"
+}
+
+priv fn kv_art_ver_key(id: badk_core.AdkIdentity, scope_id: view str, clean: view str, version: u64) -> str {
+    let pfx = kv_art_ver_prefix(id, scope_id, clean)
+    let pad = kv_pad_u64(version)
+    "${pfx}${pad}"
+}
+
+/// Real `pkg/kv`-backed versioned artifact store supporting `user:` cross-session scoping,
+/// immutable 1-based versioning, listing, and deletion.
+pub linear struct KvArtifactStore {
+    priv pool: KvPool
+}
+
+/// Opens a `KvArtifactStore` in directory `dir`.
+pub fn KvArtifactStore.open(dir: view str) -> KvArtifactStore needs { std.sys.Fs } fails { badk_core.AdkError } {
+    KvArtifactStore { pool: KvPool.open(dir, .Artifact)? }
+}
+
+/// Closes this `KvArtifactStore`.
+pub fn KvArtifactStore.close(move me: KvArtifactStore) needs { std.sys.Fs } {
+    let KvArtifactStore { pool } = me
+    pool.close()
+}
+
+/// Saves a new immutable version (1-indexed) of `filename` and returns its version number.
+pub fn KvArtifactStore.save(
+    me: KvArtifactStore,
+    id: badk_core.AdkIdentity,
+    filename: view str,
+    part: badk_core.Part,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (scope, clean) = badk_artifact.parse_artifact_key(filename)?
+    let sid = kv_art_scope_id(id, scope)
+    me.pool.with_db(.Artifact) { mut db =>
+        let lk = kv_art_latest_key(id, sid, clean)
+        let prev_v: u64 = match kv_get_str(mut db, lk, .Artifact)? {
+            .Some(s) => {
+                let parsed: Option<u64> = try std.num.parse_u64(s)
+                parsed ?? 0u64
+            }
+            .None => 0u64
+        }
+        let next_v = prev_v + 1u64
+        let batch = kv.WriteBatch.new()
+        let vkb = kv_str_bytes(kv_art_ver_key(id, sid, clean, next_v))
+        let vvb = kv_str_bytes(part.to_json_value().encode())
+        batch.put(vkb.view_of(), vvb.view_of())
+        let lkb = kv_str_bytes(lk)
+        let lvb = kv_str_bytes("${next_v}")
+        batch.put(lkb.view_of(), lvb.view_of())
+        kv_commit_batch(mut db, batch, .Artifact)?
+        next_v
+    }?
+}
+
+/// Loads a specific version (or the latest when `version` is `.None`) of `filename`.
+pub fn KvArtifactStore.load(
+    me: KvArtifactStore,
+    id: badk_core.AdkIdentity,
+    filename: view str,
+    version: Option<u64>,
+) -> badk_core.Part needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (scope, clean) = badk_artifact.parse_artifact_key(filename)?
+    let sid = kv_art_scope_id(id, scope)
+    me.pool.with_db(.Artifact) { mut db =>
+        let want: u64 = match version {
+            .Some(v) => v
+            .None => {
+                let lk = kv_art_latest_key(id, sid, clean)
+                match kv_get_str(mut db, lk, .Artifact)? {
+                    .Some(s) => {
+                        let parsed: Option<u64> = try std.num.parse_u64(s)
+                        parsed ?? 0u64
+                    }
+                    .None => fail badk_core.AdkError.new(.Artifact, .NotFound, "artifact.not_found", "artifact not found: ${filename}")
+                }
+            }
+        }
+        let vk = kv_art_ver_key(id, sid, clean, want)
+        let .Some(raw) = kv_get_str(mut db, vk, .Artifact)? else {
+            fail badk_core.AdkError.new(.Artifact, .NotFound, "artifact.not_found", "artifact version not found: ${filename}")
+        }
+        let jv = try { badk_core.JsonValue.parse(raw)? } catch {
+            _ => fail badk_core.AdkError.artifact("corrupt artifact JSON")
+        }
+        badk_core.Part.from_json_value(jv)?
+    }?
+}
+
+/// Lists all artifact filenames visible to `id` (session-scoped and `user:`-scoped), sorted.
+pub fn KvArtifactStore.list(
+    me: KvArtifactStore,
+    id: badk_core.AdkIdentity,
+) -> Vec<str> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_db(.Artifact) { mut db =>
+        let out: Vec<str> = []
+        let spfx = kv_art_latest_prefix(id, id.session_id.to_str())
+        let srows = kv_scan_prefix(db, spfx, .Artifact)?
+        for r in srows {
+            let ks = kv_bytes_to_str(r.key.view_of(), .Artifact)?
+            let tail: view str = ks[spfx.len()..ks.len()]
+            out.push(tail.to_owned())
+        }
+        let upfx = kv_art_latest_prefix(id, "__USER__")
+        let urows = kv_scan_prefix(db, upfx, .Artifact)?
+        for r in urows {
+            let ks = kv_bytes_to_str(r.key.view_of(), .Artifact)?
+            let tail: view str = ks[upfx.len()..ks.len()]
+            out.push("user:${tail}")
+        }
+        out.sort()
+        out
+    }?
+}
+
+/// Lists all stored version numbers for `filename` in ascending order.
+pub fn KvArtifactStore.list_versions(
+    me: KvArtifactStore,
+    id: badk_core.AdkIdentity,
+    filename: view str,
+) -> Vec<u64> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (scope, clean) = badk_artifact.parse_artifact_key(filename)?
+    let sid = kv_art_scope_id(id, scope)
+    me.pool.with_db(.Artifact) { mut db =>
+        let vpfx = kv_art_ver_prefix(id, sid, clean)
+        let rows = kv_scan_prefix(db, vpfx, .Artifact)?
+        let out: Vec<u64> = Vec.with_capacity(rows.len())
+        for r in rows {
+            let ks = kv_bytes_to_str(r.key.view_of(), .Artifact)?
+            let tail: view str = ks[vpfx.len()..ks.len()]
+            let parsed: Option<u64> = try std.num.parse_u64(tail.to_owned())
+            if parsed is .Some(v) {
+                out.push(v)
+            }
+        }
+        out
+    }?
+}
+
+/// Deletes all versions of `filename`, failing with `artifact.not_found` if absent.
+pub fn KvArtifactStore.delete(
+    me: KvArtifactStore,
+    id: badk_core.AdkIdentity,
+    filename: view str,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let (scope, clean) = badk_artifact.parse_artifact_key(filename)?
+    let sid = kv_art_scope_id(id, scope)
+    me.pool.with_db(.Artifact) { mut db =>
+        let lk = kv_art_latest_key(id, sid, clean)
+        if kv_get_str(mut db, lk, .Artifact)?.is_none() {
+            fail badk_core.AdkError.new(.Artifact, .NotFound, "artifact.not_found", "artifact not found: ${filename}")
+        }
+        let batch = kv.WriteBatch.new()
+        let lkb = kv_str_bytes(lk)
+        batch.delete(lkb.view_of())
+        let rows = kv_scan_prefix(db, kv_art_ver_prefix(id, sid, clean), .Artifact)?
+        for r in rows {
+            batch.delete(r.key.view_of())
+        }
+        kv_commit_batch(mut db, batch, .Artifact)?
+    }?
+}
+
+priv fn open_kv_artifact_ch(dir: str) -> std.sync.Channel<KvArtifactStore> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let store = KvArtifactStore.open(dir)?
+    let ch: std.sync.Channel<KvArtifactStore> = std.sync.Channel.new(1)
+    put_kv_artifact_ch(ch, move store)
+    ch
+}
+
+priv fn take_kv_artifact_ch(ch: std.sync.Channel<KvArtifactStore>) -> KvArtifactStore fails { badk_core.AdkError } {
+    ch.recv() ?? fail badk_core.AdkError.new(.Artifact, .Unavailable, "storage.kv.pool_closed", "KV artifact layer closed")
+}
+
+priv fn put_kv_artifact_ch(ch: std.sync.Channel<KvArtifactStore>, move store: KvArtifactStore) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<KvArtifactStore>(ch, move store) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => item.close()
+            std.sync.SendError.Closed { item } => item.close()
+        }
+    }
+}
+
+priv fn close_kv_artifact_ch(move ch: std.sync.Channel<KvArtifactStore>) needs { std.sys.Fs } {
+    let items = std.sync.Channel.into_vec<KvArtifactStore>(move ch)
+    for store in move items { store.close() }
+}
+
+/// Shareable `badk_core.ArtifactService` layer backed by `KvArtifactStore`.
+pub layer KvArtifactLayer(
+    dir: str,
+): badk_core.ArtifactService needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let ch: std.sync.Channel<KvArtifactStore> = open_kv_artifact_ch(dir)?
+    defer close_kv_artifact_ch(move ch)
+    fn save(id: badk_core.AdkIdentity, filename: str, part: badk_core.Part) -> u64 fails { badk_core.AdkError } {
+        let store = take_kv_artifact_ch(ch)?
+        defer put_kv_artifact_ch(ch, move store)
+        store.save(id, filename, part)?
+    }
+    fn load(id: badk_core.AdkIdentity, filename: str, version: Option<u64>) -> badk_core.Part fails { badk_core.AdkError } {
+        let store = take_kv_artifact_ch(ch)?
+        defer put_kv_artifact_ch(ch, move store)
+        store.load(id, filename, version)?
+    }
+    fn list(id: badk_core.AdkIdentity) -> Vec<str> fails { badk_core.AdkError } {
+        let store = take_kv_artifact_ch(ch)?
+        defer put_kv_artifact_ch(ch, move store)
+        store.list(id)?
+    }
+    fn delete(id: badk_core.AdkIdentity, filename: str) fails { badk_core.AdkError } {
+        let store = take_kv_artifact_ch(ch)?
+        defer put_kv_artifact_ch(ch, move store)
+        store.delete(id, filename)?
+    }
+}

@@ -1,0 +1,961 @@
+/// Transparent AES-256-GCM encryption wrapper (`EncryptedSession`) for any `FullSessionBackend`
+/// or `FullSessionService`, with AAD tier binding, lazy key rotation, legacy migration opt-in,
+/// and pure row-rewrap helpers for SQL backends.
+///
+/// Security caveat: Blood `0.0.19`'s `std.crypto` AES-256-GCM is pre-alpha and unaudited.
+namespace badk_session
+
+/// State key that held the whole encrypted state in earlier releases.
+pub const LEGACY_STATE_KEY: str = "__encrypted_state"
+
+/// Author of the state-only events that carry re-encrypted values during key rotation.
+pub const ROTATION_AUTHOR: str = "__adk_session_key_rotation__"
+
+/// Domain separator prepended to all associated data written by `EncryptedSession`.
+pub const ENCRYPTED_SESSION_AAD_DOMAIN: str = "adk-session/encrypted-session/v1"
+
+@derive(Copy, Eq, Hash)
+priv enum KeyUsed {
+    Current
+    Previous
+}
+
+@derive(Eq)
+priv struct OpenedState {
+    priv state: Map<str, badk_core.JsonValue>
+    priv stale: Map<str, badk_core.JsonValue>
+    priv legacy_blob: bool
+}
+
+/// Transparent encryption wrapper over any `FullSessionBackend`.
+@derive(Eq)
+pub struct EncryptedSession<S: FullSessionBackend> {
+    priv inner: S
+    priv current_key: EncryptionKey
+    priv previous_keys: Vec<EncryptionKey>
+    priv legacy_migration: bool
+}
+
+/// Creates a new `EncryptedSession` wrapping `inner`.
+pub fn EncryptedSession.new<S: FullSessionBackend>(
+    move inner: S,
+    move current_key: EncryptionKey,
+    move previous_keys: Vec<EncryptionKey>,
+) -> EncryptedSession<S> {
+    EncryptedSession {
+        inner
+        current_key
+        previous_keys
+        legacy_migration: false
+    }
+}
+
+/// Enables or disables legacy migration (reading `__encrypted_state` blobs and plaintext rows).
+pub fn EncryptedSession.with_legacy_migration<S: FullSessionBackend>(
+    move me: EncryptedSession<S>,
+    enabled: bool,
+) -> EncryptedSession<S> {
+    EncryptedSession {
+        inner: me.inner
+        current_key: me.current_key
+        previous_keys: me.previous_keys
+        legacy_migration: enabled
+    }
+}
+
+/// Borrows the wrapped inner backend.
+pub fn EncryptedSession.inner<S: FullSessionBackend>(me: EncryptedSession<S>) -> view S {
+    me.inner
+}
+
+/// Mutably borrows the wrapped inner backend (useful in tests inspecting/seeding raw storage).
+pub fn EncryptedSession.inner_mut<S: FullSessionBackend>(mut me: EncryptedSession<S>) -> view S {
+    me.inner
+}
+
+/// Consumes the wrapper and returns the wrapped inner backend.
+pub fn EncryptedSession.into_inner<S: FullSessionBackend>(move me: EncryptedSession<S>) -> S {
+    me.inner
+}
+
+/// Builds length-prefixed associated data under `ENCRYPTED_SESSION_AAD_DOMAIN`.
+pub fn encrypted_session_aad(parts: [str]) -> Vec<u8> {
+    let dom = std.bytes.of_str(ENCRYPTED_SESSION_AAD_DOMAIN.clone())
+    envelope_associated_data(dom.view_of(), parts)
+}
+
+/// Session scope `(app_name, user_id, session_id)` bound into encrypted AAD tags.
+@derive(Eq)
+pub struct EncryptedSessionScope {
+    pub app_name: str
+    pub user_id: str
+    pub session_id: str
+}
+
+/// Constructs an `EncryptedSessionScope`.
+pub fn EncryptedSessionScope.new(app_name: view str, user_id: view str, session_id: view str) -> EncryptedSessionScope {
+    EncryptedSessionScope {
+        app_name: app_name.to_owned()
+        user_id: user_id.to_owned()
+        session_id: session_id.to_owned()
+    }
+}
+
+/// Associated data for a state value, scoped by the tier its key prefix selects.
+pub fn encrypted_state_aad(
+    scope: EncryptedSessionScope,
+    key: view str,
+) -> Vec<u8> {
+    if key.starts_with(KEY_PREFIX_APP) {
+        let parts: Vec<str> = ["state", "app", scope.app_name.clone(), key.to_owned()]
+        encrypted_session_aad(parts.view_of())
+    } else if key.starts_with(KEY_PREFIX_USER) {
+        let parts: Vec<str> = ["state", "user", scope.app_name.clone(), scope.user_id.clone(), key.to_owned()]
+        encrypted_session_aad(parts.view_of())
+    } else {
+        let parts: Vec<str> = ["state", "session", scope.app_name.clone(), scope.user_id.clone(), scope.session_id.clone(), key.to_owned()]
+        encrypted_session_aad(parts.view_of())
+    }
+}
+
+/// Associated data for an event payload, bound to `(scope, event_id)`.
+pub fn encrypted_event_aad(
+    scope: EncryptedSessionScope,
+    event_id: view str,
+) -> Vec<u8> {
+    let parts: Vec<str> = ["event", scope.app_name.clone(), scope.user_id.clone(), scope.session_id.clone(), event_id.to_owned()]
+    encrypted_session_aad(parts.view_of())
+}
+
+priv fn enc_error(code: view str, message: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(.Session, .Internal, code, message)
+}
+
+priv fn enc_decrypt_error(what: view str) -> badk_core.AdkError {
+    enc_error(
+        "session.encryption.decrypt_failed",
+        "failed to decrypt ${what}: no configured key authenticates it; the data was written with an unknown key or was moved from another session, key, or event",
+    )
+}
+
+priv fn enc_unencrypted_error(what: view str) -> badk_core.AdkError {
+    enc_error(
+        "session.encryption.unencrypted_data",
+        "${what} is not encrypted by EncryptedSession; data written by an earlier adk-session release is read only with EncryptedSession::with_legacy_migration(true)",
+    )
+}
+
+priv fn enc_serialization_error(detail: view str) -> badk_core.AdkError {
+    enc_error(
+        "session.encryption.serialization_failed",
+        "failed to (de)serialize encrypted session data: ${detail}",
+    )
+}
+
+priv fn enc_event_envelope_body(stored: badk_core.Event) -> Option<str> {
+    let .Some(c) = stored.llm_response.content else { return .None }
+    if c.parts.len() != 1 {
+        return .None
+    }
+    match c.parts[0] {
+        .Text { text } => {
+            if text.starts_with(ENVELOPE_PREFIX) {
+                let body: view str = text[ENVELOPE_PREFIX.len()..text.len()]
+                .Some(body.to_owned())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn enc_all_keys(current: EncryptionKey, previous: [EncryptionKey]) -> Vec<EncryptionKey> {
+    let keys: Vec<EncryptionKey> = Vec.with_capacity(1 + previous.len)
+    keys.push(current)
+    let i: u64 = 0
+    while i < previous.len {
+        keys.push(previous[i])
+        i += 1
+    }
+    keys
+}
+
+priv fn enc_open_body(
+    current: EncryptionKey,
+    previous: [EncryptionKey],
+    encoded_body: view str,
+    aad: [u8],
+) -> Option<(Vec<u8>, KeyUsed)> {
+    let keys = enc_all_keys(current, previous)
+    match envelope_open_raw_body(keys.view_of(), encoded_body, aad) {
+        .Some(opened) => {
+            let used: KeyUsed = if opened.key_index == 0 { .Current } else { .Previous }
+            .Some((opened.plaintext, used))
+        }
+        .None => .None
+    }
+}
+
+/// Encrypts every non-`temp:` state value under `current_key`, rejecting `LEGACY_STATE_KEY`.
+pub fn encrypted_seal_state(
+    current_key: EncryptionKey,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    state: Map<str, badk_core.JsonValue>,
+) -> Map<str, badk_core.JsonValue> fails { badk_core.AdkError } {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    let keys = state.keys_view()
+    let i: u64 = 0
+    while i < keys.len {
+        let key = keys[i]
+        if !key.starts_with(KEY_PREFIX_TEMP) {
+            if key == LEGACY_STATE_KEY {
+                fail badk_core.AdkError.invalid_input(
+                    .Session,
+                    "session.encryption.reserved_key",
+                    "state key '${LEGACY_STATE_KEY}' is reserved by EncryptedSession",
+                )
+            }
+            if state.get_view(key.clone()) is .Some(val) {
+                let encoded_val = val.encode()
+                let plain = std.bytes.of_str(encoded_val)
+                let aad = encrypted_state_aad(EncryptedSessionScope.new(app_name, user_id, session_id), key)
+                let sealed = envelope_seal(current_key, plain.view_of(), aad.view_of())?
+                out.insert(key.clone(), badk_core.JsonValue.from_str(sealed))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn enc_open_state(
+    current_key: EncryptionKey,
+    previous_keys: [EncryptionKey],
+    legacy_migration: bool,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    raw: Map<str, badk_core.JsonValue>,
+) -> OpenedState fails { badk_core.AdkError } {
+    let state: Map<str, badk_core.JsonValue> = Map.new()
+    let stale: Map<str, badk_core.JsonValue> = Map.new()
+    let legacy_blob = false
+    let legacy_state: Map<str, badk_core.JsonValue> = Map.new()
+
+    let keys = raw.keys_view()
+    let i: u64 = 0
+    while i < keys.len {
+        let key = keys[i]
+        if raw.get_cloned(key.clone()) is .Some(value) {
+            if key == LEGACY_STATE_KEY {
+                if value.is_null() {
+                    ()
+                } else if value.as_str_view() is .Some(blob) {
+                    if legacy_migration {
+                        let empty_aad: Vec<u8> = []
+                        let (plain, _) = enc_open_body(current_key, previous_keys, blob, empty_aad.view_of())
+                            ?? fail enc_decrypt_error("the legacy encrypted state blob")
+                        let parsed = try {
+                            badk_core.JsonValue.parse_bytes(plain.view_of())?
+                        } catch {
+                            _ => fail enc_serialization_error("invalid JSON in legacy state blob")
+                        }
+                        legacy_state = state_map_from_json_value(parsed)?
+                        legacy_blob = true
+                    } else {
+                        fail enc_unencrypted_error("the legacy '${LEGACY_STATE_KEY}' state blob")
+                    }
+                } else {
+                    fail enc_unencrypted_error("the legacy '${LEGACY_STATE_KEY}' state blob")
+                }
+            } else {
+                let maybe_body: Option<str> = match value.as_str_view() {
+                    .Some(s) => if s.starts_with(ENVELOPE_PREFIX) {
+                        let rest: view str = s[ENVELOPE_PREFIX.len()..s.len()]
+                        .Some(rest.to_owned())
+                    } else {
+                        .None
+                    }
+                    .None => .None
+                }
+                match maybe_body {
+                    .Some(body) => {
+                        let aad = encrypted_state_aad(EncryptedSessionScope.new(app_name, user_id, session_id), key)
+                        let (plain, used) = enc_open_body(current_key, previous_keys, body, aad.view_of())
+                            ?? fail enc_decrypt_error("state key '${key}'")
+                        let decoded = try {
+                            badk_core.JsonValue.parse_bytes(plain.view_of())?
+                        } catch {
+                            _ => fail enc_serialization_error("invalid JSON in state key '${key}'")
+                        }
+                        if used == .Previous {
+                            stale.insert(key.clone(), decoded.clone())
+                        }
+                        state.insert(key.clone(), move decoded)
+                    }
+                    .None => {
+                        if legacy_migration {
+                            stale.insert(key.clone(), value.clone())
+                            state.insert(key.clone(), move value)
+                        } else {
+                            fail enc_unencrypted_error("state key '${key}'")
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    legacy_state.for_each { lk, lv =>
+        if !lk.starts_with(KEY_PREFIX_TEMP) && !state.contains(lk.clone()) {
+            stale.insert(lk.clone(), lv.clone())
+            state.insert(lk.clone(), lv.clone())
+        }
+    }
+
+    OpenedState { state, stale, legacy_blob }
+}
+
+/// Seals `event` for storage in the inner service.
+pub fn encrypted_seal_event(
+    current_key: EncryptionKey,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    event: badk_core.Event,
+) -> badk_core.Event fails { badk_core.AdkError } {
+    let payload = event.clone()
+    payload.actions.state_delta = strip_temp_keys(payload.actions.state_delta)
+    payload.llm_request = .None
+    payload.llm_response.provider_metadata = .None
+    payload.event_metadata = Map.new()
+
+    let payload_json = event_to_full_json(payload).encode()
+    let plain = std.bytes.of_str(payload_json)
+    let aad = encrypted_event_aad(EncryptedSessionScope.new(app_name, user_id, session_id), event.id)
+    let sealed_text = envelope_seal(current_key, plain.view_of(), aad.view_of())?
+
+    let stored = badk_core.Event.with_id(event.id, event.invocation_id)
+    stored.timestamp_ms = event.timestamp_ms
+    stored.branch = event.branch.clone()
+    stored.author = event.author.clone()
+    stored.llm_response.content = .Some(badk_core.Content.with_text(.Model, sealed_text))
+    stored.actions.state_delta = encrypted_seal_state(
+        current_key,
+        app_name,
+        user_id,
+        session_id,
+        payload.actions.state_delta,
+    )?
+    stored
+}
+
+/// Recovers the original event from its sealed form stored in the inner service.
+pub fn encrypted_open_event(
+    current_key: EncryptionKey,
+    previous_keys: [EncryptionKey],
+    legacy_migration: bool,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    stored: badk_core.Event,
+) -> badk_core.Event fails { badk_core.AdkError } {
+    let maybe_body = enc_event_envelope_body(stored)
+    let .Some(body) = maybe_body else {
+        if legacy_migration {
+            return stored.clone()
+        }
+        fail enc_unencrypted_error("event '${stored.id}'")
+    }
+    let aad = encrypted_event_aad(EncryptedSessionScope.new(app_name, user_id, session_id), stored.id)
+    let (plain, _) = enc_open_body(current_key, previous_keys, body, aad.view_of())
+        ?? fail enc_decrypt_error("event '${stored.id}'")
+    let parsed = try {
+        badk_core.JsonValue.parse_bytes(plain.view_of())?
+    } catch {
+        _ => fail enc_serialization_error("invalid JSON in event '${stored.id}'")
+    }
+    event_from_full_json(parsed)?
+}
+
+/// Re-seals `text` under `current_key` if a previous key opened it; returns `.None` if `current_key`
+/// already authenticated it. Used by SQL rewrap routines (`rewrap_sqlite`).
+pub fn encrypted_reseal_envelope(
+    current_key: EncryptionKey,
+    previous_keys: [EncryptionKey],
+    text: view str,
+    aad: [u8],
+    what: view str,
+) -> Option<str> fails { badk_core.AdkError } {
+    let body: view str = if text.starts_with(ENVELOPE_PREFIX) {
+        text[ENVELOPE_PREFIX.len()..text.len()]
+    } else {
+        text
+    }
+    let (plain, used) = enc_open_body(current_key, previous_keys, body, aad)
+        ?? fail enc_decrypt_error(what)
+    match used {
+        .Current => .None
+        .Previous => .Some(envelope_seal(current_key, plain.view_of(), aad)?)
+    }
+}
+
+/// Pure helper re-sealing every value in a stored JSON state object whose keys were stored
+/// without `prefix` (`""`, `"app:"`, or `"user:"`), returning `(updated_json, changed)`.
+pub fn encrypted_rewrap_state_json(
+    current_key: EncryptionKey,
+    previous_keys: [EncryptionKey],
+    legacy_migration: bool,
+    scope: EncryptedSessionScope,
+    json_text: view str,
+    prefix: view str,
+) -> (str, bool) fails { badk_core.AdkError } {
+    let parsed = try {
+        badk_core.JsonValue.parse(json_text)?
+    } catch {
+        _ => fail enc_serialization_error("invalid state JSON")
+    }
+    if !parsed.is_object() {
+        return (parsed.encode(), false)
+    }
+    let m = state_map_from_json_value(parsed)?
+    let changed = false
+    let keys: Vec<str> = []
+    m.for_each { k, _ => keys.push(k.clone()) }
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i]
+        if key != LEGACY_STATE_KEY {
+            if m.get_cloned(key.clone()) is .Some(val) {
+                if !val.is_null() {
+                    let full_key: str = ""
+                    full_key.push(prefix)
+                    full_key.push(key)
+                    let aad = encrypted_state_aad(scope, full_key)
+                    let is_env = match val.as_str_view() {
+                        .Some(s) => s.starts_with(ENVELOPE_PREFIX)
+                        .None => false
+                    }
+                    if is_env {
+                        let s = val.as_str_view() ?? ""
+                        if encrypted_reseal_envelope(current_key, previous_keys, s, aad.view_of(), "state value '${key}'")? is .Some(resealed) {
+                            m.insert(key.clone(), badk_core.JsonValue.from_str(resealed))
+                            changed = true
+                        }
+                    } else if legacy_migration {
+                        let plain = std.bytes.of_str(val.encode())
+                        let sealed = envelope_seal(current_key, plain.view_of(), aad.view_of())?
+                        m.insert(key.clone(), badk_core.JsonValue.from_str(sealed))
+                        changed = true
+                    } else {
+                        fail enc_unencrypted_error("state value '${key}'")
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    (state_map_to_json_value(m).encode(), changed)
+}
+
+priv fn enc_open_session<S: FullSessionBackend>(
+    me: EncryptedSession<S>,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    session: SessionSnapshot,
+) -> (SessionSnapshot, OpenedState) fails { badk_core.AdkError } {
+    let opened = enc_open_state(
+        me.current_key,
+        me.previous_keys.view_of(),
+        me.legacy_migration,
+        app_name,
+        user_id,
+        session_id,
+        session.state_all(),
+    )?
+    let events: Vec<badk_core.Event> = []
+    let i: u64 = 0
+    while i < session.events.len() {
+        let ev = encrypted_open_event(
+            me.current_key,
+            me.previous_keys.view_of(),
+            me.legacy_migration,
+            app_name,
+            user_id,
+            session_id,
+            session.events[i],
+        )?
+        if ev.author != ROTATION_AUTHOR {
+            events.push(move ev)
+        }
+        i += 1
+    }
+    let dec = SessionSnapshot {
+        identity: session.identity.clone()
+        state: opened.state.clone()
+        events
+        updated_at: session.updated_at
+    }
+    (dec, opened)
+}
+
+priv fn enc_open_history<S: FullSessionBackend>(
+    me: EncryptedSession<S>,
+    identity: badk_core.AdkIdentity,
+    stored: SessionHistory,
+) -> SessionHistory fails { badk_core.AdkError } {
+    let app = identity.app_name.as_str_view()
+    let user = identity.user_id.as_str_view()
+    let sess = identity.session_id.as_str_view()
+    let events: Vec<badk_core.Event> = []
+    let i: u64 = 0
+    while i < stored.events.len() {
+        let ev = encrypted_open_event(
+            me.current_key,
+            me.previous_keys.view_of(),
+            me.legacy_migration,
+            app,
+            user,
+            sess,
+            stored.events[i],
+        )?
+        if ev.author != ROTATION_AUTHOR {
+            events.push(move ev)
+        }
+        i += 1
+    }
+    let state = enc_open_state(
+        me.current_key,
+        me.previous_keys.view_of(),
+        me.legacy_migration,
+        app,
+        user,
+        sess,
+        stored.state,
+    )?.state
+    let initial_state: Option<Map<str, badk_core.JsonValue>> = match stored.initial_state {
+        .Some(init) => .Some(enc_open_state(
+            me.current_key,
+            me.previous_keys.view_of(),
+            me.legacy_migration,
+            app,
+            user,
+            sess,
+            init,
+        )?.state)
+        .None => .None
+    }
+    SessionHistory {
+        events
+        state
+        initial_state
+        shared_tiers: stored.shared_tiers
+    }
+}
+
+priv fn enc_reencrypt<S: FullSessionBackend>(
+    mut me: EncryptedSession<S>,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    opened: OpenedState,
+) -> () fails { badk_core.AdkError } {
+    let uid = std.sync.next_unique_id()
+    let rotation = badk_core.Event.with_id("rot-${uid}", "")
+    rotation.author = ROTATION_AUTHOR.clone()
+    rotation.actions.state_delta = opened.stale.clone()
+    let stored = encrypted_seal_event(me.current_key, app_name, user_id, session_id, rotation)?
+    if opened.legacy_blob {
+        stored.actions.state_delta.insert(LEGACY_STATE_KEY.clone(), badk_core.JsonValue.null())
+    }
+    let identity = validated_identity(app_name, user_id, session_id)?
+    FullSessionBackend.append_event_for_identity(
+        mut me.inner,
+        AppendEventRequest { identity, event: stored },
+    )?
+}
+
+/// Creates a session, sealing initial state under the current key.
+pub fn EncryptedSession.create<S: FullSessionBackend>(
+    mut me: EncryptedSession<S>,
+    req: CreateRequest,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let session_id = match req.session_id {
+        .Some(sid) => sid.clone()
+        .None => badk_core.uuid_v4_from_seed(std.sync.next_unique_id(), 0x454e435345535301u64)
+    }
+    let full_req = CreateRequest {
+        app_name: req.app_name.clone()
+        user_id: req.user_id.clone()
+        session_id: .Some(session_id.clone())
+        state: req.state.clone()
+    }
+    let _ = full_req.try_identity()?
+    full_req.state = encrypted_seal_state(
+        me.current_key,
+        full_req.app_name,
+        full_req.user_id,
+        session_id,
+        full_req.state,
+    )?
+    let session = FullSessionBackend.create(mut me.inner, full_req)?
+    let (dec, _) = enc_open_session(me, req.app_name, req.user_id, session_id, session)?
+    dec
+}
+
+/// Retrieves a session, decrypting state and events and lazily re-encrypting stale keys.
+pub fn EncryptedSession.get<S: FullSessionBackend>(
+    mut me: EncryptedSession<S>,
+    req: GetRequest,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let _ = req.try_identity()?
+    let app = req.app_name.clone()
+    let user = req.user_id.clone()
+    let sess = req.session_id.clone()
+    let session = FullSessionBackend.get(mut me.inner, req)?
+    let (dec, opened) = enc_open_session(me, app, user, sess, session)?
+    if !opened.stale.is_empty() || opened.legacy_blob {
+        enc_reencrypt(mut me, app, user, sess, opened)?
+    }
+    dec
+}
+
+/// Lists sessions, decrypting every returned snapshot.
+pub fn EncryptedSession.list<S: FullSessionBackend>(
+    me: EncryptedSession<S>,
+    req: ListRequest,
+) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    validate_scope(req.app_name, req.user_id)?
+    let app = req.app_name.clone()
+    let user = req.user_id.clone()
+    let sessions = FullSessionBackend.list(me.inner, req)?
+    let out: Vec<SessionSnapshot> = Vec.with_capacity(sessions.len())
+    let i: u64 = 0
+    while i < sessions.len() {
+        let s = sessions[i]
+        let sid = s.id()
+        let (dec, _) = enc_open_session(me, app, user, sid, s)?
+        out.push(move dec)
+        i += 1
+    }
+    out
+}
+
+/// Deletes a session after validating identifiers.
+pub fn EncryptedSession.delete<S: FullSessionBackend>(
+    mut me: EncryptedSession<S>,
+    req: DeleteRequest,
+) -> () fails { badk_core.AdkError } {
+    let _ = req.try_identity()?
+    FullSessionBackend.delete(mut me.inner, req)?
+}
+
+/// Always fails with `session.encryption.identity_required` (after validating `session_id`),
+/// because ciphertext is bound to `(app_name, user_id, session_id)`.
+pub fn EncryptedSession.append_event<S: FullSessionBackend>(
+    mut me: EncryptedSession<S>,
+    session_id: view str,
+    move event: badk_core.Event,
+) -> () fails { badk_core.AdkError } {
+    let _ = me
+    let _ = event
+    validate_session_id(session_id)?
+    fail badk_core.AdkError.new(
+        .Session,
+        .Unsupported,
+        "session.encryption.identity_required",
+        "EncryptedSession cannot append to session '${session_id}' by ID alone because ciphertext is bound to (app_name, user_id, session_id); call append_event_for_identity instead",
+    )
+}
+
+/// Seals and appends `req.event` to `req.identity`.
+pub fn EncryptedSession.append_event_for_identity<S: FullSessionBackend>(
+    mut me: EncryptedSession<S>,
+    req: AppendEventRequest,
+) -> () fails { badk_core.AdkError } {
+    let stored = encrypted_seal_event(
+        me.current_key,
+        req.identity.app_name.as_str_view(),
+        req.identity.user_id.as_str_view(),
+        req.identity.session_id.as_str_view(),
+        req.event,
+    )?
+    FullSessionBackend.append_event_for_identity(
+        mut me.inner,
+        AppendEventRequest { identity: req.identity.clone(), event: stored },
+    )?
+}
+
+/// Deletes all sessions and `user:` state for `(app_name, user_id)`.
+pub fn EncryptedSession.delete_all_sessions<S: FullSessionBackend>(
+    mut me: EncryptedSession<S>,
+    app_name: view str,
+    user_id: view str,
+) -> () fails { badk_core.AdkError } {
+    validate_scope(app_name, user_id)?
+    FullSessionBackend.delete_all_sessions(mut me.inner, app_name, user_id)?
+}
+
+/// Reads and decrypts the session's stored history (excluding rotation events).
+pub fn EncryptedSession.history<S: FullSessionBackend>(
+    me: EncryptedSession<S>,
+    identity: badk_core.AdkIdentity,
+) -> SessionHistory fails { badk_core.AdkError } {
+    let stored = FullSessionBackend.history(me.inner, identity.clone())?
+    enc_open_history(me, identity, stored)?
+}
+
+/// Checks the rewrite against decrypted history, seals replacements, and forwards with
+/// optimistic concurrency against the inner history version.
+pub fn EncryptedSession.rewrite_history<S: FullSessionBackend>(
+    mut me: EncryptedSession<S>,
+    req: RewriteHistoryRequest,
+) -> HistoryOutcome fails { badk_core.AdkError } {
+    let identity = req.identity
+    let stored = FullSessionBackend.history(me.inner, identity.clone())?
+    let plain = enc_open_history(me, identity.clone(), stored.clone())?
+    let checked = plain.rewrite(identity, req.rewrite, req.expected_version)?
+
+    let app = identity.app_name.as_str_view()
+    let user = identity.user_id.as_str_view()
+    let sess = identity.session_id.as_str_view()
+    let inner_rewrite: HistoryRewrite = match req.rewrite {
+        .RewindSteps { .. } => {
+            if checked.events.is_empty() {
+                .RewindSteps { steps: stored.events.len() }
+            } else {
+                .RewindTo { event_id: checked.events[checked.events.len() - 1].id.clone() }
+            }
+        }
+        .Edit { edits } => {
+            let sealed_edits: Vec<HistoryEdit> = Vec.with_capacity(edits.len())
+            let i: u64 = 0
+            while i < edits.len() {
+                match edits[i] {
+                    .Replace { event } => {
+                        let se = encrypted_seal_event(me.current_key, app, user, sess, event)?
+                        sealed_edits.push(.Replace { event: se })
+                    }
+                    .Remove { event_id } => {
+                        sealed_edits.push(.Remove { event_id: event_id.clone() })
+                    }
+                }
+                i += 1
+            }
+            .Edit { edits: sealed_edits }
+        }
+        .RewindTo { event_id } => .RewindTo { event_id: event_id.clone() }
+    }
+    let outcome = FullSessionBackend.rewrite_history(
+        mut me.inner,
+        RewriteHistoryRequest.new(identity.clone(), move inner_rewrite).expect_version(stored.version()),
+    )?
+    let (dec, _) = enc_open_session(me, app, user, sess, outcome.session)?
+    HistoryOutcome.new(move dec, checked.change)
+}
+
+/// Seals state, creation state, and events under the imported session's identity.
+pub fn EncryptedSession.import_session<S: FullSessionBackend>(
+    mut me: EncryptedSession<S>,
+    req: ImportSessionRequest,
+) -> SessionSnapshot fails { badk_core.AdkError } {
+    let app = req.identity.app_name.as_str_view()
+    let user = req.identity.user_id.as_str_view()
+    let sess = req.identity.session_id.as_str_view()
+    let sealed_events: Vec<badk_core.Event> = Vec.with_capacity(req.events.len())
+    let i: u64 = 0
+    while i < req.events.len() {
+        sealed_events.push(encrypted_seal_event(me.current_key, app, user, sess, req.events[i])?)
+        i += 1
+    }
+    let sealed = ImportSessionRequest {
+        identity: req.identity.clone()
+        initial_state: encrypted_seal_state(me.current_key, app, user, sess, req.initial_state)?
+        state: encrypted_seal_state(me.current_key, app, user, sess, req.state)?
+        events: sealed_events
+    }
+    let session = FullSessionBackend.import_session(mut me.inner, sealed)?
+    let (dec, _) = enc_open_session(me, app, user, sess, session)?
+    dec
+}
+
+impl<S: FullSessionBackend> FullSessionBackend for EncryptedSession<S> {
+    fn create(mut me: EncryptedSession<S>, req: CreateRequest) -> SessionSnapshot fails { badk_core.AdkError } { me.create(req)? }
+    fn get(mut me: EncryptedSession<S>, req: GetRequest) -> SessionSnapshot fails { badk_core.AdkError } { me.get(req)? }
+    fn list(me: EncryptedSession<S>, req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { me.list(req)? }
+    fn delete(mut me: EncryptedSession<S>, req: DeleteRequest) -> () fails { badk_core.AdkError } { me.delete(req)? }
+    fn append_event(mut me: EncryptedSession<S>, session_id: view str, move event: badk_core.Event) -> () fails { badk_core.AdkError } { me.append_event(session_id, move event)? }
+    fn get_for_identity(mut me: EncryptedSession<S>, identity: badk_core.AdkIdentity) -> SessionSnapshot fails { badk_core.AdkError } {
+        me.get(GetRequest.for_identity(identity))?
+    }
+    fn delete_for_identity(mut me: EncryptedSession<S>, identity: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } {
+        me.delete(DeleteRequest.for_identity(identity))?
+    }
+    fn append_event_for_identity(mut me: EncryptedSession<S>, req: AppendEventRequest) -> () fails { badk_core.AdkError } {
+        me.append_event_for_identity(req)?
+    }
+    fn delete_all_sessions(mut me: EncryptedSession<S>, app_name: view str, user_id: view str) -> () fails { badk_core.AdkError } {
+        me.delete_all_sessions(app_name, user_id)?
+    }
+    fn history(me: EncryptedSession<S>, identity: badk_core.AdkIdentity) -> SessionHistory fails { badk_core.AdkError } {
+        me.history(identity)?
+    }
+    fn rewrite_history(mut me: EncryptedSession<S>, req: RewriteHistoryRequest) -> HistoryOutcome fails { badk_core.AdkError } {
+        me.rewrite_history(req)?
+    }
+    fn import_session(mut me: EncryptedSession<S>, req: ImportSessionRequest) -> SessionSnapshot fails { badk_core.AdkError } {
+        me.import_session(req)?
+    }
+    fn fork(mut me: EncryptedSession<S>, req: ForkRequest) -> HistoryOutcome fails { badk_core.AdkError } {
+        let now = badk_core.UtcTimestamp.from_millis(1767225600000 + std.sync.next_unique_id().to_i64())
+        backend_fork(mut me, req, now)?
+    }
+    fn rewind(mut me: EncryptedSession<S>, identity: badk_core.AdkIdentity, target_event_id: view str) -> SessionSnapshot fails { badk_core.AdkError } {
+        backend_rewind(mut me, identity, target_event_id)?
+    }
+    fn rewind_steps(mut me: EncryptedSession<S>, identity: badk_core.AdkIdentity, steps: u64) -> SessionSnapshot fails { badk_core.AdkError } {
+        backend_rewind_steps(mut me, identity, steps)?
+    }
+    fn health_check(me: EncryptedSession<S>) -> () fails { badk_core.AdkError } {
+        FullSessionBackend.health_check(me.inner)?
+    }
+    fn archive(mut me: EncryptedSession<S>, identity: badk_core.AdkIdentity, reason: Option<str>) -> ArchiveMark fails { badk_core.AdkError } {
+        let now = badk_core.UtcTimestamp.from_millis(1767225600000 + std.sync.next_unique_id().to_i64())
+        backend_archive(mut me, identity, reason, now)?
+    }
+    fn unarchive(mut me: EncryptedSession<S>, identity: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } {
+        let now = badk_core.UtcTimestamp.from_millis(1767225600000 + std.sync.next_unique_id().to_i64())
+        backend_unarchive(mut me, identity, now)?
+    }
+    fn export_session(mut me: EncryptedSession<S>, identity: badk_core.AdkIdentity) -> SessionBundle fails { badk_core.AdkError } {
+        let now = badk_core.UtcTimestamp.from_millis(1767225600000 + std.sync.next_unique_id().to_i64())
+        backend_export_session(mut me, identity, now)?
+    }
+    fn list_active(me: EncryptedSession<S>, req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+        backend_list_kept(me, req, .Active)?
+    }
+    fn list_archived(me: EncryptedSession<S>, req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+        backend_list_kept(me, req, .Archived)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shareable `EncryptedInMemorySessionLayer: FullSessionService`
+// ---------------------------------------------------------------------------
+
+priv fn enc_inmem_create(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: CreateRequest) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.create(req.clone()) })
+    res?
+}
+priv fn enc_inmem_get(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: GetRequest) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.get(req.clone()) })
+    res?
+}
+priv fn enc_inmem_list(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    let res: Result<Vec<SessionSnapshot>, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.list(req.clone()) })
+    res?
+}
+priv fn enc_inmem_delete(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: DeleteRequest) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.delete(req.clone()) })
+    res?
+}
+priv fn enc_inmem_append(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, sid: str, move ev: badk_core.Event) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.append_event(sid.clone(), ev.clone()) })
+    res?
+}
+priv fn enc_inmem_get_id(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, id: badk_core.AdkIdentity) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.get_for_identity(mut st, id.clone()) })
+    res?
+}
+priv fn enc_inmem_delete_id(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, id: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.delete_for_identity(mut st, id.clone()) })
+    res?
+}
+priv fn enc_inmem_append_id(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: AppendEventRequest) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.append_event_for_identity(req.clone()) })
+    res?
+}
+priv fn enc_inmem_delete_all(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, app: str, user: str) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.delete_all_sessions(app.clone(), user.clone()) })
+    res?
+}
+priv fn enc_inmem_history(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, id: badk_core.AdkIdentity) -> SessionHistory fails { badk_core.AdkError } {
+    let res: Result<SessionHistory, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.history(id.clone()) })
+    res?
+}
+priv fn enc_inmem_rewrite(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: RewriteHistoryRequest) -> HistoryOutcome fails { badk_core.AdkError } {
+    let res: Result<HistoryOutcome, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.rewrite_history(req.clone()) })
+    res?
+}
+priv fn enc_inmem_import(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: ImportSessionRequest) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try st.import_session(req.clone()) })
+    res?
+}
+priv fn enc_inmem_fork(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: ForkRequest) -> HistoryOutcome fails { badk_core.AdkError } {
+    let res: Result<HistoryOutcome, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.fork(mut st, req.clone()) })
+    res?
+}
+priv fn enc_inmem_rewind(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, id: badk_core.AdkIdentity, eid: str) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.rewind(mut st, id.clone(), eid.clone()) })
+    res?
+}
+priv fn enc_inmem_rewind_steps(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, id: badk_core.AdkIdentity, steps: u64) -> SessionSnapshot fails { badk_core.AdkError } {
+    let res: Result<SessionSnapshot, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.rewind_steps(mut st, id.clone(), steps) })
+    res?
+}
+priv fn enc_inmem_archive(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, id: badk_core.AdkIdentity, reason: Option<str>) -> ArchiveMark fails { badk_core.AdkError } {
+    let res: Result<ArchiveMark, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.archive(mut st, id.clone(), reason.clone()) })
+    res?
+}
+priv fn enc_inmem_unarchive(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, id: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.unarchive(mut st, id.clone()) })
+    res?
+}
+priv fn enc_inmem_export(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, id: badk_core.AdkIdentity) -> SessionBundle fails { badk_core.AdkError } {
+    let res: Result<SessionBundle, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.export_session(mut st, id.clone()) })
+    res?
+}
+priv fn enc_inmem_list_active(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    let res: Result<Vec<SessionSnapshot>, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.list_active(st, req.clone()) })
+    res?
+}
+priv fn enc_inmem_list_archived(s: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>>, req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } {
+    let res: Result<Vec<SessionSnapshot>, badk_core.AdkError> = std.sync.Shared.with_mutex(s, |mut st: EncryptedSession<InMemorySessionService>| { try FullSessionBackend.list_archived(st, req.clone()) })
+    res?
+}
+
+priv fn enc_inmem_new_store(key: EncryptionKey) -> std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>> {
+    let empty_prev: Vec<EncryptionKey> = []
+    std.sync.Shared.new_mutex(EncryptedSession.new(InMemorySessionService.new(), key, move empty_prev))
+}
+
+/// Shareable `FullSessionService` layer wrapping `EncryptedSession<InMemorySessionService>`.
+pub layer EncryptedInMemorySessionLayer(key: EncryptionKey): FullSessionService {
+    let store: std.sync.Shared<std.sync.Mutex<EncryptedSession<InMemorySessionService>>> = enc_inmem_new_store(key)
+    fn create(req: CreateRequest) -> SessionSnapshot fails { badk_core.AdkError } { enc_inmem_create(store, req)? }
+    fn get(req: GetRequest) -> SessionSnapshot fails { badk_core.AdkError } { enc_inmem_get(store, req)? }
+    fn list(req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { enc_inmem_list(store, req)? }
+    fn delete(req: DeleteRequest) -> () fails { badk_core.AdkError } { enc_inmem_delete(store, req)? }
+    fn append_event(session_id: str, move event: badk_core.Event) -> () fails { badk_core.AdkError } { enc_inmem_append(store, session_id, move event)? }
+    fn get_for_identity(identity: badk_core.AdkIdentity) -> SessionSnapshot fails { badk_core.AdkError } { enc_inmem_get_id(store, identity)? }
+    fn delete_for_identity(identity: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } { enc_inmem_delete_id(store, identity)? }
+    fn append_event_for_identity(req: AppendEventRequest) -> () fails { badk_core.AdkError } { enc_inmem_append_id(store, req)? }
+    fn delete_all_sessions(app_name: str, user_id: str) -> () fails { badk_core.AdkError } { enc_inmem_delete_all(store, app_name, user_id)? }
+    fn history(identity: badk_core.AdkIdentity) -> SessionHistory fails { badk_core.AdkError } { enc_inmem_history(store, identity)? }
+    fn rewrite_history(req: RewriteHistoryRequest) -> HistoryOutcome fails { badk_core.AdkError } { enc_inmem_rewrite(store, req)? }
+    fn import_session(req: ImportSessionRequest) -> SessionSnapshot fails { badk_core.AdkError } { enc_inmem_import(store, req)? }
+    fn fork(req: ForkRequest) -> HistoryOutcome fails { badk_core.AdkError } { enc_inmem_fork(store, req)? }
+    fn rewind(identity: badk_core.AdkIdentity, target_event_id: str) -> SessionSnapshot fails { badk_core.AdkError } { enc_inmem_rewind(store, identity, target_event_id)? }
+    fn rewind_steps(identity: badk_core.AdkIdentity, steps: u64) -> SessionSnapshot fails { badk_core.AdkError } { enc_inmem_rewind_steps(store, identity, steps)? }
+    fn health_check() -> () fails { badk_core.AdkError } { () }
+    fn archive(identity: badk_core.AdkIdentity, reason: Option<str>) -> ArchiveMark fails { badk_core.AdkError } { enc_inmem_archive(store, identity, reason)? }
+    fn unarchive(identity: badk_core.AdkIdentity) -> () fails { badk_core.AdkError } { enc_inmem_unarchive(store, identity)? }
+    fn export_session(identity: badk_core.AdkIdentity) -> SessionBundle fails { badk_core.AdkError } { enc_inmem_export(store, identity)? }
+    fn list_active(req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { enc_inmem_list_active(store, req)? }
+    fn list_archived(req: ListRequest) -> Vec<SessionSnapshot> fails { badk_core.AdkError } { enc_inmem_list_archived(store, req)? }
+}

@@ -1,0 +1,510 @@
+/// MongoDB document/index/migration codecs, transaction-topology detection (`hello`),
+/// swappable `MongoTransport` service seam, and `MongoSessionStore` / `MongoMemoryStore` layers.
+namespace badk_storage
+
+/// Registry collection tracking applied MongoDB session migrations.
+pub const MONGO_SESSION_REGISTRY_COLLECTION: str = "_adk_session_migrations"
+
+/// Registry collection tracking applied MongoDB memory migrations.
+pub const MONGO_MEMORY_REGISTRY_COLLECTION: str = "_adk_memory_migrations"
+
+/// MongoDB connection configuration.
+@derive(Eq)
+pub struct MongoConfig {
+    pub connection_string: str
+    pub database_name: str
+}
+
+/// Validates a MongoDB URI (`mongodb://` or `mongodb+srv://`).
+pub fn mongo_validate_url(url: view str) -> () fails { badk_core.AdkError } {
+    if !url.starts_with("mongodb://") && !url.starts_with("mongodb+srv://") {
+        fail badk_core.AdkError.invalid_input(.Session, "storage.mongo.bad_url", "MongoDB URL must start with mongodb:// or mongodb+srv://")
+    }
+}
+
+/// Determines from a MongoDB `hello` reply whether the deployment supports multi-document
+/// transactions (replica set `setName` or sharded router `msg == "isdbgrid"`).
+pub fn mongo_hello_supports_transactions(reply: badk_core.JsonValue) -> bool {
+    if reply.get_cloned("setName") is .Some(v) {
+        if !v.is_null() { return true }
+    }
+    match reply.get_cloned("msg") {
+        .Some(v) => (v.as_str() ?? "") == "isdbgrid"
+        .None => false
+    }
+}
+
+/// Declarative MongoDB index specification for migrations.
+@derive(Eq)
+pub struct MongoIndexSpec {
+    pub collection: str
+    pub name: str
+    pub keys: Vec<(str, i32)>
+    pub unique: bool
+}
+
+/// Encodes a `MongoIndexSpec` as a MongoDB `createIndexes` command document.
+pub fn MongoIndexSpec.to_command_json(spec: MongoIndexSpec) -> badk_core.JsonValue {
+    let k_names: Vec<str> = []
+    let k_dirs: Vec<badk_core.JsonValue> = []
+    let i: u64 = 0
+    while i < spec.keys.len() {
+        k_names.push(spec.keys[i].0.clone())
+        k_dirs.push(badk_core.JsonValue.from_i64(spec.keys[i].1.to_i64()))
+        i += 1
+    }
+    let idx_doc = badk_core.JsonValue.from_entries(
+        ["key", "name", "unique"],
+        [
+            badk_core.JsonValue.from_entries(move k_names, move k_dirs),
+            badk_core.JsonValue.from_str(spec.name),
+            badk_core.JsonValue.from_bool(spec.unique),
+        ],
+    )
+    badk_core.JsonValue.from_entries(
+        ["createIndexes", "indexes"],
+        [badk_core.JsonValue.from_str(spec.collection), badk_core.JsonValue.from_list([move idx_doc])],
+    )
+}
+
+/// Compiled-in MongoDB session indexes (migrations v1 & v2).
+pub fn mongo_session_indexes() -> Vec<MongoIndexSpec> {
+    [
+        MongoIndexSpec { collection: "sessions", name: "idx_sessions_identity", keys: [("app_name", 1), ("user_id", 1), ("session_id", 1)], unique: true },
+        MongoIndexSpec { collection: "events", name: "idx_events_read_order", keys: [("app_name", 1), ("user_id", 1), ("session_id", 1), ("timestamp_ms", 1), ("seq", 1)], unique: false },
+        MongoIndexSpec { collection: "app_states", name: "idx_app_states_app", keys: [("app_name", 1)], unique: true },
+        MongoIndexSpec { collection: "user_states", name: "idx_user_states_app_user", keys: [("app_name", 1), ("user_id", 1)], unique: true },
+    ]
+}
+
+/// Compiled-in MongoDB memory indexes.
+pub fn mongo_memory_indexes() -> Vec<MongoIndexSpec> {
+    [
+        MongoIndexSpec { collection: "memory_entries", name: "idx_memory_app_user_project", keys: [("app_name", 1), ("user_id", 1), ("project_id", 1)], unique: false },
+        MongoIndexSpec { collection: "memory_entries", name: "idx_memory_expires_at", keys: [("expires_at_ms", 1)], unique: false },
+    ]
+}
+
+/// Swappable service seam for MongoDB collection operations.
+pub shareable service MongoTransport {
+    fn hello() -> badk_core.JsonValue fails { badk_core.AdkError }
+    fn create_index(spec: MongoIndexSpec) -> () fails { badk_core.AdkError }
+    fn insert_one(collection: str, doc_id: str, doc: badk_core.JsonValue) -> () fails { badk_core.AdkError }
+    fn replace_one(collection: str, doc_id: str, doc: badk_core.JsonValue, upsert: bool) -> bool fails { badk_core.AdkError }
+    fn find_one(collection: str, doc_id: str) -> Option<badk_core.JsonValue> fails { badk_core.AdkError }
+    fn find_all(collection: str) -> Vec<(str, badk_core.JsonValue)> fails { badk_core.AdkError }
+    fn delete_one(collection: str, doc_id: str) -> bool fails { badk_core.AdkError }
+}
+
+priv struct MemMongoState {
+    priv collections: Map<str, Map<str, badk_core.JsonValue>>
+    priv indexes: Vec<MongoIndexSpec>
+    priv replica_set: bool
+}
+
+priv fn take_mongo_st(ch: std.sync.Channel<MemMongoState>) -> MemMongoState fails { badk_core.AdkError } {
+    ch.recv() ?? fail badk_core.AdkError.session("mongo transport closed")
+}
+
+priv fn put_mongo_st(ch: std.sync.Channel<MemMongoState>, move st: MemMongoState) {
+    let _ = std.sync.Channel.try_send<MemMongoState>(ch, move st)
+}
+
+priv fn new_mem_mongo_channel(replica_set: bool) -> std.sync.Channel<MemMongoState> {
+    let c: std.sync.Channel<MemMongoState> = std.sync.Channel.new(1u64)
+    let _ = std.sync.Channel.try_send<MemMongoState>(c, MemMongoState { collections: Map.new(), indexes: [], replica_set })
+    move c
+}
+
+priv fn close_mem_mongo_channel(move ch: std.sync.Channel<MemMongoState>) {
+    let _ = std.sync.Channel.into_vec<MemMongoState>(move ch)
+}
+
+/// Pure in-memory `MongoTransport` layer for deterministic contract and conformance tests.
+pub layer InMemoryMongoTransport(replica_set: bool): MongoTransport {
+    let ch: std.sync.Channel<MemMongoState> = new_mem_mongo_channel(replica_set)
+    defer close_mem_mongo_channel(move ch)
+    fn hello() -> badk_core.JsonValue fails { badk_core.AdkError } {
+        let st = take_mongo_st(ch)?
+        let rs = st.replica_set
+        put_mongo_st(ch, move st)
+        if rs {
+            badk_core.JsonValue.from_entries(["ok", "setName"], [badk_core.JsonValue.from_i64(1), badk_core.JsonValue.from_str("rs0")])
+        } else {
+            badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_i64(1)])
+        }
+    }
+    fn create_index(spec: MongoIndexSpec) -> () fails { badk_core.AdkError } {
+        let st = take_mongo_st(ch)?
+        st.indexes.push(spec.clone())
+        put_mongo_st(ch, move st)
+    }
+    fn insert_one(collection: str, doc_id: str, doc: badk_core.JsonValue) -> () fails { badk_core.AdkError } {
+        let st = take_mongo_st(ch)?
+        let col = st.collections.remove(collection.clone()) ?? Map.new()
+        if col.contains(doc_id.clone()) {
+            st.collections.insert(collection.clone(), move col)
+            put_mongo_st(ch, move st)
+            fail badk_core.AdkError.new(.Session, .Conflict, "mongo.duplicate_key", "duplicate key: ${doc_id}")
+        }
+        col.insert(doc_id.clone(), doc.clone())
+        st.collections.insert(collection.clone(), move col)
+        put_mongo_st(ch, move st)
+    }
+    fn replace_one(collection: str, doc_id: str, doc: badk_core.JsonValue, upsert: bool) -> bool fails { badk_core.AdkError } {
+        let st = take_mongo_st(ch)?
+        let col = st.collections.remove(collection.clone()) ?? Map.new()
+        let existed = col.contains(doc_id.clone())
+        if !existed && !upsert {
+            st.collections.insert(collection.clone(), move col)
+            put_mongo_st(ch, move st)
+            return false
+        }
+        col.insert(doc_id.clone(), doc.clone())
+        st.collections.insert(collection.clone(), move col)
+        put_mongo_st(ch, move st)
+        true
+    }
+    fn find_one(collection: str, doc_id: str) -> Option<badk_core.JsonValue> fails { badk_core.AdkError } {
+        let st = take_mongo_st(ch)?
+        let res = match st.collections.get_view(collection) {
+            .Some(col) => col.lookup(doc_id)
+            .None => .None
+        }
+        put_mongo_st(ch, move st)
+        res
+    }
+    fn find_all(collection: str) -> Vec<(str, badk_core.JsonValue)> fails { badk_core.AdkError } {
+        let st = take_mongo_st(ch)?
+        let out: Vec<(str, badk_core.JsonValue)> = []
+        if st.collections.get_view(collection) is .Some(col) {
+            for k in col.keys_view() {
+                if col.get_view(k.clone()) is .Some(v) {
+                    out.push((k.clone(), v.to_owned()))
+                }
+            }
+        }
+        put_mongo_st(ch, move st)
+        out
+    }
+    fn delete_one(collection: str, doc_id: str) -> bool fails { badk_core.AdkError } {
+        let st = take_mongo_st(ch)?
+        let col = st.collections.remove(collection.clone()) ?? Map.new()
+        let existed = col.remove(doc_id) is .Some(_)
+        st.collections.insert(collection.clone(), move col)
+        put_mongo_st(ch, move st)
+        existed
+    }
+}
+
+/// MongoDB `SessionService` backed by `MongoTransport`.
+pub struct MongoSessionStore {
+    pub database_name: str
+}
+
+pub fn MongoSessionStore.new(database_name: view str) -> MongoSessionStore {
+    MongoSessionStore { database_name: database_name.to_owned() }
+}
+
+/// Detects whether the connected MongoDB topology supports multi-document transactions.
+pub fn MongoSessionStore.supports_transactions(store: MongoSessionStore) -> bool needs { MongoTransport } fails { badk_core.AdkError } {
+    let _ = store
+    mongo_hello_supports_transactions(MongoTransport.hello()?)
+}
+
+/// Runs idempotent MongoDB session index migrations and records migration version 2.
+pub fn MongoSessionStore.migrate(store: MongoSessionStore) -> () needs { MongoTransport } fails { badk_core.AdkError } {
+    let _ = store
+    let idxs = mongo_session_indexes()
+    let i: u64 = 0
+    while i < idxs.len() {
+        MongoTransport.create_index(idxs[i].clone())?
+        i += 1
+    }
+    let _ = MongoTransport.replace_one(
+        MONGO_SESSION_REGISTRY_COLLECTION,
+        "v2",
+        badk_core.JsonValue.from_entries(["version", "description"], [badk_core.JsonValue.from_i64(2), badk_core.JsonValue.from_str("index events in read order")]),
+        true,
+    )?
+}
+
+priv fn mongo_sess_id_key(id: badk_core.AdkIdentity) -> str {
+    "${id.app_name.as_str_view()}|${id.user_id.as_str_view()}|${id.session_id.as_str_view()}"
+}
+
+priv fn mongo_merge_tier(col: view str, key: view str, delta: Map<str, badk_core.JsonValue>) -> () needs { MongoTransport } fails { badk_core.AdkError } {
+    if delta.len() == 0 { return }
+    let existing = match MongoTransport.find_one(col.to_owned(), key.to_owned())? {
+        .Some(d) => pg_decode_state_map(d.encode())
+        .None => Map.new()
+    }
+    for k in delta.keys_view() {
+        if delta.get_view(k.clone()) is .Some(v) { existing.insert(k.clone(), v.to_owned()) }
+    }
+    let jv = try { badk_core.JsonValue.parse(pg_encode_state_map(existing))? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+    let _ = MongoTransport.replace_one(col.to_owned(), key.to_owned(), jv, true)?
+}
+
+priv fn mongo_read_tier(col: view str, key: view str) -> Map<str, badk_core.JsonValue> needs { MongoTransport } fails { badk_core.AdkError } {
+    match MongoTransport.find_one(col.to_owned(), key.to_owned())? {
+        .Some(d) => pg_decode_state_map(d.encode())
+        .None => Map.new()
+    }
+}
+
+pub fn MongoSessionStore.create(store: MongoSessionStore, id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord
+    needs { MongoTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let (app_d, user_d, sess_st) = pg_split_state_tiers(initial_state)?
+    let st_jv = try { badk_core.JsonValue.parse(pg_encode_state_map(sess_st))? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+    let doc = badk_core.JsonValue.from_entries(
+        ["app_name", "user_id", "session_id", "state", "updated_at_ms", "event_seq"],
+        [
+            badk_core.JsonValue.from_str(id.app_name.as_str_view()),
+            badk_core.JsonValue.from_str(id.user_id.as_str_view()),
+            badk_core.JsonValue.from_str(id.session_id.as_str_view()),
+            move st_jv,
+            badk_core.JsonValue.from_i64(1),
+            badk_core.JsonValue.from_i64(0),
+        ],
+    )
+    let _ = try { MongoTransport.insert_one("sessions", mongo_sess_id_key(id), doc)? } catch {
+        e => {
+            if e.category == .Conflict { fail badk_core.AdkError.new(.Session, .Conflict, "session.already_exists", "session already exists") }
+            fail e
+        }
+    }
+    mongo_merge_tier("app_states", id.app_name.as_str_view(), app_d)?
+    mongo_merge_tier("user_states", "${id.app_name.as_str_view()}|${id.user_id.as_str_view()}", user_d)?
+    let app_st = mongo_read_tier("app_states", id.app_name.as_str_view())?
+    let user_st = mongo_read_tier("user_states", "${id.app_name.as_str_view()}|${id.user_id.as_str_view()}")?
+    badk_core.SessionRecord { identity: id.clone(), state: pg_merge_tiers(app_st, user_st, sess_st), events: badk_core.HistoryLog.new(), updated_at_ms: 1 }
+}
+
+pub fn MongoSessionStore.get(store: MongoSessionStore, id: badk_core.AdkIdentity) -> badk_core.SessionRecord
+    needs { MongoTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let sk = mongo_sess_id_key(id)
+    let .Some(doc) = MongoTransport.find_one("sessions", sk)? else {
+        fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+    }
+    let sess_st = match doc.get_cloned("state") { .Some(v) => pg_decode_state_map(v.encode()), .None => Map.new() }
+    let upd = match doc.get_cloned("updated_at_ms") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    let app_st = mongo_read_tier("app_states", id.app_name.as_str_view())?
+    let user_st = mongo_read_tier("user_states", "${id.app_name.as_str_view()}|${id.user_id.as_str_view()}")?
+    let all_ev = MongoTransport.find_all("events")?
+    let ordered: Vec<(i64, badk_core.Event)> = []
+    let prefix = "${sk}|"
+    let i: u64 = 0
+    while i < all_ev.len() {
+        if all_ev[i].0.starts_with(prefix) {
+            let seq = match all_ev[i].1.get_cloned("_seq") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            ordered.push((seq, pg_decode_event_json(all_ev[i].1.clone())))
+        }
+        i += 1
+    }
+    ordered.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+    let hist = badk_core.HistoryLog.new()
+    let j: u64 = 0
+    while j < ordered.len() { hist.append(ordered[j].1.clone()); j += 1 }
+    badk_core.SessionRecord { identity: id.clone(), state: pg_merge_tiers(app_st, user_st, sess_st), events: hist, updated_at_ms: upd }
+}
+
+pub fn MongoSessionStore.list(store: MongoSessionStore, app_name: badk_core.AppName, user_id: badk_core.UserId) -> Vec<badk_core.SessionSummary>
+    needs { MongoTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let all = MongoTransport.find_all("sessions")?
+    let all_ev = MongoTransport.find_all("events")?
+    let out: Vec<badk_core.SessionSummary> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let d = all[i].1.clone()
+        let a = match d.get_cloned("app_name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let u = match d.get_cloned("user_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if a == app_name.as_str_view() && u == user_id.as_str_view() {
+            let sid_s = match d.get_cloned("session_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let upd = match d.get_cloned("updated_at_ms") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            let eprefix = "${all[i].0}|"
+            let cnt: u64 = 0
+            let ei: u64 = 0
+            while ei < all_ev.len() { if all_ev[ei].0.starts_with(eprefix) { cnt += 1 }; ei += 1 }
+            let sid = storage_parse_session_id(sid_s)?
+            out.push(badk_core.SessionSummary {
+                identity: badk_core.AdkIdentity.new(app_name.clone(), user_id.clone(), move sid),
+                event_count: cnt,
+                updated_at_ms: upd,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn MongoSessionStore.delete(store: MongoSessionStore, id: badk_core.AdkIdentity) -> () needs { MongoTransport } fails { badk_core.AdkError } {
+    let _ = store
+    let sk = mongo_sess_id_key(id)
+    let _ = MongoTransport.delete_one("sessions", sk)?
+    let all_ev = MongoTransport.find_all("events")?
+    let prefix = "${sk}|"
+    let i: u64 = 0
+    while i < all_ev.len() {
+        if all_ev[i].0.starts_with(prefix) { let _ = MongoTransport.delete_one("events", all_ev[i].0.clone())? }
+        i += 1
+    }
+}
+
+pub fn MongoSessionStore.append_event(store: MongoSessionStore, id: badk_core.AdkIdentity, move ev: badk_core.Event) -> ()
+    needs { MongoTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let (app_d, user_d, sess_d) = pg_split_state_tiers(ev.actions.state_delta)?
+    let sk = mongo_sess_id_key(id)
+    let .Some(doc) = MongoTransport.find_one("sessions", sk)? else {
+        fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+    }
+    let merged = match doc.get_cloned("state") { .Some(v) => pg_decode_state_map(v.encode()), .None => Map.new() }
+    for k in sess_d.keys_view() { if sess_d.get_view(k.clone()) is .Some(v) { merged.insert(k.clone(), v.to_owned()) } }
+    let next_seq = (match doc.get_cloned("event_seq") { .Some(v) => v.as_i64() ?? 0, .None => 0 }) + 1
+    let st_jv = try { badk_core.JsonValue.parse(pg_encode_state_map(merged))? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+    let upd = badk_core.JsonValue.from_entries(
+        ["app_name", "user_id", "session_id", "state", "updated_at_ms", "event_seq"],
+        [
+            badk_core.JsonValue.from_str(id.app_name.as_str_view()),
+            badk_core.JsonValue.from_str(id.user_id.as_str_view()),
+            badk_core.JsonValue.from_str(id.session_id.as_str_view()),
+            move st_jv,
+            badk_core.JsonValue.from_i64(if ev.timestamp_ms > 0 { ev.timestamp_ms } else { next_seq }),
+            badk_core.JsonValue.from_i64(next_seq),
+        ],
+    )
+    let _ = MongoTransport.replace_one("sessions", sk, upd, false)?
+    let ev_jv = pg_encode_event_json(ev)
+    let ks: Vec<str> = ["_seq"]
+    let vs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_i64(next_seq)]
+    if ev_jv.inner is .Object { keys, values } {
+        let i: u64 = 0
+        while i < std.buf.len(keys) { ks.push(std.buf.get(keys, i).clone()); vs.push(badk_core.JsonValue.from_raw(std.buf.get(values, i).clone())); i += 1 }
+    }
+    let _ = MongoTransport.replace_one("events", "${sk}|${next_seq}|${ev.id}", badk_core.JsonValue.from_entries(move ks, move vs), true)?
+    mongo_merge_tier("app_states", id.app_name.as_str_view(), app_d)?
+    mongo_merge_tier("user_states", "${id.app_name.as_str_view()}|${id.user_id.as_str_view()}", user_d)?
+}
+
+/// Shareable `badk_core.SessionService` layer backed by `MongoTransport`.
+pub layer MongoSessionLayer(database_name: str): badk_core.SessionService needs { MongoTransport } {
+    fn create(id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        (MongoSessionStore { database_name: database_name.clone() }).create(id, initial_state)?
+    }
+    fn get(id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        (MongoSessionStore { database_name: database_name.clone() }).get(id)?
+    }
+    fn list(app_name: badk_core.AppName, user_id: badk_core.UserId) -> Vec<badk_core.SessionSummary> fails { badk_core.AdkError } {
+        (MongoSessionStore { database_name: database_name.clone() }).list(app_name, user_id)?
+    }
+    fn delete(id: badk_core.AdkIdentity) fails { badk_core.AdkError } {
+        (MongoSessionStore { database_name: database_name.clone() }).delete(id)?
+    }
+    fn append_event(id: badk_core.AdkIdentity, move ev: badk_core.Event) fails { badk_core.AdkError } {
+        (MongoSessionStore { database_name: database_name.clone() }).append_event(id, move ev)?
+    }
+}
+
+/// MongoDB `MemoryService` backed by `MongoTransport` with keyword-overlap ranking & project isolation.
+pub struct MongoMemoryStore {
+    pub database_name: str
+}
+
+pub fn MongoMemoryStore.add_entries(
+    store: MongoMemoryStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    entries: Vec<badk_core.MemoryEntry>,
+) -> ()
+    needs { MongoTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let meta_jv = try { badk_core.JsonValue.parse(pg_encode_state_map(e.metadata))? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+        let doc = badk_core.JsonValue.from_entries(
+            ["app_name", "user_id", "id", "content", "author", "timestamp_ms", "metadata"],
+            [
+                badk_core.JsonValue.from_str(app_name.as_str_view()),
+                badk_core.JsonValue.from_str(user_id.as_str_view()),
+                badk_core.JsonValue.from_str(e.id),
+                e.content.to_json_value(),
+                badk_core.JsonValue.from_str(e.author),
+                badk_core.JsonValue.from_i64(e.timestamp_ms),
+                move meta_jv,
+            ],
+        )
+        let _ = MongoTransport.replace_one("memory_entries", "${app_name.as_str_view()}|${user_id.as_str_view()}|${e.id}", doc, true)?
+        i += 1
+    }
+}
+
+pub fn MongoMemoryStore.search(store: MongoMemoryStore, req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse
+    needs { MongoTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let q_stems = badk_memory.tokenize_and_stem(req.query)
+    if q_stems.is_empty() { return badk_core.MemorySearchResponse { entries: [] } }
+    let limit = if req.limit == 0 { 10u64 } else { req.limit }
+    let all = MongoTransport.find_all("memory_entries")?
+    let scored: Vec<(u64, i64, badk_core.MemoryEntry)> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let d = all[i].1.clone()
+        let a = match d.get_cloned("app_name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let u = match d.get_cloned("user_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if a == req.app_name.as_str_view() && u == req.user_id.as_str_view() {
+            if d.get_cloned("content") is .Some(cv) {
+                if (try badk_core.Content.from_json_value(cv)) is .Ok(content) {
+                    let plain = badk_memory.content_to_plain_text(content)
+                    let sc = score_keyword_overlap(q_stems.view_of(), plain)
+                    if sc > 0 {
+                        let ts = match d.get_cloned("timestamp_ms") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                        let entry = badk_core.MemoryEntry {
+                            id: match d.get_cloned("id") { .Some(v) => v.as_str() ?? "", .None => "" },
+                            content,
+                            author: match d.get_cloned("author") { .Some(v) => v.as_str() ?? "", .None => "" },
+                            timestamp_ms: ts,
+                            metadata: match d.get_cloned("metadata") { .Some(v) => pg_decode_state_map(v.encode()), .None => Map.new() },
+                        }
+                        scored.push((sc, ts, move entry))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    scored.sort_by { a, b =>
+        if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater }
+        else if a.1 > b.1 { Ordering.Less } else if a.1 < b.1 { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out: Vec<badk_core.MemoryEntry> = []
+    let j: u64 = 0
+    while j < scored.len() && out.len() < limit { out.push(scored[j].2.clone()); j += 1 }
+    badk_core.MemorySearchResponse { entries: out }
+}
+
+/// Shareable `badk_core.MemoryService` layer backed by `MongoTransport`.
+pub layer MongoMemoryLayer(database_name: str): badk_core.MemoryService needs { MongoTransport } {
+    fn add_entries(app_name: badk_core.AppName, user_id: badk_core.UserId, entries: Vec<badk_core.MemoryEntry>) fails { badk_core.AdkError } {
+        (MongoMemoryStore { database_name: database_name.clone() }).add_entries(app_name, user_id, entries)?
+    }
+    fn search(req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse fails { badk_core.AdkError } {
+        (MongoMemoryStore { database_name: database_name.clone() }).search(req)?
+    }
+}

@@ -1,0 +1,452 @@
+/// Real Redis (`pkg/redis`) `MemoryService` with atomic Lua `APPEND_SCRIPT`,
+/// Porter-stemmed keyword-overlap ranking, TTL expiry + `purge_expired`,
+/// project isolation, and GDPR `SubjectDataStore` export/erasure.
+namespace badk_storage
+
+/// Atomic Lua script appending JSON memory entries to a list and maintaining native key expiry
+/// at the latest entry's `expires_at_ms` (or `PERSIST` if any entry never expires).
+pub const REDIS_MEMORY_APPEND_LUA: str = """
+local ttl = redis.call('PTTL', KEYS[1])
+for i = 2, #ARGV do
+  redis.call('RPUSH', KEYS[1], ARGV[i])
+end
+if ARGV[1] == '' then
+  redis.call('PERSIST', KEYS[1])
+elseif ttl ~= -1 then
+  local at = tonumber(ARGV[1])
+  if ttl >= 0 then
+    local now = redis.call('TIME')
+    local current = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + ttl
+    if current > at then at = current end
+  end
+  redis.call('PEXPIREAT', KEYS[1], at)
+end
+return 1
+"""
+
+/// Redis key for global memory entries: `mem:{app}:{user}:{session}`.
+pub fn redis_mem_entries_key(app: view str, user: view str, session: view str) -> str {
+    "mem:${redis_encode_segment(app)}:${redis_encode_segment(user)}:${redis_encode_segment(session)}"
+}
+
+/// Redis key for global memory session index: `mem_idx:{app}:{user}`.
+pub fn redis_mem_index_key(app: view str, user: view str) -> str {
+    "mem_idx:${redis_encode_segment(app)}:${redis_encode_segment(user)}"
+}
+
+/// Redis key for project-scoped memory entries: `mem:{app}:{user}:p:{project}:{session}`.
+pub fn redis_mem_project_entries_key(app_name: badk_core.AppName, user_id: badk_core.UserId, project: view str, session: view str) -> str {
+    "mem:${redis_encode_segment(app_name.as_str_view())}:${redis_encode_segment(user_id.as_str_view())}:p:${redis_encode_segment(project)}:${redis_encode_segment(session)}"
+}
+
+/// Redis key for project-scoped memory session index: `mem_idx:{app}:{user}:p:{project}`.
+pub fn redis_mem_project_index_key(app: view str, user: view str, project: view str) -> str {
+    "mem_idx:${redis_encode_segment(app)}:${redis_encode_segment(user)}:p:${redis_encode_segment(project)}"
+}
+
+/// `SCAN` pattern matching every entry list of one user (global and project-scoped).
+pub fn redis_mem_user_entries_pattern(app: view str, user: view str) -> str {
+    "mem:${redis_escape_glob(redis_encode_segment(app))}:${redis_escape_glob(redis_encode_segment(user))}:*"
+}
+
+/// `SCAN` pattern matching every project index set of one user.
+pub fn redis_mem_user_project_indexes_pattern(app: view str, user: view str) -> str {
+    "mem_idx:${redis_escape_glob(redis_encode_segment(app))}:${redis_escape_glob(redis_encode_segment(user))}:p:*"
+}
+
+/// Configuration for `RedisMemoryStore`.
+@derive(Eq)
+pub struct RedisMemoryConfig {
+    pub url: str
+    pub default_ttl_ms: Option<i64>
+}
+
+/// Real Redis-backed `MemoryService` over `pkg/redis`.
+pub struct RedisMemoryStore {
+    pub pool: RedisConnPool
+    pub default_ttl_ms: Option<i64>
+}
+
+/// Connects to Redis from a URL and constructs a `RedisMemoryStore`.
+pub fn RedisMemoryStore.connect(url: view str) -> RedisMemoryStore fails { badk_core.AdkError } {
+    RedisMemoryStore { pool: RedisConnPool.open_url(url)?, default_ttl_ms: .None }
+}
+
+/// Wraps an existing `RedisConnPool` with optional default TTL in milliseconds.
+pub fn RedisMemoryStore.from_pool(pool: RedisConnPool, default_ttl_ms: Option<i64>) -> RedisMemoryStore {
+    RedisMemoryStore { pool: pool.fork_pool(), default_ttl_ms }
+}
+
+priv fn redis_encode_memory_entry(entry: badk_core.MemoryEntry, exp_ms: Option<i64>) -> str {
+    let meta_jv = try { badk_core.JsonValue.parse(pg_encode_state_map(entry.metadata))? } catch {
+        std.json.Bad { .. } => badk_core.JsonValue.empty_object()
+    }
+    let ks: Vec<str> = ["id", "content", "author", "timestamp_ms", "metadata", "expires_at_ms"]
+    let vs: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(entry.id),
+        entry.content.to_json_value(),
+        badk_core.JsonValue.from_str(entry.author),
+        badk_core.JsonValue.from_i64(entry.timestamp_ms),
+        move meta_jv,
+        match exp_ms { .Some(ts) => badk_core.JsonValue.from_i64(ts), .None => badk_core.JsonValue.null() },
+    ]
+    badk_core.JsonValue.from_entries(move ks, move vs).encode()
+}
+
+priv fn redis_decode_memory_entry(raw: view str) -> Option<(badk_core.MemoryEntry, Option<i64>)> {
+    let jv = try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    let content = match jv.get_cloned("content") {
+        .Some(cv) => match (try badk_core.Content.from_json_value(cv)) { .Ok(c) => move c, .Err(_) => return .None }
+        .None => return .None
+    }
+    let id = match jv.get_cloned("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let author = match jv.get_cloned("author") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let ts = match jv.get_cloned("timestamp_ms") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    let meta = match jv.get_cloned("metadata") { .Some(v) => pg_decode_state_map(v.encode()), .None => Map.new() }
+    let exp: Option<i64> = match jv.get_cloned("expires_at_ms") { .Some(v) => v.as_i64(), .None => .None }
+    .Some((badk_core.MemoryEntry { id, content, author, timestamp_ms: ts, metadata: meta }, exp))
+}
+
+/// Appends entries to Redis with optional `project_id` and `session_id` isolation via Lua `APPEND_SCRIPT`.
+pub fn RedisMemoryStore.add_entries_scoped(
+    store: RedisMemoryStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    session_id: view str,
+    project_id: Option<view str>,
+    entries: Vec<badk_core.MemoryEntry>,
+) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    if entries.is_empty() { return }
+    let now_ms = storage_wall_now_ms()
+    let app_s = app_name.to_str()
+    let user_s = user_id.to_str()
+    let (list_key, idx_key) = match project_id {
+        .Some(pid) => (redis_mem_project_entries_key(app_name, user_id, pid, session_id), redis_mem_project_index_key(app_s, user_s, pid))
+        .None => (redis_mem_entries_key(app_s, user_s, session_id), redis_mem_index_key(app_s, user_s))
+    }
+
+    let has_never_expire = false
+    let latest_exp: Option<i64> = .None
+    let args: Vec<str> = [""]
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let exp_opt = memory_entry_expires_at_ms(e, store.default_ttl_ms, now_ms)
+        match exp_opt {
+            .Some(at) => {
+                latest_exp = match latest_exp {
+                    .Some(prev) => .Some(if at > prev { at } else { prev })
+                    .None => .Some(at)
+                }
+            }
+            .None => has_never_expire = true
+        }
+        args.push(redis_encode_memory_entry(e, exp_opt))
+        i += 1
+    }
+    let exp_arg = if has_never_expire {
+        ""
+    } else {
+        match latest_exp { .Some(at) => "${at}", .None => "" }
+    }
+    match (try args.replace(0, move exp_arg)) { .Ok(_) => (), .Err(e) => { let _ = e } }
+
+    let client = store.pool.acquire(.Memory)?
+    let res = try {
+        let _ = try { client.eval(REDIS_MEMORY_APPEND_LUA, [list_key], args.view_of())? } catch {
+            e => fail redis_map_error(e, .Memory, "storage.redis.mem_append", "Redis memory append Lua failed")
+        }
+        let _ = try { client.sadd(idx_key, [session_id.to_owned()])? } catch {
+            e => fail redis_map_error(e, .Memory, "storage.redis.mem_sadd", "Redis memory SADD failed")
+        }
+    }
+    store.pool.release(move client)
+    res?
+}
+
+/// Inserts global (non-project-scoped) memory entries into Redis.
+pub fn RedisMemoryStore.add_entries(
+    store: RedisMemoryStore,
+    app_name: badk_core.AppName,
+    user_id: badk_core.UserId,
+    entries: Vec<badk_core.MemoryEntry>,
+) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    store.add_entries_scoped(app_name, user_id, "default", .None, entries)?
+}
+
+priv fn score_keyword_overlap(query_stems: [str], entry_text: view str) -> u64 {
+    let doc_stems = badk_memory.tokenize_and_stem(entry_text)
+    let doc_set: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < doc_stems.len() {
+        let _ = doc_set.insert(doc_stems[i].clone())
+        i += 1
+    }
+    let hits: u64 = 0
+    let j: u64 = 0
+    while j < query_stems.len() {
+        if doc_set.contains(query_stems[j]) { hits += 1 }
+        j += 1
+    }
+    hits
+}
+
+/// Searches Redis memory entries using Porter-stemmed word-overlap ranking,
+/// filtering expired entries (`expires_at_ms > now_ms`) and respecting project isolation.
+pub fn RedisMemoryStore.search_scoped(
+    store: RedisMemoryStore,
+    req: badk_core.MemorySearchRequest,
+    project_id: Option<view str>,
+    now_ms: i64,
+) -> badk_core.MemorySearchResponse
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let q_stems = badk_memory.tokenize_and_stem(req.query)
+    if q_stems.is_empty() { return badk_core.MemorySearchResponse { entries: [] } }
+    let app_s = req.app_name.to_str()
+    let user_s = req.user_id.to_str()
+    let limit = if req.limit == 0 { 10u64 } else { req.limit }
+
+    let client = store.pool.acquire(.Memory)?
+    let res = try {
+        let list_keys: Vec<str> = []
+        let g_sessions = try { client.smembers(redis_mem_index_key(app_s, user_s))? } catch {
+            e => fail redis_map_error(e, .Memory, "storage.redis.mem_search", "Redis SMEMBERS global failed")
+        }
+        let gi: u64 = 0
+        while gi < g_sessions.len() {
+            list_keys.push(redis_mem_entries_key(app_s, user_s, g_sessions[gi]))
+            gi += 1
+        }
+        if project_id is .Some(pid) {
+            let p_sessions = try { client.smembers(redis_mem_project_index_key(app_s, user_s, pid))? } catch {
+                e => fail redis_map_error(e, .Memory, "storage.redis.mem_search", "Redis SMEMBERS project failed")
+            }
+            let pi: u64 = 0
+            while pi < p_sessions.len() {
+                list_keys.push(redis_mem_project_entries_key(req.app_name, req.user_id, pid, p_sessions[pi]))
+                pi += 1
+            }
+        }
+
+        let scored_entries: Vec<(u64, i64, badk_core.MemoryEntry)> = []
+        let ki: u64 = 0
+        while ki < list_keys.len() {
+            let raws = try { client.lrange(list_keys[ki].clone(), 0, -1)? } catch {
+                e => fail redis_map_error(e, .Memory, "storage.redis.mem_lrange", "Redis LRANGE failed")
+            }
+            let ri: u64 = 0
+            while ri < raws.len() {
+                if redis_decode_memory_entry(raws[ri]) is .Some((entry, exp_opt)) {
+                    let live = match exp_opt {
+                        .Some(exp) => exp > now_ms
+                        .None => true
+                    }
+                    if live {
+                        let plain = badk_memory.content_to_plain_text(entry.content)
+                        let sc = score_keyword_overlap(q_stems.view_of(), plain)
+                        if sc > 0 {
+                            scored_entries.push((sc, entry.timestamp_ms, move entry))
+                        }
+                    }
+                }
+                ri += 1
+            }
+            ki += 1
+        }
+        // Sort by score DESC, timestamp_ms DESC
+        scored_entries.sort_by { a, b =>
+            if a.0 > b.0 { Ordering.Less }
+            else if a.0 < b.0 { Ordering.Greater }
+            else if a.1 > b.1 { Ordering.Less }
+            else if a.1 < b.1 { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+        let out: Vec<badk_core.MemoryEntry> = []
+        let oi: u64 = 0
+        while oi < scored_entries.len() && out.len() < limit {
+            out.push(scored_entries[oi].2.clone())
+            oi += 1
+        }
+        badk_core.MemorySearchResponse { entries: out }
+    }
+    store.pool.release(move client)
+    res?
+}
+
+/// Searches global memories at current wall-clock time.
+pub fn RedisMemoryStore.search(store: RedisMemoryStore, req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    store.search_scoped(req, .None, storage_wall_now_ms())?
+}
+
+/// Purges expired entries from Redis lists for `(app_name, user_id)` and prunes empty indexes.
+pub fn RedisMemoryStore.purge_expired_for(store: RedisMemoryStore, app_name: view str, user_id: view str, now_ms: i64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let pattern = redis_mem_user_entries_pattern(app_name, user_id)
+    let client = store.pool.acquire(.Memory)?
+    let res = try {
+        let cursor: u64 = 0
+        let purged: u64 = 0
+        loop {
+            let scan_r = try { client.scan(cursor, .Some(pattern.clone()), .Some(100u64))? } catch {
+                e => fail redis_map_error(e, .Memory, "storage.redis.mem_scan", "Redis SCAN failed")
+            }
+            let ki: u64 = 0
+            while ki < scan_r.keys.len() {
+                let k = scan_r.keys[ki].clone()
+                let raws = try { client.lrange(k, 0, -1)? } catch {
+                    e => fail redis_map_error(e, .Memory, "storage.redis.mem_purge", "Redis LRANGE failed")
+                }
+                let ri: u64 = 0
+                while ri < raws.len() {
+                    if redis_decode_memory_entry(raws[ri]) is .Some((_, .Some(exp))) {
+                        if exp <= now_ms {
+                            let rem_v = try { client.cmd_strs(["LREM", k.clone(), "1", raws[ri].clone()])? } catch {
+                                e => fail redis_map_error(e, .Memory, "storage.redis.mem_purge", "Redis LREM failed")
+                            }
+                            let n = redis_val_i64(rem_v, 0)
+                            if n > 0 { purged += n.to_u64() }
+                        }
+                    }
+                    ri += 1
+                }
+                ki += 1
+            }
+            if scan_r.cursor == 0 { break }
+            cursor = scan_r.cursor
+        }
+        purged
+    }
+    store.pool.release(move client)
+    res?
+}
+
+/// Deletes all memory entries and indexes for `(app_name, user_id)`.
+pub fn RedisMemoryStore.delete_user(store: RedisMemoryStore, app_name: view str, user_id: view str) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let pat_e = redis_mem_user_entries_pattern(app_name, user_id)
+    let pat_p = redis_mem_user_project_indexes_pattern(app_name, user_id)
+    let client = store.pool.acquire(.Memory)?
+    let res = try {
+        let del_keys: Vec<str> = [redis_mem_index_key(app_name, user_id)]
+        let c1: u64 = 0
+        loop {
+            let sr = try { client.scan(c1, .Some(pat_e.clone()), .Some(100u64))? } catch {
+                e => fail redis_map_error(e, .Memory, "storage.redis.mem_scan", "Redis SCAN entries failed")
+            }
+            let i: u64 = 0
+            while i < sr.keys.len() { del_keys.push(sr.keys[i].clone()); i += 1 }
+            if sr.cursor == 0 { break }
+            c1 = sr.cursor
+        }
+        let c2: u64 = 0
+        loop {
+            let sr = try { client.scan(c2, .Some(pat_p.clone()), .Some(100u64))? } catch {
+                e => fail redis_map_error(e, .Memory, "storage.redis.mem_scan", "Redis SCAN project indexes failed")
+            }
+            let i: u64 = 0
+            while i < sr.keys.len() { del_keys.push(sr.keys[i].clone()); i += 1 }
+            if sr.cursor == 0 { break }
+            c2 = sr.cursor
+        }
+        let d = try { client.del_many(del_keys.view_of())? } catch {
+            e => fail redis_map_error(e, .Memory, "storage.redis.mem_del", "Redis DEL user memories failed")
+        }
+        d.to_u64()
+    }
+    store.pool.release(move client)
+    res?
+}
+
+/// GDPR export of all Redis memory entries belonging to `subj_scope`.
+pub fn RedisMemoryStore.export_subject(store: RedisMemoryStore, subj_scope: badk_core.SubjectScope) -> badk_core.JsonValue
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let user_ids = subj_scope.user_ids()
+    let items: Vec<badk_core.JsonValue> = []
+    let client = store.pool.acquire(.Memory)?
+    let res = try {
+        let ai: u64 = 0
+        while ai < subj_scope.app_names.len() {
+            let app = subj_scope.app_names[ai].clone()
+            let ui: u64 = 0
+            while ui < user_ids.len() {
+                let uid = user_ids[ui].clone()
+                let pat = redis_mem_user_entries_pattern(app, uid)
+                let cur: u64 = 0
+                loop {
+                    let sr = try { client.scan(cur, .Some(pat.clone()), .Some(100u64))? } catch {
+                        e => fail redis_map_error(e, .Memory, "storage.redis.mem_export", "Redis SCAN failed")
+                    }
+                    let ki: u64 = 0
+                    while ki < sr.keys.len() {
+                        let raws = try { client.lrange(sr.keys[ki], 0, -1)? } catch {
+                            e => fail redis_map_error(e, .Memory, "storage.redis.mem_export", "Redis LRANGE failed")
+                        }
+                        let ri: u64 = 0
+                        while ri < raws.len() {
+                            if (try badk_core.JsonValue.parse(raws[ri])) is .Ok(jv) {
+                                items.push(move jv)
+                            }
+                            ri += 1
+                        }
+                        ki += 1
+                    }
+                    if sr.cursor == 0 { break }
+                    cur = sr.cursor
+                }
+                ui += 1
+            }
+            ai += 1
+        }
+        badk_core.JsonValue.from_list(move items)
+    }
+    store.pool.release(move client)
+    res?
+}
+
+/// GDPR hard erasure of all Redis memory entries belonging to `subj_scope`.
+pub fn RedisMemoryStore.erase_subject(store: RedisMemoryStore, subj_scope: badk_core.SubjectScope) -> badk_core.StoreErasure
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { badk_core.AdkError }
+{
+    let user_ids = subj_scope.user_ids()
+    let deleted: u64 = 0
+    let ai: u64 = 0
+    while ai < subj_scope.app_names.len() {
+        let ui: u64 = 0
+        while ui < user_ids.len() {
+            deleted += store.delete_user(subj_scope.app_names[ai], user_ids[ui])?
+            ui += 1
+        }
+        ai += 1
+    }
+    badk_core.StoreErasure { deleted, retained: 0, completes_by: .None }
+}
+
+/// Shareable `badk_core.MemoryService` layer backed by real live Redis (`pkg/redis`).
+pub layer RedisMemoryLayer(store: RedisMemoryStore): badk_core.MemoryService
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn add_entries(app_name: badk_core.AppName, user_id: badk_core.UserId, entries: Vec<badk_core.MemoryEntry>) fails { badk_core.AdkError } {
+        store.add_entries(app_name, user_id, entries)?
+    }
+    fn search(req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse fails { badk_core.AdkError } {
+        store.search(req)?
+    }
+}

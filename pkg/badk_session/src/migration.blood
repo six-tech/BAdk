@@ -1,0 +1,347 @@
+/// Lightweight embedded schema migration runner and registry contracts for SQL-backed
+/// session and durable runtime stores (`caps: []`).
+namespace badk_session
+
+/// Metadata for a single forward-only migration step.
+@derive(Eq)
+pub struct MigrationStep {
+    pub version: i64
+    pub description: str
+}
+
+/// A full forward-only SQL migration step carrying version, description, and trusted SQL body.
+@derive(Eq)
+pub struct SqlMigrationStep {
+    pub version: i64
+    pub description: str
+    pub sql: str
+}
+
+/// Constructs a `SqlMigrationStep`.
+pub fn SqlMigrationStep.new(version: i64, description: view str, sql: view str) -> SqlMigrationStep {
+    SqlMigrationStep {
+        version
+        description: description.to_owned()
+        sql: sql.to_owned()
+    }
+}
+
+/// Record of an applied migration stored in a registry table.
+@derive(Eq)
+pub struct AppliedMigration {
+    pub version: i64
+    pub description: str
+    pub applied_at: badk_core.UtcTimestamp
+}
+
+/// Error context for a failed migration step.
+@derive(Eq)
+pub struct MigrationError {
+    pub version: i64
+    pub description: str
+    pub cause: str
+}
+
+/// Formats `MigrationError` as `"migration v{version} ({description}) failed: {cause}"`.
+pub fn MigrationError.message(me: MigrationError) -> str {
+    "migration v${me.version} (${me.description}) failed: ${me.cause}"
+}
+
+impl std.Show for MigrationError {
+    fn show(e: MigrationError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+/// Converts `MigrationError` into a session `AdkError`.
+pub fn MigrationError.to_adk_error(me: MigrationError) -> badk_core.AdkError {
+    badk_core.AdkError.session(me.message())
+}
+
+/// Validates a migration registry table identifier: ASCII identifier of at most 63 bytes
+/// starting with a letter or underscore, followed by letters, digits, or underscores.
+pub fn validate_registry_table(name: view str) -> () fails { badk_core.AdkError } {
+    let n = name.len()
+    if n == 0 || n > 63 {
+        fail badk_core.AdkError.session(
+            "invalid migration registry table `${name}`: use an ASCII identifier of at most 63 bytes starting with a letter or underscore, followed by letters, digits or underscores",
+        )
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !first_ok {
+        fail badk_core.AdkError.session(
+            "invalid migration registry table `${name}`: use an ASCII identifier of at most 63 bytes starting with a letter or underscore, followed by letters, digits or underscores",
+        )
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok {
+            fail badk_core.AdkError.session(
+                "invalid migration registry table `${name}`: use an ASCII identifier of at most 63 bytes starting with a letter or underscore, followed by letters, digits or underscores",
+            )
+        }
+        i += 1
+    }
+}
+
+/// Computes the deterministic 64-bit FNV-1a advisory lock key for `registry_table`,
+/// matching upstream `run_pg_migrations_locked`.
+@overflow(wrap)
+pub fn pg_migration_advisory_lock_key(registry_table: view str) -> i64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0
+    while i < registry_table.len() {
+        let b = registry_table.byte(i).to_u64()
+        hash = (hash ^ b) * 0x0100000001b3u64
+        i += 1
+    }
+    hash.to_i64()
+}
+
+/// SQL dialect hint for registry table integer primary key column type.
+@derive(Copy, Eq, Hash)
+pub enum MigrationDialect {
+    Sqlite
+    Postgres
+}
+
+/// Returns the SQL DDL to create `registry_table` if missing (`INTEGER` for SQLite, `BIGINT` for PG).
+pub fn migration_create_registry_sql(
+    registry_table: view str,
+    dialect: MigrationDialect,
+) -> str fails { badk_core.AdkError } {
+    validate_registry_table(registry_table)?
+    let int_type: view str = match dialect {
+        .Sqlite => "INTEGER"
+        .Postgres => "BIGINT"
+    }
+    "CREATE TABLE IF NOT EXISTS ${registry_table} (version ${int_type} PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL)"
+}
+
+/// Returns the SQL query reading the maximum applied version from `registry_table`.
+pub fn migration_max_version_sql(registry_table: view str) -> str fails { badk_core.AdkError } {
+    validate_registry_table(registry_table)?
+    "SELECT COALESCE(MAX(version), 0) AS max_v FROM ${registry_table}"
+}
+
+/// Pure trait implemented by SQL database backends (or in-memory test fakes) to execute
+/// forward-only migrations through `run_sql_migrations`.
+pub trait SqlMigrationBackend {
+    fn ensure_registry(mut me: Self, registry_table: view str, create_sql: view str) -> () fails { badk_core.AdkError }
+    fn read_max_version(me: Self, registry_table: view str) -> Option<i64> fails { badk_core.AdkError }
+    fn is_version_applied(me: Self, registry_table: view str, version: i64) -> bool fails { badk_core.AdkError }
+    fn record_baseline(
+        mut me: Self,
+        registry_table: view str,
+        version: i64,
+        description: view str,
+        applied_at_rfc3339: view str,
+    ) -> () fails { badk_core.AdkError }
+    fn apply_step(
+        mut me: Self,
+        registry_table: view str,
+        step: SqlMigrationStep,
+        applied_at_rfc3339: view str,
+    ) -> () fails { badk_core.AdkError }
+}
+
+/// Executes all unapplied forward-only `steps` against `backend`, handling:
+/// 1. Registry table validation (`validate_registry_table`) and creation.
+/// 2. Baseline detection (`existing_tables == true` with empty registry -> records v1).
+/// 3. Version mismatch check (`max_applied > max_compiled` -> session error).
+/// 4. Idempotent per-step transactional execution and registry recording.
+pub fn run_sql_migrations<B: SqlMigrationBackend>(
+    mut backend: B,
+    dialect: MigrationDialect,
+    registry_table: view str,
+    steps: [SqlMigrationStep],
+    existing_tables: bool,
+    now: badk_core.UtcTimestamp,
+) -> () fails { badk_core.AdkError } {
+    let create_sql = migration_create_registry_sql(registry_table, dialect)?
+    SqlMigrationBackend.ensure_registry(mut backend, registry_table, create_sql)?
+
+    let max_applied = SqlMigrationBackend.read_max_version(backend, registry_table)? ?? 0i64
+    let now_str = now.to_rfc3339()
+
+    if max_applied == 0 && existing_tables && steps.len > 0 {
+        let first = steps[0]
+        try {
+            SqlMigrationBackend.record_baseline(
+                mut backend,
+                registry_table,
+                first.version,
+                first.description,
+                now_str,
+            )?
+        } catch {
+            err => fail (MigrationError {
+                version: first.version
+                description: first.description.clone()
+                cause: err.message
+            }).to_adk_error()
+        }
+        max_applied = first.version
+    }
+
+    let max_compiled: i64 = if steps.len > 0 { steps[steps.len - 1].version } else { 0 }
+    if max_applied > max_compiled {
+        fail badk_core.AdkError.session(
+            "schema version mismatch: database is at v${max_applied} but code only knows up to v${max_compiled}. Upgrade your ADK version.",
+        )
+    }
+
+    let i: u64 = 0
+    while i < steps.len {
+        let step = steps[i]
+        if step.version > max_applied {
+            if !SqlMigrationBackend.is_version_applied(backend, registry_table, step.version)? {
+                try {
+                    SqlMigrationBackend.apply_step(mut backend, registry_table, step, now_str)?
+                } catch {
+                    err => fail (MigrationError {
+                        version: step.version
+                        description: step.description.clone()
+                        cause: err.message
+                    }).to_adk_error()
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Returns the highest applied migration version in `registry_table`, or `0` if the registry
+/// table does not exist or is empty.
+pub fn sql_schema_version<B: SqlMigrationBackend>(
+    backend: B,
+    registry_table: view str,
+) -> i64 fails { badk_core.AdkError } {
+    validate_registry_table(registry_table)?
+    SqlMigrationBackend.read_max_version(backend, registry_table)? ?? 0i64
+}
+
+/// Pure in-memory `SqlMigrationBackend` for unit-testing migration plans, baseline detection,
+/// version mismatch checks, and idempotency.
+@derive(Eq)
+pub struct InMemoryMigrationBackend {
+    pub registries: Map<str, Vec<AppliedMigration>>
+    pub executed_sql: Vec<str>
+    pub fail_on_version: Option<i64>
+}
+
+/// Creates an empty `InMemoryMigrationBackend`.
+pub fn InMemoryMigrationBackend.new() -> InMemoryMigrationBackend {
+    InMemoryMigrationBackend {
+        registries: Map.new()
+        executed_sql: []
+        fail_on_version: .None
+    }
+}
+
+/// Configures `me` to simulate a SQL failure on migration `version`.
+pub fn InMemoryMigrationBackend.with_fail_on_version(
+    move me: InMemoryMigrationBackend,
+    version: i64,
+) -> InMemoryMigrationBackend {
+    InMemoryMigrationBackend {
+        registries: me.registries
+        executed_sql: me.executed_sql
+        fail_on_version: .Some(version)
+    }
+}
+
+/// Returns all applied migrations recorded in `registry_table`.
+pub fn InMemoryMigrationBackend.applied(
+    me: InMemoryMigrationBackend,
+    registry_table: view str,
+) -> Vec<AppliedMigration> {
+    me.registries.get_cloned(registry_table.to_owned()) ?? []
+}
+
+impl SqlMigrationBackend for InMemoryMigrationBackend {
+    fn ensure_registry(
+        mut me: InMemoryMigrationBackend,
+        registry_table: view str,
+        create_sql: view str,
+    ) -> () fails { badk_core.AdkError } {
+        let _ = create_sql
+        if !me.registries.contains(registry_table.to_owned()) {
+            me.registries.insert(registry_table.to_owned(), [])
+        }
+    }
+
+    fn read_max_version(
+        me: InMemoryMigrationBackend,
+        registry_table: view str,
+    ) -> Option<i64> fails { badk_core.AdkError } {
+        let .Some(rows) = me.registries.get_view(registry_table.to_owned()) else {
+            return .None
+        }
+        let max_v: i64 = 0
+        let i: u64 = 0
+        while i < rows.len() {
+            if rows[i].version > max_v {
+                max_v = rows[i].version
+            }
+            i += 1
+        }
+        .Some(max_v)
+    }
+
+    fn is_version_applied(
+        me: InMemoryMigrationBackend,
+        registry_table: view str,
+        version: i64,
+    ) -> bool fails { badk_core.AdkError } {
+        let .Some(rows) = me.registries.get_view(registry_table.to_owned()) else {
+            return false
+        }
+        let i: u64 = 0
+        while i < rows.len() {
+            if rows[i].version == version {
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+
+    fn record_baseline(
+        mut me: InMemoryMigrationBackend,
+        registry_table: view str,
+        version: i64,
+        description: view str,
+        applied_at_rfc3339: view str,
+    ) -> () fails { badk_core.AdkError } {
+        if me.is_version_applied(registry_table, version)? {
+            return ()
+        }
+        let rows = me.registries.get_cloned(registry_table.to_owned()) ?? []
+        let ts = badk_core.UtcTimestamp.parse_rfc3339(applied_at_rfc3339) ?? badk_core.UtcTimestamp.epoch()
+        rows.push(AppliedMigration { version, description: description.to_owned(), applied_at: ts })
+        me.registries.insert(registry_table.to_owned(), move rows)
+    }
+
+    fn apply_step(
+        mut me: InMemoryMigrationBackend,
+        registry_table: view str,
+        step: SqlMigrationStep,
+        applied_at_rfc3339: view str,
+    ) -> () fails { badk_core.AdkError } {
+        if me.fail_on_version == .Some(step.version) {
+            fail badk_core.AdkError.session("simulated SQL error on v${step.version}")
+        }
+        me.executed_sql.push(step.sql.clone())
+        let rows = me.registries.get_cloned(registry_table.to_owned()) ?? []
+        let ts = badk_core.UtcTimestamp.parse_rfc3339(applied_at_rfc3339) ?? badk_core.UtcTimestamp.epoch()
+        rows.push(AppliedMigration { version: step.version, description: step.description.clone(), applied_at: ts })
+        me.registries.insert(registry_table.to_owned(), move rows)
+    }
+}

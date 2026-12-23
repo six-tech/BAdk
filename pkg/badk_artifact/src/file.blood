@@ -1,0 +1,942 @@
+/// Local filesystem artifact backend (`FileArtifactService`) with crash-safe temp-file
+/// publishing, injective percent-encoded directory layout, legacy layout read/delete
+/// compatibility, and path-escape guards over the pure `ArtifactFileFs` seam (`caps: []`).
+namespace badk_artifact
+
+/// Directory of user-scoped artifacts (shares `USER_SCOPE_SESSION_ID` so no session collides).
+priv const FILE_USER_SCOPE_DIR: str = USER_SCOPE_SESSION_ID
+
+/// Directory earlier releases kept user-scoped artifacts in, still read so they stay loadable.
+priv const LEGACY_USER_SCOPE_DIR: str = "_user_scoped_"
+
+/// Prefix of a save's temporary file, which never parses as a version file.
+priv const FILE_TEMP_PREFIX: str = ".save-"
+
+/// Maximum versions taken by concurrent saves one save steps past before failing with Conflict.
+priv const FILE_MAX_SAVE_ATTEMPTS: u64 = 1024
+
+/// Failure kind surfaced by `ArtifactFileFs`.
+@derive(Copy, Eq, Hash)
+pub enum FileFsErrorKind {
+    NotFound
+    AlreadyExists
+    Unsupported
+    IoFailed
+}
+
+/// Structured filesystem error surfaced by `ArtifactFileFs`.
+@derive(Eq)
+pub struct FileFsError {
+    pub kind: FileFsErrorKind
+    pub message: str
+}
+
+/// Constructs a `FileFsError`.
+pub fn FileFsError.new(kind: FileFsErrorKind, message: view str) -> FileFsError {
+    FileFsError { kind, message: message.to_owned() }
+}
+
+/// One directory entry returned by `ArtifactFileFs.read_dir`.
+@derive(Eq)
+pub struct ArtifactDirEntry {
+    pub name: str
+    pub is_dir: bool
+}
+
+/// Pure shareable filesystem seam for `FileArtifactService`, keeping `badk_artifact` at `caps: []`.
+///
+/// Host adapters wire `std.sys.Fs` (or in-memory test fakes) here without leaking OS capabilities
+/// into the pure artifact library.
+pub shareable service ArtifactFileFs {
+    fn create_dir_all(path: str) -> () fails { FileFsError }
+    fn canonicalize(path: str) -> str fails { FileFsError }
+    fn read_dir(path: str) -> Vec<ArtifactDirEntry> fails { FileFsError }
+    fn exists(path: str) -> bool
+    fn read_bytes(path: str) -> Vec<u8> fails { FileFsError }
+    /// Creates `path` exclusively (`O_CREAT | O_EXCL`), writes `data`, and syncs to disk.
+    /// Fails with `FileFsErrorKind.AlreadyExists` when `path` already exists.
+    fn write_new_synced(path: str, data: Vec<u8>) -> () fails { FileFsError }
+    /// Creates a hard link `dst` pointing to `src`.
+    /// Fails with `AlreadyExists` when `dst` exists, or `Unsupported` when unsupported.
+    fn hard_link(src: str, dst: str) -> () fails { FileFsError }
+    fn write_bytes(path: str, data: Vec<u8>) -> () fails { FileFsError }
+    fn remove_file(path: str) -> () fails { FileFsError }
+    fn remove_dir_all(path: str) -> () fails { FileFsError }
+    fn sync_dir(path: str) -> ()
+}
+
+priv fn file_path_escapes() -> badk_core.AdkError {
+    badk_core.AdkError.new(
+        .Artifact,
+        .InvalidInput,
+        "artifact.path_escapes",
+        "the artifact path resolves outside the configured base directory",
+    )
+}
+
+priv fn file_io_error(operation: view str, detail: view str) -> badk_core.AdkError {
+    badk_core.AdkError.internal(
+        .Artifact,
+        "artifact.file.io",
+        "${operation}: ${detail}",
+    )
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    let v = n & 0x0F
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Encodes an artifact name as one directory name.
+///
+/// `%`, Windows-forbidden characters (`<>:"|?*` and ASCII control characters), and the
+/// second `_` of every `__` become uppercase `%XX` escapes so no encoded name contains `__`
+/// (the marker of the earlier `:` -> `__` encoding). Distinct names always map to distinct
+/// directory names.
+pub fn file_encode_name(name: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let after_underscore = false
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let escape = b == '%'
+            || b == '<'
+            || b == '>'
+            || b == ':'
+            || b == '"'
+            || b == '|'
+            || b == '?'
+            || b == '*'
+            || b < 0x20
+            || b == 0x7F
+            || (b == '_' && after_underscore)
+        if escape {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble(b >> 4))
+            out.push_byte(hex_upper_nibble(b & 0x0F))
+            after_underscore = false
+        } else {
+            out.push_byte(b)
+            after_underscore = b == '_'
+        }
+        i += 1
+    }
+    out.to_str() ?? name.to_owned()
+}
+
+/// The directory name earlier releases stored `name` under (`:` replaced by `__`).
+pub fn file_legacy_encode_name(name: view str) -> str {
+    name.to_owned().replace(":", "__")
+}
+
+priv fn file_percent_decode(encoded: view str) -> Option<str> {
+    let decoded: Vec<u8> = Vec.with_capacity(encoded.len())
+    let i: u64 = 0
+    while i < encoded.len() {
+        let b = encoded.byte(i)
+        if b == '%' {
+            if i + 2 >= encoded.len() {
+                return .None
+            }
+            let .Some(hi) = parse_hex_nibble(encoded.byte(i + 1)) else { return .None }
+            let .Some(lo) = parse_hex_nibble(encoded.byte(i + 2)) else { return .None }
+            decoded.push((hi << 4) | lo)
+            i += 3
+        } else {
+            decoded.push(b)
+            i += 1
+        }
+    }
+    try { .Some(std.text.from_utf8(decoded)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Recovers the artifact name from a directory written by this or an earlier release.
+pub fn file_decode_name(dir_name: view str) -> str {
+    if dir_name.contains("__") {
+        return dir_name.to_owned().replace("__", ":")
+    }
+    file_percent_decode(dir_name) ?? dir_name.to_owned()
+}
+
+priv fn file_version_file_name(version: i64) -> str {
+    "v${version}.json"
+}
+
+priv fn file_parse_version_file_name(file_name: view str) -> Option<i64> {
+    if !file_name.starts_with("v") || !file_name.ends_with(".json") {
+        return .None
+    }
+    if file_name.len() <= 6 {
+        return .None
+    }
+    let raw: view str = file_name[1..(file_name.len() - 5)]
+    try { .Some(std.num.parse_i64(raw.to_owned())?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn file_normalize_slashes(path: view str) -> str {
+    let out = path.to_owned().replace("\\", "/")
+    while out.len() > 1 && out.ends_with("/") {
+        let keep_root = out.len() == 3 && out.byte(1) == ':'
+        if keep_root {
+            break
+        }
+        let sub: view str = out[0..(out.len() - 1)]
+        out = sub.to_owned()
+    }
+    out
+}
+
+priv fn file_join(base: view str, segment: view str) -> str {
+    let nb = file_normalize_slashes(base)
+    if nb.is_empty() {
+        return segment.to_owned()
+    }
+    if nb.ends_with("/") {
+        "${nb}${segment}"
+    } else {
+        "${nb}/${segment}"
+    }
+}
+
+priv fn file_path_within(candidate: view str, base: view str) -> bool {
+    let nc = file_normalize_slashes(candidate)
+    let nb = file_normalize_slashes(base)
+    if nc == nb {
+        return true
+    }
+    if nb == "/" {
+        return nc.starts_with("/")
+    }
+    if !nc.starts_with(nb) {
+        return false
+    }
+    nc.len() > nb.len() && nc.byte(nb.len()) == '/'
+}
+
+priv fn file_strip_base_prefix(path: view str, base: view str) -> Option<str> {
+    let np = file_normalize_slashes(path)
+    let nb = file_normalize_slashes(base)
+    if np == nb {
+        return .Some("")
+    }
+    if nb == "/" && np.starts_with("/") {
+        let rest: view str = np[1..np.len()]
+        return .Some(rest.to_owned())
+    }
+    if np.starts_with(nb) && np.len() > nb.len() && np.byte(nb.len()) == '/' {
+        let rest: view str = np[(nb.len() + 1)..np.len()]
+        return .Some(rest.to_owned())
+    }
+    .None
+}
+
+priv fn file_has_traversal_segment(rel: view str) -> bool {
+    let parts = rel.to_owned().split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i] == ".." {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv struct ArtifactDirs {
+    priv primary: str
+    priv legacy: Option<str>
+}
+
+priv fn artifact_dirs_list(dirs: ArtifactDirs) -> Vec<str> {
+    let out: Vec<str> = [dirs.primary.clone()]
+    if dirs.legacy is .Some(leg) {
+        out.push(leg.clone())
+    }
+    out
+}
+
+priv fn file_validate_file_name(file_name: view str) -> () fails { badk_core.AdkError } {
+    if file_name.is_empty() {
+        fail invalid_file_name(file_name, "the name is empty")
+    }
+    if file_name.contains("/")
+        || file_name.contains("\\")
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains("..")
+    {
+        fail invalid_file_name(
+            file_name,
+            "path separators and traversal patterns are not allowed",
+        )
+    }
+}
+
+priv fn file_validate_path_component(component: view str, field: view str) -> () fails { badk_core.AdkError } {
+    if component.is_empty() {
+        fail invalid_identifier(field, component, "the value is empty")
+    }
+    if component.contains("/")
+        || component.contains("\\")
+        || component == "."
+        || component == ".."
+        || component.contains("..")
+    {
+        fail invalid_identifier(
+            field,
+            component,
+            "path separators and traversal patterns are not allowed",
+        )
+    }
+}
+
+priv fn file_is_user_scoped(file_name: view str) -> bool {
+    file_name.starts_with(USER_ARTIFACT_PREFIX)
+}
+
+/// Persistent local filesystem artifact service over `ArtifactFileFs`.
+///
+/// Layout under canonical `base_dir`:
+/// - Session-scoped: `{app_name}/{user_id}/{session_id}/{encoded_name}/v{version}.json`
+/// - User-scoped (`user:` names): `{app_name}/{user_id}/user/{encoded_name}/v{version}.json`
+///
+/// Also reads and deletes artifacts stored by earlier releases (`:` -> `__`, `_user_scoped_`).
+@derive(Eq)
+pub struct FileArtifactService {
+    priv base_dir: str
+}
+
+/// Creates a new `FileArtifactService` rooted at `base_dir`, creating and canonicalizing it.
+pub fn FileArtifactService.new(
+    base_dir: view str,
+) -> FileArtifactService needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    try {
+        ArtifactFileFs.create_dir_all(base_dir.to_owned())?
+    } catch {
+        err => fail file_io_error("create base dir failed", err.message)
+    }
+    let canonical = try {
+        ArtifactFileFs.canonicalize(base_dir.to_owned())?
+    } catch {
+        err => fail file_io_error("canonicalize base dir failed", err.message)
+    }
+    FileArtifactService { base_dir: canonical }
+}
+
+/// Returns the canonical base directory path.
+pub fn FileArtifactService.base_dir_view(me: FileArtifactService) -> view str {
+    me.base_dir
+}
+
+priv fn file_ensure_within_base_dir(
+    me: FileArtifactService,
+    path: view str,
+) -> () needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let canonical_base = try {
+        ArtifactFileFs.canonicalize(me.base_dir)?
+    } catch {
+        err => fail file_io_error("canonicalize base dir failed", err.message)
+    }
+    let canonical_path = try {
+        ArtifactFileFs.canonicalize(path.to_owned())?
+    } catch {
+        FileFsError { .. } => {
+            match file_strip_base_prefix(path, me.base_dir) {
+                .Some(rel) => {
+                    if file_has_traversal_segment(rel) {
+                        fail file_path_escapes()
+                    }
+                    if rel.is_empty() {
+                        canonical_base.clone()
+                    } else {
+                        file_join(canonical_base, rel)
+                    }
+                }
+                .None => {
+                    if file_has_traversal_segment(path) {
+                        fail file_path_escapes()
+                    }
+                    path.to_owned()
+                }
+            }
+        }
+    }
+    if !file_path_within(canonical_path, canonical_base) {
+        fail file_path_escapes()
+    }
+}
+
+priv fn file_user_root(
+    me: FileArtifactService,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+) -> str fails { badk_core.AdkError } {
+    file_validate_path_component(app_name, "app name")?
+    file_validate_path_component(user_id, "user id")?
+    file_validate_path_component(session_id, "session id")?
+    check_session_id(session_id)?
+    file_join(file_join(me.base_dir, app_name), user_id)
+}
+
+priv fn file_artifact_dirs(
+    me: FileArtifactService,
+    path: ArtifactPath,
+) -> ArtifactDirs needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let user_root = file_user_root(me, path.app_name, path.user_id, path.session_id)?
+    file_validate_file_name(path.file_name)?
+    let scope: view str = if file_is_user_scoped(path.file_name) { FILE_USER_SCOPE_DIR } else { path.session_id }
+    let legacy_scope: view str = if file_is_user_scoped(path.file_name) { LEGACY_USER_SCOPE_DIR } else { path.session_id }
+    let primary = file_join(file_join(user_root, scope), file_encode_name(path.file_name))
+    let legacy_path = file_join(file_join(user_root, legacy_scope), file_legacy_encode_name(path.file_name))
+    let legacy: Option<str> = if legacy_path != primary { .Some(legacy_path) } else { .None }
+    let dirs = ArtifactDirs { primary, legacy }
+    let all = artifact_dirs_list(dirs)
+    let i: u64 = 0
+    while i < all.len() {
+        file_ensure_within_base_dir(me, all[i])?
+        i += 1
+    }
+    dirs
+}
+
+priv fn file_versions_in(dir: view str) -> Vec<i64> needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let entries = try {
+        ArtifactFileFs.read_dir(dir.to_owned())?
+    } catch {
+        err => if err.kind == .NotFound {
+            return []
+        } else {
+            fail file_io_error("read dir failed", err.message)
+        }
+    }
+    let versions: Vec<i64> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        if file_parse_version_file_name(entries[i].name) is .Some(v) {
+            versions.push(v)
+        }
+        i += 1
+    }
+    versions
+}
+
+priv fn file_stored_versions(dirs: ArtifactDirs) -> Vec<i64> needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let seen: Set<i64> = Set.new()
+    let all = artifact_dirs_list(dirs)
+    let di: u64 = 0
+    while di < all.len() {
+        let vs = file_versions_in(all[di])?
+        let vi: u64 = 0
+        while vi < vs.len() {
+            let _ = seen.insert(vs[vi])
+            vi += 1
+        }
+        di += 1
+    }
+    let out: Vec<i64> = Vec.with_capacity(seen.len())
+    for v in seen.items_view() {
+        out.push(v)
+    }
+    out.sort_by { a, b => cmp_i64_asc(a, b) }
+    out
+}
+
+priv fn file_version_path(dirs: ArtifactDirs, version: i64) -> Option<str> needs { ArtifactFileFs } {
+    let all = artifact_dirs_list(dirs)
+    let fname = file_version_file_name(version)
+    let i: u64 = 0
+    while i < all.len() {
+        let path = file_join(all[i], fname)
+        if ArtifactFileFs.exists(path) {
+            return .Some(path)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn file_subdirectories(dir: view str) -> Vec<str> needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let entries = try {
+        ArtifactFileFs.read_dir(dir.to_owned())?
+    } catch {
+        err => if err.kind == .NotFound {
+            return []
+        } else {
+            fail file_io_error("read dir failed", err.message)
+        }
+    }
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].is_dir {
+            names.push(entries[i].name.clone())
+        }
+        i += 1
+    }
+    names
+}
+
+priv fn file_list_scope_dir(
+    path: view str,
+    want_user_scoped: bool,
+) -> Vec<str> needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let entries = try {
+        ArtifactFileFs.read_dir(path.to_owned())?
+    } catch {
+        err => if err.kind == .NotFound {
+            return []
+        } else {
+            fail file_io_error("read dir failed", err.message)
+        }
+    }
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].is_dir {
+            let name = file_decode_name(entries[i].name)
+            if file_is_user_scoped(name) == want_user_scoped {
+                names.push(move name)
+            }
+        }
+        i += 1
+    }
+    names
+}
+
+priv struct FileUserVersionEntry {
+    priv session_id: Option<str>
+    priv file_name: str
+    priv version: i64
+    priv path: str
+}
+
+priv fn cmp_file_user_entry(a: FileUserVersionEntry, b: FileUserVersionEntry) -> Ordering {
+    let c1 = cmp_opt_str(a.session_id, b.session_id)
+    if c1 != .Equal { return c1 }
+    let c2 = cmp_str_bytes(a.file_name, b.file_name)
+    if c2 != .Equal { return c2 }
+    cmp_i64_asc(a.version, b.version)
+}
+
+priv fn file_user_version_files(
+    me: FileArtifactService,
+    app_name: view str,
+    user_id: view str,
+) -> Vec<FileUserVersionEntry> needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    file_validate_path_component(app_name, "app name")?
+    file_validate_path_component(user_id, "user id")?
+    let user_root = file_join(file_join(me.base_dir, app_name), user_id)
+    file_ensure_within_base_dir(me, user_root)?
+    let found: Vec<FileUserVersionEntry> = []
+    let scopes = file_subdirectories(user_root)?
+    let si: u64 = 0
+    while si < scopes.len() {
+        let scope = scopes[si]
+        let scope_dir = file_join(user_root, scope)
+        let dir_names = file_subdirectories(scope_dir)?
+        let di: u64 = 0
+        while di < dir_names.len() {
+            let dir_name = dir_names[di]
+            let name = file_decode_name(dir_name)
+            let session: Option<str> = if scope == FILE_USER_SCOPE_DIR {
+                .None
+            } else if scope == LEGACY_USER_SCOPE_DIR && file_is_user_scoped(name) {
+                .None
+            } else {
+                .Some(scope.clone())
+            }
+            let artifact_dir = file_join(scope_dir, dir_name)
+            let versions = file_versions_in(artifact_dir)?
+            versions.sort_by { a, b => cmp_i64_asc(a, b) }
+            let vi: u64 = 0
+            while vi < versions.len() {
+                let ver = versions[vi]
+                let path = file_join(artifact_dir, file_version_file_name(ver))
+                found.push(FileUserVersionEntry {
+                    session_id: session.clone()
+                    file_name: name.clone()
+                    version: ver
+                    path
+                })
+                vi += 1
+            }
+            di += 1
+        }
+        si += 1
+    }
+    found.sort_by { a, b => cmp_file_user_entry(a, b) }
+    found
+}
+
+priv fn file_publish(
+    temp: view str,
+    target: view str,
+    payload: Vec<u8>,
+) -> bool needs { ArtifactFileFs } fails { FileFsError } {
+    try {
+        ArtifactFileFs.hard_link(temp.to_owned(), target.to_owned())?
+        true
+    } catch {
+        err => if err.kind == .AlreadyExists {
+            false
+        } else {
+            try {
+                ArtifactFileFs.write_new_synced(target.to_owned(), payload)?
+                true
+            } catch {
+                werr => if werr.kind == .AlreadyExists {
+                    false
+                } else {
+                    fail werr
+                }
+            }
+        }
+    }
+}
+
+priv fn file_claim_version(
+    dirs: ArtifactDirs,
+    verified_dir: view str,
+    temp: view str,
+    payload: Vec<u8>,
+    req: SaveRequest,
+) -> i64 needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let version: i64 = match req.version {
+        .Some(v) => {
+            if dirs.legacy is .Some(leg) {
+                if ArtifactFileFs.exists(file_join(leg, file_version_file_name(v))) {
+                    fail version_exists(req.file_name, v)
+                }
+            }
+            v
+        }
+        .None => {
+            let stored = file_stored_versions(dirs)?
+            if stored.is_empty() { 1 } else { stored[stored.len() - 1] + 1 }
+        }
+    }
+    let attempt: u64 = 0
+    while attempt < FILE_MAX_SAVE_ATTEMPTS {
+        let target = file_join(verified_dir, file_version_file_name(version))
+        let published = try {
+            file_publish(temp, target, payload)?
+        } catch {
+            err => fail file_io_error("write failed", err.message)
+        }
+        if published {
+            return version
+        }
+        if req.version.is_some() {
+            fail version_exists(req.file_name, version)
+        }
+        version += 1
+        attempt += 1
+    }
+    fail badk_core.AdkError.new(
+        .Artifact,
+        .Conflict,
+        "artifact.save_contended",
+        "artifact '${req.file_name}' gained ${FILE_MAX_SAVE_ATTEMPTS} versions while this save ran; retry the save",
+    )
+}
+
+/// Saves a binary artifact atomically, claiming the next (or explicit free) version.
+pub fn FileArtifactService.save(
+    me: FileArtifactService,
+    req: SaveRequest,
+) -> SaveResponse needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let dirs = file_artifact_dirs(me, ArtifactPath {
+        app_name: req.app_name.clone()
+        user_id: req.user_id.clone()
+        session_id: req.session_id.clone()
+        file_name: req.file_name.clone()
+    })?
+    let encoded = req.part.to_json_value().encode()
+    let payload = std.bytes.of_str(encoded)
+
+    try {
+        ArtifactFileFs.create_dir_all(dirs.primary)?
+    } catch {
+        err => fail file_io_error("create dir failed", err.message)
+    }
+
+    let verified_dir = try {
+        ArtifactFileFs.canonicalize(dirs.primary)?
+    } catch {
+        err => fail file_io_error("canonicalize artifact dir failed", err.message)
+    }
+    if !file_path_within(verified_dir, me.base_dir) {
+        fail file_path_escapes()
+    }
+
+    let nonce = std.sync.next_unique_id()
+    let temp = file_join(verified_dir, "${FILE_TEMP_PREFIX}${nonce}.tmp")
+    try {
+        ArtifactFileFs.write_new_synced(temp, payload)?
+    } catch {
+        err => {
+            let _ = try { ArtifactFileFs.remove_file(temp)?; true } catch { FileFsError { .. } => false }
+            fail file_io_error("write failed", err.message)
+        }
+    }
+
+    let claimed: Result<i64, badk_core.AdkError> = try {
+        file_claim_version(dirs, verified_dir, temp, payload, req)?
+    }
+    let _ = try { ArtifactFileFs.remove_file(temp)?; true } catch { FileFsError { .. } => false }
+    let version = claimed?
+    ArtifactFileFs.sync_dir(verified_dir)
+    SaveResponse { version }
+}
+
+/// Loads a specific version (or the latest version across current and legacy layouts).
+pub fn FileArtifactService.load(
+    me: FileArtifactService,
+    req: LoadRequest,
+) -> LoadResponse needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let dirs = file_artifact_dirs(me, ArtifactPath {
+        app_name: req.app_name.clone()
+        user_id: req.user_id.clone()
+        session_id: req.session_id.clone()
+        file_name: req.file_name.clone()
+    })?
+    let version: i64 = match req.version {
+        .Some(v) => v
+        .None => {
+            let stored = file_stored_versions(dirs)?
+            if stored.is_empty() {
+                fail artifact_not_found(req.file_name, .None)
+            }
+            stored[stored.len() - 1]
+        }
+    }
+    let .Some(path) = file_version_path(dirs, version) else {
+        fail artifact_not_found(req.file_name, req.version)
+    }
+    let payload = try {
+        ArtifactFileFs.read_bytes(path)?
+    } catch {
+        err => if err.kind == .NotFound {
+            fail artifact_not_found(req.file_name, req.version)
+        } else {
+            fail file_io_error("read failed", err.message)
+        }
+    }
+    let jv = try {
+        badk_core.JsonValue.parse_bytes(payload.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail badk_core.AdkError.internal(
+            .Artifact,
+            "artifact.file.corrupt",
+            "artifact '${req.file_name}' version ${version} is not a stored artifact: invalid JSON",
+        )
+    }
+    let part = try {
+        badk_core.Part.from_json_value(jv)?
+    } catch {
+        err => fail badk_core.AdkError.internal(
+            .Artifact,
+            "artifact.file.corrupt",
+            "artifact '${req.file_name}' version ${version} is not a stored artifact: ${err.message}",
+        )
+    }
+    LoadResponse { part }
+}
+
+/// Deletes a specific version or all versions across both current and legacy layouts (idempotent).
+pub fn FileArtifactService.delete(
+    me: FileArtifactService,
+    req: DeleteRequest,
+) -> () needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let dirs = file_artifact_dirs(me, ArtifactPath {
+        app_name: req.app_name.clone()
+        user_id: req.user_id.clone()
+        session_id: req.session_id.clone()
+        file_name: req.file_name.clone()
+    })?
+    let all = artifact_dirs_list(dirs)
+    let i: u64 = 0
+    while i < all.len() {
+        let dir = all[i]
+        try {
+            match req.version {
+                .Some(v) => ArtifactFileFs.remove_file(file_join(dir, file_version_file_name(v)))?
+                .None => ArtifactFileFs.remove_dir_all(dir)?
+            }
+        } catch {
+            err => if err.kind != .NotFound {
+                fail file_io_error("delete failed", err.message)
+            }
+        }
+        i += 1
+    }
+}
+
+/// Lists all artifact filenames visible in the session (including `user:` artifacts), sorted.
+pub fn FileArtifactService.list(
+    me: FileArtifactService,
+    req: ListRequest,
+) -> ListResponse needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let user_root = file_user_root(me, req.app_name, req.user_id, req.session_id)?
+    let session_dir = file_join(user_root, req.session_id)
+    file_ensure_within_base_dir(me, session_dir)?
+
+    let seen: Set<str> = Set.new()
+    let sess_names = file_list_scope_dir(session_dir, false)?
+    let si: u64 = 0
+    while si < sess_names.len() {
+        let _ = seen.insert(sess_names[si].clone())
+        si += 1
+    }
+
+    let user_scopes: Vec<str> = [FILE_USER_SCOPE_DIR, LEGACY_USER_SCOPE_DIR]
+    let ui: u64 = 0
+    while ui < user_scopes.len() {
+        let user_dir = file_join(user_root, user_scopes[ui])
+        file_ensure_within_base_dir(me, user_dir)?
+        let unames = file_list_scope_dir(user_dir, true)?
+        let ni: u64 = 0
+        while ni < unames.len() {
+            let _ = seen.insert(unames[ni].clone())
+            ni += 1
+        }
+        ui += 1
+    }
+
+    let out: Vec<str> = Vec.with_capacity(seen.len())
+    for item in seen.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    ListResponse { file_names: out }
+}
+
+/// Lists all available versions of an artifact in descending order.
+pub fn FileArtifactService.versions(
+    me: FileArtifactService,
+    req: VersionsRequest,
+) -> VersionsResponse needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let dirs = file_artifact_dirs(me, ArtifactPath {
+        app_name: req.app_name.clone()
+        user_id: req.user_id.clone()
+        session_id: req.session_id.clone()
+        file_name: req.file_name.clone()
+    })?
+    let stored = file_stored_versions(dirs)?
+    if stored.is_empty() {
+        fail artifact_not_found(req.file_name, .None)
+    }
+    let desc: Vec<i64> = Vec.with_capacity(stored.len())
+    let i = stored.len()
+    while i > 0 {
+        i -= 1
+        desc.push(stored[i])
+    }
+    VersionsResponse { versions: desc }
+}
+
+/// Lists every stored version of every artifact of `user_id` in `app_name`.
+pub fn FileArtifactService.list_user(
+    me: FileArtifactService,
+    app_name: view str,
+    user_id: view str,
+) -> Vec<UserArtifact> needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let entries = file_user_version_files(me, app_name, user_id)?
+    let out: Vec<UserArtifact> = Vec.with_capacity(entries.len())
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        let bytes = try {
+            ArtifactFileFs.read_bytes(e.path)?
+        } catch {
+            err => fail file_io_error("read failed", err.message)
+        }
+        let jv = try {
+            badk_core.JsonValue.parse_bytes(bytes.view_of())?
+        } catch {
+            std.json.Bad { .. } => fail file_io_error("decode artifact failed", "invalid JSON")
+        }
+        let part = try {
+            badk_core.Part.from_json_value(jv)?
+        } catch {
+            err => fail file_io_error("decode artifact failed", err.message)
+        }
+        let (mime_type, size) = part_summary(part)
+        out.push(UserArtifact {
+            session_id: e.session_id.clone()
+            file_name: e.file_name.clone()
+            version: e.version
+            mime_type
+            size
+        })
+        i += 1
+    }
+    out
+}
+
+/// Deletes every version of every artifact of `user_id` in `app_name`, returning count deleted.
+pub fn FileArtifactService.delete_user(
+    me: FileArtifactService,
+    app_name: view str,
+    user_id: view str,
+) -> u64 needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    let versions = file_user_version_files(me, app_name, user_id)?.len()
+    let user_dir = file_join(file_join(me.base_dir, app_name), user_id)
+    try {
+        ArtifactFileFs.remove_dir_all(user_dir)?
+        versions
+    } catch {
+        err => if err.kind == .NotFound {
+            0u64
+        } else {
+            fail file_io_error("delete user dir failed", err.message)
+        }
+    }
+}
+
+/// Verifies base directory writability by creating and removing a probe file.
+pub fn FileArtifactService.health_check(
+    me: FileArtifactService,
+) -> () needs { ArtifactFileFs } fails { badk_core.AdkError } {
+    try {
+        ArtifactFileFs.create_dir_all(me.base_dir)?
+    } catch {
+        err => fail file_io_error("health check failed", err.message)
+    }
+    let nonce = std.sync.next_unique_id()
+    let path = file_join(me.base_dir, ".healthcheck-${nonce}")
+    try {
+        ArtifactFileFs.write_bytes(path, std.bytes.of_str("ok"))?
+        ArtifactFileFs.remove_file(path)?
+    } catch {
+        err => fail file_io_error("health check failed", err.message)
+    }
+}
+
+/// Shareable `ArtifactBackend` layer wrapping `FileArtifactService` over `ArtifactFileFs`.
+pub layer FileArtifactServiceLayer(move service: FileArtifactService): ArtifactBackend needs { ArtifactFileFs } {
+    fn save(req: SaveRequest) -> SaveResponse fails { badk_core.AdkError } { service.save(req)? }
+    fn load(req: LoadRequest) -> LoadResponse fails { badk_core.AdkError } { service.load(req)? }
+    fn delete(req: DeleteRequest) -> () fails { badk_core.AdkError } { service.delete(req)? }
+    fn list(req: ListRequest) -> ListResponse fails { badk_core.AdkError } { service.list(req)? }
+    fn versions(req: VersionsRequest) -> VersionsResponse fails { badk_core.AdkError } { service.versions(req)? }
+    fn list_user(app_name: str, user_id: str) -> Vec<UserArtifact> fails { badk_core.AdkError } { service.list_user(app_name, user_id)? }
+    fn delete_user(app_name: str, user_id: str) -> u64 fails { badk_core.AdkError } { service.delete_user(app_name, user_id)? }
+    fn health_check() -> () fails { badk_core.AdkError } { service.health_check()? }
+}

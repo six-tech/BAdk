@@ -1,0 +1,341 @@
+/// Pure SQL schema, migrations, subtree range bounds, row codecs, settlement logic, and
+/// reference whole-vs-ranged sum evaluators for `SqliteBudgetLedger` and `PostgresBudgetLedger`.
+namespace badk_session
+
+/// Registry table name for budget ledger schema migrations.
+pub const BUDGET_REGISTRY_TABLE: str = "_adk_budget_ledger_migrations"
+
+/// Stored state name for a live held reservation.
+pub const BUDGET_STATE_HELD: str = "held"
+/// Stored state name for an uncertain reservation awaiting statement reconciliation.
+pub const BUDGET_STATE_UNCERTAIN: str = "uncertain"
+/// Stored state name for a settled charged reservation.
+pub const BUDGET_STATE_CHARGED: str = "charged"
+
+/// SQLite covering-index subtree usage query (`?1 = first`, `?2 = now_us`, `?3 = window_start_us`, `?4 = end`).
+pub const BUDGET_SQLITE_NODE_USAGE: str = "SELECT COALESCE(SUM(CASE WHEN state = 'charged' AND charged_at_us >= ?3 THEN charged_micro_usd ELSE 0 END), 0) AS charged, COALESCE(SUM(CASE WHEN state = 'uncertain' OR (state = 'held' AND expires_at_us > ?2) THEN amount_micro_usd ELSE 0 END), 0) AS held FROM adk_budget_holds WHERE path_key >= ?1 AND path_key < ?4"
+
+/// PostgreSQL covering-index subtree usage query using `COLLATE "C"` byte ordering.
+pub const BUDGET_PG_NODE_USAGE: str = "SELECT COALESCE(SUM(CASE WHEN state = 'charged' AND charged_at_us >= $3 THEN charged_micro_usd ELSE 0 END), 0)::BIGINT AS charged, COALESCE(SUM(CASE WHEN state = 'uncertain' OR (state = 'held' AND expires_at_us > $2) THEN amount_micro_usd ELSE 0 END), 0)::BIGINT AS held FROM adk_budget_holds WHERE path_key COLLATE \"C\" >= $1 AND path_key COLLATE \"C\" < $4"
+
+/// Returns the 2 forward-only SQLite migrations for `adk_budget_holds` and `adk_budget_requests`.
+pub fn budget_sqlite_migrations() -> Vec<SqlMigrationStep> {
+    [
+        SqlMigrationStep.new(
+            1,
+            "create budget holds and request index",
+            "CREATE TABLE IF NOT EXISTS adk_budget_holds (claim TEXT PRIMARY KEY, path_key TEXT NOT NULL, path TEXT NOT NULL, amount_micro_usd INTEGER NOT NULL, state TEXT NOT NULL, expires_at_us INTEGER NOT NULL, charged_micro_usd INTEGER, charged_at_us INTEGER, reserved_at_us INTEGER NOT NULL, request_ids TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_adk_budget_holds_path ON adk_budget_holds (path_key); CREATE INDEX IF NOT EXISTS idx_adk_budget_holds_state ON adk_budget_holds (state); CREATE TABLE IF NOT EXISTS adk_budget_requests (request_id TEXT NOT NULL, claim TEXT NOT NULL, PRIMARY KEY (request_id, claim));",
+        ),
+        SqlMigrationStep.new(
+            2,
+            "index what a budget node's usage reads",
+            "CREATE INDEX IF NOT EXISTS idx_adk_budget_holds_usage ON adk_budget_holds (path_key, state, charged_at_us, charged_micro_usd, expires_at_us, amount_micro_usd); DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
+        ),
+    ]
+}
+
+/// Returns the 2 forward-only PostgreSQL migrations for `adk_budget_holds` and `adk_budget_requests`.
+pub fn budget_pg_migrations() -> Vec<SqlMigrationStep> {
+    [
+        SqlMigrationStep.new(
+            1,
+            "create budget holds and request index",
+            "CREATE TABLE IF NOT EXISTS adk_budget_holds (claim TEXT PRIMARY KEY, path_key TEXT NOT NULL, path TEXT NOT NULL, amount_micro_usd BIGINT NOT NULL, state TEXT NOT NULL, expires_at_us BIGINT NOT NULL, charged_micro_usd BIGINT, charged_at_us BIGINT, reserved_at_us BIGINT NOT NULL, request_ids TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_adk_budget_holds_path ON adk_budget_holds (path_key); CREATE INDEX IF NOT EXISTS idx_adk_budget_holds_state ON adk_budget_holds (state); CREATE TABLE IF NOT EXISTS adk_budget_requests (request_id TEXT NOT NULL, claim TEXT NOT NULL, PRIMARY KEY (request_id, claim));",
+        ),
+        SqlMigrationStep.new(
+            2,
+            "index what a budget node's usage reads",
+            "CREATE INDEX IF NOT EXISTS idx_adk_budget_holds_usage ON adk_budget_holds (path_key COLLATE \"C\") INCLUDE (state, charged_at_us, charged_micro_usd, expires_at_us, amount_micro_usd); DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
+        ),
+    ]
+}
+
+/// Builds a `budget.ledger_unavailable` error.
+pub fn budget_unavailable(reason: view str) -> badk_core.AdkError {
+    (badk_core.BudgetError.Unavailable { reason: reason.to_owned() }).to_adk_error()
+}
+
+/// Builds a corrupt-column `budget.ledger_unavailable` error.
+pub fn budget_corrupt(column: view str, detail: view str) -> badk_core.AdkError {
+    budget_unavailable("budget ledger column '${column}' is corrupt: ${detail}")
+}
+
+/// Converts a `u64` micro-USD amount to signed `i64` for SQL storage.
+pub fn budget_stored_amount(micro_usd: u64) -> i64 fails { badk_core.AdkError } {
+    if micro_usd > badk_core.MAX_TIMESTAMP_MS.to_u64() {
+        fail badk_core.AdkError.invalid_input(
+            .Guardrail,
+            "budget.amount_too_large",
+            "${micro_usd} micro-USD does not fit the budget ledger's storage; the most it holds is ${badk_core.MAX_TIMESTAMP_MS} micro-USD",
+        )
+    }
+    micro_usd.to_i64()
+}
+
+/// Returns `now + ttl_ms`, saturating at `UtcTimestamp.max_value()`.
+pub fn budget_expires_at(now: badk_core.UtcTimestamp, ttl_ms: u64) -> badk_core.UtcTimestamp {
+    now.add_millis_saturating(ttl_ms)
+}
+
+/// Verifies an existing hold for a claim matches `path`, else fails with `BudgetError.ClaimConflict`.
+pub fn budget_existing_hold(
+    hold: badk_core.BudgetHold,
+    path: badk_core.BudgetPath,
+) -> badk_core.BudgetHold fails { badk_core.AdkError } {
+    if hold.path != path {
+        fail (badk_core.BudgetError.ClaimConflict {
+            claim: hold.claim.clone()
+            held: hold.path.clone()
+            requested: path.clone()
+        }).to_adk_error()
+    }
+    hold.clone()
+}
+
+/// Computes the half-open byte-ordered storage key range `[first, end)` covering `node`
+/// and all its descendants.
+///
+/// Every segment of `BudgetPath.storage_key()` ends with `\x1f` (31) and contains no
+/// control characters; replacing the final `\x1f` with `' '` (32) yields the exact
+/// exclusive upper bound in byte order.
+pub fn budget_subtree_keys(node: badk_core.BudgetPath) -> (str, str) {
+    let first = node.storage_key()
+    let n = first.len()
+    let end: str = ""
+    if n > 0 {
+        let prefix: view str = first[0..(n - 1)]
+        end.push(prefix)
+        end.push(" ")
+    }
+    (first, end)
+}
+
+/// Converts signed SQL sum totals into a `badk_core.NodeUsage`.
+pub fn budget_node_usage(charged: i64, held: i64) -> badk_core.NodeUsage {
+    let c: u64 = if charged < 0 { 0 } else { charged.to_u64() }
+    let h: u64 = if held < 0 { 0 } else { held.to_u64() }
+    badk_core.NodeUsage.new(c, h)
+}
+
+/// A raw SQL row from `adk_budget_holds`.
+@derive(Eq)
+pub struct StoredBudgetHold {
+    pub claim: str
+    pub path: str
+    pub amount_micro_usd: i64
+    pub state: str
+    pub expires_at_us: i64
+    pub charged_micro_usd: Option<i64>
+    pub charged_at_us: Option<i64>
+    pub reserved_at_us: i64
+    pub request_ids: str
+}
+
+/// Decodes a `StoredBudgetHold` into a `badk_core.BudgetHold`.
+pub fn StoredBudgetHold.into_hold(me: StoredBudgetHold) -> badk_core.BudgetHold fails { badk_core.AdkError } {
+    let path_v = try {
+        badk_core.JsonValue.parse(me.path)?
+    } catch {
+        _ => fail budget_corrupt("path", "invalid JSON")
+    }
+    let path = try {
+        badk_core.BudgetPath.from_json_value(path_v)?
+    } catch {
+        err => fail budget_corrupt("path", err.message)
+    }
+    if me.amount_micro_usd < 0 {
+        fail budget_corrupt("amount_micro_usd", "negative amount")
+    }
+    let amount = me.amount_micro_usd.to_u64()
+    let expires_at = timestamp_from_micros(me.expires_at_us)
+    let reserved_at = timestamp_from_micros(me.reserved_at_us)
+    let hold = badk_core.BudgetHold.held(move path, me.claim, amount, reserved_at, expires_at)
+    hold.state = match me.state {
+        "held" => .Held { expires_at }
+        "uncertain" => .Uncertain
+        "charged" => {
+            let charged = me.charged_micro_usd ?? fail budget_corrupt("charged_micro_usd", "missing on a charged hold")
+            if charged < 0 {
+                fail budget_corrupt("charged_micro_usd", "negative charged amount")
+            }
+            let charged_at_us = me.charged_at_us ?? fail budget_corrupt("charged_at_us", "missing on a charged hold")
+            .Charged {
+                micro_usd: charged.to_u64()
+                charged_at: timestamp_from_micros(charged_at_us)
+            }
+        }
+        other => fail budget_corrupt("state", "unknown state `${other}`")
+    }
+    let rids_v = try {
+        badk_core.JsonValue.parse(me.request_ids)?
+    } catch {
+        _ => fail budget_corrupt("request_ids", "invalid JSON")
+    }
+    if !rids_v.is_array() {
+        fail budget_corrupt("request_ids", "expected JSON array")
+    }
+    let rids: Vec<str> = Vec.with_capacity(rids_v.len())
+    let i: u64 = 0
+    while i < rids_v.len() {
+        if rids_v.at_cloned(i) is .Some(elem) {
+            let s = elem.as_str() ?? fail budget_corrupt("request_ids", "element must be string")
+            rids.push(s)
+        }
+        i += 1
+    }
+    hold.request_ids = rids
+    hold
+}
+
+/// SQL column values written when settling a `BudgetHold`.
+@derive(Eq)
+pub struct BudgetChargeColumns {
+    pub state: str
+    pub charged_micro_usd: Option<i64>
+    pub charged_at_us: Option<i64>
+    pub request_ids: str
+}
+
+/// Encodes `hold`'s state and `request_ids` into `BudgetChargeColumns`.
+pub fn BudgetChargeColumns.of(hold: badk_core.BudgetHold) -> BudgetChargeColumns fails { badk_core.AdkError } {
+    let state: str = BUDGET_STATE_HELD.clone()
+    let charged_micro_usd: Option<i64> = .None
+    let charged_at_us: Option<i64> = .None
+    match hold.state {
+        .Charged { micro_usd, charged_at } => {
+            state = BUDGET_STATE_CHARGED.clone()
+            charged_micro_usd = .Some(budget_stored_amount(micro_usd)?)
+            charged_at_us = .Some(timestamp_to_micros(charged_at))
+        }
+        .Uncertain => {
+            state = BUDGET_STATE_UNCERTAIN.clone()
+        }
+        .Held { .. } => {
+            state = BUDGET_STATE_HELD.clone()
+        }
+    }
+    let items: Vec<badk_core.JsonValue> = Vec.with_capacity(hold.request_ids.len())
+    for rid in hold.request_ids {
+        items.push(badk_core.JsonValue.from_str(rid))
+    }
+    BudgetChargeColumns {
+        state
+        charged_micro_usd
+        charged_at_us
+        request_ids: badk_core.JsonValue.from_list(move items).encode()
+    }
+}
+
+/// Settles `current` with `presented` and `charge` at `now`, returning `.Some(updated)` if
+/// state or `request_ids` changed, or `.None` if idempotent with no changes.
+pub fn settle_budget_hold(
+    current: badk_core.BudgetHold,
+    presented: badk_core.BudgetHold,
+    charge: badk_core.Charge,
+    now: badk_core.UtcTimestamp,
+) -> Option<badk_core.BudgetHold> fails { badk_core.AdkError } {
+    let next = badk_core.next_hold_state(current, presented, charge, now)?
+    let updated = current.clone()
+    let changed = false
+    for rid in presented.request_ids {
+        if !updated.request_ids.contains(rid) {
+            updated.request_ids.push(rid.clone())
+            changed = true
+        }
+    }
+    if next is .Some(st) {
+        updated.state = st
+        changed = true
+    }
+    if changed { .Some(updated) } else { .None }
+}
+
+/// Pure hold record used to verify whole-table vs byte-range subtree sums (matches `ledger_sums_tests.rs`).
+@derive(Eq)
+pub struct BudgetSumHold {
+    pub path: badk_core.BudgetPath
+    pub state: str
+    pub amount: i64
+    pub expires_at: i64
+    pub charged: Option<i64>
+    pub charged_at: Option<i64>
+}
+
+priv fn byte_cmp(a: view str, b: view str) -> Ordering {
+    let an = a.len()
+    let bn = b.len()
+    let m = std.num.min(an, bn)
+    let i: u64 = 0
+    while i < m {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+        i += 1
+    }
+    if an < bn { .Less } else if an > bn { .Greater } else { .Equal }
+}
+
+/// Evaluates the whole-table `substr(path_key, 1, length(?1)) = ?1` sum over `holds`.
+pub fn eval_budget_usage_whole(
+    holds: [BudgetSumHold],
+    node: badk_core.BudgetPath,
+    window_start: i64,
+    now: i64,
+) -> (i64, i64) {
+    let prefix = node.storage_key()
+    let charged: i64 = 0
+    let held: i64 = 0
+    let i: u64 = 0
+    while i < holds.len() {
+        let h = holds[i]
+        let pk = h.path.storage_key()
+        if pk.starts_with(prefix) {
+            if h.state == "charged" {
+                if h.charged_at is .Some(cat) {
+                    if cat >= window_start {
+                        charged += h.charged ?? 0
+                    }
+                }
+            }
+            if h.state == "uncertain" || (h.state == "held" && h.expires_at > now) {
+                held += h.amount
+            }
+        }
+        i += 1
+    }
+    (charged, held)
+}
+
+/// Evaluates the covering-index byte-range `path_key >= first AND path_key < end` sum over `holds`.
+pub fn eval_budget_usage_ranged(
+    holds: [BudgetSumHold],
+    node: badk_core.BudgetPath,
+    window_start: i64,
+    now: i64,
+) -> (i64, i64) {
+    let (first, end) = budget_subtree_keys(node)
+    let charged: i64 = 0
+    let held: i64 = 0
+    let i: u64 = 0
+    while i < holds.len() {
+        let h = holds[i]
+        let pk = h.path.storage_key()
+        let ge = byte_cmp(pk, first) != .Less
+        let lt = byte_cmp(pk, end) == .Less
+        if ge && lt {
+            if h.state == "charged" {
+                if h.charged_at is .Some(cat) {
+                    if cat >= window_start {
+                        charged += h.charged ?? 0
+                    }
+                }
+            }
+            if h.state == "uncertain" || (h.state == "held" && h.expires_at > now) {
+                held += h.amount
+            }
+        }
+        i += 1
+    }
+    (charged, held)
+}

@@ -1,0 +1,1165 @@
+/// Full SQLite-backed `MemoryService` ported from `adk-memory/src/sqlite.rs` (869 LOC):
+/// FTS5 + Porter multi-word overlap ranking, TTL expiry + `purge_expired`, project isolation,
+/// forward-only v1..v3 migrations (compatible with 2.3.0 sqlx-0.8 fixtures), `import_json`,
+/// `export_user`, `SubjectDataStore` GDPR export/erasure, and `badk_core` conformance harnesses.
+namespace badk_storage
+
+priv const MEM_DIRECT_SESSION: str = "__direct__"
+priv const MEM_SQL_CODE: str = "memory.sqlite.storage"
+priv const MEM_REGISTRY_TABLE: str = "_adk_memory_migrations"
+
+priv const MEM_MIGRATION_V1_SQL: str = """
+CREATE TABLE IF NOT EXISTS memory_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    app_name TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    content_text TEXT NOT NULL,
+    author TEXT NOT NULL,
+    timestamp TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_app_user ON memory_entries(app_name, user_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(content_text, content='memory_entries', content_rowid='id');
+"""
+
+priv const MEM_MIGRATION_V2_SQL: str = """
+ALTER TABLE memory_entries ADD COLUMN project_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_memory_project_id ON memory_entries(project_id);
+"""
+
+priv const MEM_MIGRATION_V3_SQL: str = """
+ALTER TABLE memory_entries ADD COLUMN memory_id TEXT;
+ALTER TABLE memory_entries ADD COLUMN expires_at INTEGER;
+CREATE INDEX IF NOT EXISTS idx_memory_memory_id ON memory_entries(app_name, user_id, memory_id);
+CREATE INDEX IF NOT EXISTS idx_memory_expires_at ON memory_entries(expires_at);
+"""
+
+priv fn memory_sql_migrations() -> Vec<SqlMigrationStep> {
+    [
+        SqlMigrationStep {
+            version: 1
+            description: "create memory_entries table, FTS5 virtual table, and sync triggers"
+            sql: MEM_MIGRATION_V1_SQL
+        },
+        SqlMigrationStep {
+            version: 2
+            description: "add project_id column and index"
+            sql: MEM_MIGRATION_V2_SQL
+        },
+        SqlMigrationStep {
+            version: 3
+            description: "add memory_id and expires_at columns"
+            sql: MEM_MIGRATION_V3_SQL
+        },
+    ]
+}
+
+priv fn is_ascii_alnum_b(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_ascii_ws_b(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_fts_operator(tok: view str) -> bool {
+    tok == "AND" || tok == "OR" || tok == "NOT" || tok == "NEAR"
+}
+
+priv fn is_stopword(w: view str) -> bool {
+    match w {
+        "a" => true
+        "an" => true
+        "the" => true
+        "is" => true
+        "are" => true
+        "was" => true
+        "were" => true
+        "be" => true
+        "been" => true
+        "to" => true
+        "of" => true
+        "in" => true
+        "on" => true
+        "at" => true
+        "for" => true
+        "with" => true
+        "and" => true
+        "or" => true
+        "not" => true
+        "it" => true
+        "my" => true
+        "i" => true
+        "me" => true
+        "this" => true
+        "that" => true
+        _ => false
+    }
+}
+
+priv fn has_searchable_char(tok: view str) -> bool {
+    let i: u64 = 0
+    while i < tok.len() {
+        let b = tok.byte(i)
+        if is_ascii_alnum_b(b) {
+            return true
+        }
+        // Treat multi-byte non-ASCII letters/ideographs (excluding common CJK punctuation/emoji
+        // prefixes starting with 0xF0 or 0xEF 0xBC) as searchable.
+        if b >= 0xC2 && b <= 0xEF {
+            // Skip fullwidth punctuation block U+FF00..U+FFEF (0xEF 0xBC..0xBF)
+            if !(b == 0xEF && i + 1 < tok.len() && tok.byte(i + 1) >= 0xBC) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Converts free text into an FTS5 AND-query matching entries that contain every word
+/// (ported from `adk-memory/src/sqlite.rs::fts5_match_query`).
+///
+/// Drops bare FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`) and tokens with no searchable
+/// letters/digits, and quotes every remaining token.
+pub fn fts5_match_query(query: view str) -> Option<str> {
+    let n = query.len()
+    let terms: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws_b(query.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_ws_b(query.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = query[start..i].clone()
+            if !is_fts_operator(tok) && has_searchable_char(tok) {
+                let escaped = tok.replace("\"", "\"\"")
+                terms.push("\"${escaped}\"")
+            }
+        }
+    }
+    if terms.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(terms, " "))
+    }
+}
+
+/// Extracts unique normalized FTS5 search terms (ASCII Porter-stemmed words + non-ASCII runs),
+/// skipping bare FTS5 uppercase operators (`AND`/`OR`/`NOT`/`NEAR`) when `drop_ops` is true.
+priv fn extract_fts_terms(text: view str, drop_ops: bool, drop_stops: bool) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if is_ascii_alnum_b(b) {
+            let start = i
+            while i < n && is_ascii_alnum_b(text.byte(i)) {
+                i += 1
+            }
+            let raw: view str = text[start..i]
+            if drop_ops && is_fts_operator(raw) {
+                continue
+            }
+            let stem = badk_memory.stem_word(raw)
+            if drop_stops && is_stopword(stem) {
+                continue
+            }
+            if seen.insert(stem.clone()) {
+                out.push(move stem)
+            }
+        } else if b >= 0xC2 && b <= 0xEF {
+            // Skip fullwidth punctuation U+FF00..U+FFEF
+            if b == 0xEF && i + 1 < n && text.byte(i + 1) >= 0xBC {
+                i += 3
+                continue
+            }
+            let start = i
+            while i < n {
+                let cb = text.byte(i)
+                if cb < 0x80 {
+                    break
+                }
+                if cb == 0xEF && i + 1 < n && text.byte(i + 1) >= 0xBC {
+                    break
+                }
+                if cb >= 0xF0 {
+                    break
+                }
+                i += 1
+            }
+            if i > start {
+                let tok: view str = text[start..i]
+                let owned = tok.to_owned()
+                if seen.insert(owned.clone()) {
+                    out.push(move owned)
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn build_indexed_text(raw: view str) -> str {
+    let terms = extract_fts_terms(raw, false, false)
+    let raw_words = badk_memory.tokenize_and_stem(raw)
+    let seen: Set<str> = Set.new()
+    let parts: Vec<str> = []
+    for t in terms {
+        if seen.insert(t.clone()) {
+            parts.push(t.clone())
+        }
+    }
+    for w in raw_words {
+        if seen.insert(w.clone()) {
+            parts.push(w.clone())
+        }
+    }
+    if parts.is_empty() {
+        raw.to_owned()
+    } else {
+        let joined = std.text.join(parts, " ")
+        "${raw} ${joined}"
+    }
+}
+
+/// Validates a project ID (non-empty, <= 128 bytes, no control characters or slashes).
+pub fn validate_memory_project_id(project_id: view str) -> () fails { badk_core.AdkError } {
+    if project_id.is_empty() || project_id.len() > 128 {
+        fail badk_core.AdkError.invalid_input(.Memory, "memory.invalid_project_id", "project_id must be 1..=128 bytes")
+    }
+    let i: u64 = 0
+    while i < project_id.len() {
+        let b = project_id.byte(i)
+        if b < 32 || b == 127 || b == '/' || b == '\\' {
+            fail badk_core.AdkError.invalid_input(.Memory, "memory.invalid_project_id", "project_id contains invalid character")
+        }
+        i += 1
+    }
+}
+
+/// Extended search request matching `adk-memory/src/service.rs::SearchRequest`.
+@derive(Eq)
+pub struct SqliteMemorySearchRequest {
+    pub app_name: str
+    pub user_id: str
+    pub query: str
+    pub limit: Option<u64>
+    pub min_score: Option<f64>
+    pub project_id: Option<str>
+}
+
+/// Exported memory record with its session and project provenance (`adk-memory::UserMemory`).
+@derive(Eq)
+pub struct ExportedUserMemory {
+    pub entry: badk_core.MemoryEntry
+    pub session_id: Option<str>
+    pub project_id: Option<str>
+    pub expires_at_ms: Option<i64>
+}
+
+/// Full SQLite-backed memory service with FTS5 + Porter multi-word overlap search, expiry,
+/// project isolation, forward-only migrations, JSON import, and GDPR subject export/erasure.
+pub linear struct SqliteMemoryStore {
+    priv pool: SqlitePool
+    priv default_ttl_ms: Option<u64>
+}
+
+/// Opens a `SqliteMemoryStore` on a SQLite URL (`sqlite::memory:`, `sqlite://file.db?mode=rwc`,
+/// `:memory:`) or file path. Call `migrate()` before first use.
+pub fn SqliteMemoryStore.new(url_or_path: view str) -> SqliteMemoryStore needs { std.sys.Fs } fails { badk_core.AdkError } {
+    SqliteMemoryStore { pool: SqlitePool.open(url_or_path)?, default_ttl_ms: .None }
+}
+
+/// Opens a fresh private in-memory `SqliteMemoryStore`.
+pub fn SqliteMemoryStore.open_memory() -> SqliteMemoryStore fails { badk_core.AdkError } {
+    SqliteMemoryStore { pool: SqlitePool.open_memory()?, default_ttl_ms: .None }
+}
+
+/// Wraps an existing `SqlitePool`.
+pub fn SqliteMemoryStore.from_pool(move pool: SqlitePool) -> SqliteMemoryStore {
+    SqliteMemoryStore { pool, default_ttl_ms: .None }
+}
+
+/// Consumes this store and returns its underlying `SqlitePool`.
+pub fn SqliteMemoryStore.into_pool(move me: SqliteMemoryStore) -> SqlitePool {
+    let SqliteMemoryStore { pool, default_ttl_ms } = me
+    let _ = default_ttl_ms
+    pool
+}
+
+/// Configures a default TTL in milliseconds applied to entries written without an explicit expiry.
+pub fn SqliteMemoryStore.with_default_ttl_ms(move me: SqliteMemoryStore, ttl_ms: u64) -> SqliteMemoryStore {
+    let SqliteMemoryStore { pool, default_ttl_ms } = me
+    let _ = default_ttl_ms
+    SqliteMemoryStore { pool, default_ttl_ms: .Some(ttl_ms) }
+}
+
+/// Closes this store's underlying `SqlitePool`.
+pub fn SqliteMemoryStore.close(move me: SqliteMemoryStore) needs { std.sys.Fs } {
+    let SqliteMemoryStore { pool, default_ttl_ms } = me
+    let _ = default_ttl_ms
+    pool.close()
+}
+
+/// Returns true (SQLite memory supports project-scoped entries and queries).
+pub fn SqliteMemoryStore.supports_project_scoping(me: SqliteMemoryStore) -> bool {
+    let _ = me
+    true
+}
+
+/// Applies all pending memory schema migrations (v1..v3) and backfills missing `memory_id`s
+/// for databases upgraded from 2.3.0 (`sqlx-0.8`).
+pub fn SqliteMemoryStore.migrate(me: SqliteMemoryStore) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let steps = memory_sql_migrations()
+    run_sqlite_migrations(me.pool, MEM_REGISTRY_TABLE, steps.view_of(), .Some("memory_entries"), .Memory)?
+    // Backfill NULL memory_ids (e.g. from pre-v3 databases) inside a transaction.
+    me.pool.with_tx(.Memory, MEM_SQL_CODE) { mut db =>
+        let missing = db_query_params(
+            mut db,
+            "SELECT id, content_text FROM memory_entries WHERE memory_id IS NULL",
+            [],
+            .Memory,
+            MEM_SQL_CODE,
+        )?
+        let i: u64 = 0
+        while i < missing.len() {
+            let rid = row_i64(missing, i, 0)
+            let mid = "mem-${std.sync.next_unique_id()}"
+            let _ = db_exec_params(
+                mut db,
+                "UPDATE memory_entries SET memory_id = ?1 WHERE id = ?2",
+                [bsqlite.OwnedVal.text(mid), .Int(rid)],
+                .Memory,
+                MEM_SQL_CODE,
+            )?
+            i += 1
+        }
+    }?
+}
+
+/// Returns the highest applied migration version for this memory database.
+pub fn SqliteMemoryStore.schema_version(me: SqliteMemoryStore) -> i64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    sqlite_schema_version(me.pool, MEM_REGISTRY_TABLE, .Memory)?
+}
+
+/// Executes a lightweight `SELECT 1` health check against the SQLite database.
+pub fn SqliteMemoryStore.health_check(me: SqliteMemoryStore) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let _ = me.pool.query("SELECT 1", [], .Memory, MEM_SQL_CODE)?
+}
+
+priv fn mem_delete_row_with_fts(
+    mut db: bsqlite.Database,
+    row_id: i64,
+    content_text: view str,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO memory_entries_fts(memory_entries_fts, rowid, content_text) VALUES('delete', ?1, ?2)",
+        [.Int(row_id), bsqlite.OwnedVal.text(content_text.to_owned())],
+        .Memory,
+        MEM_SQL_CODE,
+    )?
+    let _ = db_exec_params(
+        mut db,
+        "DELETE FROM memory_entries WHERE id = ?1",
+        [.Int(row_id)],
+        .Memory,
+        MEM_SQL_CODE,
+    )?
+}
+
+priv fn mem_insert_entries_at(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    project_id: Option<str>,
+    entries: Vec<badk_core.MemoryEntry>,
+    explicit_expires_at_ms: Option<i64>,
+    now_ms: i64,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Memory, MEM_SQL_CODE) { mut db =>
+        for entry in entries {
+            let mem_id = if entry.id.is_empty() {
+                "mem-${std.sync.next_unique_id()}"
+            } else {
+                entry.id.clone()
+            }
+            let exp_ms: Option<i64> = match explicit_expires_at_ms {
+                .Some(e) => .Some(e)
+                .None => match me.default_ttl_ms {
+                    .Some(ttl) => .Some(badk_core.saturating_add_i64_u64(now_ms, ttl))
+                    .None => .None
+                }
+            }
+            let plain = badk_memory.content_to_plain_text(entry.content)
+            let indexed = build_indexed_text(plain)
+            let ts_str = badk_core.UtcTimestamp.from_millis(entry.timestamp_ms).to_rfc3339()
+            let content_json = entry.content.to_json_value().encode()
+            // Remove previous entry with same (app_name, user_id, memory_id) if re-inserted.
+            let old = db_query_params(
+                mut db,
+                "SELECT id, content_text FROM memory_entries WHERE app_name = ?1 AND user_id = ?2 AND memory_id = ?3",
+                [
+                    bsqlite.OwnedVal.text(app_name.to_owned()),
+                    bsqlite.OwnedVal.text(user_id.to_owned()),
+                    bsqlite.OwnedVal.text(mem_id),
+                ],
+                .Memory,
+                MEM_SQL_CODE,
+            )?
+            let oi: u64 = 0
+            while oi < old.len() {
+                mem_delete_row_with_fts(mut db, row_i64(old, oi, 0), row_str(old, oi, 1))?
+                oi += 1
+            }
+            let ins = db_returning_params(
+                mut db,
+                "INSERT INTO memory_entries (app_name, user_id, session_id, content, content_text, author, timestamp, project_id, memory_id, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
+                [
+                    bsqlite.OwnedVal.text(app_name.to_owned()),
+                    bsqlite.OwnedVal.text(user_id.to_owned()),
+                    bsqlite.OwnedVal.text(session_id.to_owned()),
+                    bsqlite.OwnedVal.text(content_json),
+                    bsqlite.OwnedVal.text(indexed),
+                    bsqlite.OwnedVal.text(entry.author.clone()),
+                    bsqlite.OwnedVal.text(ts_str),
+                    opt_text_val(project_id.clone()),
+                    bsqlite.OwnedVal.text(mem_id),
+                    opt_int_val(exp_ms),
+                ],
+                .Memory,
+                MEM_SQL_CODE,
+            )?
+            if !ins.is_empty() {
+                let rid = row_i64(ins, 0, 0)
+                let _ = db_exec_params(
+                    mut db,
+                    "INSERT INTO memory_entries_fts(rowid, content_text) VALUES (?1, ?2)",
+                    [.Int(rid), bsqlite.OwnedVal.text(indexed)],
+                    .Memory,
+                    MEM_SQL_CODE,
+                )?
+            }
+        }
+    }?
+}
+
+/// Adds session entries to global (non-project) memory at explicit timestamp `now_ms`.
+pub fn SqliteMemoryStore.add_session_at(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    entries: Vec<badk_core.MemoryEntry>,
+    expires_at_ms: Option<i64>,
+    now_ms: i64,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    mem_insert_entries_at(me, app_name, user_id, session_id, .None, entries, expires_at_ms, now_ms)?
+}
+
+/// Adds session entries to global memory using host clock.
+pub fn SqliteMemoryStore.add_session(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    entries: Vec<badk_core.MemoryEntry>,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let now_ms = badk_core.SystemClock.new().now_host().millis
+    mem_insert_entries_at(me, app_name, user_id, session_id, .None, entries, .None, now_ms)?
+}
+
+/// Adds a single direct entry to global memory using host clock.
+pub fn SqliteMemoryStore.add_entry(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    entry: badk_core.MemoryEntry,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let now_ms = badk_core.SystemClock.new().now_host().millis
+    mem_insert_entries_at(me, app_name, user_id, MEM_DIRECT_SESSION, .None, [entry.clone()], .None, now_ms)?
+}
+
+/// Identifies a project-scoped memory partition `(app_name, user_id, project_id)`.
+@derive(Eq)
+pub struct SqliteMemoryProjectScope {
+    pub app_name: str
+    pub user_id: str
+    pub project_id: str
+}
+
+/// Adds entries to a specific project scope at `now_ms`.
+pub fn SqliteMemoryStore.add_session_to_project_at(
+    me: SqliteMemoryStore,
+    proj: SqliteMemoryProjectScope,
+    session_id: view str,
+    entries: Vec<badk_core.MemoryEntry>,
+    expires_at_ms: Option<i64>,
+    now_ms: i64,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    validate_memory_project_id(proj.project_id)?
+    mem_insert_entries_at(
+        me,
+        proj.app_name,
+        proj.user_id,
+        session_id,
+        .Some(proj.project_id.clone()),
+        entries,
+        expires_at_ms,
+        now_ms,
+    )?
+}
+
+/// Adds a single entry to `project_id` using host clock.
+pub fn SqliteMemoryStore.add_entry_to_project(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    project_id: view str,
+    entry: badk_core.MemoryEntry,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    validate_memory_project_id(project_id)?
+    let now_ms = badk_core.SystemClock.new().now_host().millis
+    mem_insert_entries_at(
+        me,
+        app_name,
+        user_id,
+        MEM_DIRECT_SESSION,
+        .Some(project_id.to_owned()),
+        [entry.clone()],
+        .None,
+        now_ms,
+    )?
+}
+
+priv fn decode_memory_content(raw: view str) -> badk_core.Content {
+    match (try badk_core.JsonValue.parse(raw)) {
+        .Ok(jv) => match (try badk_core.Content.from_json_value(jv)) {
+            .Ok(c) => c
+            .Err(_) => badk_core.Content.with_text(.User, raw)
+        }
+        .Err(_) => badk_core.Content.with_text(.User, raw)
+    }
+}
+
+priv fn parse_memory_ts_ms(raw: view str) -> i64 {
+    match badk_core.UtcTimestamp.parse_rfc3339(raw) {
+        .Some(ts) => ts.millis
+        .None => {
+            let parsed: Option<i64> = try std.num.parse_i64(raw.to_owned())
+            parsed ?? 0
+        }
+    }
+}
+
+/// Searches memory entries at explicit `now_ms` using per-term quoted FTS5 queries merged by
+/// `(overlap DESC, timestamp_ms DESC)`, honoring `project_id` isolation, `min_score`, and expiry.
+pub fn SqliteMemoryStore.search_at(
+    me: SqliteMemoryStore,
+    req: SqliteMemorySearchRequest,
+    now_ms: i64,
+) -> badk_core.MemorySearchResponse needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let limit = req.limit ?? 10u64
+    if limit == 0 {
+        return badk_core.MemorySearchResponse { entries: [] }
+    }
+    let words = extract_fts_terms(req.query, true, true)
+    if words.is_empty() {
+        words = extract_fts_terms(req.query, true, false)
+    }
+    if words.is_empty() {
+        return badk_core.MemorySearchResponse { entries: [] }
+    }
+    let min_score = req.min_score ?? 0.0
+    let total_words = words.len().to_f64()
+
+    me.pool.with_db(.Memory) { mut db =>
+        let row_idx: Map<i64, u64> = Map.new()
+        let overlaps: Vec<i64> = []
+        let timestamps: Vec<i64> = []
+        let entries: Vec<badk_core.MemoryEntry> = []
+
+        let has_proj = req.project_id.is_some()
+        let proj_str = req.project_id.clone() ?? ""
+
+        for w in words {
+            let quoted = "\"${w}\""
+            let rows: bsqlite.RowSet = if has_proj {
+                db_query_params(
+                    mut db,
+                    "SELECT m.id, m.memory_id, m.author, m.timestamp, m.content FROM memory_entries m JOIN memory_entries_fts f ON f.rowid = m.id WHERE memory_entries_fts MATCH ?1 AND m.app_name = ?2 AND m.user_id = ?3 AND (m.project_id IS NULL OR m.project_id = ?4) AND (m.expires_at IS NULL OR m.expires_at > ?5)",
+                    [
+                        bsqlite.OwnedVal.text(quoted),
+                        bsqlite.OwnedVal.text(req.app_name.clone()),
+                        bsqlite.OwnedVal.text(req.user_id.clone()),
+                        bsqlite.OwnedVal.text(proj_str),
+                        .Int(now_ms),
+                    ],
+                    .Memory,
+                    MEM_SQL_CODE,
+                )?
+            } else {
+                db_query_params(
+                    mut db,
+                    "SELECT m.id, m.memory_id, m.author, m.timestamp, m.content FROM memory_entries m JOIN memory_entries_fts f ON f.rowid = m.id WHERE memory_entries_fts MATCH ?1 AND m.app_name = ?2 AND m.user_id = ?3 AND m.project_id IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?4)",
+                    [
+                        bsqlite.OwnedVal.text(quoted),
+                        bsqlite.OwnedVal.text(req.app_name.clone()),
+                        bsqlite.OwnedVal.text(req.user_id.clone()),
+                        .Int(now_ms),
+                    ],
+                    .Memory,
+                    MEM_SQL_CODE,
+                )?
+            }
+            let i: u64 = 0
+            while i < rows.len() {
+                let rid = row_i64(rows, i, 0)
+                if row_idx.get_cloned(rid) is .Some(pos) {
+                    overlaps[pos] = overlaps[pos] + 1
+                } else {
+                    let pos = entries.len()
+                    row_idx.insert(rid, pos)
+                    overlaps.push(1)
+                    let ts_ms = parse_memory_ts_ms(row_str(rows, i, 3))
+                    timestamps.push(ts_ms)
+                    entries.push(badk_core.MemoryEntry {
+                        id: row_opt_str(rows, i, 1) ?? "row-${rid}"
+                        content: decode_memory_content(row_str(rows, i, 4))
+                        author: row_str(rows, i, 2)
+                        timestamp_ms: ts_ms
+                        metadata: Map.new()
+                    })
+                }
+                i += 1
+            }
+        }
+
+        let n = entries.len()
+        let order: Vec<u64> = Vec.with_capacity(n)
+        let oi: u64 = 0
+        while oi < n {
+            if overlaps[oi].to_f64() / total_words >= min_score {
+                order.push(oi)
+            }
+            oi += 1
+        }
+        let m = order.len()
+        let a: u64 = 0
+        while a < m {
+            let b = a + 1
+            while b < m {
+                let ia = order[a]
+                let ib = order[b]
+                let swap = overlaps[ib] > overlaps[ia]
+                    || (overlaps[ib] == overlaps[ia] && timestamps[ib] > timestamps[ia])
+                if swap {
+                    order[a] = ib
+                    order[b] = ia
+                }
+                b += 1
+            }
+            a += 1
+        }
+        let take = std.num.min(limit, m)
+        let out: Vec<badk_core.MemoryEntry> = Vec.with_capacity(take)
+        let k: u64 = 0
+        while k < take {
+            out.push(entries[order[k]].clone())
+            k += 1
+        }
+        badk_core.MemorySearchResponse { entries: out }
+    }?
+}
+
+/// Searches memory entries using host clock.
+pub fn SqliteMemoryStore.search(
+    me: SqliteMemoryStore,
+    req: SqliteMemorySearchRequest,
+) -> badk_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let now_ms = badk_core.SystemClock.new().now_host().millis
+    me.search_at(req, now_ms)?
+}
+
+/// Deletes every memory entry belonging to `(app_name, user_id)` and returns the deleted count.
+pub fn SqliteMemoryStore.delete_user(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Memory, MEM_SQL_CODE) { mut db =>
+        let rows = db_query_params(
+            mut db,
+            "SELECT id, content_text FROM memory_entries WHERE app_name = ?1 AND user_id = ?2",
+            [bsqlite.OwnedVal.text(app_name.to_owned()), bsqlite.OwnedVal.text(user_id.to_owned())],
+            .Memory,
+            MEM_SQL_CODE,
+        )?
+        let i: u64 = 0
+        while i < rows.len() {
+            mem_delete_row_with_fts(mut db, row_i64(rows, i, 0), row_str(rows, i, 1))?
+            i += 1
+        }
+        rows.len()
+    }?
+}
+
+/// Exports every memory entry of `(app_name, user_id)` ordered by `(timestamp, id)`.
+pub fn SqliteMemoryStore.export_user(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+) -> Vec<ExportedUserMemory> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let rows = me.pool.query(
+        "SELECT session_id, project_id, memory_id, content, author, timestamp, expires_at FROM memory_entries WHERE app_name = ?1 AND user_id = ?2 ORDER BY timestamp ASC, id ASC",
+        [bsqlite.OwnedVal.text(app_name.to_owned()), bsqlite.OwnedVal.text(user_id.to_owned())],
+        .Memory,
+        MEM_SQL_CODE,
+    )?
+    let out: Vec<ExportedUserMemory> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        let sess = row_str(rows, i, 0)
+        let sess_opt: Option<str> = if sess == MEM_DIRECT_SESSION { .None } else { .Some(sess) }
+        out.push(ExportedUserMemory {
+            entry: badk_core.MemoryEntry {
+                id: row_opt_str(rows, i, 2) ?? ""
+                content: decode_memory_content(row_str(rows, i, 3))
+                author: row_str(rows, i, 4)
+                timestamp_ms: parse_memory_ts_ms(row_str(rows, i, 5))
+                metadata: Map.new()
+            }
+            session_id: sess_opt
+            project_id: row_opt_str(rows, i, 1)
+            expires_at_ms: row_opt_i64(rows, i, 6)
+        })
+        i += 1
+    }
+    out
+}
+
+/// Deletes all memory entries for `(app_name, user_id, session_id)`.
+pub fn SqliteMemoryStore.delete_session(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Memory, MEM_SQL_CODE) { mut db =>
+        let rows = db_query_params(
+            mut db,
+            "SELECT id, content_text FROM memory_entries WHERE app_name = ?1 AND user_id = ?2 AND session_id = ?3",
+            [
+                bsqlite.OwnedVal.text(app_name.to_owned()),
+                bsqlite.OwnedVal.text(user_id.to_owned()),
+                bsqlite.OwnedVal.text(session_id.to_owned()),
+            ],
+            .Memory,
+            MEM_SQL_CODE,
+        )?
+        let i: u64 = 0
+        while i < rows.len() {
+            mem_delete_row_with_fts(mut db, row_i64(rows, i, 0), row_str(rows, i, 1))?
+            i += 1
+        }
+        rows.len()
+    }?
+}
+
+/// Deletes one memory entry by `memory_id`, returning number of deleted rows (0 or 1).
+pub fn SqliteMemoryStore.delete_memory(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    memory_id: view str,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Memory, MEM_SQL_CODE) { mut db =>
+        let rows = db_query_params(
+            mut db,
+            "SELECT id, content_text FROM memory_entries WHERE app_name = ?1 AND user_id = ?2 AND memory_id = ?3",
+            [
+                bsqlite.OwnedVal.text(app_name.to_owned()),
+                bsqlite.OwnedVal.text(user_id.to_owned()),
+                bsqlite.OwnedVal.text(memory_id.to_owned()),
+            ],
+            .Memory,
+            MEM_SQL_CODE,
+        )?
+        let i: u64 = 0
+        while i < rows.len() {
+            mem_delete_row_with_fts(mut db, row_i64(rows, i, 0), row_str(rows, i, 1))?
+            i += 1
+        }
+        rows.len()
+    }?
+}
+
+priv fn delete_matching_and_terms(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    project_id: Option<str>,
+    query: view str,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    if fts5_match_query(query).is_none() {
+        return 0
+    }
+    let terms = extract_fts_terms(query, true, false)
+    if terms.is_empty() {
+        return 0
+    }
+    let need = terms.len()
+    me.pool.with_tx(.Memory, MEM_SQL_CODE) { mut db =>
+        let hits: Map<i64, u64> = Map.new()
+        let texts: Map<i64, str> = Map.new()
+        let ids: Vec<i64> = []
+        for t in terms {
+            let quoted = "\"${t}\""
+            let rows: bsqlite.RowSet = match project_id {
+                .Some(pid) => db_query_params(
+                    mut db,
+                    "SELECT m.id, m.content_text FROM memory_entries m JOIN memory_entries_fts f ON f.rowid = m.id WHERE memory_entries_fts MATCH ?1 AND m.app_name = ?2 AND m.user_id = ?3 AND m.project_id = ?4",
+                    [
+                        bsqlite.OwnedVal.text(quoted),
+                        bsqlite.OwnedVal.text(app_name.to_owned()),
+                        bsqlite.OwnedVal.text(user_id.to_owned()),
+                        bsqlite.OwnedVal.text(pid),
+                    ],
+                    .Memory,
+                    MEM_SQL_CODE,
+                )?
+                .None => db_query_params(
+                    mut db,
+                    "SELECT m.id, m.content_text FROM memory_entries m JOIN memory_entries_fts f ON f.rowid = m.id WHERE memory_entries_fts MATCH ?1 AND m.app_name = ?2 AND m.user_id = ?3 AND m.project_id IS NULL",
+                    [
+                        bsqlite.OwnedVal.text(quoted),
+                        bsqlite.OwnedVal.text(app_name.to_owned()),
+                        bsqlite.OwnedVal.text(user_id.to_owned()),
+                    ],
+                    .Memory,
+                    MEM_SQL_CODE,
+                )?
+            }
+            let i: u64 = 0
+            while i < rows.len() {
+                let rid = row_i64(rows, i, 0)
+                if hits.get_cloned(rid) is .Some(c) {
+                    hits.insert(rid, c + 1)
+                } else {
+                    hits.insert(rid, 1)
+                    texts.insert(rid, row_str(rows, i, 1))
+                    ids.push(rid)
+                }
+                i += 1
+            }
+        }
+        let deleted: u64 = 0
+        for rid in ids {
+            if (hits.get_cloned(rid) ?? 0) == need {
+                let txt = texts.get_cloned(rid) ?? ""
+                mem_delete_row_with_fts(mut db, rid, txt)?
+                deleted += 1
+            }
+        }
+        deleted
+    }?
+}
+
+/// Deletes global (non-project) entries matching EVERY significant word of `query`.
+pub fn SqliteMemoryStore.delete_entries(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    query: view str,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    delete_matching_and_terms(me, app_name, user_id, .None, query)?
+}
+
+/// Deletes entries inside `proj` matching EVERY significant word of `query`.
+pub fn SqliteMemoryStore.delete_entries_in_project(
+    me: SqliteMemoryStore,
+    proj: SqliteMemoryProjectScope,
+    query: view str,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    delete_matching_and_terms(me, proj.app_name, proj.user_id, .Some(proj.project_id.clone()), query)?
+}
+
+/// Deletes every memory entry in `project_id` for `(app_name, user_id)`.
+pub fn SqliteMemoryStore.delete_project(
+    me: SqliteMemoryStore,
+    app_name: view str,
+    user_id: view str,
+    project_id: view str,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Memory, MEM_SQL_CODE) { mut db =>
+        let rows = db_query_params(
+            mut db,
+            "SELECT id, content_text FROM memory_entries WHERE app_name = ?1 AND user_id = ?2 AND project_id = ?3",
+            [
+                bsqlite.OwnedVal.text(app_name.to_owned()),
+                bsqlite.OwnedVal.text(user_id.to_owned()),
+                bsqlite.OwnedVal.text(project_id.to_owned()),
+            ],
+            .Memory,
+            MEM_SQL_CODE,
+        )?
+        let i: u64 = 0
+        while i < rows.len() {
+            mem_delete_row_with_fts(mut db, row_i64(rows, i, 0), row_str(rows, i, 1))?
+            i += 1
+        }
+        rows.len()
+    }?
+}
+
+/// Removes all expired memory entries (`expires_at <= now_ms`) and returns the deleted count.
+pub fn SqliteMemoryStore.purge_expired_at(
+    me: SqliteMemoryStore,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs } fails { badk_core.AdkError } {
+    me.pool.with_tx(.Memory, MEM_SQL_CODE) { mut db =>
+        let rows = db_query_params(
+            mut db,
+            "SELECT id, content_text FROM memory_entries WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+            [.Int(now_ms)],
+            .Memory,
+            MEM_SQL_CODE,
+        )?
+        let i: u64 = 0
+        while i < rows.len() {
+            mem_delete_row_with_fts(mut db, row_i64(rows, i, 0), row_str(rows, i, 1))?
+            i += 1
+        }
+        rows.len()
+    }?
+}
+
+/// Removes all expired memory entries using host clock.
+pub fn SqliteMemoryStore.purge_expired(
+    me: SqliteMemoryStore,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    me.purge_expired_at(badk_core.SystemClock.new().now_host().millis)?
+}
+
+/// Imports memory entries from a JSON file (`[{content, author, timestamp?, app_name?, user_id?}]`).
+pub fn SqliteMemoryStore.import_json(
+    me: SqliteMemoryStore,
+    path: view str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let raw = try { std.sys.Fs.read_text(path.to_owned())? } catch {
+        _ => fail badk_core.AdkError.memory("file not found or unreadable: ${path}")
+    }
+    let jv = try { badk_core.JsonValue.parse(raw)? } catch {
+        _ => fail badk_core.AdkError.memory("JSON parse error in ${path}")
+    }
+    let items_list = match jv.inner {
+        .List { items } => items
+        _ => fail badk_core.AdkError.memory("JSON root must be an array in ${path}")
+    }
+    let now_ms = badk_core.SystemClock.new().now_host().millis
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < std.buf.len(items_list) {
+        let obj = badk_core.JsonValue.from_raw(std.buf.get(items_list, i).clone())
+        let author = (obj.get_cloned("author") ?? badk_core.JsonValue.null()).as_str()
+            ?? fail badk_core.AdkError.memory("missing author in imported memory entry")
+        let cv = obj.get_cloned("content")
+            ?? fail badk_core.AdkError.memory("missing content in imported memory entry")
+        let content: badk_core.Content = match cv.as_str() {
+            .Some(s) => badk_core.Content.with_text(.User, s)
+            .None => match (try badk_core.Content.from_json_value(cv)) {
+                .Ok(c) => c
+                .Err(_) => badk_core.Content.with_text(.User, cv.encode())
+            }
+        }
+        let ts_ms: i64 = match obj.get_cloned("timestamp") {
+            .Some(tv) => match tv.as_str() {
+                .Some(s) => parse_memory_ts_ms(s)
+                .None => tv.as_i64() ?? now_ms
+            }
+            .None => now_ms
+        }
+        let app_name = (obj.get_cloned("app_name") ?? badk_core.JsonValue.null()).as_str() ?? "__import__"
+        let user_id = (obj.get_cloned("user_id") ?? badk_core.JsonValue.null()).as_str() ?? "__import__"
+        let entry = badk_core.MemoryEntry {
+            id: "mem-${std.sync.next_unique_id()}"
+            content
+            author
+            timestamp_ms: ts_ms
+            metadata: Map.new()
+        }
+        mem_insert_entries_at(me, app_name, user_id, "__import__", .None, [move entry], .None, now_ms)?
+        count += 1
+        i += 1
+    }
+    count
+}
+
+/// GDPR export of all memory entries for `subj_scope` across all listed `app_names` and `user_ids`.
+pub fn SqliteMemoryStore.export_subject(
+    me: SqliteMemoryStore,
+    subj_scope: badk_core.SubjectScope,
+) -> badk_core.JsonValue needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let uids = subj_scope.user_ids()
+    let items: Vec<badk_core.JsonValue> = []
+    for app in subj_scope.app_names {
+        for uid in uids {
+            let exported = me.export_user(app, uid)?
+            for um in exported {
+                let keys: Vec<str> = ["appName", "userId", "id", "author", "timestampMs", "content"]
+                let vals: Vec<badk_core.JsonValue> = [
+                    badk_core.JsonValue.from_str(app),
+                    badk_core.JsonValue.from_str(uid),
+                    badk_core.JsonValue.from_str(um.entry.id),
+                    badk_core.JsonValue.from_str(um.entry.author),
+                    badk_core.JsonValue.from_i64(um.entry.timestamp_ms),
+                    um.entry.content.to_json_value(),
+                ]
+                if um.session_id is .Some(sid) {
+                    keys.push("sessionId")
+                    vals.push(badk_core.JsonValue.from_str(sid))
+                }
+                if um.project_id is .Some(pid) {
+                    keys.push("projectId")
+                    vals.push(badk_core.JsonValue.from_str(pid))
+                }
+                items.push(badk_core.JsonValue.from_entries(move keys, move vals))
+            }
+        }
+    }
+    badk_core.JsonValue.from_list(move items)
+}
+
+/// GDPR erasure of all memory entries for `subj_scope` across all listed `app_names` and `user_ids`.
+pub fn SqliteMemoryStore.erase_subject(
+    me: SqliteMemoryStore,
+    subj_scope: badk_core.SubjectScope,
+) -> badk_core.StoreErasure needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let uids = subj_scope.user_ids()
+    let deleted: u64 = 0
+    for app in subj_scope.app_names {
+        for uid in uids {
+            deleted += me.delete_user(app, uid)?
+        }
+    }
+    badk_core.StoreErasure.deleted(deleted)
+}
+
+priv fn open_sqlite_memory_ch(url_or_path: str) -> std.sync.Channel<SqliteMemoryStore> needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let store = SqliteMemoryStore.new(url_or_path)?
+    errdefer store.close()
+    store.migrate()?
+    let ch: std.sync.Channel<SqliteMemoryStore> = std.sync.Channel.new(1)
+    put_sqlite_memory_ch(ch, move store)
+    ch
+}
+
+priv fn take_sqlite_memory_ch(ch: std.sync.Channel<SqliteMemoryStore>) -> SqliteMemoryStore fails { badk_core.AdkError } {
+    ch.recv() ?? fail badk_core.AdkError.new(.Memory, .Unavailable, "storage.sqlite.pool_closed", "SQLite memory layer closed")
+}
+
+priv fn put_sqlite_memory_ch(ch: std.sync.Channel<SqliteMemoryStore>, move store: SqliteMemoryStore) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<SqliteMemoryStore>(ch, move store) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => item.close()
+            std.sync.SendError.Closed { item } => item.close()
+        }
+    }
+}
+
+priv fn close_sqlite_memory_ch(move ch: std.sync.Channel<SqliteMemoryStore>) needs { std.sys.Fs } {
+    let items = std.sync.Channel.into_vec<SqliteMemoryStore>(move ch)
+    for store in move items { store.close() }
+}
+
+/// Shareable `badk_core.MemoryService` layer backed by `SqliteMemoryStore`.
+pub layer SqliteMemoryStoreLayer(
+    url_or_path: str,
+): badk_core.MemoryService needs { std.sys.Fs, std.sys.Clock } fails { badk_core.AdkError } {
+    let ch: std.sync.Channel<SqliteMemoryStore> = open_sqlite_memory_ch(url_or_path)?
+    defer close_sqlite_memory_ch(move ch)
+    fn add_entries(
+        app_name: badk_core.AppName,
+        user_id: badk_core.UserId,
+        entries: Vec<badk_core.MemoryEntry>,
+    ) fails { badk_core.AdkError } {
+        let store = take_sqlite_memory_ch(ch)?
+        defer put_sqlite_memory_ch(ch, move store)
+        store.add_session(app_name.as_str_view(), user_id.as_str_view(), MEM_DIRECT_SESSION, entries)?
+    }
+    fn search(req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse fails { badk_core.AdkError } {
+        let store = take_sqlite_memory_ch(ch)?
+        defer put_sqlite_memory_ch(ch, move store)
+        store.search(SqliteMemorySearchRequest {
+            app_name: req.app_name.to_str()
+            user_id: req.user_id.to_str()
+            query: req.query.clone()
+            limit: .Some(req.limit)
+            min_score: .None
+            project_id: .None
+        })?
+    }
+}
+
+/// Conformance harness layer verifying `SqliteMemoryStore` against `badk_core.run_subject_data_store_conformance`.
+pub layer SqliteMemorySubjectDataHarness(
+    db_path: str,
+): badk_core.SubjectDataStoreHarness needs { std.sys.Fs, std.sys.Clock } {
+    fn open() -> badk_core.SubjectDataStoreHandle fails { badk_core.AdkError } {
+        let st = SqliteMemoryStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        badk_core.SubjectDataStoreHandle { id: std.sync.next_unique_id() }
+    }
+    fn close(handle: badk_core.SubjectDataStoreHandle) {
+        let _ = handle
+    }
+    fn seed(app_name: str, user_id: str) -> () fails { badk_core.AdkError } {
+        let st = SqliteMemoryStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        st.add_entry(
+            app_name,
+            user_id,
+            badk_core.MemoryEntry {
+                id: "seed-${std.sync.next_unique_id()}"
+                content: badk_core.Content.with_text(.User, "subject memory seed record for ${user_id}")
+                author: "user"
+                timestamp_ms: 1700000000000
+                metadata: Map.new()
+            },
+        )?
+    }
+    fn visible(app_name: str, user_id: str) -> u64 fails { badk_core.AdkError } {
+        let st = SqliteMemoryStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        st.export_user(app_name, user_id)?.len()
+    }
+    fn export(handle: badk_core.SubjectDataStoreHandle, subj_scope: badk_core.SubjectScope) -> badk_core.JsonValue fails { badk_core.AdkError } {
+        let _ = handle
+        let st = SqliteMemoryStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        st.export_subject(subj_scope)?
+    }
+    fn erase(handle: badk_core.SubjectDataStoreHandle, subj_scope: badk_core.SubjectScope) -> badk_core.StoreErasure fails { badk_core.AdkError } {
+        let _ = handle
+        let st = SqliteMemoryStore.new(db_path)?
+        defer st.close()
+        st.migrate()?
+        st.erase_subject(subj_scope)?
+    }
+}

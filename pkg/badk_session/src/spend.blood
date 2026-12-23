@@ -1,0 +1,192 @@
+/// Pure SQL schema, migrations, covering indexes, limit checks, and whole-vs-split sum
+/// evaluators for `SqliteSpendLedger` and `PostgresSpendLedger`.
+namespace badk_session
+
+/// Registry table name for spend ledger schema migrations.
+pub const SPEND_REGISTRY_TABLE: str = "_adk_spend_migrations"
+
+/// Stored state name for an unsettled reservation.
+pub const SPEND_STATE_RESERVED: str = "reserved"
+/// Stored state name for a committed spend entry.
+pub const SPEND_STATE_COMMITTED: str = "committed"
+/// Stored state name for a released reservation.
+pub const SPEND_STATE_RELEASED: str = "released"
+
+/// Partial covering index on committed spend entries (kept out of versioned migrations for 3.0 compatibility).
+pub const SPEND_INDEX_COMMITTED_NAME: str = "adk_spend_entries_committed"
+/// DDL creating the committed partial covering index.
+pub const SPEND_INDEX_COMMITTED_DDL: str = "CREATE INDEX IF NOT EXISTS adk_spend_entries_committed ON adk_spend_entries (org, settled_at_us, agent, vendor, committed_micro_usd) WHERE state = 'committed'"
+
+/// Partial covering index on reserved spend entries.
+pub const SPEND_INDEX_RESERVED_NAME: str = "adk_spend_entries_reserved"
+/// DDL creating the reserved partial covering index.
+pub const SPEND_INDEX_RESERVED_DDL: str = "CREATE INDEX IF NOT EXISTS adk_spend_entries_reserved ON adk_spend_entries (org, expires_at_us, agent, vendor, reserved_micro_usd) WHERE state = 'reserved'"
+
+/// SQLite covering-index consumption query (committed in window + live holds).
+pub const SPEND_SQLITE_CONSUMED: str = "SELECT (SELECT COALESCE(SUM(committed_micro_usd), 0) FROM adk_spend_entries WHERE state = 'committed' AND org = ?3 AND settled_at_us >= ?1 AND (?4 IS NULL OR agent = ?4) AND (?5 IS NULL OR vendor = ?5)) + (SELECT COALESCE(SUM(reserved_micro_usd), 0) FROM adk_spend_entries WHERE state = 'reserved' AND org = ?3 AND expires_at_us > ?2 AND (?4 IS NULL OR agent = ?4) AND (?5 IS NULL OR vendor = ?5)) AS consumed"
+
+/// SQLite covering-index committed spend query.
+pub const SPEND_SQLITE_SPENT: str = "SELECT COALESCE(SUM(committed_micro_usd), 0) AS spent FROM adk_spend_entries WHERE state = 'committed' AND settled_at_us >= ?1 AND org = ?2 AND (?3 IS NULL OR agent = ?3) AND (?4 IS NULL OR vendor = ?4)"
+
+/// PostgreSQL covering-index consumption query (committed in window + live holds).
+pub const SPEND_PG_CONSUMED: str = "SELECT ((SELECT COALESCE(SUM(committed_micro_usd), 0) FROM adk_spend_entries WHERE state = 'committed' AND org = $3 AND settled_at_us >= $1 AND ($4::TEXT IS NULL OR agent = $4) AND ($5::TEXT IS NULL OR vendor = $5)) + (SELECT COALESCE(SUM(reserved_micro_usd), 0) FROM adk_spend_entries WHERE state = 'reserved' AND org = $3 AND expires_at_us > $2 AND ($4::TEXT IS NULL OR agent = $4) AND ($5::TEXT IS NULL OR vendor = $5)))::BIGINT AS consumed"
+
+/// PostgreSQL covering-index committed spend query.
+pub const SPEND_PG_SPENT: str = "SELECT COALESCE(SUM(committed_micro_usd), 0)::BIGINT AS spent FROM adk_spend_entries WHERE state = 'committed' AND settled_at_us >= $1 AND org = $2 AND ($3::TEXT IS NULL OR agent = $3) AND ($4::TEXT IS NULL OR vendor = $4)"
+
+/// Returns the forward-only SQLite migration steps for `adk_spend_entries`.
+pub fn spend_sqlite_migrations() -> Vec<SqlMigrationStep> {
+    [
+        SqlMigrationStep.new(
+            1,
+            "create spend ledger entries",
+            "CREATE TABLE IF NOT EXISTS adk_spend_entries (id TEXT PRIMARY KEY, org TEXT NOT NULL, agent TEXT, vendor TEXT, state TEXT NOT NULL, reserved_micro_usd INTEGER NOT NULL, committed_micro_usd INTEGER, created_at_us INTEGER NOT NULL, expires_at_us INTEGER NOT NULL, settled_at_us INTEGER); CREATE INDEX IF NOT EXISTS adk_spend_entries_org_state ON adk_spend_entries (org, state);",
+        ),
+    ]
+}
+
+/// Returns the forward-only PostgreSQL migration steps for `adk_spend_orgs` and `adk_spend_entries`.
+pub fn spend_pg_migrations() -> Vec<SqlMigrationStep> {
+    [
+        SqlMigrationStep.new(
+            1,
+            "create spend ledger entries",
+            "CREATE TABLE IF NOT EXISTS adk_spend_orgs (org TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS adk_spend_entries (id TEXT PRIMARY KEY, org TEXT NOT NULL, agent TEXT, vendor TEXT, state TEXT NOT NULL, reserved_micro_usd BIGINT NOT NULL, committed_micro_usd BIGINT, created_at_us BIGINT NOT NULL, expires_at_us BIGINT NOT NULL, settled_at_us BIGINT); CREATE INDEX IF NOT EXISTS adk_spend_entries_org_state ON adk_spend_entries (org, state);",
+        ),
+    ]
+}
+
+/// Builds a `spend.ledger_unavailable` error.
+pub fn spend_unavailable(reason: view str) -> badk_core.AdkError {
+    (badk_core.SpendError.Unavailable { reason: reason.to_owned() }).to_adk_error()
+}
+
+/// Converts a `u64` micro-USD amount to signed `i64` for SQL storage, rejecting overflow.
+pub fn spend_stored_amount(amount_micro_usd: u64) -> i64 fails { badk_core.AdkError } {
+    if amount_micro_usd > badk_core.MAX_TIMESTAMP_MS.to_u64() {
+        fail (badk_core.SpendError.AmountTooLarge { amount: amount_micro_usd }).to_adk_error()
+    }
+    amount_micro_usd.to_i64()
+}
+
+/// Returns the inclusive window start in microseconds (`MIN_TIMESTAMP_MS` for `Lifetime`).
+pub fn spend_window_start_micros(period: badk_core.SpendPeriod, now: badk_core.UtcTimestamp) -> i64 {
+    match period.window_start(now) {
+        .Some(start) => timestamp_to_micros(start)
+        .None => badk_core.MIN_TIMESTAMP_MS
+    }
+}
+
+/// Computes `now + ttl_ms` in microseconds (saturating).
+pub fn spend_expires_at_micros(now: badk_core.UtcTimestamp, ttl_ms: u64) -> i64 {
+    timestamp_to_micros(now.add_millis_saturating(ttl_ms))
+}
+
+/// Checks whether `consumed + requested > limit.max_micro_usd`, returning a structured
+/// `SpendError.LimitExceeded` error when exceeded.
+pub fn spend_limit_exceeded(
+    limit: badk_core.SpendLimit,
+    consumed: i64,
+    requested: u64,
+) -> Option<badk_core.AdkError> {
+    let consumed_u64: u64 = if consumed < 0 { 0 } else { consumed.to_u64() }
+    if badk_core.spend_sat_add_u64(consumed_u64, requested) > limit.max_micro_usd {
+        .Some((badk_core.SpendError.LimitExceeded {
+            limit: limit.key.clone()
+            max_micro_usd: limit.max_micro_usd
+            consumed_micro_usd: consumed_u64
+            requested_micro_usd: requested
+        }).to_adk_error())
+    } else {
+        .None
+    }
+}
+
+/// Pure spend entry record for verifying whole-table vs split covering-index consumption sums.
+@derive(Eq)
+pub struct SpendSumEntry {
+    pub org: str
+    pub agent: Option<str>
+    pub vendor: Option<str>
+    pub state: str
+    pub reserved: i64
+    pub committed: Option<i64>
+    pub expires_at: i64
+    pub settled_at: Option<i64>
+}
+
+/// Pure spend query scope for verifying whole-table vs split covering-index consumption sums.
+@derive(Eq)
+pub struct SpendSumScope {
+    pub org: str
+    pub agent: Option<str>
+    pub vendor: Option<str>
+    pub window_start: i64
+    pub now: i64
+}
+
+priv fn opt_str_matches(filter: Option<str>, actual: Option<str>) -> bool {
+    match filter {
+        .None => true
+        .Some(f) => match actual {
+            .Some(a) => f == a
+            .None => false
+        }
+    }
+}
+
+/// Evaluates the single-pass whole-table `WHOLE_CONSUMED` sum over `entries`.
+pub fn eval_spend_consumed_whole(entries: [SpendSumEntry], scope: SpendSumScope) -> i64 {
+    let total: i64 = 0
+    let i: u64 = 0
+    while i < entries.len {
+        let e = entries[i]
+        if e.org == scope.org
+            && opt_str_matches(scope.agent, e.agent)
+            && opt_str_matches(scope.vendor, e.vendor)
+        {
+            if e.state == "committed" {
+                if e.settled_at is .Some(sat) {
+                    if sat >= scope.window_start {
+                        total += e.committed ?? 0
+                    }
+                }
+            } else if e.state == "reserved" && e.expires_at > scope.now {
+                total += e.reserved
+            }
+        }
+        i += 1
+    }
+    total
+}
+
+/// Evaluates the split partial-covering-index `CONSUMED` sum (committed index + reserved index).
+pub fn eval_spend_consumed_split(entries: [SpendSumEntry], scope: SpendSumScope) -> i64 {
+    let committed_sum: i64 = 0
+    let reserved_sum: i64 = 0
+    let i: u64 = 0
+    while i < entries.len {
+        let e = entries[i]
+        if e.state == "committed"
+            && e.org == scope.org
+            && opt_str_matches(scope.agent, e.agent)
+            && opt_str_matches(scope.vendor, e.vendor)
+        {
+            if e.settled_at is .Some(sat) {
+                if sat >= scope.window_start {
+                    committed_sum += e.committed ?? 0
+                }
+            }
+        }
+        if e.state == "reserved"
+            && e.org == scope.org
+            && e.expires_at > scope.now
+            && opt_str_matches(scope.agent, e.agent)
+            && opt_str_matches(scope.vendor, e.vendor)
+        {
+            reserved_sum += e.reserved
+        }
+        i += 1
+    }
+    committed_sum + reserved_sum
+}

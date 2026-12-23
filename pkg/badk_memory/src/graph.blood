@@ -1,5 +1,39 @@
-/// Bi-temporal knowledge graph memory (`valid_from/to` + `tx_from/to`).
+/// Bi-temporal knowledge graph memory (`GraphMemoryService`) with entities, typed relations,
+/// observations, episodic turn log, profile cards, bi-temporal supersession, and backward-compatible
+/// `GraphNode`/`GraphEdge` snapshot APIs (`caps: []`).
 namespace badk_memory
+
+/// Sentinel query used by realtime runners at session start to request the compact profile card.
+pub const PROFILE_QUERY: str = "session context"
+
+/// Default registry table name for SQL-backed knowledge-graph migrations.
+pub const KG_REGISTRY_TABLE: str = "_adk_kg_migrations"
+
+/// Default bounded episodic scan window matching upstream `WINDOW = 200`.
+pub const KG_EPISODIC_WINDOW: u64 = 200
+
+/// Returns the 3 canonical SQLite knowledge-graph migration steps from upstream `adk-memory`.
+pub fn kg_migrations() -> Vec<MigrationStep> {
+    [
+        MigrationStep.new(
+            1,
+            "create bi-temporal knowledge-graph + episodic tables",
+            "CREATE TABLE IF NOT EXISTS kg_entities (app_name TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT NOT NULL, entity_type TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (app_name, user_id, name));CREATE TABLE IF NOT EXISTS kg_observations (id INTEGER PRIMARY KEY AUTOINCREMENT, app_name TEXT NOT NULL, user_id TEXT NOT NULL, entity_name TEXT NOT NULL, content TEXT NOT NULL, valid_from TEXT NOT NULL, valid_to TEXT);CREATE INDEX IF NOT EXISTS idx_kg_obs ON kg_observations(app_name, user_id, entity_name);CREATE TABLE IF NOT EXISTS kg_relations (id INTEGER PRIMARY KEY AUTOINCREMENT, app_name TEXT NOT NULL, user_id TEXT NOT NULL, source TEXT NOT NULL, relation_type TEXT NOT NULL, target TEXT NOT NULL, valid_from TEXT NOT NULL, valid_to TEXT);CREATE INDEX IF NOT EXISTS idx_kg_rel ON kg_relations(app_name, user_id);CREATE TABLE IF NOT EXISTS kg_episodic (id INTEGER PRIMARY KEY AUTOINCREMENT, app_name TEXT NOT NULL, user_id TEXT NOT NULL, session_id TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, timestamp TEXT NOT NULL);CREATE INDEX IF NOT EXISTS idx_kg_epi ON kg_episodic(app_name, user_id);",
+        ),
+        MigrationStep.new(
+            2,
+            "add memory_id and expires_at to the episodic log",
+            "ALTER TABLE kg_episodic ADD COLUMN memory_id TEXT;ALTER TABLE kg_episodic ADD COLUMN expires_at INTEGER;UPDATE kg_episodic SET memory_id = lower(hex(randomblob(16))) WHERE memory_id IS NULL;CREATE INDEX IF NOT EXISTS idx_kg_epi_memory_id ON kg_episodic(app_name, user_id, memory_id);CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
+        ),
+        MigrationStep.new(
+            3,
+            "keep the artifacts an episodic turn refers to",
+            "ALTER TABLE kg_episodic ADD COLUMN artifacts TEXT;",
+        ),
+    ]
+}
+
+// ─── Legacy low-level bi-temporal node/edge types (100% backward compatible) ───
 
 /// Node in a bi-temporal knowledge graph.
 @derive(Eq)
@@ -42,15 +76,467 @@ pub fn GraphEdge.active_at(e: GraphEdge, valid_at_ms: i64, tx_at_ms: i64) -> boo
     in_interval(valid_at_ms, e.valid_from_ms, e.valid_to_ms) && in_interval(tx_at_ms, e.tx_from_ms, e.tx_to_ms)
 }
 
-/// Pure bi-temporal graph memory store keeping full assertion history.
+// ─── Upstream public knowledge-graph data model ──────────────────────────────
+
+/// A single fact attached to an entity.
+@derive(Eq)
+pub struct Observation {
+    pub id: i64
+    pub content: str
+    pub valid_from: badk_core.UtcTimestamp
+}
+
+/// An entity with its currently-valid observations.
+@derive(Eq)
+pub struct Entity {
+    pub name: str
+    pub entity_type: str
+    pub observations: Vec<Observation>
+}
+
+/// A typed edge between two entities.
+@derive(Eq)
+pub struct Relation {
+    pub id: i64
+    pub source: str
+    pub relation_type: str
+    pub target: str
+}
+
+/// An entity plus its current relations and relevance score.
+@derive(Eq)
+pub struct GraphSearchResult {
+    pub entity: Entity
+    pub relations: Vec<Relation>
+    pub score: f64
+}
+
+/// Input for `GraphMemoryService.create_entities`.
+@derive(Eq)
+pub struct CreateEntityInput {
+    pub name: str
+    pub entity_type: str
+    pub observations: Vec<str>
+}
+
+/// Constructs a `CreateEntityInput` (use `"general"` as default `entity_type` when unspecified).
+pub fn CreateEntityInput.new(
+    name: view str,
+    entity_type: view str,
+    move observations: Vec<str>,
+) -> CreateEntityInput {
+    let et = if entity_type.is_empty() { "general" } else { entity_type.to_owned() }
+    CreateEntityInput { name: name.to_owned(), entity_type: et, observations }
+}
+
+/// Decodes `CreateEntityInput` from JSON (defaulting `entity_type` to `"general"` and `observations` to `[]`).
+pub fn CreateEntityInput.from_json_value(v: badk_core.JsonValue) -> CreateEntityInput fails { badk_core.AdkError } {
+    let .Some(nv) = v.get_cloned("name") else {
+        fail badk_core.AdkError.invalid_input(.Memory, "memory.graph.invalid_entity", "missing CreateEntityInput.name")
+    }
+    let .Some(name) = nv.as_str() else {
+        fail badk_core.AdkError.invalid_input(.Memory, "memory.graph.invalid_entity", "expected string for name")
+    }
+    let entity_type: str = match v.get_cloned("entity_type") {
+        .Some(ev) => ev.as_str() ?? "general"
+        .None => "general"
+    }
+    let observations: Vec<str> = []
+    if v.get_cloned("observations") is .Some(ov) {
+        let n = ov.len()
+        let i: u64 = 0
+        while i < n {
+            if ov.at_cloned(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    observations.push(move s)
+                }
+            }
+            i += 1
+        }
+    }
+    CreateEntityInput { name, entity_type, observations }
+}
+
+/// Input for `GraphMemoryService.create_relations`.
+@derive(Eq)
+pub struct CreateRelationInput {
+    pub source: str
+    pub relation_type: str
+    pub target: str
+}
+
+/// Constructs a `CreateRelationInput`.
+pub fn CreateRelationInput.new(
+    source: view str,
+    relation_type: view str,
+    target: view str,
+) -> CreateRelationInput {
+    CreateRelationInput {
+        source: source.to_owned()
+        relation_type: relation_type.to_owned()
+        target: target.to_owned()
+    }
+}
+
+// ─── Internal relational rows ────────────────────────────────────────────────
+
+@derive(Eq)
+priv struct KgEntityRow {
+    priv app_name: str
+    priv user_id: str
+    priv name: str
+    priv entity_type: str
+    priv updated_at: badk_core.UtcTimestamp
+    priv seq: u64
+}
+
+@derive(Eq)
+priv struct KgObservationRow {
+    priv id: i64
+    priv app_name: str
+    priv user_id: str
+    priv entity_name: str
+    priv content: str
+    priv valid_from: badk_core.UtcTimestamp
+    priv valid_to: Option<badk_core.UtcTimestamp>
+}
+
+@derive(Eq)
+priv struct KgRelationRow {
+    priv id: i64
+    priv app_name: str
+    priv user_id: str
+    priv source: str
+    priv relation_type: str
+    priv target: str
+    priv valid_from: badk_core.UtcTimestamp
+    priv valid_to: Option<badk_core.UtcTimestamp>
+}
+
+@derive(Eq)
+priv struct KgEpisodicRow {
+    priv id: i64
+    priv app_name: str
+    priv user_id: str
+    priv session_id: str
+    priv author: str
+    priv text: str
+    priv artifacts: Vec<ArtifactReference>
+    priv timestamp: badk_core.UtcTimestamp
+    priv memory_id: str
+    priv expires_at: Option<badk_core.UtcTimestamp>
+}
+
+// ─── Graph tokenization & sentence rendering ─────────────────────────────────
+
+priv fn is_graph_stopword(w: view str) -> bool {
+    match w {
+        "the" | "and" | "you" | "your" | "yours" | "for" | "with" | "what" | "that" | "this"
+        | "are" | "was" | "has" | "have" | "had" | "about" | "when" | "where" | "which" | "will"
+        | "can" | "did" | "does" | "into" | "from" | "they" | "them" | "our" | "but" | "not"
+        | "any" | "all" | "know" | "tell" | "there" | "their" | "would" | "should" | "could"
+        | "been" | "were" | "who" => true
+        _ => false
+    }
+}
+
+priv fn graph_is_unicode_alnum(cp: u32) -> bool {
+    match std.text.Char.check(cp) {
+        .Some(ch) => std.text.is_alphanumeric(ch)
+        .None => false
+    }
+}
+
+/// Splits a free-text query into sorted, deduplicated lowercase content tokens (`len >= 3`,
+/// stopwords dropped), falling back to the trimmed lowercase query when empty.
+pub fn graph_tokenize(query: view str) -> Vec<str> {
+    let lower = lowercase_unicode(query)
+    let raw_tokens: Vec<str> = []
+    let cur: str = ""
+    for cp in lower.chars() {
+        if graph_is_unicode_alnum(cp) {
+            std.text.push_scalar(mut cur, cp)
+        } else if !cur.is_empty() {
+            if cur.len() >= 3 && !is_graph_stopword(cur) {
+                raw_tokens.push(cur.clone())
+            }
+            cur = ""
+        }
+    }
+    if !cur.is_empty() && cur.len() >= 3 && !is_graph_stopword(cur) {
+        raw_tokens.push(cur)
+    }
+    raw_tokens.sort()
+    let tokens: Vec<str> = []
+    for tok in raw_tokens {
+        if tokens.is_empty() || tokens[tokens.len() - 1] != tok {
+            tokens.push(tok.clone())
+        }
+    }
+    if tokens.is_empty() {
+        let trimmed = lower.trim()
+        if !trimmed.is_empty() {
+            tokens.push(move trimmed)
+        }
+    }
+    tokens
+}
+
+/// Renders a `GraphSearchResult` as a single compact line of fact text.
+pub fn result_to_sentence(r: GraphSearchResult) -> str {
+    let s: str = "${r.entity.name} (${r.entity.entity_type})"
+    if !r.entity.observations.is_empty() {
+        let obs_texts: Vec<str> = Vec.with_capacity(r.entity.observations.len())
+        for o in r.entity.observations {
+            obs_texts.push(o.content.clone())
+        }
+        s.push(": ")
+        s.push(std.text.join(obs_texts, "; "))
+    }
+    for rel in r.relations {
+        s.push(" | ${rel.source} -[${rel.relation_type}]-> ${rel.target}")
+    }
+    s
+}
+
+priv fn cmp_entity_name_asc(a: Entity, b: Entity) -> Ordering {
+    badk_core.conformance_cmp_bytes(a.name, b.name)
+}
+
+priv fn cmp_graph_result_desc(a: GraphSearchResult, b: GraphSearchResult) -> Ordering {
+    if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@derive(Eq)
+priv struct ScoredEpisodic {
+    priv overlap: u64
+    priv row_id: i64
+    priv entry: MemoryEntry
+}
+
+priv fn cmp_episodic_desc(a: ScoredEpisodic, b: ScoredEpisodic) -> Ordering {
+    if a.overlap > b.overlap {
+        .Less
+    } else if a.overlap < b.overlap {
+        .Greater
+    } else if a.row_id > b.row_id {
+        .Less
+    } else if a.row_id < b.row_id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_entity_updated_desc(a: KgEntityRow, b: KgEntityRow) -> Ordering {
+    if a.updated_at.millis > b.updated_at.millis {
+        .Less
+    } else if a.updated_at.millis < b.updated_at.millis {
+        .Greater
+    } else if a.seq > b.seq {
+        .Less
+    } else if a.seq < b.seq {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_kg_user_memory_oldest_first(a: UserMemory, b: UserMemory) -> Ordering {
+    if a.entry.timestamp.millis < b.entry.timestamp.millis {
+        .Less
+    } else if a.entry.timestamp.millis > b.entry.timestamp.millis {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn role_from_author(author: view str) -> badk_core.Role {
+    badk_core.Role.from_str(author) ?? .Model
+}
+
+priv fn row_to_episodic_entry(row: KgEpisodicRow) -> MemoryEntry {
+    let parts: Vec<badk_core.Part> = []
+    if !row.text.is_empty() {
+        parts.push(.Text { text: row.text.clone() })
+    }
+    for art in row.artifacts {
+        parts.push(art.to_part())
+    }
+    let content = badk_core.Content { role: role_from_author(row.author), parts }
+    MemoryEntry {
+        id: .Some(row.memory_id.clone())
+        content
+        author: row.author.clone()
+        timestamp: row.timestamp
+        expires_at: row.expires_at
+    }
+}
+
+// ─── GraphMemoryService ──────────────────────────────────────────────────────
+
+/// Pure bi-temporal knowledge-graph memory service (`caps: []`).
+///
+/// Combines:
+/// - Full upstream knowledge-graph operations (`create_entities`, `create_relations`,
+///   `add_observations`, `invalidate_observation`, `invalidate_relation`, `delete_entities`,
+///   `entity_count`, `search_nodes`, `open_nodes`, `read_graph`, `profile_card`, `migrate`),
+/// - Full `MemoryService` trait implementation (episodic log, hybrid search, profile card,
+///   GDPR `export_user` / `delete_user`, expiry/TTL), and
+/// - Legacy bi-temporal `GraphNode` / `GraphEdge` snapshot methods for backward compatibility.
 @derive(Eq)
 pub struct GraphMemoryService {
     priv nodes: Vec<GraphNode>
     priv edges: Vec<GraphEdge>
+    priv kg_entities: Vec<KgEntityRow>
+    priv kg_observations: Vec<KgObservationRow>
+    priv kg_relations: Vec<KgRelationRow>
+    priv kg_episodic: Vec<KgEpisodicRow>
+    priv next_obs_id: i64
+    priv next_rel_id: i64
+    priv next_epi_id: i64
+    priv next_seq: u64
+    priv schema_version: i64
+    priv profile_entities: u64
+    priv profile_observations: u64
+    priv default_ttl_ms: Option<u64>
+    priv now_ms: i64
 }
 
 /// Constructs an empty `GraphMemoryService`.
-pub fn GraphMemoryService.new() -> GraphMemoryService { GraphMemoryService { nodes: [], edges: [] } }
+pub fn GraphMemoryService.new() -> GraphMemoryService {
+    GraphMemoryService {
+        nodes: []
+        edges: []
+        kg_entities: []
+        kg_observations: []
+        kg_relations: []
+        kg_episodic: []
+        next_obs_id: 1
+        next_rel_id: 1
+        next_epi_id: 1
+        next_seq: 1
+        schema_version: 0
+        profile_entities: 12
+        profile_observations: 5
+        default_ttl_ms: .None
+        now_ms: badk_core.conformance_base_time().millis
+    }
+}
+
+/// Overrides how many entities and observations per entity the profile card includes.
+pub fn GraphMemoryService.with_profile_budget(
+    move g: GraphMemoryService,
+    entities: u64,
+    observations_per_entity: u64,
+) -> GraphMemoryService {
+    GraphMemoryService {
+        nodes: g.nodes
+        edges: g.edges
+        kg_entities: g.kg_entities
+        kg_observations: g.kg_observations
+        kg_relations: g.kg_relations
+        kg_episodic: g.kg_episodic
+        next_obs_id: g.next_obs_id
+        next_rel_id: g.next_rel_id
+        next_epi_id: g.next_epi_id
+        next_seq: g.next_seq
+        schema_version: g.schema_version
+        profile_entities: entities
+        profile_observations: observations_per_entity
+        default_ttl_ms: g.default_ttl_ms
+        now_ms: g.now_ms
+    }
+}
+
+/// Configures a default TTL (in milliseconds) for episodic turns written without an expiry.
+pub fn GraphMemoryService.with_default_ttl_ms(
+    move g: GraphMemoryService,
+    ttl_ms: u64,
+) -> GraphMemoryService {
+    GraphMemoryService {
+        nodes: g.nodes
+        edges: g.edges
+        kg_entities: g.kg_entities
+        kg_observations: g.kg_observations
+        kg_relations: g.kg_relations
+        kg_episodic: g.kg_episodic
+        next_obs_id: g.next_obs_id
+        next_rel_id: g.next_rel_id
+        next_epi_id: g.next_epi_id
+        next_seq: g.next_seq
+        schema_version: g.schema_version
+        profile_entities: g.profile_entities
+        profile_observations: g.profile_observations
+        default_ttl_ms: .Some(ttl_ms)
+        now_ms: g.now_ms
+    }
+}
+
+/// Sets the initial logical clock timestamp for deterministic tests.
+pub fn GraphMemoryService.with_now(
+    move g: GraphMemoryService,
+    now: badk_core.UtcTimestamp,
+) -> GraphMemoryService {
+    GraphMemoryService {
+        nodes: g.nodes
+        edges: g.edges
+        kg_entities: g.kg_entities
+        kg_observations: g.kg_observations
+        kg_relations: g.kg_relations
+        kg_episodic: g.kg_episodic
+        next_obs_id: g.next_obs_id
+        next_rel_id: g.next_rel_id
+        next_epi_id: g.next_epi_id
+        next_seq: g.next_seq
+        schema_version: g.schema_version
+        profile_entities: g.profile_entities
+        profile_observations: g.profile_observations
+        default_ttl_ms: g.default_ttl_ms
+        now_ms: now.millis
+    }
+}
+
+/// Returns the service's current logical timestamp.
+pub fn GraphMemoryService.now(g: GraphMemoryService) -> badk_core.UtcTimestamp {
+    badk_core.UtcTimestamp.from_millis(g.now_ms)
+}
+
+/// Updates the service's logical timestamp.
+pub fn GraphMemoryService.set_now(mut g: GraphMemoryService, now: badk_core.UtcTimestamp) {
+    g.now_ms = now.millis
+}
+
+/// Advances the service's logical clock by `delta_ms` milliseconds.
+pub fn GraphMemoryService.advance_ms(mut g: GraphMemoryService, delta_ms: u64) {
+    g.now_ms = badk_core.saturating_add_i64_u64(g.now_ms, delta_ms)
+}
+
+/// Applies knowledge-graph schema migrations idempotently, recording version 3.
+pub fn GraphMemoryService.migrate(mut g: GraphMemoryService) -> () fails { badk_core.AdkError } {
+    let steps = kg_migrations()
+    let max_v: i64 = if steps.is_empty() { 0 } else { steps[steps.len() - 1].version }
+    if g.schema_version > max_v {
+        fail badk_core.AdkError.memory(
+            "schema version mismatch: database is at v${g.schema_version} but code only knows up to v${max_v}. Upgrade your ADK version.",
+        )
+    }
+    g.schema_version = max_v
+}
+
+/// Returns the applied migration version of this `GraphMemoryService`.
+pub fn GraphMemoryService.schema_version(g: GraphMemoryService) -> i64 {
+    g.schema_version
+}
+
+// ─── Legacy GraphNode / GraphEdge APIs (preserved 100%) ──────────────────────
 
 /// Asserts a new node version, closing `tx_to_ms` on any open prior version with the same `id`.
 pub fn GraphMemoryService.upsert_node(mut g: GraphMemoryService, move node: GraphNode) {
@@ -137,3 +623,780 @@ pub fn GraphMemoryService.outgoing_at(g: GraphMemoryService, node_id: view str, 
 pub fn GraphMemoryService.all_nodes(g: GraphMemoryService) -> Vec<GraphNode> { g.nodes.clone() }
 /// Returns all edge versions for persistence/checkpointers.
 pub fn GraphMemoryService.all_edges(g: GraphMemoryService) -> Vec<GraphEdge> { g.edges.clone() }
+
+// ─── Upstream Knowledge-Graph Operations ─────────────────────────────────────
+
+/// Creates entities, merging observations into any that already exist. Returns the names touched.
+pub fn GraphMemoryService.create_entities(
+    mut g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+    move inputs: Vec<CreateEntityInput>,
+) -> Vec<str> {
+    let now = badk_core.UtcTimestamp.from_millis(g.now_ms)
+    let touched: Vec<str> = Vec.with_capacity(inputs.len())
+    for input in inputs {
+        let updated = false
+        let i: u64 = 0
+        while i < g.kg_entities.len() {
+            let cur = g.kg_entities[i]
+            if cur.app_name == app_name && cur.user_id == user_id && cur.name == input.name {
+                let seq = g.next_seq
+                g.next_seq += 1
+                let replaced = KgEntityRow {
+                    app_name: cur.app_name.clone()
+                    user_id: cur.user_id.clone()
+                    name: cur.name.clone()
+                    entity_type: input.entity_type.clone()
+                    updated_at: now
+                    seq
+                }
+                let _ = std.mem.replace(mut g.kg_entities[i], move replaced)
+                updated = true
+                break
+            }
+            i += 1
+        }
+        if !updated {
+            let seq = g.next_seq
+            g.next_seq += 1
+            g.kg_entities.push(KgEntityRow {
+                app_name: app_name.to_owned()
+                user_id: user_id.to_owned()
+                name: input.name.clone()
+                entity_type: input.entity_type.clone()
+                updated_at: now
+                seq
+            })
+        }
+        for content in input.observations {
+            let oid = g.next_obs_id
+            g.next_obs_id += 1
+            g.kg_observations.push(KgObservationRow {
+                id: oid
+                app_name: app_name.to_owned()
+                user_id: user_id.to_owned()
+                entity_name: input.name.clone()
+                content: content.clone()
+                valid_from: now
+                valid_to: .None
+            })
+        }
+        touched.push(input.name.clone())
+    }
+    touched
+}
+
+/// Adds typed relations and returns their new stable ids.
+pub fn GraphMemoryService.create_relations(
+    mut g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+    move inputs: Vec<CreateRelationInput>,
+) -> Vec<i64> {
+    let now = badk_core.UtcTimestamp.from_millis(g.now_ms)
+    let ids: Vec<i64> = Vec.with_capacity(inputs.len())
+    for input in inputs {
+        let rid = g.next_rel_id
+        g.next_rel_id += 1
+        g.kg_relations.push(KgRelationRow {
+            id: rid
+            app_name: app_name.to_owned()
+            user_id: user_id.to_owned()
+            source: input.source.clone()
+            relation_type: input.relation_type.clone()
+            target: input.target.clone()
+            valid_from: now
+            valid_to: .None
+        })
+        ids.push(rid)
+    }
+    ids
+}
+
+priv fn kg_entity_exists(g: GraphMemoryService, app_name: view str, user_id: view str, name: view str) -> bool {
+    for e in g.kg_entities {
+        if e.app_name == app_name && e.user_id == user_id && e.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends observations to an existing entity, returning their ids or failing if unknown.
+pub fn GraphMemoryService.add_observations(
+    mut g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+    entity_name: view str,
+    move contents: Vec<str>,
+) -> Vec<i64> fails { badk_core.AdkError } {
+    if !kg_entity_exists(g, app_name, user_id, entity_name) {
+        fail badk_core.AdkError.memory("unknown entity: ${entity_name}")
+    }
+    let now = badk_core.UtcTimestamp.from_millis(g.now_ms)
+    let ids: Vec<i64> = Vec.with_capacity(contents.len())
+    for content in contents {
+        let oid = g.next_obs_id
+        g.next_obs_id += 1
+        g.kg_observations.push(KgObservationRow {
+            id: oid
+            app_name: app_name.to_owned()
+            user_id: user_id.to_owned()
+            entity_name: entity_name.to_owned()
+            content: content.clone()
+            valid_from: now
+            valid_to: .None
+        })
+        ids.push(oid)
+    }
+    ids
+}
+
+/// Marks an observation no longer current (stamps `valid_to`), preserving history.
+pub fn GraphMemoryService.invalidate_observation(mut g: GraphMemoryService, id: i64) {
+    let now = badk_core.UtcTimestamp.from_millis(g.now_ms)
+    let i: u64 = 0
+    while i < g.kg_observations.len() {
+        let cur = g.kg_observations[i]
+        if cur.id == id && cur.valid_to.is_none() {
+            let closed = KgObservationRow {
+                id: cur.id
+                app_name: cur.app_name.clone()
+                user_id: cur.user_id.clone()
+                entity_name: cur.entity_name.clone()
+                content: cur.content.clone()
+                valid_from: cur.valid_from
+                valid_to: .Some(now)
+            }
+            let _ = std.mem.replace(mut g.kg_observations[i], move closed)
+            break
+        }
+        i += 1
+    }
+}
+
+/// Marks a relation no longer current (stamps `valid_to`), preserving history.
+pub fn GraphMemoryService.invalidate_relation(mut g: GraphMemoryService, id: i64) {
+    let now = badk_core.UtcTimestamp.from_millis(g.now_ms)
+    let i: u64 = 0
+    while i < g.kg_relations.len() {
+        let cur = g.kg_relations[i]
+        if cur.id == id && cur.valid_to.is_none() {
+            let closed = KgRelationRow {
+                id: cur.id
+                app_name: cur.app_name.clone()
+                user_id: cur.user_id.clone()
+                source: cur.source.clone()
+                relation_type: cur.relation_type.clone()
+                target: cur.target.clone()
+                valid_from: cur.valid_from
+                valid_to: .Some(now)
+            }
+            let _ = std.mem.replace(mut g.kg_relations[i], move closed)
+            break
+        }
+        i += 1
+    }
+}
+
+/// Deletes entities and cascade-removes their observations and relations. Returns removed names.
+pub fn GraphMemoryService.delete_entities(
+    mut g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+    move names: Vec<str>,
+) -> Vec<str> {
+    let deleted: Vec<str> = []
+    for name in names {
+        let found = false
+        let kept_ent: Vec<KgEntityRow> = []
+        for e in g.kg_entities {
+            if e.app_name == app_name && e.user_id == user_id && e.name == name {
+                found = true
+            } else {
+                kept_ent.push(e.clone())
+            }
+        }
+        if !found {
+            continue
+        }
+        g.kg_entities = move kept_ent
+
+        let kept_obs: Vec<KgObservationRow> = []
+        for o in g.kg_observations {
+            if !(o.app_name == app_name && o.user_id == user_id && o.entity_name == name) {
+                kept_obs.push(o.clone())
+            }
+        }
+        g.kg_observations = move kept_obs
+
+        let kept_rel: Vec<KgRelationRow> = []
+        for r in g.kg_relations {
+            let touches = r.app_name == app_name
+                && r.user_id == user_id
+                && (r.source == name || r.target == name)
+            if !touches {
+                kept_rel.push(r.clone())
+            }
+        }
+        g.kg_relations = move kept_rel
+        deleted.push(name.clone())
+    }
+    deleted
+}
+
+/// Returns the number of entities stored for `(app_name, user_id)`.
+pub fn GraphMemoryService.entity_count(
+    g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+) -> u64 {
+    let count: u64 = 0
+    for e in g.kg_entities {
+        if e.app_name == app_name && e.user_id == user_id {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn kg_load_entities(
+    g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+    names_filter: Option<[str]>,
+) -> Vec<Entity> {
+    let entities: Vec<Entity> = []
+    for er in g.kg_entities {
+        if er.app_name != app_name || er.user_id != user_id {
+            continue
+        }
+        if names_filter is .Some(filter) {
+            let matched = false
+            let fi: u64 = 0
+            while fi < filter.len {
+                if filter[fi] == er.name {
+                    matched = true
+                    break
+                }
+                fi += 1
+            }
+            if !matched {
+                continue
+            }
+        }
+        let obs: Vec<Observation> = []
+        for o in g.kg_observations {
+            if o.app_name == app_name
+                && o.user_id == user_id
+                && o.entity_name == er.name
+                && o.valid_to.is_none()
+            {
+                obs.push(Observation {
+                    id: o.id
+                    content: o.content.clone()
+                    valid_from: o.valid_from
+                })
+            }
+        }
+        entities.push(Entity {
+            name: er.name.clone()
+            entity_type: er.entity_type.clone()
+            observations: obs
+        })
+    }
+    entities.sort_by { a, b => cmp_entity_name_asc(a, b) }
+    entities
+}
+
+priv fn kg_load_relations(
+    g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+    entity: view str,
+) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    for r in g.kg_relations {
+        if r.app_name == app_name
+            && r.user_id == user_id
+            && r.valid_to.is_none()
+            && (r.source == entity || r.target == entity)
+        {
+            out.push(Relation {
+                id: r.id
+                source: r.source.clone()
+                relation_type: r.relation_type.clone()
+                target: r.target.clone()
+            })
+        }
+    }
+    out
+}
+
+priv fn kg_load_all_relations(
+    g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    for r in g.kg_relations {
+        if r.app_name == app_name && r.user_id == user_id && r.valid_to.is_none() {
+            out.push(Relation {
+                id: r.id
+                source: r.source.clone()
+                relation_type: r.relation_type.clone()
+                target: r.target.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Scores entities against a free-text query, returning the best matches with current relations.
+pub fn GraphMemoryService.search_nodes(
+    g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+    query: view str,
+    limit: u64,
+) -> Vec<GraphSearchResult> {
+    let tokens = graph_tokenize(query)
+    let results: Vec<GraphSearchResult> = []
+    for entity in kg_load_entities(g, app_name, user_id, .None) {
+        let name = lowercase_unicode(entity.name)
+        let ty = lowercase_unicode(entity.entity_type)
+        let score: f64 = 0.0
+        for t in tokens {
+            if name.contains(t) {
+                score = score + 3.0
+            }
+            if ty.contains(t) {
+                score = score + 2.0
+            }
+            for obs in entity.observations {
+                if lowercase_unicode(obs.content).contains(t) {
+                    score = score + 1.0
+                }
+            }
+        }
+        if score > 0.0 {
+            let relations = kg_load_relations(g, app_name, user_id, entity.name)
+            results.push(GraphSearchResult { entity: entity.clone(), relations, score })
+        }
+    }
+    results.sort_by { a, b => cmp_graph_result_desc(a, b) }
+    let take = std.num.min(limit, results.len())
+    let out: Vec<GraphSearchResult> = Vec.with_capacity(take)
+    let i: u64 = 0
+    while i < take {
+        out.push(results[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Fetches specific entities by name with their current relations.
+pub fn GraphMemoryService.open_nodes(
+    g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+    names: [str],
+) -> Vec<GraphSearchResult> {
+    let out: Vec<GraphSearchResult> = []
+    for entity in kg_load_entities(g, app_name, user_id, .Some(names)) {
+        let relations = kg_load_relations(g, app_name, user_id, entity.name)
+        out.push(GraphSearchResult { entity: entity.clone(), relations, score: 1.0 })
+    }
+    out
+}
+
+/// Returns all current entities and relations for `(app_name, user_id)`.
+pub fn GraphMemoryService.read_graph(
+    g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+) -> (Vec<Entity>, Vec<Relation>) {
+    let entities = kg_load_entities(g, app_name, user_id, .None)
+    let relations = kg_load_all_relations(g, app_name, user_id)
+    (entities, relations)
+}
+
+/// Builds the always-on profile card of most-recently-updated entities with latest current observations.
+pub fn GraphMemoryService.profile_card(
+    g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+) -> str {
+    let user_rows: Vec<KgEntityRow> = []
+    for er in g.kg_entities {
+        if er.app_name == app_name && er.user_id == user_id {
+            user_rows.push(er.clone())
+        }
+    }
+    if user_rows.is_empty() {
+        return ""
+    }
+    user_rows.sort_by { a, b => cmp_entity_updated_desc(a, b) }
+    let cap = std.num.min(g.profile_entities, user_rows.len())
+    let names: Vec<str> = Vec.with_capacity(cap)
+    let i: u64 = 0
+    while i < cap {
+        names.push(user_rows[i].name.clone())
+        i += 1
+    }
+    let entities = kg_load_entities(g, app_name, user_id, .Some(names.view_of()))
+    let out: str = "[Known about the user]\n"
+    for e in entities {
+        out.push("• ${e.name} (${e.entity_type})")
+        if !e.observations.is_empty() && g.profile_observations > 0 {
+            let n_obs = e.observations.len()
+            let start = if n_obs > g.profile_observations { n_obs - g.profile_observations } else { 0u64 }
+            let recent: Vec<str> = []
+            let k = start
+            while k < n_obs {
+                recent.push(e.observations[k].content.clone())
+                k += 1
+            }
+            out.push(": ")
+            out.push(std.text.join(recent, "; "))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn kg_recall_episodic(
+    g: GraphMemoryService,
+    app_name: view str,
+    user_id: view str,
+    query: view str,
+    limit: u64,
+) -> Vec<MemoryEntry> {
+    let tokens = graph_tokenize(query)
+    let now = badk_core.UtcTimestamp.from_millis(g.now_ms)
+    let window_rows: Vec<KgEpisodicRow> = []
+    let idx = g.kg_episodic.len()
+    while idx > 0 && window_rows.len() < KG_EPISODIC_WINDOW {
+        idx -= 1
+        let row = g.kg_episodic[idx]
+        if row.app_name == app_name && row.user_id == user_id && !is_expired(row.expires_at, now) {
+            window_rows.push(row.clone())
+        }
+    }
+    let scored: Vec<ScoredEpisodic> = []
+    for row in window_rows {
+        let lc = lowercase_unicode(row.text)
+        let overlap: u64 = 0
+        for tok in tokens {
+            if lc.contains(tok) {
+                overlap += 1
+            }
+        }
+        if overlap > 0 {
+            scored.push(ScoredEpisodic {
+                overlap
+                row_id: row.id
+                entry: row_to_episodic_entry(row)
+            })
+        }
+    }
+    scored.sort_by { a, b => cmp_episodic_desc(a, b) }
+    let take = std.num.min(limit, scored.len())
+    let out: Vec<MemoryEntry> = Vec.with_capacity(take)
+    let i: u64 = 0
+    while i < take {
+        out.push(scored[i].entry.clone())
+        i += 1
+    }
+    out
+}
+
+// ─── MemoryService implementation for GraphMemoryService ─────────────────────
+
+impl MemoryService for GraphMemoryService {
+    fn add_session(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        session_id: view str,
+        move entries: Vec<MemoryEntry>,
+    ) -> () fails { badk_core.AdkError } {
+        let now = badk_core.UtcTimestamp.from_millis(g.now_ms)
+        for e in entries {
+            let text = extract_text(e.content)
+            let artifacts = artifact_references(e.content)
+            if text.is_empty() && artifacts.is_empty() {
+                continue
+            }
+            let stamped = stamp(e.clone(), g.default_ttl_ms, now)
+            let eid = g.next_epi_id
+            g.next_epi_id += 1
+            g.kg_episodic.push(KgEpisodicRow {
+                id: eid
+                app_name: app_name.to_owned()
+                user_id: user_id.to_owned()
+                session_id: session_id.to_owned()
+                author: stamped.author
+                text
+                artifacts
+                timestamp: stamped.timestamp
+                memory_id: stamped.id ?? new_memory_id()
+                expires_at: stamped.expires_at
+            })
+        }
+    }
+
+    fn search(g: GraphMemoryService, req: SearchRequest) -> SearchResponse fails { badk_core.AdkError } {
+        let limit = req.limit ?? 10u64
+        let trimmed = req.query.trim()
+        if trimmed.is_empty() || req.query == PROFILE_QUERY {
+            let card = g.profile_card(req.app_name, req.user_id)
+            if card.is_empty() {
+                return SearchResponse { memories: [] }
+            }
+            let content = badk_core.Content.with_text(.Model, card)
+            let entry = MemoryEntry.new_at(move content, "memory", badk_core.UtcTimestamp.from_millis(g.now_ms))
+            return SearchResponse { memories: [move entry] }
+        }
+
+        let memories: Vec<MemoryEntry> = []
+        for r in g.search_nodes(req.app_name, req.user_id, req.query, limit) {
+            let sentence = result_to_sentence(r)
+            let content = badk_core.Content.with_text(.Model, sentence)
+            memories.push(MemoryEntry.new_at(move content, "memory", badk_core.UtcTimestamp.from_millis(g.now_ms)))
+        }
+        if memories.len() < limit {
+            let remaining = limit - memories.len()
+            for ep in kg_recall_episodic(g, req.app_name, req.user_id, req.query, remaining) {
+                memories.push(ep.clone())
+            }
+        }
+        let take = std.num.min(limit, memories.len())
+        let out: Vec<MemoryEntry> = Vec.with_capacity(take)
+        let i: u64 = 0
+        while i < take {
+            out.push(memories[i].clone())
+            i += 1
+        }
+        SearchResponse { memories: out }
+    }
+
+    fn export_user(
+        g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+    ) -> Vec<UserMemory> fails { badk_core.AdkError } {
+        let memories: Vec<UserMemory> = []
+        for er in g.kg_entities {
+            if er.app_name == app_name && er.user_id == user_id {
+                let text = "${er.name} (${er.entity_type})"
+                memories.push(UserMemory {
+                    entry: MemoryEntry.new_at(badk_core.Content.with_text(.Model, text), "graph", er.updated_at)
+                    session_id: .None
+                    project_id: .None
+                })
+            }
+        }
+        for o in g.kg_observations {
+            if o.app_name == app_name && o.user_id == user_id {
+                let suffix: str = match o.valid_to {
+                    .Some(to) => " (until ${to.to_rfc3339()})"
+                    .None => ""
+                }
+                let text = "${o.entity_name}: ${o.content}${suffix}"
+                memories.push(UserMemory {
+                    entry: MemoryEntry.new_at(badk_core.Content.with_text(.Model, text), "graph", o.valid_from)
+                    session_id: .None
+                    project_id: .None
+                })
+            }
+        }
+        for r in g.kg_relations {
+            if r.app_name == app_name && r.user_id == user_id {
+                let suffix: str = match r.valid_to {
+                    .Some(to) => " (until ${to.to_rfc3339()})"
+                    .None => ""
+                }
+                let text = "${r.source} ${r.relation_type} ${r.target}${suffix}"
+                memories.push(UserMemory {
+                    entry: MemoryEntry.new_at(badk_core.Content.with_text(.Model, text), "graph", r.valid_from)
+                    session_id: .None
+                    project_id: .None
+                })
+            }
+        }
+        for ep in g.kg_episodic {
+            if ep.app_name == app_name && ep.user_id == user_id {
+                memories.push(UserMemory {
+                    entry: row_to_episodic_entry(ep)
+                    session_id: .Some(ep.session_id.clone())
+                    project_id: .None
+                })
+            }
+        }
+        memories.sort_by { a, b => cmp_kg_user_memory_oldest_first(a, b) }
+        memories
+    }
+
+    fn delete_user(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+    ) -> () fails { badk_core.AdkError } {
+        let kept_e: Vec<KgEntityRow> = []
+        for e in g.kg_entities {
+            if !(e.app_name == app_name && e.user_id == user_id) { kept_e.push(e.clone()) }
+        }
+        g.kg_entities = move kept_e
+
+        let kept_o: Vec<KgObservationRow> = []
+        for o in g.kg_observations {
+            if !(o.app_name == app_name && o.user_id == user_id) { kept_o.push(o.clone()) }
+        }
+        g.kg_observations = move kept_o
+
+        let kept_r: Vec<KgRelationRow> = []
+        for r in g.kg_relations {
+            if !(r.app_name == app_name && r.user_id == user_id) { kept_r.push(r.clone()) }
+        }
+        g.kg_relations = move kept_r
+
+        let kept_ep: Vec<KgEpisodicRow> = []
+        for ep in g.kg_episodic {
+            if !(ep.app_name == app_name && ep.user_id == user_id) { kept_ep.push(ep.clone()) }
+        }
+        g.kg_episodic = move kept_ep
+    }
+
+    fn delete_session(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        session_id: view str,
+    ) -> () fails { badk_core.AdkError } {
+        let kept: Vec<KgEpisodicRow> = []
+        for ep in g.kg_episodic {
+            if !(ep.app_name == app_name && ep.user_id == user_id && ep.session_id == session_id) {
+                kept.push(ep.clone())
+            }
+        }
+        g.kg_episodic = move kept
+    }
+
+    fn add_entry(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        move entry: MemoryEntry,
+    ) -> () fails { badk_core.AdkError } {
+        g.add_session(app_name, user_id, DIRECT_SESSION, [move entry])?
+    }
+
+    fn delete_entries(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        query: view str,
+    ) -> u64 fails { badk_core.AdkError } {
+        let _ = (g.now_ms, app_name, user_id, query)
+        fail badk_core.AdkError.memory("delete_entries not implemented")
+    }
+
+    fn list_recent(
+        g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        limit: u64,
+    ) -> Vec<MemoryEntry> fails { badk_core.AdkError } {
+        let _ = (g.now_ms, app_name, user_id, limit)
+        fail badk_core.AdkError.memory("list_recent not implemented")
+    }
+
+    fn delete_memory(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        memory_id: view str,
+    ) -> u64 fails { badk_core.AdkError } {
+        let removed: u64 = 0
+        let kept: Vec<KgEpisodicRow> = []
+        for ep in g.kg_episodic {
+            if ep.app_name == app_name && ep.user_id == user_id && ep.memory_id == memory_id {
+                removed += 1
+            } else {
+                kept.push(ep.clone())
+            }
+        }
+        g.kg_episodic = move kept
+        removed
+    }
+
+    fn purge_expired(mut g: GraphMemoryService) -> u64 fails { badk_core.AdkError } {
+        let now = badk_core.UtcTimestamp.from_millis(g.now_ms)
+        let removed: u64 = 0
+        let kept: Vec<KgEpisodicRow> = []
+        for ep in g.kg_episodic {
+            if is_expired(ep.expires_at, now) {
+                removed += 1
+            } else {
+                kept.push(ep.clone())
+            }
+        }
+        g.kg_episodic = move kept
+        removed
+    }
+
+    fn health_check(g: GraphMemoryService) -> () fails { badk_core.AdkError } {
+        let _ = g.now_ms
+    }
+
+    fn supports_project_scoping(g: GraphMemoryService) -> bool {
+        let _ = g.now_ms
+        false
+    }
+
+    fn add_session_to_project(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        session_id: view str,
+        project_id: view str,
+        move entries: Vec<MemoryEntry>,
+    ) -> () fails { badk_core.AdkError } {
+        let _ = (g.now_ms, app_name, user_id, session_id, project_id, entries)
+        fail project_scoping_unsupported("add_session_to_project")
+    }
+
+    fn add_entry_to_project(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        project_id: view str,
+        move entry: MemoryEntry,
+    ) -> () fails { badk_core.AdkError } {
+        let _ = (g.now_ms, app_name, user_id, project_id, entry)
+        fail project_scoping_unsupported("add_entry_to_project")
+    }
+
+    fn delete_entries_in_project(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        project_id: view str,
+        query: view str,
+    ) -> u64 fails { badk_core.AdkError } {
+        let _ = (g.now_ms, app_name, user_id, project_id, query)
+        fail project_scoping_unsupported("delete_entries_in_project")
+    }
+
+    fn delete_project(
+        mut g: GraphMemoryService,
+        app_name: view str,
+        user_id: view str,
+        project_id: view str,
+    ) -> u64 fails { badk_core.AdkError } {
+        let _ = (g.now_ms, app_name, user_id, project_id)
+        fail badk_core.AdkError.memory("delete_project not implemented")
+    }
+}

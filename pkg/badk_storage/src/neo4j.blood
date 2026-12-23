@@ -1,0 +1,471 @@
+/// Neo4j Cypher query/migration builders, HTTP Transactional Cypher wire codecs,
+/// swappable `Neo4jTransport` service seam, and `Neo4jSessionStore` / `Neo4jMemoryStore` layers.
+namespace badk_storage
+
+/// Registry node label tracking Neo4j session schema migrations.
+pub const NEO4J_SESSION_REGISTRY_LABEL: str = "_AdkSessionMigration"
+
+/// Registry node label tracking Neo4j memory schema migrations.
+pub const NEO4J_MEMORY_REGISTRY_LABEL: str = "_AdkMemoryMigration"
+
+/// Neo4j connection configuration (`bolt://`, `bolt+s://`, `neo4j://`, `neo4j+s://`).
+@derive(Eq)
+pub struct Neo4jConfig {
+    pub uri: str
+    pub username: str
+    pub database: str
+}
+
+/// Validates a Neo4j connection URI scheme.
+pub fn neo4j_validate_uri(uri: view str) -> () fails { badk_core.AdkError } {
+    let ok = uri.starts_with("bolt://") || uri.starts_with("bolt+s://") || uri.starts_with("neo4j://") || uri.starts_with("neo4j+s://")
+    if !ok {
+        fail badk_core.AdkError.invalid_input(.Session, "storage.neo4j.bad_uri", "Neo4j URI must use bolt://, bolt+s://, neo4j://, or neo4j+s://")
+    }
+}
+
+/// Compiled-in idempotent Cypher constraints and indexes for Neo4j sessions.
+pub fn neo4j_session_migration_cypher() -> Vec<str> {
+    [
+        "CREATE CONSTRAINT session_unique IF NOT EXISTS FOR (s:Session) REQUIRE (s.app_name, s.user_id, s.session_id) IS UNIQUE",
+        "CREATE INDEX event_session_ts IF NOT EXISTS FOR (e:Event) ON (e.session_id, e.timestamp_ms)",
+        "CREATE CONSTRAINT app_state_unique IF NOT EXISTS FOR (a:AppState) REQUIRE (a.app_name) IS UNIQUE",
+        "CREATE CONSTRAINT user_state_unique IF NOT EXISTS FOR (u:UserState) REQUIRE (u.app_name, u.user_id) IS UNIQUE",
+    ]
+}
+
+/// Compiled-in idempotent Cypher constraints and vector/fulltext indexes for Neo4j memory.
+pub fn neo4j_memory_migration_cypher(embedding_dims: u64) -> Vec<str> {
+    let dims = if embedding_dims == 0 { 1536u64 } else { embedding_dims }
+    [
+        "CREATE CONSTRAINT memory_entry_id IF NOT EXISTS FOR (m:MemoryEntry) REQUIRE (m.app_name, m.user_id, m.memory_id) IS UNIQUE",
+        "CREATE INDEX memory_entry_project IF NOT EXISTS FOR (m:MemoryEntry) ON (m.app_name, m.user_id, m.project_id)",
+        "CREATE FULLTEXT INDEX memory_entry_text IF NOT EXISTS FOR (m:MemoryEntry) ON EACH [m.search_text]",
+        "CREATE VECTOR INDEX memory_entry_embedding IF NOT EXISTS FOR (m:MemoryEntry) ON (m.embedding) OPTIONS {indexConfig: {`vector.dimensions`: ${dims}, `vector.similarity_function`: 'cosine'}}",
+    ]
+}
+
+/// A parameterized Cypher statement for the Neo4j wire API.
+@derive(Eq)
+pub struct CypherStatement {
+    pub statement: str
+    pub parameters: badk_core.JsonValue
+}
+
+/// Encodes a batch of `CypherStatement`s into a Neo4j HTTP Transactional Cypher API JSON payload.
+pub fn neo4j_encode_tx_request(statements: [CypherStatement]) -> badk_core.JsonValue {
+    let items: Vec<badk_core.JsonValue> = []
+    let i: u64 = 0
+    while i < statements.len() {
+        let st = statements[i].clone()
+        items.push(badk_core.JsonValue.from_entries(
+            ["statement", "parameters"],
+            [badk_core.JsonValue.from_str(st.statement), st.parameters],
+        ))
+        i += 1
+    }
+    badk_core.JsonValue.from_entries(["statements"], [badk_core.JsonValue.from_list(move items)])
+}
+
+/// Builds the canonical Cypher statement creating a `(:Session)` node linked to `(:AppState)` & `(:UserState)`.
+pub fn neo4j_create_session_cypher(id: badk_core.AdkIdentity, state_json: view str, updated_at_ms: i64) -> CypherStatement {
+    CypherStatement {
+        statement: r"CREATE (s:Session {app_name: $app_name, user_id: $user_id, session_id: $session_id, state_json: $state_json, updated_at_ms: $updated_at_ms}) MERGE (a:AppState {app_name: $app_name}) MERGE (u:UserState {app_name: $app_name, user_id: $user_id}) MERGE (s)-[:HAS_APP_STATE]->(a) MERGE (s)-[:HAS_USER_STATE]->(u) RETURN s",
+        parameters: badk_core.JsonValue.from_entries(
+            ["app_name", "user_id", "session_id", "state_json", "updated_at_ms"],
+            [
+                badk_core.JsonValue.from_str(id.app_name.as_str_view()),
+                badk_core.JsonValue.from_str(id.user_id.as_str_view()),
+                badk_core.JsonValue.from_str(id.session_id.as_str_view()),
+                badk_core.JsonValue.from_str(state_json),
+                badk_core.JsonValue.from_i64(updated_at_ms),
+            ],
+        ),
+    }
+}
+
+/// Builds the canonical Cypher statement appending a `(:Event)` node via `[:HAS_EVENT]`.
+pub fn neo4j_append_event_cypher(id: badk_core.AdkIdentity, event_id: view str, event_json: view str, seq: i64) -> CypherStatement {
+    CypherStatement {
+        statement: r"MATCH (s:Session {app_name: $app_name, user_id: $user_id, session_id: $session_id}) CREATE (s)-[:HAS_EVENT {seq: $seq}]->(e:Event {id: $event_id, payload: $event_json, seq: $seq}) RETURN e",
+        parameters: badk_core.JsonValue.from_entries(
+            ["app_name", "user_id", "session_id", "event_id", "event_json", "seq"],
+            [
+                badk_core.JsonValue.from_str(id.app_name.as_str_view()),
+                badk_core.JsonValue.from_str(id.user_id.as_str_view()),
+                badk_core.JsonValue.from_str(id.session_id.as_str_view()),
+                badk_core.JsonValue.from_str(event_id),
+                badk_core.JsonValue.from_str(event_json),
+                badk_core.JsonValue.from_i64(seq),
+            ],
+        ),
+    }
+}
+
+/// Swappable service seam for Neo4j labeled-node/relationship graph storage.
+pub shareable service Neo4jTransport {
+    fn run_schema(cypher: str) -> () fails { badk_core.AdkError }
+    fn create_node(label: str, key: str, props: badk_core.JsonValue) -> () fails { badk_core.AdkError }
+    fn merge_node(label: str, key: str, props: badk_core.JsonValue) -> () fails { badk_core.AdkError }
+    fn get_node(label: str, key: str) -> Option<badk_core.JsonValue> fails { badk_core.AdkError }
+    fn list_nodes(label: str) -> Vec<(str, badk_core.JsonValue)> fails { badk_core.AdkError }
+    fn delete_node(label: str, key: str) -> bool fails { badk_core.AdkError }
+}
+
+priv struct MemNeo4jState {
+    priv nodes: Map<str, Map<str, badk_core.JsonValue>>
+    priv schemas: Vec<str>
+}
+
+priv fn take_neo_st(ch: std.sync.Channel<MemNeo4jState>) -> MemNeo4jState fails { badk_core.AdkError } {
+    ch.recv() ?? fail badk_core.AdkError.session("neo4j transport closed")
+}
+
+priv fn put_neo_st(ch: std.sync.Channel<MemNeo4jState>, move st: MemNeo4jState) {
+    let _ = std.sync.Channel.try_send<MemNeo4jState>(ch, move st)
+}
+
+priv fn new_mem_neo_channel() -> std.sync.Channel<MemNeo4jState> {
+    let c: std.sync.Channel<MemNeo4jState> = std.sync.Channel.new(1u64)
+    let _ = std.sync.Channel.try_send<MemNeo4jState>(c, MemNeo4jState { nodes: Map.new(), schemas: [] })
+    move c
+}
+
+priv fn close_mem_neo_channel(move ch: std.sync.Channel<MemNeo4jState>) {
+    let _ = std.sync.Channel.into_vec<MemNeo4jState>(move ch)
+}
+
+/// Pure in-memory `Neo4jTransport` layer for deterministic contract and conformance tests.
+pub layer InMemoryNeo4jTransport: Neo4jTransport {
+    let ch: std.sync.Channel<MemNeo4jState> = new_mem_neo_channel()
+    defer close_mem_neo_channel(move ch)
+    fn run_schema(cypher: str) -> () fails { badk_core.AdkError } {
+        let st = take_neo_st(ch)?
+        st.schemas.push(cypher.clone())
+        put_neo_st(ch, move st)
+    }
+    fn create_node(label: str, key: str, props: badk_core.JsonValue) -> () fails { badk_core.AdkError } {
+        let st = take_neo_st(ch)?
+        let tbl = st.nodes.remove(label.clone()) ?? Map.new()
+        if tbl.contains(key.clone()) {
+            st.nodes.insert(label.clone(), move tbl)
+            put_neo_st(ch, move st)
+            fail badk_core.AdkError.new(.Session, .Conflict, "neo4j.constraint_violation", "node already exists: ${key}")
+        }
+        tbl.insert(key.clone(), props.clone())
+        st.nodes.insert(label.clone(), move tbl)
+        put_neo_st(ch, move st)
+    }
+    fn merge_node(label: str, key: str, props: badk_core.JsonValue) -> () fails { badk_core.AdkError } {
+        let st = take_neo_st(ch)?
+        let tbl = st.nodes.remove(label.clone()) ?? Map.new()
+        tbl.insert(key.clone(), props.clone())
+        st.nodes.insert(label.clone(), move tbl)
+        put_neo_st(ch, move st)
+    }
+    fn get_node(label: str, key: str) -> Option<badk_core.JsonValue> fails { badk_core.AdkError } {
+        let st = take_neo_st(ch)?
+        let res = match st.nodes.get_view(label) { .Some(t) => t.lookup(key), .None => .None }
+        put_neo_st(ch, move st)
+        res
+    }
+    fn list_nodes(label: str) -> Vec<(str, badk_core.JsonValue)> fails { badk_core.AdkError } {
+        let st = take_neo_st(ch)?
+        let out: Vec<(str, badk_core.JsonValue)> = []
+        if st.nodes.get_view(label) is .Some(t) {
+            for k in t.keys_view() {
+                if t.get_view(k.clone()) is .Some(v) { out.push((k.clone(), v.to_owned())) }
+            }
+        }
+        put_neo_st(ch, move st)
+        out
+    }
+    fn delete_node(label: str, key: str) -> bool fails { badk_core.AdkError } {
+        let st = take_neo_st(ch)?
+        let tbl = st.nodes.remove(label.clone()) ?? Map.new()
+        let existed = tbl.remove(key) is .Some(_)
+        st.nodes.insert(label.clone(), move tbl)
+        put_neo_st(ch, move st)
+        existed
+    }
+}
+
+/// Neo4j `SessionService` backed by `Neo4jTransport`.
+pub struct Neo4jSessionStore {
+    pub database: str
+}
+
+pub fn Neo4jSessionStore.migrate(store: Neo4jSessionStore) -> () needs { Neo4jTransport } fails { badk_core.AdkError } {
+    let _ = store
+    let stmts = neo4j_session_migration_cypher()
+    let i: u64 = 0
+    while i < stmts.len() { Neo4jTransport.run_schema(stmts[i].clone())?; i += 1 }
+    Neo4jTransport.merge_node(NEO4J_SESSION_REGISTRY_LABEL, "1", badk_core.JsonValue.from_entries(["version"], [badk_core.JsonValue.from_i64(1)]))?
+}
+
+priv fn neo4j_merge_tier(label: view str, key: view str, delta: Map<str, badk_core.JsonValue>) -> () needs { Neo4jTransport } fails { badk_core.AdkError } {
+    if delta.len() == 0 { return }
+    let existing = match Neo4jTransport.get_node(label.to_owned(), key.to_owned())? {
+        .Some(d) => pg_decode_state_map(d.encode())
+        .None => Map.new()
+    }
+    for k in delta.keys_view() { if delta.get_view(k.clone()) is .Some(v) { existing.insert(k.clone(), v.to_owned()) } }
+    let jv = try { badk_core.JsonValue.parse(pg_encode_state_map(existing))? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+    Neo4jTransport.merge_node(label.to_owned(), key.to_owned(), jv)?
+}
+
+priv fn neo4j_read_tier(label: view str, key: view str) -> Map<str, badk_core.JsonValue> needs { Neo4jTransport } fails { badk_core.AdkError } {
+    match Neo4jTransport.get_node(label.to_owned(), key.to_owned())? {
+        .Some(d) => pg_decode_state_map(d.encode())
+        .None => Map.new()
+    }
+}
+
+pub fn Neo4jSessionStore.create(store: Neo4jSessionStore, id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord
+    needs { Neo4jTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let (app_d, user_d, sess_st) = pg_split_state_tiers(initial_state)?
+    let st_jv = try { badk_core.JsonValue.parse(pg_encode_state_map(sess_st))? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+    let props = badk_core.JsonValue.from_entries(
+        ["app_name", "user_id", "session_id", "state", "updated_at_ms", "event_seq"],
+        [
+            badk_core.JsonValue.from_str(id.app_name.as_str_view()),
+            badk_core.JsonValue.from_str(id.user_id.as_str_view()),
+            badk_core.JsonValue.from_str(id.session_id.as_str_view()),
+            move st_jv,
+            badk_core.JsonValue.from_i64(1),
+            badk_core.JsonValue.from_i64(0),
+        ],
+    )
+    let _ = try { Neo4jTransport.create_node("Session", mongo_sess_id_key(id), props)? } catch {
+        e => {
+            if e.category == .Conflict { fail badk_core.AdkError.new(.Session, .Conflict, "session.already_exists", "session already exists") }
+            fail e
+        }
+    }
+    neo4j_merge_tier("AppState", id.app_name.as_str_view(), app_d)?
+    neo4j_merge_tier("UserState", "${id.app_name.as_str_view()}|${id.user_id.as_str_view()}", user_d)?
+    let app_st = neo4j_read_tier("AppState", id.app_name.as_str_view())?
+    let user_st = neo4j_read_tier("UserState", "${id.app_name.as_str_view()}|${id.user_id.as_str_view()}")?
+    badk_core.SessionRecord { identity: id.clone(), state: pg_merge_tiers(app_st, user_st, sess_st), events: badk_core.HistoryLog.new(), updated_at_ms: 1 }
+}
+
+pub fn Neo4jSessionStore.get(store: Neo4jSessionStore, id: badk_core.AdkIdentity) -> badk_core.SessionRecord
+    needs { Neo4jTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let sk = mongo_sess_id_key(id)
+    let .Some(node) = Neo4jTransport.get_node("Session", sk)? else {
+        fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+    }
+    let sess_st = match node.get_cloned("state") { .Some(v) => pg_decode_state_map(v.encode()), .None => Map.new() }
+    let upd = match node.get_cloned("updated_at_ms") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    let app_st = neo4j_read_tier("AppState", id.app_name.as_str_view())?
+    let user_st = neo4j_read_tier("UserState", "${id.app_name.as_str_view()}|${id.user_id.as_str_view()}")?
+    let all_ev = Neo4jTransport.list_nodes("Event")?
+    let ordered: Vec<(i64, badk_core.Event)> = []
+    let prefix = "${sk}|"
+    let i: u64 = 0
+    while i < all_ev.len() {
+        if all_ev[i].0.starts_with(prefix) {
+            let seq = match all_ev[i].1.get_cloned("_seq") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            ordered.push((seq, pg_decode_event_json(all_ev[i].1.clone())))
+        }
+        i += 1
+    }
+    ordered.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+    let hist = badk_core.HistoryLog.new()
+    let j: u64 = 0
+    while j < ordered.len() { hist.append(ordered[j].1.clone()); j += 1 }
+    badk_core.SessionRecord { identity: id.clone(), state: pg_merge_tiers(app_st, user_st, sess_st), events: hist, updated_at_ms: upd }
+}
+
+pub fn Neo4jSessionStore.list(store: Neo4jSessionStore, app_name: badk_core.AppName, user_id: badk_core.UserId) -> Vec<badk_core.SessionSummary>
+    needs { Neo4jTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let nodes = Neo4jTransport.list_nodes("Session")?
+    let evs = Neo4jTransport.list_nodes("Event")?
+    let out: Vec<badk_core.SessionSummary> = []
+    let i: u64 = 0
+    while i < nodes.len() {
+        let d = nodes[i].1.clone()
+        let a = match d.get_cloned("app_name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let u = match d.get_cloned("user_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if a == app_name.as_str_view() && u == user_id.as_str_view() {
+            let sid_s = match d.get_cloned("session_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let upd = match d.get_cloned("updated_at_ms") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            let eprefix = "${nodes[i].0}|"
+            let cnt: u64 = 0
+            let ei: u64 = 0
+            while ei < evs.len() { if evs[ei].0.starts_with(eprefix) { cnt += 1 }; ei += 1 }
+            let sid = storage_parse_session_id(sid_s)?
+            out.push(badk_core.SessionSummary {
+                identity: badk_core.AdkIdentity.new(app_name.clone(), user_id.clone(), move sid),
+                event_count: cnt,
+                updated_at_ms: upd,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn Neo4jSessionStore.delete(store: Neo4jSessionStore, id: badk_core.AdkIdentity) -> () needs { Neo4jTransport } fails { badk_core.AdkError } {
+    let _ = store
+    let sk = mongo_sess_id_key(id)
+    let _ = Neo4jTransport.delete_node("Session", sk)?
+    let evs = Neo4jTransport.list_nodes("Event")?
+    let prefix = "${sk}|"
+    let i: u64 = 0
+    while i < evs.len() {
+        if evs[i].0.starts_with(prefix) { let _ = Neo4jTransport.delete_node("Event", evs[i].0.clone())? }
+        i += 1
+    }
+}
+
+pub fn Neo4jSessionStore.append_event(store: Neo4jSessionStore, id: badk_core.AdkIdentity, move ev: badk_core.Event) -> ()
+    needs { Neo4jTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let (app_d, user_d, sess_d) = pg_split_state_tiers(ev.actions.state_delta)?
+    let sk = mongo_sess_id_key(id)
+    let .Some(node) = Neo4jTransport.get_node("Session", sk)? else {
+        fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "session not found")
+    }
+    let merged = match node.get_cloned("state") { .Some(v) => pg_decode_state_map(v.encode()), .None => Map.new() }
+    for k in sess_d.keys_view() { if sess_d.get_view(k.clone()) is .Some(v) { merged.insert(k.clone(), v.to_owned()) } }
+    let next_seq = (match node.get_cloned("event_seq") { .Some(v) => v.as_i64() ?? 0, .None => 0 }) + 1
+    let st_jv = try { badk_core.JsonValue.parse(pg_encode_state_map(merged))? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+    let upd = badk_core.JsonValue.from_entries(
+        ["app_name", "user_id", "session_id", "state", "updated_at_ms", "event_seq"],
+        [
+            badk_core.JsonValue.from_str(id.app_name.as_str_view()),
+            badk_core.JsonValue.from_str(id.user_id.as_str_view()),
+            badk_core.JsonValue.from_str(id.session_id.as_str_view()),
+            move st_jv,
+            badk_core.JsonValue.from_i64(if ev.timestamp_ms > 0 { ev.timestamp_ms } else { next_seq }),
+            badk_core.JsonValue.from_i64(next_seq),
+        ],
+    )
+    Neo4jTransport.merge_node("Session", sk, upd)?
+    let ev_jv = pg_encode_event_json(ev)
+    let ks: Vec<str> = ["_seq"]
+    let vs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_i64(next_seq)]
+    if ev_jv.inner is .Object { keys, values } {
+        let i: u64 = 0
+        while i < std.buf.len(keys) { ks.push(std.buf.get(keys, i).clone()); vs.push(badk_core.JsonValue.from_raw(std.buf.get(values, i).clone())); i += 1 }
+    }
+    Neo4jTransport.merge_node("Event", "${sk}|${next_seq}|${ev.id}", badk_core.JsonValue.from_entries(move ks, move vs))?
+    neo4j_merge_tier("AppState", id.app_name.as_str_view(), app_d)?
+    neo4j_merge_tier("UserState", "${id.app_name.as_str_view()}|${id.user_id.as_str_view()}", user_d)?
+}
+
+/// Shareable `badk_core.SessionService` layer backed by `Neo4jTransport`.
+pub layer Neo4jSessionLayer(database: str): badk_core.SessionService needs { Neo4jTransport } {
+    fn create(id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        (Neo4jSessionStore { database: database.clone() }).create(id, initial_state)?
+    }
+    fn get(id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        (Neo4jSessionStore { database: database.clone() }).get(id)?
+    }
+    fn list(app_name: badk_core.AppName, user_id: badk_core.UserId) -> Vec<badk_core.SessionSummary> fails { badk_core.AdkError } {
+        (Neo4jSessionStore { database: database.clone() }).list(app_name, user_id)?
+    }
+    fn delete(id: badk_core.AdkIdentity) fails { badk_core.AdkError } {
+        (Neo4jSessionStore { database: database.clone() }).delete(id)?
+    }
+    fn append_event(id: badk_core.AdkIdentity, move ev: badk_core.Event) fails { badk_core.AdkError } {
+        (Neo4jSessionStore { database: database.clone() }).append_event(id, move ev)?
+    }
+}
+
+/// Neo4j `MemoryService` backed by `Neo4jTransport`.
+pub struct Neo4jMemoryStore {
+    pub database: str
+}
+
+pub fn Neo4jMemoryStore.add_entries(store: Neo4jMemoryStore, app_name: badk_core.AppName, user_id: badk_core.UserId, entries: Vec<badk_core.MemoryEntry>) -> ()
+    needs { Neo4jTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let meta_jv = try { badk_core.JsonValue.parse(pg_encode_state_map(e.metadata))? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+        let props = badk_core.JsonValue.from_entries(
+            ["app_name", "user_id", "id", "content", "author", "timestamp_ms", "metadata"],
+            [
+                badk_core.JsonValue.from_str(app_name.as_str_view()),
+                badk_core.JsonValue.from_str(user_id.as_str_view()),
+                badk_core.JsonValue.from_str(e.id),
+                e.content.to_json_value(),
+                badk_core.JsonValue.from_str(e.author),
+                badk_core.JsonValue.from_i64(e.timestamp_ms),
+                move meta_jv,
+            ],
+        )
+        Neo4jTransport.merge_node("MemoryEntry", "${app_name.as_str_view()}|${user_id.as_str_view()}|${e.id}", props)?
+        i += 1
+    }
+}
+
+pub fn Neo4jMemoryStore.search(store: Neo4jMemoryStore, req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse
+    needs { Neo4jTransport }
+    fails { badk_core.AdkError }
+{
+    let _ = store
+    let q_stems = badk_memory.tokenize_and_stem(req.query)
+    if q_stems.is_empty() { return badk_core.MemorySearchResponse { entries: [] } }
+    let limit = if req.limit == 0 { 10u64 } else { req.limit }
+    let all = Neo4jTransport.list_nodes("MemoryEntry")?
+    let scored: Vec<(u64, i64, badk_core.MemoryEntry)> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let d = all[i].1.clone()
+        let a = match d.get_cloned("app_name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let u = match d.get_cloned("user_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if a == req.app_name.as_str_view() && u == req.user_id.as_str_view() {
+            if d.get_cloned("content") is .Some(cv) {
+                if (try badk_core.Content.from_json_value(cv)) is .Ok(content) {
+                    let sc = score_keyword_overlap(q_stems.view_of(), badk_memory.content_to_plain_text(content))
+                    if sc > 0 {
+                        let ts = match d.get_cloned("timestamp_ms") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                        scored.push((sc, ts, badk_core.MemoryEntry {
+                            id: match d.get_cloned("id") { .Some(v) => v.as_str() ?? "", .None => "" },
+                            content,
+                            author: match d.get_cloned("author") { .Some(v) => v.as_str() ?? "", .None => "" },
+                            timestamp_ms: ts,
+                            metadata: match d.get_cloned("metadata") { .Some(v) => pg_decode_state_map(v.encode()), .None => Map.new() },
+                        }))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    scored.sort_by { a, b =>
+        if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater }
+        else if a.1 > b.1 { Ordering.Less } else if a.1 < b.1 { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out: Vec<badk_core.MemoryEntry> = []
+    let j: u64 = 0
+    while j < scored.len() && out.len() < limit { out.push(scored[j].2.clone()); j += 1 }
+    badk_core.MemorySearchResponse { entries: out }
+}
+
+/// Shareable `badk_core.MemoryService` layer backed by `Neo4jTransport`.
+pub layer Neo4jMemoryLayer(database: str): badk_core.MemoryService needs { Neo4jTransport } {
+    fn add_entries(app_name: badk_core.AppName, user_id: badk_core.UserId, entries: Vec<badk_core.MemoryEntry>) fails { badk_core.AdkError } {
+        (Neo4jMemoryStore { database: database.clone() }).add_entries(app_name, user_id, entries)?
+    }
+    fn search(req: badk_core.MemorySearchRequest) -> badk_core.MemorySearchResponse fails { badk_core.AdkError } {
+        (Neo4jMemoryStore { database: database.clone() }).search(req)?
+    }
+}
