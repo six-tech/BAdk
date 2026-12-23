@@ -5,7 +5,11 @@ group: Start
 order: 10
 ---
 
-BAdk is a Blood `0.0.19` Agent Development Kit ported from [`zavora-ai/adk-rust`](https://github.com/zavora-ai/adk-rust) (`v3.1.0`, commit `53dface62a0d04c8177a6c33a11b8b924c085fd5`). Rather than translating Rust `Arc<dyn Trait>`, `Box<dyn Fn>`, and `Pin<Box<dyn Stream>>` line for line, BAdk architects all 53 upstream crates into 51 Blood-native packages built on `shareable service` seams, generational slab arenas, and explicit capability isolation.
+BAdk is a Blood `0.0.19` Agent Development Kit being ported from [`zavora-ai/adk-rust`](https://github.com/zavora-ai/adk-rust) (`v3.1.0`, commit `53dface62a0d04c8177a6c33a11b8b924c085fd5`). Rather than translating Rust `Arc<dyn Trait>`, `Box<dyn Fn>`, and `Pin<Box<dyn Stream>>` line for line, BAdk structures the 53 upstream crates into 51 Blood-native packages built on `shareable service` seams, generational slab arenas, and explicit capability isolation.
+
+:::warning Current scope (`v0.1.0`)
+`v0.1.0` is an **initial foundational vertical slice**, not yet full parity with `adk-rust v3.1.0`. Check [Parity status & roadmap](./parity.md) before adopting individual packages.
+:::
 
 ## Why Blood-native instead of a 1:1 Rust port
 

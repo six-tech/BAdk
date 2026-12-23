@@ -5,7 +5,7 @@ group: Platform & Operations
 order: 550
 ---
 
-BAdk ports `zavora-ai/adk-rust` (`v3.1.0`, commit `53dface62a0d04c8177a6c33a11b8b924c085fd5`) into idiomatic Blood `0.0.19`.
+BAdk is porting `zavora-ai/adk-rust` (`v3.1.0`, commit `53dface62a0d04c8177a6c33a11b8b924c085fd5`) into idiomatic Blood `0.0.19`. See [Parity status & roadmap](./parity.md) for what is implemented in `v0.1.0` versus remaining deep-port epics.
 
 ## Idiom translation table
 

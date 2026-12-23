@@ -3,7 +3,7 @@ title: BAdk
 description: Capability-isolated, zero-unsafe Agent Development Kit for Blood 0.0.19 — 51 workspace packages covering agents, graphs, tools, MCP, realtime voice, AWP, ACP, RAG, and evaluation.
 eyebrow: Six · Agent Development Kit for Blood
 headline: Multi-agent systems with zero unsafe and explicit capabilities
-lede: A Blood-native port of adk-rust v3.1.0 (53 crates architected into 51 capability-isolated workspace packages). Build LLM agents, cyclic workflows, tool governance, MCP integrations, streaming voice sessions, and durable harnesses using service seams instead of runtime locks.
+lede: An active Blood-native port of adk-rust v3.1.0 organized into 51 capability-isolated workspace packages. v0.1.0 ships the foundational vertical slice (core ontology, InMemory + SQLite FTS5 storage, baseline provider codecs, agent/graph/runner loops, and loopback SSE/WS proofs) — full crate-by-crate parity is tracked in Parity status.
 install: blood pkg add github:six-tech/BAdk@v0.1.0 --path pkg/badk
 facts:
   - { label: Packages, value: "51 workspace members" }
@@ -47,7 +47,8 @@ features:
 next:
   - { title: Introduction, text: "Explore the 51-package workspace map, design goals, and licensing notes.", link: ./docs/introduction.md }
   - { title: Quickstart, text: "Wire ScriptedLlm or GeminiLlm into AgentArena and run your first turn.", link: ./docs/quickstart.md }
-  - { title: Migration from adk-rust, text: "Full 53-crate to 51-package map and Rust-to-Blood idiom reference.", link: ./docs/migration-from-adk-rust.md }
+  - { title: Parity status & roadmap, text: "Honest crate-by-crate status of v0.1.0 vs. adk-rust v3.1.0 and the 8-epic deep-port plan.", link: ./docs/parity.md }
+  - { title: Migration from adk-rust, text: "53-crate to 51-package map and Rust-to-Blood idiom reference.", link: ./docs/migration-from-adk-rust.md }
   - { title: Security & capabilities, text: "Audit the capability matrix, service seams, and Blood 0.0.19 crypto caveats.", link: ./docs/security-and-capabilities.md }
 ---
 

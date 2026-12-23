@@ -3,7 +3,9 @@
 [![CI](https://github.com/six-tech/BAdk/actions/workflows/ci.yml/badge.svg)](https://github.com/six-tech/BAdk/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-six--tech.github.io%2FBAdk-141414)](https://six-tech.github.io/BAdk/)
 
-A capability-isolated, zero-`unsafe` Blood (`0.0.19`) port of [zavora-ai/adk-rust](https://github.com/zavora-ai/adk-rust) (`v3.1.0`, commit `53dface62a0d04c8177a6c33a11b8b924c085fd5`) — 53 upstream crates architected into 51 Blood workspace packages with `service`/`layer` seams, single-SSOT `HistoryLog`, insertion-ordered `ToolDeclarations`, adjacent-run concurrency batching, and curated [documentation](https://six-tech.github.io/BAdk/).
+A capability-isolated, zero-`unsafe` Blood (`0.0.19`) port-in-progress of [zavora-ai/adk-rust](https://github.com/zavora-ai/adk-rust) (`v3.1.0`, commit `53dface62a0d04c8177a6c33a11b8b924c085fd5`) — structured into 51 Blood workspace packages with `service`/`layer` seams, single-SSOT `HistoryLog`, insertion-ordered `ToolDeclarations`, adjacent-run concurrency batching, and [documentation](https://six-tech.github.io/BAdk/).
+
+> **Parity status (`v0.1.0`):** `v0.1.0` is an **initial foundational / vertical-slice release** (~2.3% of upstream `src/` LOC, `167` tests, `44` fixtures), **not** yet full feature parity with `adk-rust`. Several subsystems (including Postgres/Redis/KV service adapters in `badk_storage`, live `badk_cli` commands, and deep modules across core/server/harness/kernel/surface/site) are currently minimal slices or stubs. See [PARITY.md](./PARITY.md) for the exact crate-by-crate breakdown and the 8-epic deep-port roadmap.
 
 ## Workspace Architecture (51 Packages)
 
