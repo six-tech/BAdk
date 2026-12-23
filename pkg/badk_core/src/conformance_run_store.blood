@@ -1,0 +1,1206 @@
+/// Conformance cases for `DurableRunStore` backends.
+///
+/// Covers all 14 upstream cases:
+/// - `run_store_enqueue_claim_finish_round_trip`
+/// - `run_store_idempotent_enqueue_under_concurrency`
+/// - `run_store_on_conflict_policies`
+/// - `run_store_concurrent_claims_have_one_winner`
+/// - `run_store_not_before_is_respected`
+/// - `run_store_expired_lease_recovery`
+/// - `run_store_stale_epoch_writes_are_refused`
+/// - `run_store_retryable_failure_requeues_until_max_attempts`
+/// - `run_store_wait_and_wake`
+/// - `run_store_parked_run_keeps_its_checkpoint`
+/// - `run_store_freeze_parked_runs_wake_only_when_woken`
+/// - `run_store_cancel_is_visible_through_heartbeat`
+/// - `run_store_prune_removes_old_finished_runs`
+/// - `run_store_runs_survive_a_restart`
+namespace badk_core
+
+/// Handle to an opened `DurableRunStore` returned by `RunStoreHarness.open`.
+@derive(Copy, Eq, Hash)
+pub struct RunStoreHandle {
+    pub id: u64
+}
+
+/// Shareable service seam opening and driving a `DurableRunStore` backend for the conformance suite.
+pub shareable service RunStoreHarness {
+    fn create_clock(initial: UtcTimestamp) -> ConformanceClockId
+    fn clock_set(clock: ConformanceClockId, at: UtcTimestamp)
+    fn clock_advance_ms(clock: ConformanceClockId, by_ms: u64)
+    fn clock_now(clock: ConformanceClockId) -> UtcTimestamp
+    fn open(clock: ConformanceClockId) -> RunStoreHandle fails { AdkError }
+    fn close(handle: RunStoreHandle)
+    fn is_durable() -> bool
+    fn enqueue(handle: RunStoreHandle, run: NewRun) -> Enqueued fails { AdkError }
+    fn claim(handle: RunStoreHandle, queue: str, worker: str, lease_ttl_ms: u64) -> Option<ClaimedRun> fails { AdkError }
+    fn heartbeat(handle: RunStoreHandle, run_id: str, epoch: u64, lease_ttl_ms: u64) -> bool fails { AdkError }
+    fn set_checkpoint(
+        handle: RunStoreHandle,
+        run_id: str,
+        epoch: u64,
+        checkpoint: RunCheckpointRef,
+    ) -> () fails { AdkError }
+    fn wait(
+        handle: RunStoreHandle,
+        run_id: str,
+        epoch: u64,
+        wake_at: Option<UtcTimestamp>,
+    ) -> () fails { AdkError }
+    fn wake(handle: RunStoreHandle, run_id: str) -> () fails { AdkError }
+    fn finish(
+        handle: RunStoreHandle,
+        run_id: str,
+        epoch: u64,
+        outcome: RunOutcome,
+    ) -> RunRecord fails { AdkError }
+    fn request_cancel(handle: RunStoreHandle, run_id: str) -> () fails { AdkError }
+    fn get(handle: RunStoreHandle, run_id: str) -> Option<RunRecord> fails { AdkError }
+    fn list(handle: RunStoreHandle, filter: RunFilter) -> Vec<RunRecord> fails { AdkError }
+    fn prune(handle: RunStoreHandle, finished_before: UtcTimestamp) -> u64 fails { AdkError }
+}
+
+priv const RS_TTL_MS: u64 = 30000
+
+priv fn rs_new_run(queue: view str) -> NewRun {
+    let input = JsonValue.from_entries(["text"], [JsonValue.from_str("héllo")])
+    NewRun.new(queue, RunTarget.new("conformance-app", "user:ü/1", "agent"), move input)
+}
+
+priv fn rs_created(handle: RunStoreHandle, run: NewRun) -> RunRecord needs { RunStoreHarness } fails { AdkError } {
+    match RunStoreHarness.enqueue(handle, run)? {
+        .Created { record } => record
+        _ => fail conformance_error("expected Enqueued.Created")
+    }
+}
+
+priv fn rs_get(handle: RunStoreHandle, run_id: view str) -> RunRecord needs { RunStoreHarness } fails { AdkError } {
+    match RunStoreHarness.get(handle, run_id.to_owned())? {
+        .Some(rec) => rec
+        .None => fail conformance_error("expected run '${run_id}' to exist")
+    }
+}
+
+priv fn rs_check_code<T>(res: Result<T, AdkError>, code: view str, context: view str) -> () fails { AdkError } {
+    match res {
+        .Ok(_) => fail conformance_error("${context}: expected ${code}, got Ok")
+        .Err(err) => {
+            conformance_check_eq(err.code, code.to_owned(), "${context}: expected ${code}, got ${err.code}")?
+            let expected_cat: ErrorCategory = if code == RUN_STALE_EPOCH_CODE { .Conflict } else { .NotFound }
+            conformance_check_eq(err.category, expected_cat, "${context}: unexpected error category")?
+        }
+    }
+}
+
+/// A run reads back as enqueued, is claimed at attempt 1 and epoch 1, completes, and lists by filter.
+pub fn run_store_enqueue_claim_finish_round_trip() -> () needs { RunStoreHarness } fails { AdkError } {
+    let base = conformance_base_time()
+    let clock = RunStoreHarness.create_clock(base)
+    let store = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(store)
+
+    let queue = conformance_unique_unicode("queue")
+    conformance_check(RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)?.is_none(), "empty queue has nothing")?
+
+    let aid = try {
+        AgentId.new("urn:adk:agent:conformance/ü")?
+    } catch {
+        pe => fail pe.to_adk_error()
+    }
+    let principal = ActingContext.new(AgentPrincipal.new(move aid).with_tenant("tenant:1"))
+        .on_behalf_of(SubjectRef.human("alice@example.com"))
+    let run = rs_new_run(queue)
+        .with_session_id(conformance_unique_unicode("session"))
+        .with_principal(move principal)
+        .with_max_attempts(4)
+        .with_authenticated_user()
+
+    let record = rs_created(store, run)?
+    let expected = RunRecord.queued(record.run_id, run, base)
+    conformance_check_eq(record, expected, "queued record matches")?
+    conformance_check_eq(rs_get(store, record.run_id)?, expected, "get matches queued")?
+
+    RunStoreHarness.clock_advance_ms(clock, 1000)
+    let .Some(claimed) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("run is claimable")
+    }
+    let now = RunStoreHarness.clock_now(clock)
+    let running = expected.clone()
+    running.state = .Running
+    running.attempt = 1
+    running.lease_owner = .Some("w1")
+    running.lease_epoch = 1
+    running.lease_expires_at = .Some(now.add_secs_saturating(30))
+    running.heartbeat_at = .Some(now)
+    running.updated_at = now
+    running.revision = claimed.record.revision
+    conformance_check_eq(claimed, ClaimedRun { record: running, epoch: 1 }, "claimed run matches")?
+    conformance_check(claimed.record.revision > expected.revision, "revision bumped")?
+    conformance_check(RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)?.is_none(), "held run not claimed again")?
+
+    let ans = JsonValue.from_entries(["answer"], [JsonValue.from_i64(42)])
+    let done = RunStoreHarness.finish(store, record.run_id, 1, .Completed { result: ans.clone() })?
+    conformance_check_eq(done.state, .Completed, "completed state")?
+    conformance_check_eq(done.result, .Some(ans), "result stored")?
+    conformance_check(done.lease_owner.is_none() && done.lease_expires_at.is_none(), "lease cleared")?
+    conformance_check_eq(rs_get(store, record.run_id)?.state, .Completed, "get shows Completed")?
+
+    let listed = RunStoreHarness.list(store, RunFilter.default().queue(queue).states([.Completed]))?
+    conformance_check_eq(listed.len(), 1u64, "listed 1 completed")?
+    conformance_check_eq(listed[0].run_id, record.run_id, "listed id matches")?
+    let none = RunStoreHarness.list(store, RunFilter.default().queue(queue).states([.Queued]))?
+    conformance_check(none.is_empty(), "no queued runs")?
+    conformance_check(RunStoreHarness.get(store, conformance_unique_unicode("missing"))?.is_none(), "missing run is None")?
+}
+
+/// 32 concurrent enqueues of one idempotency key across two handles create one run; keys are per queue.
+pub fn run_store_idempotent_enqueue_under_concurrency() -> () needs { RunStoreHarness, std.tasks.Tasks } fails { AdkError } {
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let first = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(first)
+    let durable = RunStoreHarness.is_durable()
+    let second = if durable { RunStoreHarness.open(clock)? } else { first }
+    defer {
+        if durable {
+            RunStoreHarness.close(second)
+        }
+    }
+
+    let queue = conformance_unique_unicode("queue")
+    let key = conformance_unique_unicode("idempotency")
+    let job_ch: std.sync.Channel<(RunStoreHandle, NewRun)> = std.sync.Channel.new(32)
+    let j: u64 = 0
+    while j < 32 {
+        let h = if j % 2 == 0 { first } else { second }
+        let _ = job_ch.try_send((h, rs_new_run(queue).with_idempotency_key(key)))
+        j += 1
+    }
+    let created_ch: std.sync.Channel<str> = std.sync.Channel.new(32)
+    let existing_ch: std.sync.Channel<str> = std.sync.Channel.new(32)
+    let bad = std.sync.Atomic.new(0u64)
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let i: u64 = 0
+        while i < 32 {
+            let t = fork {
+                if (try job_ch.recv()).ok() is .Some(job) {
+                    let (h, run) = job
+                    match (try RunStoreHarness.enqueue(h, run)) {
+                        .Ok(.Created { record }) => { let _ = created_ch.try_send(record.run_id) }
+                        .Ok(.Existing { record }) => { let _ = existing_ch.try_send(record.run_id) }
+                        _ => { let _ = bad.fetch_add(1, .SeqCst) }
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+            i += 1
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    job_ch.release()
+    let created_ids = std.sync.Channel.into_vec(move created_ch)
+    let existing_ids = std.sync.Channel.into_vec(move existing_ch)
+
+    conformance_check_eq(bad.load(.SeqCst), 0u64, "no unexpected errors or rejections")?
+    conformance_check_eq(created_ids.len(), 1u64, "exactly one enqueue creates the run")?
+    conformance_check_eq(existing_ids.len(), 31u64, "31 existing responses")?
+    for eid in existing_ids {
+        conformance_check_eq(eid, created_ids[0], "every caller gets the same run")?
+    }
+    conformance_check_eq(RunStoreHarness.list(first, RunFilter.default().queue(queue))?.len(), 1u64, "one run stored")?
+
+    let other_queue = conformance_unique_unicode("queue")
+    let other = rs_created(first, rs_new_run(other_queue).with_idempotency_key(key))?
+    conformance_check_ne(other.run_id, created_ids[0], "keys are unique per queue")?
+}
+
+/// `Reject`, `Enqueue`, and `Interrupt` treat unfinished runs holding the concurrency key as documented.
+pub fn run_store_on_conflict_policies() -> () needs { RunStoreHarness } fails { AdkError } {
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let store = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(store)
+
+    let queue = conformance_unique_unicode("queue")
+    let key = conformance_unique_unicode("thread")
+
+    let holder = rs_created(store, rs_new_run(queue).with_concurrency_key(key, .Enqueue))?
+    let .Some(running) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("holder is claimable")
+    }
+    conformance_check_eq(running.record.run_id, holder.run_id, "holder claimed")?
+
+    RunStoreHarness.clock_advance_ms(clock, 1000)
+    let rejected = RunStoreHarness.enqueue(store, rs_new_run(queue).with_concurrency_key(key, .Reject))?
+    conformance_check_eq(rejected, .Rejected { blocking_run_id: holder.run_id.clone() }, "Reject names holder")?
+
+    let behind = rs_created(store, rs_new_run(queue).with_concurrency_key(key, .Enqueue))?
+    let free = rs_created(store, rs_new_run(queue))?
+    let .Some(next) = RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)? else {
+        fail conformance_error("unkeyed run claimable")
+    }
+    conformance_check_eq(next.record.run_id, free.run_id, "keyed run waits behind holder")?
+    conformance_check(RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)?.is_none(), "keyed run blocked")?
+    let _ = RunStoreHarness.finish(store, free.run_id, next.epoch, .Completed { result: JsonValue.null() })?
+
+    RunStoreHarness.clock_advance_ms(clock, 1000)
+    let interrupting = rs_created(store, rs_new_run(queue).with_concurrency_key(key, .Interrupt))?
+    conformance_check_eq(rs_get(store, behind.run_id)?.state, .Cancelled, "queued holder cancelled")?
+    let flagged = rs_get(store, holder.run_id)?
+    conformance_check(flagged.state == .Running && flagged.cancel_requested, "running holder flagged")?
+    conformance_check(RunStoreHarness.heartbeat(store, holder.run_id, running.epoch, RS_TTL_MS)?, "heartbeat sees cancel")?
+    conformance_check(RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)?.is_none(), "interrupting waits for holder")?
+
+    let _ = RunStoreHarness.finish(store, holder.run_id, running.epoch, .Cancelled)?
+    let .Some(claimed) = RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)? else {
+        fail conformance_error("interrupting run is next")
+    }
+    conformance_check_eq(claimed.record.run_id, interrupting.run_id, "interrupting claimed")?
+
+    let after = RunStoreHarness.enqueue(store, rs_new_run(queue).with_concurrency_key(key, .Reject))?
+    conformance_check_eq(after, .Rejected { blocking_run_id: interrupting.run_id }, "Reject names interrupting")?
+}
+
+/// 32 concurrent claimers across two handles claim each of 8 runs exactly once.
+pub fn run_store_concurrent_claims_have_one_winner() -> () needs { RunStoreHarness, std.tasks.Tasks } fails { AdkError } {
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let first = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(first)
+    let durable = RunStoreHarness.is_durable()
+    let second = if durable { RunStoreHarness.open(clock)? } else { first }
+    defer {
+        if durable {
+            RunStoreHarness.close(second)
+        }
+    }
+
+    let queue = conformance_unique_unicode("queue")
+    let enqueued: Vec<str> = []
+    let k: u64 = 0
+    while k < 8 {
+        let rec = rs_created(first, rs_new_run(queue))?
+        enqueued.push(rec.run_id)
+        k += 1
+    }
+
+    let job_ch: std.sync.Channel<(RunStoreHandle, str, str)> = std.sync.Channel.new(32)
+    let j: u64 = 0
+    while j < 32 {
+        let h = if j % 2 == 0 { first } else { second }
+        let _ = job_ch.try_send((h, queue.clone(), "worker-${j}"))
+        j += 1
+    }
+    let claimed_ch: std.sync.Channel<str> = std.sync.Channel.new(32)
+    let bad = std.sync.Atomic.new(0u64)
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let i: u64 = 0
+        while i < 32 {
+            let t = fork {
+                if (try job_ch.recv()).ok() is .Some(job) {
+                    let (h, q, w) = job
+                    match (try RunStoreHarness.claim(h, q, w, RS_TTL_MS)) {
+                        .Ok(.Some(cr)) => {
+                            if cr.epoch != 1 {
+                                let _ = bad.fetch_add(1, .SeqCst)
+                            }
+                            let _ = claimed_ch.try_send(cr.record.run_id)
+                        }
+                        .Ok(.None) => ()
+                        .Err(_) => { let _ = bad.fetch_add(1, .SeqCst) }
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+            i += 1
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    job_ch.release()
+    let claimed = std.sync.Channel.into_vec(move claimed_ch)
+    conformance_check_eq(bad.load(.SeqCst), 0u64, "no claim errors or wrong epochs")?
+    claimed.sort_by { a, b => conformance_cmp_bytes(a, b) }
+    enqueued.sort_by { a, b => conformance_cmp_bytes(a, b) }
+    conformance_check_eq(claimed, enqueued, "every run claimed exactly once")?
+}
+
+/// A run delayed with `not_before` is not claimed before that time and is claimed at it.
+pub fn run_store_not_before_is_respected() -> () needs { RunStoreHarness } fails { AdkError } {
+    let base = conformance_base_time()
+    let clock = RunStoreHarness.create_clock(base)
+    let store = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(store)
+
+    let queue = conformance_unique_unicode("queue")
+    let at = base.add_secs_saturating(300)
+    let delayed = rs_created(store, rs_new_run(queue).with_not_before(at))?
+
+    conformance_check(RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)?.is_none(), "before not_before")?
+    RunStoreHarness.clock_set(clock, UtcTimestamp.from_millis(at.millis - 1000))
+    conformance_check(RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)?.is_none(), "1s before not_before")?
+    RunStoreHarness.clock_set(clock, at)
+    let .Some(claimed) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("claimable at not_before")
+    }
+    conformance_check_eq(claimed.record.run_id, delayed.run_id, "delayed run claimed")?
+}
+
+/// An expired lease is reclaimed at the next attempt and epoch; exhausted attempts fail it.
+pub fn run_store_expired_lease_recovery() -> () needs { RunStoreHarness } fails { AdkError } {
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let first = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(first)
+    let durable = RunStoreHarness.is_durable()
+    let second = if durable { RunStoreHarness.open(clock)? } else { first }
+    defer {
+        if durable {
+            RunStoreHarness.close(second)
+        }
+    }
+
+    let queue = conformance_unique_unicode("queue")
+    let run = rs_created(first, rs_new_run(queue).with_max_attempts(2))?
+    let .Some(lost) = RunStoreHarness.claim(first, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("initial claim")
+    }
+
+    RunStoreHarness.clock_advance_ms(clock, 29000)
+    conformance_check(RunStoreHarness.claim(second, queue, "w2", RS_TTL_MS)?.is_none(), "lease still live")?
+    RunStoreHarness.clock_advance_ms(clock, 2000)
+    let .Some(recovered) = RunStoreHarness.claim(second, queue, "w2", RS_TTL_MS)? else {
+        fail conformance_error("expired run recovered")
+    }
+    conformance_check_eq(recovered.record.run_id, run.run_id, "same run recovered")?
+    conformance_check_eq(recovered.epoch, lost.epoch + 1, "epoch bumped")?
+    conformance_check_eq(recovered.record.attempt, 2u32, "attempt 2")?
+    conformance_check_eq(recovered.record.lease_owner, .Some("w2"), "new owner w2")?
+    rs_check_code(
+        try RunStoreHarness.heartbeat(first, run.run_id, lost.epoch, RS_TTL_MS),
+        RUN_STALE_EPOCH_CODE,
+        "first worker lost the run",
+    )?
+
+    RunStoreHarness.clock_advance_ms(clock, 31000)
+    conformance_check(RunStoreHarness.claim(first, queue, "w3", RS_TTL_MS)?.is_none(), "attempts exhausted")?
+    let failed = rs_get(first, run.run_id)?
+    conformance_check(failed.state == .Failed && failed.attempt == 2, "failed after max_attempts")?
+    conformance_check(failed.error.is_some(), "failure says why")?
+}
+
+/// Stale-epoch writes fail with `run_store.stale_epoch`; unknown runs fail with `run_store.not_found`.
+pub fn run_store_stale_epoch_writes_are_refused() -> () needs { RunStoreHarness } fails { AdkError } {
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let store = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(store)
+
+    let queue = conformance_unique_unicode("queue")
+    let run = rs_created(store, rs_new_run(queue))?
+    let id = run.run_id
+    rs_check_code(try RunStoreHarness.heartbeat(store, id, 0, RS_TTL_MS), RUN_STALE_EPOCH_CODE, "queued run")?
+
+    let .Some(claimed) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("claim")
+    }
+    let stale = claimed.epoch + 1
+    let cp: RunCheckpointRef = .Session { session_id: "s/1", invocation_id: .None }
+
+    rs_check_code(try RunStoreHarness.heartbeat(store, id, stale, RS_TTL_MS), RUN_STALE_EPOCH_CODE, "heartbeat")?
+    rs_check_code(try RunStoreHarness.set_checkpoint(store, id, stale, cp), RUN_STALE_EPOCH_CODE, "set_checkpoint")?
+    rs_check_code(try RunStoreHarness.wait(store, id, stale, .None), RUN_STALE_EPOCH_CODE, "wait")?
+    rs_check_code(
+        try RunStoreHarness.finish(store, id, stale, .Completed { result: JsonValue.from_i64(1) }),
+        RUN_STALE_EPOCH_CODE,
+        "finish",
+    )?
+    conformance_check_eq(rs_get(store, id)?, claimed.record, "refused writes change nothing")?
+
+    RunStoreHarness.set_checkpoint(store, id, claimed.epoch, cp)?
+    conformance_check_eq(rs_get(store, id)?.checkpoint, .Some(cp), "checkpoint written")?
+    let _ = RunStoreHarness.finish(store, id, claimed.epoch, .Completed { result: JsonValue.from_i64(1) })?
+    rs_check_code(
+        try RunStoreHarness.finish(store, id, claimed.epoch, .Completed { result: JsonValue.from_i64(2) }),
+        RUN_STALE_EPOCH_CODE,
+        "finished run",
+    )?
+    conformance_check_eq(rs_get(store, id)?.result, .Some(JsonValue.from_i64(1)), "first finish stands")?
+
+    let missing = conformance_unique_unicode("missing")
+    rs_check_code(try RunStoreHarness.heartbeat(store, missing, 1, RS_TTL_MS), RUN_NOT_FOUND_CODE, "missing heartbeat")?
+    rs_check_code(try RunStoreHarness.finish(store, missing, 1, .Cancelled), RUN_NOT_FOUND_CODE, "missing finish")?
+    rs_check_code(try RunStoreHarness.wake(store, missing), RUN_NOT_FOUND_CODE, "missing wake")?
+    rs_check_code(try RunStoreHarness.request_cancel(store, missing), RUN_NOT_FOUND_CODE, "missing cancel")?
+}
+
+/// Retryable failures requeue with backoff until `max_attempts`; non-retryable failures are terminal.
+pub fn run_store_retryable_failure_requeues_until_max_attempts() -> () needs { RunStoreHarness } fails { AdkError } {
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let store = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(store)
+
+    let queue = conformance_unique_unicode("queue")
+    let run = rs_created(store, rs_new_run(queue).with_max_attempts(3))?
+
+    let .Some(first) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("claim 1")
+    }
+    let requeued = RunStoreHarness.finish(
+        store,
+        run.run_id,
+        first.epoch,
+        .Failed { error: "rate limited", retryable: true, backoff_ms: .Some(30000) },
+    )?
+    let due = RunStoreHarness.clock_now(clock).add_millis_saturating(30000)
+    conformance_check_eq(requeued.state, .Queued, "requeued state")?
+    conformance_check_eq(requeued.attempt, 1u32, "attempt 1")?
+    conformance_check_eq(requeued.error, .Some("rate limited"), "error stored")?
+    conformance_check_eq(requeued.not_before, .Some(due), "backoff stored")?
+    conformance_check_eq(rs_get(store, run.run_id)?.not_before, .Some(due), "backoff persisted")?
+
+    RunStoreHarness.clock_advance_ms(clock, 29000)
+    conformance_check(RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)?.is_none(), "not claimable during backoff")?
+    RunStoreHarness.clock_advance_ms(clock, 1000)
+    let .Some(retried) = RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)? else {
+        fail conformance_error("claimable after backoff")
+    }
+    conformance_check(retried.record.attempt == 2 && retried.record.not_before.is_none(), "attempt 2")?
+
+    let requeued2 = RunStoreHarness.finish(
+        store,
+        run.run_id,
+        retried.epoch,
+        .Failed { error: "timeout", retryable: true, backoff_ms: .None },
+    )?
+    conformance_check(requeued2.state == .Queued && requeued2.not_before.is_none(), "requeued immediately")?
+    let .Some(third) = RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)? else {
+        fail conformance_error("attempt 3 claimable")
+    }
+    conformance_check(third.record.attempt == 3 && third.epoch == first.epoch + 2, "attempt 3 epoch")?
+    let failed = RunStoreHarness.finish(
+        store,
+        run.run_id,
+        third.epoch,
+        .Failed { error: "timeout", retryable: true, backoff_ms: .Some(30000) },
+    )?
+    conformance_check_eq(failed.state, .Failed, "no attempts left")?
+    conformance_check(RunStoreHarness.claim(store, queue, "w3", RS_TTL_MS)?.is_none(), "failed not claimed")?
+    RunStoreHarness.clock_advance_ms(clock, 30000)
+    conformance_check(RunStoreHarness.claim(store, queue, "w3", RS_TTL_MS)?.is_none(), "failed never claimed")?
+
+    let fatal = rs_created(store, rs_new_run(queue).with_max_attempts(5))?
+    let .Some(fc) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("claim fatal")
+    }
+    let fatal_done = RunStoreHarness.finish(
+        store,
+        fatal.run_id,
+        fc.epoch,
+        .Failed { error: "bad input", retryable: false, backoff_ms: .None },
+    )?
+    conformance_check_eq(fatal_done.state, .Failed, "non-retryable is terminal")?
+}
+
+/// `wait` parks a run until its timer or `wake`; a wake while running is kept until it parks.
+pub fn run_store_wait_and_wake() -> () needs { RunStoreHarness } fails { AdkError } {
+    let base = conformance_base_time()
+    let clock = RunStoreHarness.create_clock(base)
+    let store = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(store)
+
+    let queue = conformance_unique_unicode("queue")
+    let run = rs_created(store, rs_new_run(queue))?
+    let id = run.run_id
+
+    let .Some(claimed) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("claim")
+    }
+    let until = base.add_secs_saturating(600)
+    RunStoreHarness.wait(store, id, claimed.epoch, .Some(until))?
+    let parked = rs_get(store, id)?
+    conformance_check(parked.state == .Waiting && parked.lease_owner.is_none(), "parked in Waiting")?
+    rs_check_code(try RunStoreHarness.heartbeat(store, id, claimed.epoch, RS_TTL_MS), RUN_STALE_EPOCH_CODE, "parked")?
+
+    RunStoreHarness.clock_advance_ms(clock, 60000)
+    conformance_check(RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)?.is_none(), "timer not passed")?
+    RunStoreHarness.clock_set(clock, until)
+    let .Some(resumed) = RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)? else {
+        fail conformance_error("timer passed")
+    }
+    conformance_check(resumed.record.attempt == 1 && resumed.epoch == claimed.epoch + 1, "same attempt, next epoch")?
+
+    RunStoreHarness.wait(store, id, resumed.epoch, .None)?
+    RunStoreHarness.clock_advance_ms(clock, 3600000)
+    conformance_check(RunStoreHarness.claim(store, queue, "w3", RS_TTL_MS)?.is_none(), "parked until woken")?
+    RunStoreHarness.wake(store, id)?
+    let .Some(woken) = RunStoreHarness.claim(store, queue, "w3", RS_TTL_MS)? else {
+        fail conformance_error("woken")
+    }
+    conformance_check(woken.record.attempt == 1 && woken.epoch == resumed.epoch + 1, "woken epoch")?
+
+    RunStoreHarness.wake(store, id)?
+    RunStoreHarness.wait(store, id, woken.epoch, .None)?
+    let .Some(early) = RunStoreHarness.claim(store, queue, "w4", RS_TTL_MS)? else {
+        fail conformance_error("earlier wake applied")
+    }
+    conformance_check_eq(early.record.run_id, id, "same run")?
+    let _ = RunStoreHarness.finish(store, id, early.epoch, .Completed { result: JsonValue.null() })?
+    RunStoreHarness.wake(store, id)?
+    conformance_check_eq(rs_get(store, id)?.state, .Completed, "waking finished is no-op")?
+}
+
+/// A parked run on a `Session` checkpoint holds no lease, survives restart, resumes at same attempt, and cancels at once.
+pub fn run_store_parked_run_keeps_its_checkpoint() -> () needs { RunStoreHarness } fails { AdkError } {
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let store = RunStoreHarness.open(clock)?
+    let queue = conformance_unique_unicode("queue")
+    let cp: RunCheckpointRef = .Session { session_id: "session/ü:1", invocation_id: .Some("invocation:ü/1") }
+
+    let run = rs_created(store, rs_new_run(queue))?
+    let id = run.run_id
+    let .Some(claimed) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        RunStoreHarness.close(store)
+        fail conformance_error("claim")
+    }
+    RunStoreHarness.set_checkpoint(store, id, claimed.epoch, cp)?
+    RunStoreHarness.wait(store, id, claimed.epoch, .None)?
+    let parked = rs_get(store, id)?
+    conformance_check(
+        parked.state == .Waiting
+            && parked.attempt == 1
+            && parked.lease_owner.is_none()
+            && parked.lease_expires_at.is_none()
+            && parked.checkpoint == .Some(cp.clone()),
+        "parked keeps checkpoint and holds no lease",
+    )?
+    RunStoreHarness.clock_advance_ms(clock, 24 * 3600 * 1000)
+    conformance_check(RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)?.is_none(), "parked until woken")?
+
+    let store2 = if RunStoreHarness.is_durable() {
+        RunStoreHarness.close(store)
+        RunStoreHarness.open(clock)?
+    } else {
+        store
+    }
+    defer RunStoreHarness.close(store2)
+
+    let reopened = rs_get(store2, id)?
+    conformance_check(
+        reopened.state == .Waiting && reopened.lease_owner.is_none() && reopened.checkpoint == .Some(cp.clone()),
+        "parked across restart",
+    )?
+    conformance_check(RunStoreHarness.claim(store2, queue, "w2", RS_TTL_MS)?.is_none(), "still parked")?
+
+    RunStoreHarness.wake(store2, id)?
+    let .Some(resumed) = RunStoreHarness.claim(store2, queue, "w2", RS_TTL_MS)? else {
+        fail conformance_error("claimable once woken")
+    }
+    conformance_check(
+        resumed.record.attempt == 1
+            && resumed.epoch == claimed.epoch + 1
+            && resumed.record.checkpoint == .Some(cp),
+        "resumed at same attempt with checkpoint",
+    )?
+
+    RunStoreHarness.wait(store2, id, resumed.epoch, .None)?
+    RunStoreHarness.request_cancel(store2, id)?
+    let cancelled = rs_get(store2, id)?
+    conformance_check(cancelled.state == .Cancelled && cancelled.lease_owner.is_none(), "cancelled at once")?
+    RunStoreHarness.wake(store2, id)?
+    conformance_check(RunStoreHarness.claim(store2, queue, "w3", RS_TTL_MS)?.is_none(), "cancelled not claimed")?
+}
+
+/// Freeze-parked runs never expire; `wake` resumes only named runs; cancelled parked runs never revive.
+pub fn run_store_freeze_parked_runs_wake_only_when_woken() -> () needs { RunStoreHarness } fails { AdkError } {
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let store = RunStoreHarness.open(clock)?
+    let queue = conformance_unique_unicode("queue")
+
+    let parked_ids: Vec<str> = []
+    let parked_epochs: Vec<u64> = []
+    let parked_cps: Vec<RunCheckpointRef> = []
+    let idx: u64 = 0
+    while idx < 3 {
+        let cp: RunCheckpointRef = .Session {
+            session_id: "session/ü:${idx}"
+            invocation_id: .Some("invocation:ü/${idx}")
+        }
+        let run = rs_created(store, rs_new_run(queue))?
+        let .Some(claimed) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+            RunStoreHarness.close(store)
+            fail conformance_error("claim parked run")
+        }
+        conformance_check_eq(claimed.record.run_id, run.run_id, "claimed oldest first")?
+        RunStoreHarness.set_checkpoint(store, run.run_id, claimed.epoch, cp)?
+        RunStoreHarness.wait(store, run.run_id, claimed.epoch, .None)?
+        parked_ids.push(run.run_id)
+        parked_epochs.push(claimed.epoch)
+        parked_cps.push(cp)
+        RunStoreHarness.clock_advance_ms(clock, 1000)
+        idx += 1
+    }
+
+    let check_i: u64 = 0
+    while check_i < 3 {
+        let rec = rs_get(store, parked_ids[check_i])?
+        conformance_check(
+            rec.state == .Waiting && rec.lease_owner.is_none() && rec.checkpoint == .Some(parked_cps[check_i].clone()),
+            "parked without lease on checkpoint",
+        )?
+        check_i += 1
+    }
+
+    RunStoreHarness.clock_advance_ms(clock, 30 * 24 * 3600 * 1000)
+    conformance_check(RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)?.is_none(), "freeze park never expires")?
+
+    let store2 = if RunStoreHarness.is_durable() {
+        RunStoreHarness.close(store)
+        RunStoreHarness.open(clock)?
+    } else {
+        store
+    }
+    defer RunStoreHarness.close(store2)
+
+    RunStoreHarness.wake(store2, parked_ids[0].clone())?
+    RunStoreHarness.wake(store2, parked_ids[1].clone())?
+
+    let resumed_ids: Vec<str> = []
+    let resumed_epochs: Vec<u64> = []
+    let r: u64 = 0
+    while r < 2 {
+        let .Some(claimed) = RunStoreHarness.claim(store2, queue, "w2", RS_TTL_MS)? else {
+            fail conformance_error("woken run claimable")
+        }
+        let match_idx: u64 = if claimed.record.run_id == parked_ids[0] { 0 } else if claimed.record.run_id == parked_ids[1] { 1 } else { 99 }
+        conformance_check(match_idx < 2, "only woken runs resume")?
+        conformance_check(
+            claimed.record.attempt == 1
+                && claimed.epoch == parked_epochs[match_idx] + 1
+                && claimed.record.checkpoint == .Some(parked_cps[match_idx].clone()),
+            "resumed with same attempt and checkpoint",
+        )?
+        resumed_ids.push(claimed.record.run_id)
+        resumed_epochs.push(claimed.epoch)
+        r += 1
+    }
+
+    let sorted_resumed = resumed_ids.clone()
+    sorted_resumed.sort_by { a, b => conformance_cmp_bytes(a, b) }
+    let expected_woken: Vec<str> = [parked_ids[0].clone(), parked_ids[1].clone()]
+    expected_woken.sort_by { a, b => conformance_cmp_bytes(a, b) }
+    conformance_check_eq(sorted_resumed, expected_woken, "exact woken runs resumed")?
+    conformance_check(RunStoreHarness.claim(store2, queue, "w2", RS_TTL_MS)?.is_none(), "third run stays parked")?
+
+    let f: u64 = 0
+    while f < 2 {
+        let _ = RunStoreHarness.finish(store2, resumed_ids[f].clone(), resumed_epochs[f], .Completed { result: JsonValue.null() })?
+        f += 1
+    }
+    RunStoreHarness.clock_advance_ms(clock, 24 * 3600 * 1000)
+    conformance_check(RunStoreHarness.claim(store2, queue, "w2", RS_TTL_MS)?.is_none(), "third still parked")?
+
+    let third_id = parked_ids[2]
+    RunStoreHarness.request_cancel(store2, third_id)?
+    let cancelled = rs_get(store2, third_id)?
+    conformance_check(cancelled.state == .Cancelled && cancelled.lease_owner.is_none(), "third cancelled")?
+    RunStoreHarness.wake(store2, third_id)?
+    conformance_check(RunStoreHarness.claim(store2, queue, "w3", RS_TTL_MS)?.is_none(), "cancelled not claimed")?
+    conformance_check_eq(rs_get(store2, third_id)?.state, .Cancelled, "stays cancelled")?
+}
+
+/// Cancelling a running run is reported by heartbeat; queued and waiting cancel at once; finished unchanged.
+pub fn run_store_cancel_is_visible_through_heartbeat() -> () needs { RunStoreHarness } fails { AdkError } {
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let store = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(store)
+
+    let queue = conformance_unique_unicode("queue")
+    let running = rs_created(store, rs_new_run(queue))?
+    let .Some(claimed) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("claim running")
+    }
+    conformance_check(!RunStoreHarness.heartbeat(store, running.run_id, claimed.epoch, RS_TTL_MS)?, "not cancelled yet")?
+    RunStoreHarness.request_cancel(store, running.run_id)?
+    conformance_check(RunStoreHarness.heartbeat(store, running.run_id, claimed.epoch, RS_TTL_MS)?, "heartbeat reports cancel")?
+    let failed = RunStoreHarness.finish(
+        store,
+        running.run_id,
+        claimed.epoch,
+        .Failed { error: "stopped", retryable: true, backoff_ms: .None },
+    )?
+    conformance_check_eq(failed.state, .Failed, "cancelled run is not retried")?
+
+    let queued = rs_created(store, rs_new_run(queue))?
+    RunStoreHarness.request_cancel(store, queued.run_id)?
+    conformance_check_eq(rs_get(store, queued.run_id)?.state, .Cancelled, "queued cancels at once")?
+    conformance_check(RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)?.is_none(), "cancelled not claimed")?
+
+    let waiting = rs_created(store, rs_new_run(queue))?
+    let .Some(wc) = RunStoreHarness.claim(store, queue, "w2", RS_TTL_MS)? else {
+        fail conformance_error("claim waiting")
+    }
+    RunStoreHarness.wait(store, waiting.run_id, wc.epoch, .None)?
+    RunStoreHarness.request_cancel(store, waiting.run_id)?
+    conformance_check_eq(rs_get(store, waiting.run_id)?.state, .Cancelled, "waiting cancels at once")?
+
+    let finished = rs_get(store, running.run_id)?
+    RunStoreHarness.request_cancel(store, running.run_id)?
+    conformance_check_eq(rs_get(store, running.run_id)?, finished, "cancelling finished is no-op")?
+}
+
+/// Prune deletes finished runs older than the cut-off, keeps the rest, and frees their idempotency keys.
+pub fn run_store_prune_removes_old_finished_runs() -> () needs { RunStoreHarness } fails { AdkError } {
+    let start = UtcTimestamp.from_ymd_hms(2001, 1, 1, 0, 0, 0) ?? UtcTimestamp.from_secs(978307200)
+    let clock = RunStoreHarness.create_clock(start)
+    let store = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(store)
+
+    let queue = conformance_unique_unicode("queue")
+    let key = conformance_unique_unicode("idempotency")
+
+    let old = rs_created(store, rs_new_run(queue).with_idempotency_key(key))?
+    let .Some(claimed) = RunStoreHarness.claim(store, queue, "w1", RS_TTL_MS)? else {
+        fail conformance_error("claim old")
+    }
+    let _ = RunStoreHarness.finish(store, old.run_id, claimed.epoch, .Completed { result: JsonValue.from_i64(1) })?
+    let unfinished = rs_created(store, rs_new_run(queue))?
+
+    RunStoreHarness.clock_advance_ms(clock, 3600000)
+    let cutoff = RunStoreHarness.clock_now(clock)
+    let recent = rs_created(store, rs_new_run(queue))?
+    RunStoreHarness.request_cancel(store, recent.run_id)?
+
+    let pruned = RunStoreHarness.prune(store, cutoff)?
+    conformance_check(pruned >= 1, "old finished run pruned")?
+    conformance_check(RunStoreHarness.get(store, old.run_id)?.is_none(), "old run deleted")?
+    conformance_check(RunStoreHarness.get(store, unfinished.run_id)?.is_some(), "unfinished stays")?
+    conformance_check(RunStoreHarness.get(store, recent.run_id)?.is_some(), "recent finished stays")?
+
+    let again = RunStoreHarness.enqueue(store, rs_new_run(queue).with_idempotency_key(key))?
+    conformance_check(again is .Created { .. }, "pruned run's idempotency key is free")?
+}
+
+/// Runs, leases, and checkpoints read back after a restart, and fencing still holds.
+pub fn run_store_runs_survive_a_restart() -> () needs { RunStoreHarness } fails { AdkError } {
+    if !RunStoreHarness.is_durable() {
+        return
+    }
+    let clock = RunStoreHarness.create_clock(conformance_base_time())
+    let queue = conformance_unique_unicode("queue")
+    let cp: RunCheckpointRef = .Graph { thread_id: "thread/ü", checkpoint_id: .Some("c:1") }
+
+    let before = RunStoreHarness.open(clock)?
+    let record = rs_created(before, rs_new_run(queue).with_idempotency_key("restart").with_authenticated_user())?
+    let .Some(claimed) = RunStoreHarness.claim(before, queue, "w1", RS_TTL_MS)? else {
+        RunStoreHarness.close(before)
+        fail conformance_error("claim before restart")
+    }
+    RunStoreHarness.set_checkpoint(before, record.run_id, claimed.epoch, cp)?
+    RunStoreHarness.close(before)
+
+    let after = RunStoreHarness.open(clock)?
+    defer RunStoreHarness.close(after)
+    let read = rs_get(after, record.run_id)?
+    conformance_check_eq(read.checkpoint, .Some(cp), "checkpoint survives restart")?
+    conformance_check(read.authenticated, "authenticated flag survives restart")?
+    conformance_check(read.state == .Running && read.lease_epoch == claimed.epoch, "running state survives")?
+
+    let existing = RunStoreHarness.enqueue(after, rs_new_run(queue).with_idempotency_key("restart"))?
+    let existing_id: Option<str> = match existing.record() {
+        .Some(r) => .Some(r.run_id)
+        .None => .None
+    }
+    conformance_check_eq(existing_id, .Some(record.run_id.clone()), "idempotency key survives")?
+    rs_check_code(
+        try RunStoreHarness.heartbeat(after, record.run_id, claimed.epoch + 1, RS_TTL_MS),
+        RUN_STALE_EPOCH_CODE,
+        "fencing holds after restart",
+    )?
+    let _ = RunStoreHarness.heartbeat(after, record.run_id, claimed.epoch, RS_TTL_MS)?
+}
+
+/// Runs all 14 `DurableRunStore` conformance cases against the provided `RunStoreHarness`.
+pub fn run_run_store_conformance() -> () needs { RunStoreHarness, std.tasks.Tasks } fails { AdkError } {
+    run_store_enqueue_claim_finish_round_trip()?
+    run_store_idempotent_enqueue_under_concurrency()?
+    run_store_on_conflict_policies()?
+    run_store_concurrent_claims_have_one_winner()?
+    run_store_not_before_is_respected()?
+    run_store_expired_lease_recovery()?
+    run_store_stale_epoch_writes_are_refused()?
+    run_store_retryable_failure_requeues_until_max_attempts()?
+    run_store_wait_and_wake()?
+    run_store_parked_run_keeps_its_checkpoint()?
+    run_store_freeze_parked_runs_wake_only_when_woken()?
+    run_store_cancel_is_visible_through_heartbeat()?
+    run_store_prune_removes_old_finished_runs()?
+    run_store_runs_survive_a_restart()?
+}
+
+// ---------------------------------------------------------------------------
+// Built-in in-memory harness layer
+// ---------------------------------------------------------------------------
+
+priv struct RunHandleEntry {
+    priv clock_id: u64
+    priv table: RunStoreTable
+}
+
+/// Internal state backing `RunStoreHarness.InMemory`.
+pub struct InMemoryRunHarnessState {
+    priv clocks: Map<u64, i64>
+    priv handles: Map<u64, RunHandleEntry>
+}
+
+/// Creates empty state for `RunStoreHarness.InMemory`.
+pub fn InMemoryRunHarnessState.new() -> InMemoryRunHarnessState {
+    InMemoryRunHarnessState { clocks: Map.new(), handles: Map.new() }
+}
+
+priv fn rs_inmem_create_clock(state: std.sync.Mutex<InMemoryRunHarnessState>, initial: UtcTimestamp) -> ConformanceClockId {
+    let cid = std.sync.next_unique_id()
+    state.with { mut st => st.clocks.insert(cid, initial.millis) }
+    ConformanceClockId { id: cid }
+}
+
+priv fn rs_inmem_set_clock(state: std.sync.Mutex<InMemoryRunHarnessState>, clock: ConformanceClockId, at: UtcTimestamp) {
+    state.with { mut st => st.clocks.insert(clock.id, at.millis) }
+}
+
+priv fn rs_inmem_advance_clock(state: std.sync.Mutex<InMemoryRunHarnessState>, clock: ConformanceClockId, by_ms: u64) {
+    state.with { mut st =>
+        let cur = st.clocks.get_cloned(clock.id) ?? 0
+        st.clocks.insert(clock.id, saturating_add_i64_u64(cur, by_ms))
+    }
+}
+
+priv fn rs_inmem_clock_now(state: std.sync.Mutex<InMemoryRunHarnessState>, clock: ConformanceClockId) -> UtcTimestamp {
+    let ms = state.with { mut st => st.clocks.get_cloned(clock.id) ?? 0 }
+    UtcTimestamp.from_millis(ms)
+}
+
+priv fn rs_inmem_open(state: std.sync.Mutex<InMemoryRunHarnessState>, clock: ConformanceClockId) -> RunStoreHandle {
+    let hid = std.sync.next_unique_id()
+    state.with { mut st =>
+        st.handles.insert(hid, RunHandleEntry { clock_id: clock.id, table: RunStoreTable.new() })
+    }
+    RunStoreHandle { id: hid }
+}
+
+priv fn rs_inmem_close(state: std.sync.Mutex<InMemoryRunHarnessState>, handle: RunStoreHandle) {
+    state.with { mut st => let _ = st.handles.remove(handle.id) }
+}
+
+priv fn rs_inmem_enqueue(state: std.sync.Mutex<InMemoryRunHarnessState>, handle: RunStoreHandle, run: NewRun) -> Enqueued fails { AdkError } {
+    let res: Result<Enqueued, AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.table.enqueue_at(run.clone(), now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown run store handle"))
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn rs_inmem_claim(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    queue: str,
+    worker: str,
+    lease_ttl_ms: u64,
+) -> Option<ClaimedRun> fails { AdkError } {
+    let res: Result<Option<ClaimedRun>, AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.table.claim_at(queue, worker, lease_ttl_ms, now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown run store handle"))
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn rs_inmem_heartbeat(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    run_id: str,
+    epoch: u64,
+    lease_ttl_ms: u64,
+) -> bool fails { AdkError } {
+    let res: Result<bool, AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.table.heartbeat_at(run_id, epoch, lease_ttl_ms, now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown run store handle"))
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn rs_inmem_set_checkpoint(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    run_id: str,
+    epoch: u64,
+    checkpoint: RunCheckpointRef,
+) -> () fails { AdkError } {
+    let res: Result<(), AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.table.set_checkpoint_at(run_id, epoch, checkpoint.clone(), now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown run store handle"))
+        }
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn rs_inmem_wait(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    run_id: str,
+    epoch: u64,
+    wake_at: Option<UtcTimestamp>,
+) -> () fails { AdkError } {
+    let res: Result<(), AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.table.wait_at(run_id, epoch, wake_at, now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown run store handle"))
+        }
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn rs_inmem_wake(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    run_id: str,
+) -> () fails { AdkError } {
+    let res: Result<(), AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.table.wake_at(run_id, now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown run store handle"))
+        }
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn rs_inmem_finish(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    run_id: str,
+    epoch: u64,
+    outcome: RunOutcome,
+) -> RunRecord fails { AdkError } {
+    let res: Result<RunRecord, AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.table.finish_at(run_id, epoch, outcome.clone(), now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown run store handle"))
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn rs_inmem_request_cancel(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    run_id: str,
+) -> () fails { AdkError } {
+    let res: Result<(), AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.table.request_cancel_at(run_id, now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown run store handle"))
+        }
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn rs_inmem_get(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    run_id: str,
+) -> Option<RunRecord> {
+    state.with { mut st =>
+        match st.handles.get_view(handle.id) {
+            .Some(entry) => entry.table.get(run_id)
+            .None => .None
+        }
+    }
+}
+
+priv fn rs_inmem_list(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    filter: RunFilter,
+) -> Vec<RunRecord> {
+    state.with { mut st =>
+        match st.handles.get_view(handle.id) {
+            .Some(entry) => entry.table.list(filter.clone())
+            .None => []
+        }
+    }
+}
+
+priv fn rs_inmem_prune(
+    state: std.sync.Mutex<InMemoryRunHarnessState>,
+    handle: RunStoreHandle,
+    finished_before: UtcTimestamp,
+) -> u64 {
+    state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let n = entry.table.prune(finished_before)
+                st.handles.insert(handle.id, move entry)
+                n
+            }
+            .None => 0
+        }
+    }
+}
+
+/// Layer backing `RunStoreHarness` with process-local `RunStoreTable` instances (`is_durable = false`).
+pub layer RunStoreHarness.InMemory(move state: std.sync.Mutex<InMemoryRunHarnessState>): RunStoreHarness {
+    fn create_clock(initial: UtcTimestamp) -> ConformanceClockId {
+        rs_inmem_create_clock(state, initial)
+    }
+
+    fn clock_set(clock: ConformanceClockId, at: UtcTimestamp) {
+        rs_inmem_set_clock(state, clock, at)
+    }
+
+    fn clock_advance_ms(clock: ConformanceClockId, by_ms: u64) {
+        rs_inmem_advance_clock(state, clock, by_ms)
+    }
+
+    fn clock_now(clock: ConformanceClockId) -> UtcTimestamp {
+        rs_inmem_clock_now(state, clock)
+    }
+
+    fn open(clock: ConformanceClockId) -> RunStoreHandle fails { AdkError } {
+        rs_inmem_open(state, clock)
+    }
+
+    fn close(handle: RunStoreHandle) {
+        rs_inmem_close(state, handle)
+    }
+
+    fn is_durable() -> bool {
+        false
+    }
+
+    fn enqueue(handle: RunStoreHandle, run: NewRun) -> Enqueued fails { AdkError } {
+        rs_inmem_enqueue(state, handle, run)?
+    }
+
+    fn claim(handle: RunStoreHandle, queue: str, worker: str, lease_ttl_ms: u64) -> Option<ClaimedRun> fails { AdkError } {
+        rs_inmem_claim(state, handle, queue, worker, lease_ttl_ms)?
+    }
+
+    fn heartbeat(handle: RunStoreHandle, run_id: str, epoch: u64, lease_ttl_ms: u64) -> bool fails { AdkError } {
+        rs_inmem_heartbeat(state, handle, run_id, epoch, lease_ttl_ms)?
+    }
+
+    fn set_checkpoint(
+        handle: RunStoreHandle,
+        run_id: str,
+        epoch: u64,
+        checkpoint: RunCheckpointRef,
+    ) -> () fails { AdkError } {
+        rs_inmem_set_checkpoint(state, handle, run_id, epoch, checkpoint)?
+    }
+
+    fn wait(
+        handle: RunStoreHandle,
+        run_id: str,
+        epoch: u64,
+        wake_at: Option<UtcTimestamp>,
+    ) -> () fails { AdkError } {
+        rs_inmem_wait(state, handle, run_id, epoch, wake_at)?
+    }
+
+    fn wake(handle: RunStoreHandle, run_id: str) -> () fails { AdkError } {
+        rs_inmem_wake(state, handle, run_id)?
+    }
+
+    fn finish(
+        handle: RunStoreHandle,
+        run_id: str,
+        epoch: u64,
+        outcome: RunOutcome,
+    ) -> RunRecord fails { AdkError } {
+        rs_inmem_finish(state, handle, run_id, epoch, outcome)?
+    }
+
+    fn request_cancel(handle: RunStoreHandle, run_id: str) -> () fails { AdkError } {
+        rs_inmem_request_cancel(state, handle, run_id)?
+    }
+
+    fn get(handle: RunStoreHandle, run_id: str) -> Option<RunRecord> fails { AdkError } {
+        rs_inmem_get(state, handle, run_id)
+    }
+
+    fn list(handle: RunStoreHandle, filter: RunFilter) -> Vec<RunRecord> fails { AdkError } {
+        rs_inmem_list(state, handle, filter)
+    }
+
+    fn prune(handle: RunStoreHandle, finished_before: UtcTimestamp) -> u64 fails { AdkError } {
+        rs_inmem_prune(state, handle, finished_before)
+    }
+}

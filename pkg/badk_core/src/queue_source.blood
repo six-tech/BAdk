@@ -1,0 +1,724 @@
+/// Queue wake-ups: pull-based, at-least-once message sources (`QueueSource`,
+/// `InMemoryQueueSource`, `SharedQueueSource`) and `QueueIngress` connecting them
+/// to a `DurableRunStore` under governance and back-pressure.
+namespace badk_core
+
+/// Error code for an ack or nack whose receipt is not (or no longer) leased.
+pub const QUEUE_UNKNOWN_RECEIPT_CODE: str = "queue.unknown_receipt"
+
+/// Default visibility lease timeout for `InMemoryQueueSource` (30 seconds).
+pub const DEFAULT_QUEUE_VISIBILITY_TIMEOUT_MS: u64 = 30000
+
+/// Builds the error for an unknown or lapsed receipt.
+pub fn unknown_receipt_error(receipt: view str) -> AdkError {
+    AdkError.new(
+        .Server,
+        .Conflict,
+        QUEUE_UNKNOWN_RECEIPT_CODE,
+        "queue receipt '${receipt}' is not leased; its lease lapsed or it was already acked, so the message is redelivered and handled again",
+    )
+}
+
+/// One leased message from a `QueueSource`.
+@derive(Eq)
+pub struct QueueMessage {
+    pub id: str
+    pub receipt: str
+    pub body: Vec<u8>
+    pub attributes: Map<str, str>
+    pub delivery_count: u32
+}
+
+/// Parses `me.body` as JSON, failing with `queue.invalid_body` when malformed.
+pub fn QueueMessage.body_json(me: QueueMessage) -> JsonValue fails { AdkError } {
+    try {
+        JsonValue.parse_bytes(me.body.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail AdkError.new(
+            .Server,
+            .InvalidInput,
+            "queue.invalid_body",
+            "queue message '${me.id}' is not JSON",
+        )
+    }
+}
+
+/// Shareable service seam for pull-based, at-least-once message sources.
+pub shareable service QueueSource {
+    fn name() -> str
+    fn pull(max_messages: u64, wait_ms: u64) -> Vec<QueueMessage> fails { AdkError }
+    fn ack(receipt: str) fails { AdkError }
+    fn nack(receipt: str, redeliver_after_ms: u64) fails { AdkError }
+}
+
+@derive(Eq)
+priv struct StoredQueueMessage {
+    priv id: str
+    priv body: Vec<u8>
+    priv attributes: Map<str, str>
+    priv visible_at: UtcTimestamp
+    priv receipt: Option<str>
+    priv delivery_count: u32
+    priv seq: u64
+}
+
+priv fn cmp_stored_seq(a: StoredQueueMessage, b: StoredQueueMessage) -> Ordering {
+    if a.seq < b.seq {
+        .Less
+    } else if a.seq > b.seq {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Pure table underlying `InMemoryQueueSource` and `SharedQueueSource`.
+pub struct QueueTable {
+    priv name: str
+    priv messages: Vec<StoredQueueMessage>
+    priv acked: Vec<str>
+    priv next_seq: u64
+    priv next_receipt: u64
+    priv visibility_timeout_ms: u64
+}
+
+/// Creates an empty `QueueTable` named `name` with a 30-second visibility timeout.
+pub fn QueueTable.new(name: view str) -> QueueTable {
+    QueueTable {
+        name: name.to_owned()
+        messages: []
+        acked: []
+        next_seq: 0
+        next_receipt: 0
+        visibility_timeout_ms: DEFAULT_QUEUE_VISIBILITY_TIMEOUT_MS
+    }
+}
+
+/// Sets the visibility timeout in milliseconds.
+pub fn QueueTable.set_visibility_timeout_ms(mut me: QueueTable, timeout_ms: u64) {
+    me.visibility_timeout_ms = timeout_ms
+}
+
+/// Returns the queue source name.
+pub fn QueueTable.name(me: QueueTable) -> str {
+    me.name.clone()
+}
+
+/// Appends a message visible immediately at `now`.
+pub fn QueueTable.publish_at(
+    mut me: QueueTable,
+    id: view str,
+    move body: Vec<u8>,
+    move attributes: Map<str, str>,
+    now: UtcTimestamp,
+) {
+    let seq = me.next_seq
+    me.next_seq += 1
+    me.messages.push(StoredQueueMessage {
+        id: id.to_owned()
+        body
+        attributes
+        visible_at: now
+        receipt: .None
+        delivery_count: 0
+        seq
+    })
+}
+
+/// Returns the number of unacked messages (leased or visible).
+pub fn QueueTable.unacked(me: QueueTable) -> u64 {
+    me.messages.len()
+}
+
+/// Returns the ids of acked messages, in ack order.
+pub fn QueueTable.acked_ids(me: QueueTable) -> Vec<str> {
+    me.acked.clone()
+}
+
+/// Leases up to `max_messages` visible messages at `now`.
+pub fn QueueTable.pull_at(
+    mut me: QueueTable,
+    max_messages: u64,
+    now: UtcTimestamp,
+) -> Vec<QueueMessage> {
+    if max_messages == 0 {
+        return []
+    }
+    let lease_until = now.add_millis_saturating(me.visibility_timeout_ms)
+    me.messages.sort_by { a, b => cmp_stored_seq(a, b) }
+    let out: Vec<QueueMessage> = []
+    let i: u64 = 0
+    while i < me.messages.len() && out.len() < max_messages {
+        if me.messages[i].visible_at.millis <= now.millis {
+            me.next_receipt += 1
+            let receipt = "rcpt-${me.next_receipt}"
+            let delivery_count = me.messages[i].delivery_count + 1
+            let updated = StoredQueueMessage {
+                id: me.messages[i].id.clone()
+                body: me.messages[i].body.clone()
+                attributes: me.messages[i].attributes.clone()
+                visible_at: lease_until
+                receipt: .Some(receipt.clone())
+                delivery_count
+                seq: me.messages[i].seq
+            }
+            out.push(QueueMessage {
+                id: updated.id.clone()
+                receipt
+                body: updated.body.clone()
+                attributes: updated.attributes.clone()
+                delivery_count
+            })
+            me.messages[i] = move updated
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn QueueTable.find_leased(me: QueueTable, receipt: view str, now: UtcTimestamp) -> u64 fails { AdkError } {
+    let i: u64 = 0
+    while i < me.messages.len() {
+        if me.messages[i].visible_at.millis > now.millis {
+            if me.messages[i].receipt is .Some(r) {
+                if r == receipt {
+                    return i
+                }
+            }
+        }
+        i += 1
+    }
+    fail unknown_receipt_error(receipt)
+}
+
+/// Removes the message leased under `receipt` at `now`.
+pub fn QueueTable.ack_at(mut me: QueueTable, receipt: view str, now: UtcTimestamp) -> () fails { AdkError } {
+    let idx = me.find_leased(receipt, now)?
+    let acked_id = me.messages[idx].id.clone()
+    let remaining: Vec<StoredQueueMessage> = Vec.with_capacity(me.messages.len() - 1)
+    let i: u64 = 0
+    while i < me.messages.len() {
+        if i != idx {
+            remaining.push(me.messages[i].clone())
+        }
+        i += 1
+    }
+    me.messages = remaining
+    me.acked.push(acked_id)
+}
+
+/// Returns the message leased under `receipt` for redelivery after `redeliver_after_ms`.
+pub fn QueueTable.nack_at(
+    mut me: QueueTable,
+    receipt: view str,
+    redeliver_after_ms: u64,
+    now: UtcTimestamp,
+) -> () fails { AdkError } {
+    let idx = me.find_leased(receipt, now)?
+    let cur = me.messages[idx].clone()
+    let updated = StoredQueueMessage {
+        id: cur.id
+        body: cur.body
+        attributes: cur.attributes
+        visible_at: now.add_millis_saturating(redeliver_after_ms)
+        receipt: .None
+        delivery_count: cur.delivery_count
+        seq: cur.seq
+    }
+    me.messages[idx] = move updated
+}
+
+/// Process-local in-memory `QueueSource` with deterministic `ManualClock`.
+pub struct InMemoryQueueSource {
+    priv table: QueueTable
+    priv clock: ManualClock
+}
+
+/// Creates an empty `InMemoryQueueSource` named `name` at Unix epoch.
+pub fn InMemoryQueueSource.new(name: view str) -> InMemoryQueueSource {
+    InMemoryQueueSource {
+        table: QueueTable.new(name)
+        clock: ManualClock.new(UtcTimestamp.epoch())
+    }
+}
+
+/// Creates an empty `InMemoryQueueSource` named `name` at `initial`.
+pub fn InMemoryQueueSource.at(name: view str, initial: UtcTimestamp) -> InMemoryQueueSource {
+    InMemoryQueueSource {
+        table: QueueTable.new(name)
+        clock: ManualClock.new(initial)
+    }
+}
+
+/// Sets how long a pulled message stays leased before redelivery.
+pub fn InMemoryQueueSource.with_visibility_timeout_ms(
+    move me: InMemoryQueueSource,
+    timeout_ms: u64,
+) -> InMemoryQueueSource {
+    let tbl = me.table
+    tbl.set_visibility_timeout_ms(timeout_ms)
+    InMemoryQueueSource { table: tbl, clock: me.clock }
+}
+
+/// Sets the source's clock to `at`.
+pub fn InMemoryQueueSource.set_clock(me: InMemoryQueueSource, at: UtcTimestamp) {
+    me.clock.set(at)
+}
+
+/// Advances the source's clock by `by_ms` milliseconds.
+pub fn InMemoryQueueSource.advance_ms(me: InMemoryQueueSource, by_ms: u64) {
+    me.clock.advance_ms(by_ms)
+}
+
+/// Advances the source's clock by `by_secs` seconds.
+pub fn InMemoryQueueSource.advance_secs(me: InMemoryQueueSource, by_secs: u64) {
+    me.clock.advance_secs(by_secs)
+}
+
+/// Returns the current clock timestamp.
+pub fn InMemoryQueueSource.now(me: InMemoryQueueSource) -> UtcTimestamp {
+    me.clock.now()
+}
+
+/// Returns the source name.
+pub fn InMemoryQueueSource.name(me: InMemoryQueueSource) -> str {
+    me.table.name()
+}
+
+/// Appends a message with empty attributes.
+pub fn InMemoryQueueSource.publish(mut me: InMemoryQueueSource, id: view str, move body: Vec<u8>) {
+    let now = me.clock.now()
+    me.table.publish_at(id, move body, Map.new(), now)
+}
+
+/// Appends a message with explicit attributes.
+pub fn InMemoryQueueSource.publish_with_attributes(
+    mut me: InMemoryQueueSource,
+    id: view str,
+    move body: Vec<u8>,
+    move attributes: Map<str, str>,
+) {
+    let now = me.clock.now()
+    me.table.publish_at(id, move body, move attributes, now)
+}
+
+/// Returns the count of messages not yet acked.
+pub fn InMemoryQueueSource.unacked(me: InMemoryQueueSource) -> u64 {
+    me.table.unacked()
+}
+
+/// Returns the ids of acked messages, in ack order.
+pub fn InMemoryQueueSource.acked(me: InMemoryQueueSource) -> Vec<str> {
+    me.table.acked_ids()
+}
+
+/// Leases up to `max_messages` visible messages.
+pub fn InMemoryQueueSource.pull(
+    mut me: InMemoryQueueSource,
+    max_messages: u64,
+    wait_ms: u64,
+) -> Vec<QueueMessage> {
+    let _ = wait_ms
+    let now = me.clock.now()
+    me.table.pull_at(max_messages, now)
+}
+
+/// Acks the message leased under `receipt`.
+pub fn InMemoryQueueSource.ack(mut me: InMemoryQueueSource, receipt: view str) -> () fails { AdkError } {
+    let now = me.clock.now()
+    me.table.ack_at(receipt, now)?
+}
+
+/// Nacks the message leased under `receipt` for redelivery after `redeliver_after_ms`.
+pub fn InMemoryQueueSource.nack(
+    mut me: InMemoryQueueSource,
+    receipt: view str,
+    redeliver_after_ms: u64,
+) -> () fails { AdkError } {
+    let now = me.clock.now()
+    me.table.nack_at(receipt, redeliver_after_ms, now)?
+}
+
+/// Thread-safe shared in-memory `QueueSource` for multi-task tests and conformance suites.
+pub linear struct SharedQueueSource {
+    priv table: std.sync.Shared<std.sync.Mutex<QueueTable>>
+    priv clock: SharedManualClock
+}
+
+/// Creates a `SharedQueueSource` named `name` at `initial`.
+pub fn SharedQueueSource.new(name: view str, initial: UtcTimestamp) -> SharedQueueSource {
+    SharedQueueSource {
+        table: std.sync.Shared.new_mutex(QueueTable.new(name))
+        clock: SharedManualClock.new(initial)
+    }
+}
+
+/// Clones a shared handle to the same underlying queue and clock.
+pub fn SharedQueueSource.share(me: SharedQueueSource) -> SharedQueueSource {
+    SharedQueueSource {
+        table: me.table.share()
+        clock: me.clock.share()
+    }
+}
+
+/// Sets the visibility timeout in milliseconds.
+pub fn SharedQueueSource.set_visibility_timeout_ms(me: SharedQueueSource, timeout_ms: u64) {
+    me.table.with_mutex { mut t =>
+        t.set_visibility_timeout_ms(timeout_ms)
+    }
+}
+
+/// Advances the shared clock by `by_secs` seconds.
+pub fn SharedQueueSource.advance_secs(me: SharedQueueSource, by_secs: u64) {
+    me.clock.advance_secs(by_secs)
+}
+
+/// Returns the queue source name.
+pub fn SharedQueueSource.name(me: SharedQueueSource) -> str {
+    me.table.with_mutex { mut t =>
+        t.name()
+    }
+}
+
+/// Publishes a message to the shared queue.
+pub fn SharedQueueSource.publish(me: SharedQueueSource, id: view str, body: Vec<u8>) {
+    let now = me.clock.now()
+    let id_owned = id.to_owned()
+    let b = body.clone()
+    me.table.with_mutex { mut t =>
+        t.publish_at(id_owned, b.clone(), Map.new(), now)
+    }
+}
+
+/// Pulls up to `max_messages` visible messages.
+pub fn SharedQueueSource.pull(me: SharedQueueSource, max_messages: u64, wait_ms: u64) -> Vec<QueueMessage> {
+    let _ = wait_ms
+    let now = me.clock.now()
+    me.table.with_mutex { mut t =>
+        t.pull_at(max_messages, now)
+    }
+}
+
+/// Acks `receipt` atomically.
+pub fn SharedQueueSource.ack(me: SharedQueueSource, receipt: view str) -> () fails { AdkError } {
+    let now = me.clock.now()
+    let r = receipt.to_owned()
+    let res: Result<(), AdkError> = me.table.with_mutex { mut t =>
+        try t.ack_at(r, now)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Nacks `receipt` atomically for redelivery after `redeliver_after_ms`.
+pub fn SharedQueueSource.nack(
+    me: SharedQueueSource,
+    receipt: view str,
+    redeliver_after_ms: u64,
+) -> () fails { AdkError } {
+    let now = me.clock.now()
+    let r = receipt.to_owned()
+    let res: Result<(), AdkError> = me.table.with_mutex { mut t =>
+        try t.nack_at(r, redeliver_after_ms, now)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Returns the count of unacked messages.
+pub fn SharedQueueSource.unacked(me: SharedQueueSource) -> u64 {
+    me.table.with_mutex { mut t =>
+        t.unacked()
+    }
+}
+
+/// Releases this shared queue handle.
+pub fn SharedQueueSource.release(move me: SharedQueueSource) {
+    let SharedQueueSource { table, clock } = me
+    std.sync.Shared.release_mutex(move table)
+    clock.release()
+}
+
+/// Summary of one `QueueIngress.poll_once` cycle.
+@derive(Eq)
+pub struct IngressReport {
+    pub pulled: u64
+    pub created: Vec<str>
+    pub existing: u64
+    pub nacked: u64
+    pub held: Option<str>
+}
+
+/// Returns an empty `IngressReport`.
+pub fn IngressReport.default() -> IngressReport {
+    IngressReport {
+        pulled: 0
+        created: []
+        existing: 0
+        nacked: 0
+        held: .None
+    }
+}
+
+/// Connects a `QueueSource` to a `DurableRunStore` with governance checks,
+/// idempotent enqueueing (`queue:{source}:{message_id}`), and `max_pending` back-pressure.
+@derive(Eq)
+pub struct QueueIngress {
+    pub governance: Option<GovernanceControl>
+    pub batch_size: u64
+    pub wait_ms: u64
+    pub retry_after_ms: u64
+    pub max_pending: Option<u64>
+}
+
+/// Creates a `QueueIngress` with batch size 10, pull wait 1000ms, and retry delay 30000ms.
+pub fn QueueIngress.new() -> QueueIngress {
+    QueueIngress {
+        governance: .None
+        batch_size: 10
+        wait_ms: 1000
+        retry_after_ms: 30000
+        max_pending: .None
+    }
+}
+
+/// Holds pulls whenever `governance` refuses work.
+pub fn QueueIngress.with_governance(move me: QueueIngress, move governance: GovernanceControl) -> QueueIngress {
+    QueueIngress {
+        governance: .Some(governance)
+        batch_size: me.batch_size
+        wait_ms: me.wait_ms
+        retry_after_ms: me.retry_after_ms
+        max_pending: me.max_pending
+    }
+}
+
+/// Sets the maximum messages pulled per batch (clamped to at least 1).
+pub fn QueueIngress.with_batch_size(move me: QueueIngress, batch_size: u64) -> QueueIngress {
+    QueueIngress {
+        governance: me.governance
+        batch_size: std.num.max(batch_size, 1)
+        wait_ms: me.wait_ms
+        retry_after_ms: me.retry_after_ms
+        max_pending: me.max_pending
+    }
+}
+
+/// Sets how long one pull waits for the first message, in milliseconds.
+pub fn QueueIngress.with_pull_wait_ms(move me: QueueIngress, wait_ms: u64) -> QueueIngress {
+    QueueIngress {
+        governance: me.governance
+        batch_size: me.batch_size
+        wait_ms
+        retry_after_ms: me.retry_after_ms
+        max_pending: me.max_pending
+    }
+}
+
+/// Sets how long a nacked message waits before redelivery, in milliseconds.
+pub fn QueueIngress.with_retry_after_ms(move me: QueueIngress, retry_after_ms: u64) -> QueueIngress {
+    QueueIngress {
+        governance: me.governance
+        batch_size: me.batch_size
+        wait_ms: me.wait_ms
+        retry_after_ms
+        max_pending: me.max_pending
+    }
+}
+
+/// Stops pulling while `max_pending` runs from this source are unfinished.
+pub fn QueueIngress.with_max_pending(move me: QueueIngress, max_pending: u64) -> QueueIngress {
+    QueueIngress {
+        governance: me.governance
+        batch_size: me.batch_size
+        wait_ms: me.wait_ms
+        retry_after_ms: me.retry_after_ms
+        max_pending: .Some(max_pending)
+    }
+}
+
+/// Returns the canonical idempotency key for a message from `source`: `queue:{source}:{message_id}`.
+pub fn QueueIngress.idempotency_key(source: view str, message_id: view str) -> str {
+    "queue:${source}:${message_id}"
+}
+
+priv fn count_pending_runs_for_source(runs: Vec<RunRecord>, source_name: view str) -> u64 {
+    let prefix = "queue:${source_name}:"
+    let count: u64 = 0
+    for run in runs {
+        if run.idempotency_key is .Some(key) {
+            if key.starts_with(prefix) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Pulls one batch from `source` and enqueues mapped runs into `store` at governance check time `now_ms`.
+pub fn QueueIngress.poll_once_at(
+    me: QueueIngress,
+    mut source: InMemoryQueueSource,
+    mut store: InMemoryRunStore,
+    now_ms: i64,
+    mapper: (QueueMessage) -> Result<NewRun, AdkError>,
+) -> IngressReport {
+    let report = IngressReport.default()
+    if me.governance is .Some(gov) {
+        let chk = try gov.check_at(now_ms)
+        match chk {
+            .Ok(_) => ()
+            .Err(err) => {
+                report.held = .Some(err.code)
+                return report
+            }
+        }
+    }
+    let src_name = source.name()
+    let batch_size = me.batch_size
+    if me.max_pending is .Some(max_p) {
+        let unfinished = store.list(RunFilter.default().states([.Queued, .Running, .Waiting]))
+        let pending = count_pending_runs_for_source(unfinished, src_name)
+        if pending >= max_p {
+            report.held = .Some("queue.max_pending")
+            return report
+        }
+        let room = max_p - pending
+        batch_size = std.num.min(batch_size, room)
+    }
+    let batch = source.pull(batch_size, me.wait_ms)
+    report.pulled = batch.len()
+    for message in batch {
+        let enq_res: Result<Enqueued, AdkError> = try {
+            let base_run = match mapper(message.clone()) {
+                .Ok(r) => r
+                .Err(e) => fail e
+            }
+            let mapped = base_run.with_service_subject()
+            if me.governance is .Some(gov) {
+                gov.check_at(now_ms)?
+            }
+            let with_key = mapped.with_idempotency_key(QueueIngress.idempotency_key(src_name, message.id))
+            store.enqueue(move with_key)?
+        }
+        match enq_res {
+            .Ok(enq) => match enq {
+                .Created { record } => {
+                    let ack_res = try source.ack(message.receipt)
+                    if ack_res.is_ok() || ack_res.is_err() {
+                        report.created.push(record.run_id)
+                    }
+                }
+                .Existing { .. } => {
+                    let ack_res = try source.ack(message.receipt)
+                    if ack_res.is_ok() || ack_res.is_err() {
+                        report.existing += 1
+                    }
+                }
+                .Rejected { .. } => {
+                    let nack_res = try source.nack(message.receipt, me.retry_after_ms)
+                    if nack_res.is_ok() || nack_res.is_err() {
+                        report.nacked += 1
+                    }
+                }
+            }
+            .Err(_) => {
+                let nack_res = try source.nack(message.receipt, me.retry_after_ms)
+                if nack_res.is_ok() || nack_res.is_err() {
+                    report.nacked += 1
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Pulls one batch from `source` into `store` (convenience wrapper at `now_ms = 0`).
+pub fn QueueIngress.poll_once(
+    me: QueueIngress,
+    mut source: InMemoryQueueSource,
+    mut store: InMemoryRunStore,
+    mapper: (QueueMessage) -> Result<NewRun, AdkError>,
+) -> IngressReport {
+    me.poll_once_at(mut source, mut store, 0, mapper)
+}
+
+/// Pulls one batch using the `QueueSource` and `DurableRunStore` service seams.
+pub fn QueueIngress.poll_once_services(
+    me: QueueIngress,
+    now_ms: i64,
+    mapper: (QueueMessage) -> Result<NewRun, AdkError>,
+) -> IngressReport needs { QueueSource, DurableRunStore } fails { AdkError } {
+    let report = IngressReport.default()
+    if me.governance is .Some(gov) {
+        let chk = try gov.check_at(now_ms)
+        match chk {
+            .Ok(_) => ()
+            .Err(err) => {
+                report.held = .Some(err.code)
+                return report
+            }
+        }
+    }
+    let src_name = QueueSource.name()
+    let batch_size = me.batch_size
+    if me.max_pending is .Some(max_p) {
+        let unfinished = DurableRunStore.list(RunFilter.default().states([.Queued, .Running, .Waiting]))?
+        let pending = count_pending_runs_for_source(unfinished, src_name)
+        if pending >= max_p {
+            report.held = .Some("queue.max_pending")
+            return report
+        }
+        let room = max_p - pending
+        batch_size = std.num.min(batch_size, room)
+    }
+    let batch = QueueSource.pull(batch_size, me.wait_ms)?
+    report.pulled = batch.len()
+    for message in batch {
+        let enq_res: Result<Enqueued, AdkError> = try {
+            let base_run = match mapper(message.clone()) {
+                .Ok(r) => r
+                .Err(e) => fail e
+            }
+            let mapped = base_run.with_service_subject()
+            if me.governance is .Some(gov) {
+                gov.check_at(now_ms)?
+            }
+            let with_key = mapped.with_idempotency_key(QueueIngress.idempotency_key(src_name, message.id))
+            DurableRunStore.enqueue(with_key)?
+        }
+        match enq_res {
+            .Ok(enq) => match enq {
+                .Created { record } => {
+                    let ack_res = try QueueSource.ack(message.receipt)
+                    if ack_res.is_ok() || ack_res.is_err() {
+                        report.created.push(record.run_id)
+                    }
+                }
+                .Existing { .. } => {
+                    let ack_res = try QueueSource.ack(message.receipt)
+                    if ack_res.is_ok() || ack_res.is_err() {
+                        report.existing += 1
+                    }
+                }
+                .Rejected { .. } => {
+                    let nack_res = try QueueSource.nack(message.receipt, me.retry_after_ms)
+                    if nack_res.is_ok() || nack_res.is_err() {
+                        report.nacked += 1
+                    }
+                }
+            }
+            .Err(_) => {
+                let nack_res = try QueueSource.nack(message.receipt, me.retry_after_ms)
+                if nack_res.is_ok() || nack_res.is_err() {
+                    report.nacked += 1
+                }
+            }
+        }
+    }
+    report
+}

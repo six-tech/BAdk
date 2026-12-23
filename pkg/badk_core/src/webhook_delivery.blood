@@ -1,0 +1,612 @@
+/// Signed outbound webhook delivery with egress policy enforcement, exponential backoff + full
+/// jitter, `Retry-After` capping, and a dead-letter sink (`RetryPolicy`, `WebhookEndpoint`,
+/// `WebhookMessage`, `DeadLetter`, `DeadLetterSink`, `InMemoryDeadLetterSink`, `DeliveryReport`,
+/// `WebhookDelivery`).
+namespace badk_core
+
+/// Retry and timeout policy for outbound webhook deliveries.
+@derive(Copy, Eq, Hash)
+pub struct RetryPolicy {
+    pub max_attempts: u32
+    pub initial_backoff_ms: u64
+    pub max_backoff_ms: u64
+    pub attempt_timeout_ms: u64
+}
+
+/// Returns the default `RetryPolicy` (6 attempts, 1s initial, 300s max, 10s timeout).
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 6
+        initial_backoff_ms: 1000
+        max_backoff_ms: 300000
+        attempt_timeout_ms: 10000
+    }
+}
+
+/// Sets `max_attempts` (clamped to at least 1).
+pub fn RetryPolicy.with_max_attempts(me: RetryPolicy, max_attempts: u32) -> RetryPolicy {
+    let m = if max_attempts < 1 { 1 } else { max_attempts }
+    RetryPolicy {
+        max_attempts: m
+        initial_backoff_ms: me.initial_backoff_ms
+        max_backoff_ms: me.max_backoff_ms
+        attempt_timeout_ms: me.attempt_timeout_ms
+    }
+}
+
+/// Sets `initial_backoff_ms`.
+pub fn RetryPolicy.with_initial_backoff_ms(me: RetryPolicy, backoff_ms: u64) -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: me.max_attempts
+        initial_backoff_ms: backoff_ms
+        max_backoff_ms: me.max_backoff_ms
+        attempt_timeout_ms: me.attempt_timeout_ms
+    }
+}
+
+/// Sets `max_backoff_ms`.
+pub fn RetryPolicy.with_max_backoff_ms(me: RetryPolicy, backoff_ms: u64) -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: me.max_attempts
+        initial_backoff_ms: me.initial_backoff_ms
+        max_backoff_ms: backoff_ms
+        attempt_timeout_ms: me.attempt_timeout_ms
+    }
+}
+
+/// Sets `attempt_timeout_ms`.
+pub fn RetryPolicy.with_attempt_timeout_ms(me: RetryPolicy, timeout_ms: u64) -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: me.max_attempts
+        initial_backoff_ms: me.initial_backoff_ms
+        max_backoff_ms: me.max_backoff_ms
+        attempt_timeout_ms: timeout_ms
+    }
+}
+
+/// Computes the upper bound of the jittered wait after failed 1-based `attempt`:
+/// `min(initial_backoff_ms * 2^(attempt - 1), max_backoff_ms)`.
+pub fn RetryPolicy.backoff_cap_ms(me: RetryPolicy, attempt: u32) -> u64 {
+    let exp = if attempt > 0 { attempt - 1 } else { 0 }
+    let val = me.initial_backoff_ms
+    let i: u32 = 0
+    while i < exp && val < me.max_backoff_ms {
+        if val > me.max_backoff_ms / 2 {
+            return me.max_backoff_ms
+        }
+        val = val * 2
+        i += 1
+    }
+    std.num.min(val, me.max_backoff_ms)
+}
+
+@overflow(wrap)
+priv fn webhook_jitter_mix(seed: u64) -> u64 {
+    let z = seed + 0x9e3779b97f4a7c15u64
+    let z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+/// Computes a deterministic full-jitter wait in `[0, cap_ms]` for `(cap_ms, seed)`.
+pub fn webhook_jittered_ms(cap_ms: u64, seed: u64) -> u64 {
+    if cap_ms == 0 {
+        return 0
+    }
+    let h = webhook_jitter_mix(seed)
+    let frac = (h >> 11).to_f64() / 9007199254740992.0
+    let w = (cap_ms.to_f64() * frac).to_u64()
+    std.num.min(w, cap_ms)
+}
+
+/// One receiver of outbound webhook deliveries.
+pub struct WebhookEndpoint {
+    pub url: str
+    priv signer: WebhookSigner
+}
+
+/// Creates a `WebhookEndpoint` signing deliveries with `secret`.
+pub fn WebhookEndpoint.new(url: view str, move secret: WebhookSecret) -> WebhookEndpoint {
+    WebhookEndpoint { url: url.to_owned(), signer: WebhookSigner.new(move secret) }
+}
+
+/// Creates a `WebhookEndpoint` with a preconfigured `WebhookSigner` (e.g. dual-secret rotation).
+pub fn WebhookEndpoint.with_signer(url: view str, move signer: WebhookSigner) -> WebhookEndpoint {
+    WebhookEndpoint { url: url.to_owned(), signer }
+}
+
+/// One message to deliver over HTTP POST.
+@derive(Eq)
+pub struct WebhookMessage {
+    pub id: str
+    pub body: Vec<u8>
+    pub content_type: str
+}
+
+/// Constructs a `WebhookMessage` with JSON body and `application/json` content-type.
+pub fn WebhookMessage.json(id: view str, body: JsonValue) -> WebhookMessage {
+    WebhookMessage {
+        id: id.to_owned()
+        body: std.bytes.of_str(body.encode())
+        content_type: "application/json"
+    }
+}
+
+/// A message that could not be delivered (egress refusal, permanent 4xx, or attempts exhausted).
+@derive(Eq)
+pub struct DeadLetter {
+    pub message_id: str
+    pub url: str
+    pub attempts: u32
+    pub last_status: Option<u16>
+    pub last_error: str
+    pub body: Vec<u8>
+    pub failed_at: UtcTimestamp
+}
+
+/// Shareable service seam receiving undeliverable webhook messages.
+pub shareable service DeadLetterSink {
+    fn dead_letter(letter: DeadLetter) fails { AdkError }
+}
+
+/// Process-local in-memory `DeadLetterSink`.
+@derive(Eq)
+pub struct InMemoryDeadLetterSink {
+    priv items: Vec<DeadLetter>
+}
+
+/// Creates an empty `InMemoryDeadLetterSink`.
+pub fn InMemoryDeadLetterSink.new() -> InMemoryDeadLetterSink {
+    InMemoryDeadLetterSink { items: [] }
+}
+
+/// Appends `letter` to the sink.
+pub fn InMemoryDeadLetterSink.dead_letter(mut me: InMemoryDeadLetterSink, move letter: DeadLetter) {
+    me.items.push(move letter)
+}
+
+/// Returns all dead letters recorded so far, oldest first.
+pub fn InMemoryDeadLetterSink.letters(me: InMemoryDeadLetterSink) -> Vec<DeadLetter> {
+    me.items.clone()
+}
+
+/// Outcome of `WebhookDelivery.deliver`.
+@derive(Eq)
+pub enum DeliveryReport {
+    Delivered { attempts: u32, status: u16 }
+    DeadLettered { letter: DeadLetter }
+}
+
+/// Returns true when the endpoint accepted the message (`2xx`).
+pub fn DeliveryReport.is_delivered(me: DeliveryReport) -> bool {
+    match me {
+        .Delivered { .. } => true
+        .DeadLettered { .. } => false
+    }
+}
+
+priv enum AttemptOutcome {
+    Delivered { status: u16 }
+    Retry { status: Option<u16>, error: str, retry_after_ms: Option<u64> }
+    Permanent { status: Option<u16>, error: str }
+}
+
+priv fn parse_retry_after_ms(headers: Map<str, str>) -> Option<u64> {
+    let raw_opt: Option<str> = match headers.get_cloned("retry-after") {
+        .Some(v) => .Some(v)
+        .None => headers.get_cloned("Retry-After")
+    }
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let trimmed = raw.trim()
+    try {
+        let secs = std.num.parse_u64(trimmed)?
+        .Some(secs * 1000)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn is_retryable_webhook_status(status: u16) -> bool {
+    status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)
+}
+
+/// Sends signed outbound webhooks through `GuardedClient` (redirects disabled = 0),
+/// enforcing `EgressPolicy`, retries with jitter + `Retry-After`, and dead-lettering.
+pub struct WebhookDelivery {
+    priv client_result: Result<GuardedClient, str>
+    priv retry: RetryPolicy
+    priv egress: EgressPolicy
+    priv clock: ManualClock
+    priv total_slept_ms: u64
+}
+
+priv fn build_delivery_client(retry: RetryPolicy, move egress: EgressPolicy) -> Result<GuardedClient, str> {
+    let connect_ms = std.num.min(retry.attempt_timeout_ms, 5000)
+    let builder = GuardedClient.builder(move egress)
+        .timeout_ms(retry.attempt_timeout_ms)
+        .connect_timeout_ms(connect_ms)
+        .redirects(0)
+        .user_agent("badk-webhooks/0.1.0")
+    let res = try builder.build()
+    match res {
+        .Ok(c) => .Ok(c)
+        .Err(err) => .Err(err.message())
+    }
+}
+
+/// Creates a `WebhookDelivery` with default `RetryPolicy` and `EgressPolicy.public_only()`.
+pub fn WebhookDelivery.new() -> WebhookDelivery {
+    let retry = RetryPolicy.default()
+    let egress = EgressPolicy.public_only()
+    WebhookDelivery {
+        client_result: build_delivery_client(retry, egress.clone())
+        retry
+        egress
+        clock: ManualClock.new(UtcTimestamp.epoch())
+        total_slept_ms: 0
+    }
+}
+
+/// Creates a `WebhookDelivery` whose guarded HTTP client failed to build (fail-closed:
+/// every delivery is dead-lettered with `attempts = 0` and no request is ever sent).
+pub fn WebhookDelivery.with_client_build_error(
+    move me: WebhookDelivery,
+    reason: view str,
+) -> WebhookDelivery {
+    WebhookDelivery {
+        client_result: .Err(reason.to_owned())
+        retry: me.retry
+        egress: me.egress
+        clock: me.clock
+        total_slept_ms: me.total_slept_ms
+    }
+}
+
+/// Sets the retry policy and rebuilds the guarded client.
+pub fn WebhookDelivery.with_retry_policy(move me: WebhookDelivery, retry: RetryPolicy) -> WebhookDelivery {
+    let client_result: Result<GuardedClient, str> = match me.client_result {
+        .Ok(_) => build_delivery_client(retry, me.egress.clone())
+        .Err(reason) => .Err(reason)
+    }
+    WebhookDelivery {
+        client_result
+        retry
+        egress: me.egress
+        clock: me.clock
+        total_slept_ms: me.total_slept_ms
+    }
+}
+
+/// Sets the egress policy and rebuilds the guarded client.
+pub fn WebhookDelivery.with_egress_policy(move me: WebhookDelivery, move egress: EgressPolicy) -> WebhookDelivery {
+    let client_result: Result<GuardedClient, str> = match me.client_result {
+        .Ok(_) => build_delivery_client(me.retry, egress.clone())
+        .Err(reason) => .Err(reason)
+    }
+    WebhookDelivery {
+        client_result
+        retry: me.retry
+        egress
+        clock: me.clock
+        total_slept_ms: me.total_slept_ms
+    }
+}
+
+/// Sets the delivery clock timestamp.
+pub fn WebhookDelivery.with_clock_at(move me: WebhookDelivery, at: UtcTimestamp) -> WebhookDelivery {
+    me.clock.set(at)
+    me
+}
+
+/// Returns the configured `RetryPolicy`.
+pub fn WebhookDelivery.retry_policy(me: WebhookDelivery) -> RetryPolicy {
+    me.retry
+}
+
+/// Returns the configured `EgressPolicy`.
+pub fn WebhookDelivery.egress_policy(me: WebhookDelivery) -> EgressPolicy {
+    me.egress.clone()
+}
+
+/// Returns the cumulative simulated retry backoff sleep in milliseconds across deliveries.
+pub fn WebhookDelivery.total_slept_ms(me: WebhookDelivery) -> u64 {
+    me.total_slept_ms
+}
+
+priv fn attempt_once<R: HostResolver, T: EgressTransport>(
+    client: GuardedClient,
+    endpoint: WebhookEndpoint,
+    message: WebhookMessage,
+    now_secs: i64,
+    resolver: R,
+    transport: T,
+) -> AttemptOutcome {
+    let signed = endpoint.signer.sign(message.id, now_secs, message.body.view_of())
+    let req_res = try client.post(endpoint.url)
+    let base_req = match req_res {
+        .Ok(r) => r
+        .Err(denial) => return .Permanent { status: .None, error: denial.message() }
+    }
+    let req = base_req
+        .with_header("content-type", message.content_type)
+        .with_body(message.body.clone())
+    for pair in signed.header_pairs() {
+        let (hname, hval) = pair
+        req = req.with_header(hname, hval)
+    }
+    let resp_res = try client.execute(move req, resolver, transport)
+    let resp = match resp_res {
+        .Ok(r) => r
+        .Err(err) => {
+            let refused = find_denial(err.clone()).is_some()
+            let text = err.message()
+            if refused {
+                return .Permanent { status: .None, error: text }
+            } else {
+                return .Retry { status: .None, error: text, retry_after_ms: .None }
+            }
+        }
+    }
+    if resp.status >= 200 && resp.status < 300 {
+        return .Delivered { status: resp.status }
+    }
+    let retry_after_ms = parse_retry_after_ms(resp.headers)
+    let err_msg = "endpoint answered HTTP ${resp.status}"
+    if is_retryable_webhook_status(resp.status) {
+        .Retry { status: .Some(resp.status), error: err_msg, retry_after_ms }
+    } else {
+        .Permanent { status: .Some(resp.status), error: err_msg }
+    }
+}
+
+/// Delivers `message` to `endpoint` through `resolver` and `transport`, writing any
+/// dead letter into `sink` and advancing the delivery clock by each retry wait.
+pub fn WebhookDelivery.deliver_with<R: HostResolver, T: EgressTransport>(
+    mut me: WebhookDelivery,
+    endpoint: WebhookEndpoint,
+    message: WebhookMessage,
+    resolver: R,
+    transport: T,
+    mut sink: InMemoryDeadLetterSink,
+) -> DeliveryReport {
+    let url_chk = try me.egress.check_url(endpoint.url)
+    match url_chk {
+        .Ok(_) => ()
+        .Err(denial) => {
+            let letter = DeadLetter {
+                message_id: message.id.clone()
+                url: endpoint.url.clone()
+                attempts: 0
+                last_status: .None
+                last_error: denial.message()
+                body: message.body.clone()
+                failed_at: me.clock.now()
+            }
+            sink.dead_letter(letter.clone())
+            return .DeadLettered { letter }
+        }
+    }
+    let client = match me.client_result {
+        .Ok(c) => c.clone()
+        .Err(reason) => {
+            let letter = DeadLetter {
+                message_id: message.id.clone()
+                url: endpoint.url.clone()
+                attempts: 0
+                last_status: .None
+                last_error: reason.clone()
+                body: message.body.clone()
+                failed_at: me.clock.now()
+            }
+            sink.dead_letter(letter.clone())
+            return .DeadLettered { letter }
+        }
+    }
+    let attempt: u32 = 0
+    loop () {
+        attempt += 1
+        let now_secs = me.clock.now().as_secs()
+        let outcome = attempt_once(client, endpoint, message, now_secs, resolver, transport)
+        match outcome {
+            .Delivered { status } => return .Delivered { attempts: attempt, status }
+            .Permanent { status, error } => {
+                let letter = DeadLetter {
+                    message_id: message.id.clone()
+                    url: endpoint.url.clone()
+                    attempts: attempt
+                    last_status: status
+                    last_error: error
+                    body: message.body.clone()
+                    failed_at: me.clock.now()
+                }
+                sink.dead_letter(letter.clone())
+                return .DeadLettered { letter }
+            }
+            .Retry { status, error, retry_after_ms } => {
+                if attempt >= me.retry.max_attempts {
+                    let letter = DeadLetter {
+                        message_id: message.id.clone()
+                        url: endpoint.url.clone()
+                        attempts: attempt
+                        last_status: status
+                        last_error: error
+                        body: message.body.clone()
+                        failed_at: me.clock.now()
+                    }
+                    sink.dead_letter(letter.clone())
+                    return .DeadLettered { letter }
+                }
+                let cap = me.retry.backoff_cap_ms(attempt)
+                let jit = webhook_jittered_ms(cap, attempt.to_u64() ^ now_secs.to_u64())
+                let hint = retry_after_ms ?? 0
+                let wait_ms = std.num.min(std.num.max(jit, hint), me.retry.max_backoff_ms)
+                me.total_slept_ms += wait_ms
+                me.clock.advance_ms(wait_ms)
+            }
+        }
+    }
+}
+
+priv fn attempt_once_fn<R: HostResolver>(
+    client: GuardedClient,
+    endpoint: WebhookEndpoint,
+    message: WebhookMessage,
+    now_secs: i64,
+    resolver: R,
+    sender: (GuardedRequest, Vec<SocketAddr>) -> Result<GuardedResponse, EgressRequestError>,
+) -> AttemptOutcome {
+    let signed = endpoint.signer.sign(message.id, now_secs, message.body.view_of())
+    let req_res = try client.post(endpoint.url)
+    let base_req = match req_res {
+        .Ok(r) => r
+        .Err(denial) => return .Permanent { status: .None, error: denial.message() }
+    }
+    let req = base_req
+        .with_header("content-type", message.content_type)
+        .with_body(message.body.clone())
+    for pair in signed.header_pairs() {
+        let (hname, hval) = pair
+        req = req.with_header(hname, hval)
+    }
+    let resolved_res: Result<Vec<SocketAddr>, EgressRequestError> = try {
+        let port = match req.url.port_or_known_default() {
+            .Some(p) => p
+            .None => fail EgressRequestError.Denied { denial: .InvalidUrl { reason: "the URL has no port" } }
+        }
+        match req.url.host {
+            .Some(.Ipv4 { addr }) => [SocketAddr.new(.V4 { addr }, port)]
+            .Some(.Ipv6 { addr }) => [SocketAddr.new(.V6 { addr }, port)]
+            .Some(.Domain { name }) => {
+                let er = EgressResolver.new(client.policy())
+                er.resolve_with(resolver, name, port)?
+            }
+            .None => fail EgressRequestError.Denied { denial: .InvalidUrl { reason: "the URL has no host" } }
+        }
+    }
+    let resolved = match resolved_res {
+        .Ok(addrs) => addrs
+        .Err(err) => {
+            let refused = find_denial(err.clone()).is_some()
+            let text = err.message()
+            if refused {
+                return .Permanent { status: .None, error: text }
+            } else {
+                return .Retry { status: .None, error: text, retry_after_ms: .None }
+            }
+        }
+    }
+    let resp_res = sender(req, resolved)
+    let resp = match resp_res {
+        .Ok(r) => r
+        .Err(err) => {
+            let refused = find_denial(err.clone()).is_some()
+            let text = err.message()
+            if refused {
+                return .Permanent { status: .None, error: text }
+            } else {
+                return .Retry { status: .None, error: text, retry_after_ms: .None }
+            }
+        }
+    }
+    if resp.status >= 200 && resp.status < 300 {
+        return .Delivered { status: resp.status }
+    }
+    let retry_after_ms = parse_retry_after_ms(resp.headers)
+    let err_msg = "endpoint answered HTTP ${resp.status}"
+    if is_retryable_webhook_status(resp.status) {
+        .Retry { status: .Some(resp.status), error: err_msg, retry_after_ms }
+    } else {
+        .Permanent { status: .Some(resp.status), error: err_msg }
+    }
+}
+
+/// Delivers `message` to `endpoint` through `resolver` and an inline `sender` closure
+/// (zero-mutex, Blood-native callback transport).
+pub fn WebhookDelivery.deliver_with_sender<R: HostResolver>(
+    mut me: WebhookDelivery,
+    endpoint: WebhookEndpoint,
+    message: WebhookMessage,
+    resolver: R,
+    mut sink: InMemoryDeadLetterSink,
+    sender: (GuardedRequest, Vec<SocketAddr>) -> Result<GuardedResponse, EgressRequestError>,
+) -> DeliveryReport {
+    let url_chk = try me.egress.check_url(endpoint.url)
+    match url_chk {
+        .Ok(_) => ()
+        .Err(denial) => {
+            let letter = DeadLetter {
+                message_id: message.id.clone()
+                url: endpoint.url.clone()
+                attempts: 0
+                last_status: .None
+                last_error: denial.message()
+                body: message.body.clone()
+                failed_at: me.clock.now()
+            }
+            sink.dead_letter(letter.clone())
+            return .DeadLettered { letter }
+        }
+    }
+    let client = match me.client_result {
+        .Ok(c) => c.clone()
+        .Err(reason) => {
+            let letter = DeadLetter {
+                message_id: message.id.clone()
+                url: endpoint.url.clone()
+                attempts: 0
+                last_status: .None
+                last_error: reason.clone()
+                body: message.body.clone()
+                failed_at: me.clock.now()
+            }
+            sink.dead_letter(letter.clone())
+            return .DeadLettered { letter }
+        }
+    }
+    let attempt: u32 = 0
+    loop () {
+        attempt += 1
+        let now_secs = me.clock.now().as_secs()
+        let outcome = attempt_once_fn(client, endpoint, message, now_secs, resolver, sender)
+        match outcome {
+            .Delivered { status } => return .Delivered { attempts: attempt, status }
+            .Permanent { status, error } => {
+                let letter = DeadLetter {
+                    message_id: message.id.clone()
+                    url: endpoint.url.clone()
+                    attempts: attempt
+                    last_status: status
+                    last_error: error
+                    body: message.body.clone()
+                    failed_at: me.clock.now()
+                }
+                sink.dead_letter(letter.clone())
+                return .DeadLettered { letter }
+            }
+            .Retry { status, error, retry_after_ms } => {
+                if attempt >= me.retry.max_attempts {
+                    let letter = DeadLetter {
+                        message_id: message.id.clone()
+                        url: endpoint.url.clone()
+                        attempts: attempt
+                        last_status: status
+                        last_error: error
+                        body: message.body.clone()
+                        failed_at: me.clock.now()
+                    }
+                    sink.dead_letter(letter.clone())
+                    return .DeadLettered { letter }
+                }
+                let cap = me.retry.backoff_cap_ms(attempt)
+                let jit = webhook_jittered_ms(cap, attempt.to_u64() ^ now_secs.to_u64())
+                let hint = retry_after_ms ?? 0
+                let wait_ms = std.num.min(std.num.max(jit, hint), me.retry.max_backoff_ms)
+                me.total_slept_ms += wait_ms
+                me.clock.advance_ms(wait_ms)
+            }
+        }
+    }
+}

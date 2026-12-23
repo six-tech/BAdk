@@ -1,0 +1,437 @@
+/// Conformance cases for `LeaseStore` backends.
+///
+/// Covers all 5 upstream cases:
+/// - `lease_store_acquire_renew_release`
+/// - `lease_store_concurrent_acquire_has_one_winner`
+/// - `lease_store_expiry_takeover_bumps_epoch`
+/// - `lease_store_stale_renew_and_release_are_refused`
+/// - `lease_store_leases_survive_a_restart`
+namespace badk_core
+
+/// Handle to an opened `LeaseStore` instance returned by `LeaseStoreHarness.open`.
+@derive(Copy, Eq, Hash)
+pub struct LeaseStoreHandle {
+    pub id: u64
+}
+
+/// Shareable service seam opening and driving a `LeaseStore` backend for the conformance suite.
+pub shareable service LeaseStoreHarness {
+    fn create_clock(initial: UtcTimestamp) -> ConformanceClockId
+    fn clock_advance_ms(clock: ConformanceClockId, by_ms: u64)
+    fn open(clock: ConformanceClockId) -> LeaseStoreHandle fails { AdkError }
+    fn close(handle: LeaseStoreHandle)
+    fn is_durable() -> bool
+    fn acquire(handle: LeaseStoreHandle, resource: str, owner: str, ttl_ms: u64) -> Option<Lease> fails { AdkError }
+    fn renew(handle: LeaseStoreHandle, lease: Lease, ttl_ms: u64) -> Lease fails { AdkError }
+    fn release(handle: LeaseStoreHandle, lease: Lease) -> () fails { AdkError }
+    fn current(handle: LeaseStoreHandle, resource: str) -> Option<Lease> fails { AdkError }
+}
+
+priv const LEASE_CONFORM_TTL_MS: u64 = 30000
+
+priv fn lease_check_stale(res: Result<Lease, AdkError>, context: view str) -> () fails { AdkError } {
+    match res {
+        .Ok(_) => fail conformance_error("${context}: expected stale epoch error, got Ok")
+        .Err(err) => {
+            conformance_check_eq(err.code, LEASE_STALE_EPOCH_CODE, "${context}: expected ${LEASE_STALE_EPOCH_CODE}, got ${err.code}")?
+            conformance_check_eq(err.category, .Conflict, "${context}: expected Conflict category")?
+        }
+    }
+}
+
+/// Grants start at epoch 1, a second owner is refused while the lease is live, renew
+/// keeps the epoch and moves the expiry, and release frees the resource for the next
+/// grant at the next epoch.
+pub fn lease_store_acquire_renew_release() -> () needs { LeaseStoreHarness } fails { AdkError } {
+    let base = conformance_base_time()
+    let clock = LeaseStoreHarness.create_clock(base)
+    let store = LeaseStoreHarness.open(clock)?
+    defer LeaseStoreHarness.close(store)
+
+    let resource = conformance_unique_unicode("lease")
+    conformance_check(LeaseStoreHarness.current(store, resource)?.is_none(), "initial current is None")?
+
+    let .Some(lease) = LeaseStoreHarness.acquire(store, resource, "w1", LEASE_CONFORM_TTL_MS)? else {
+        fail conformance_error("initial acquire must grant")
+    }
+    let expected = Lease {
+        resource: resource.clone()
+        owner: "w1"
+        epoch: 1
+        expires_at: base.add_secs_saturating(30)
+    }
+    conformance_check_eq(lease, expected, "granted lease matches expected")?
+    conformance_check_eq(LeaseStoreHarness.current(store, resource)?, .Some(expected.clone()), "current matches granted")?
+    conformance_check(
+        LeaseStoreHarness.acquire(store, resource, "w2", LEASE_CONFORM_TTL_MS)?.is_none(),
+        "second owner refused while live",
+    )?
+
+    LeaseStoreHarness.clock_advance_ms(clock, 20000)
+    let renewed = LeaseStoreHarness.renew(store, lease, LEASE_CONFORM_TTL_MS)?
+    let expected_renewed = Lease {
+        resource: expected.resource.clone()
+        owner: expected.owner.clone()
+        epoch: expected.epoch
+        expires_at: base.add_secs_saturating(50)
+    }
+    conformance_check_eq(renewed, expected_renewed, "renew moves expiry and keeps epoch")?
+    LeaseStoreHarness.clock_advance_ms(clock, 20000)
+    conformance_check(
+        LeaseStoreHarness.acquire(store, resource, "w2", LEASE_CONFORM_TTL_MS)?.is_none(),
+        "the renewal moved the expiry",
+    )?
+
+    let .Some(again) = LeaseStoreHarness.acquire(store, resource, "w1", LEASE_CONFORM_TTL_MS)? else {
+        fail conformance_error("re-acquiring own lease succeeds")
+    }
+    conformance_check_eq(again.epoch, 2u64, "re-acquiring an owned lease fences the earlier grant")?
+    lease_check_stale(try LeaseStoreHarness.renew(store, renewed, LEASE_CONFORM_TTL_MS), "the earlier grant is stale")?
+
+    LeaseStoreHarness.release(store, again)?
+    conformance_check(LeaseStoreHarness.current(store, resource)?.is_none(), "released lease has no current")?
+    lease_check_stale(try LeaseStoreHarness.renew(store, again, LEASE_CONFORM_TTL_MS), "a released lease is not renewed")?
+
+    let .Some(next) = LeaseStoreHarness.acquire(store, resource, "w2", LEASE_CONFORM_TTL_MS)? else {
+        fail conformance_error("acquire after release grants")
+    }
+    conformance_check_eq(next.owner, "w2", "next owner is w2")?
+    conformance_check_eq(next.epoch, 3u64, "epochs continue after release")?
+}
+
+/// 32 concurrent acquirers, split across two handles when the backend is durable, get
+/// exactly one lease.
+pub fn lease_store_concurrent_acquire_has_one_winner() -> () needs { LeaseStoreHarness, std.tasks.Tasks } fails { AdkError } {
+    let clock = LeaseStoreHarness.create_clock(conformance_base_time())
+    let first = LeaseStoreHarness.open(clock)?
+    defer LeaseStoreHarness.close(first)
+    let durable = LeaseStoreHarness.is_durable()
+    let second = if durable { LeaseStoreHarness.open(clock)? } else { first }
+    defer {
+        if durable {
+            LeaseStoreHarness.close(second)
+        }
+    }
+
+    let resource = conformance_unique_unicode("lease")
+    let job_ch: std.sync.Channel<(LeaseStoreHandle, str, str)> = std.sync.Channel.new(32)
+    let j: u64 = 0
+    while j < 32 {
+        let h = if j % 2 == 0 { first } else { second }
+        let _ = job_ch.try_send((h, resource.clone(), "worker-${j}"))
+        j += 1
+    }
+    let winner_ch: std.sync.Channel<Lease> = std.sync.Channel.new(32)
+    let errors = std.sync.Atomic.new(0u64)
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let i: u64 = 0
+        while i < 32 {
+            let t = fork {
+                if (try job_ch.recv()).ok() is .Some(job) {
+                    let (h, res, owner) = job
+                    match (try LeaseStoreHarness.acquire(h, res, owner, LEASE_CONFORM_TTL_MS)) {
+                        .Ok(.Some(lease)) => { let _ = winner_ch.try_send(lease) }
+                        .Ok(.None) => ()
+                        .Err(_) => { let _ = errors.fetch_add(1, .SeqCst) }
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+            i += 1
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    job_ch.release()
+
+    let winners = std.sync.Channel.into_vec(move winner_ch)
+    conformance_check_eq(errors.load(.SeqCst), 0u64, "no unexpected acquire errors")?
+    conformance_check_eq(winners.len(), 1u64, "exactly one acquirer wins")?
+    conformance_check_eq(winners[0].epoch, 1u64, "winner gets epoch 1")?
+    conformance_check_eq(LeaseStoreHarness.current(first, resource)?, .Some(winners[0].clone()), "current matches winner")?
+}
+
+/// Once a lease expires another owner takes it at the next epoch, and the old holder's
+/// renew is refused; a lease that expired without being taken can still be renewed.
+pub fn lease_store_expiry_takeover_bumps_epoch() -> () needs { LeaseStoreHarness } fails { AdkError } {
+    let clock = LeaseStoreHarness.create_clock(conformance_base_time())
+    let first = LeaseStoreHarness.open(clock)?
+    defer LeaseStoreHarness.close(first)
+    let durable = LeaseStoreHarness.is_durable()
+    let second = if durable { LeaseStoreHarness.open(clock)? } else { first }
+    defer {
+        if durable {
+            LeaseStoreHarness.close(second)
+        }
+    }
+
+    let resource = conformance_unique_unicode("lease")
+    let .Some(old) = LeaseStoreHarness.acquire(first, resource, "w1", LEASE_CONFORM_TTL_MS)? else {
+        fail conformance_error("initial grant")
+    }
+    LeaseStoreHarness.clock_advance_ms(clock, 31000)
+    conformance_check(LeaseStoreHarness.current(first, resource)?.is_none(), "the lease expired")?
+
+    let late = LeaseStoreHarness.renew(first, old, LEASE_CONFORM_TTL_MS)?
+    conformance_check_eq(late.epoch, 1u64, "an expired, untaken lease renews at epoch 1")?
+
+    LeaseStoreHarness.clock_advance_ms(clock, 31000)
+    let .Some(taken) = LeaseStoreHarness.acquire(second, resource, "w2", LEASE_CONFORM_TTL_MS)? else {
+        fail conformance_error("expired lease taken over")
+    }
+    conformance_check_eq(taken.owner, "w2", "new owner is w2")?
+    conformance_check_eq(taken.epoch, 2u64, "takeover bumps epoch")?
+
+    lease_check_stale(try LeaseStoreHarness.renew(first, old, LEASE_CONFORM_TTL_MS), "the old holder lost the lease")?
+    LeaseStoreHarness.release(first, old)?
+    conformance_check_eq(LeaseStoreHarness.current(second, resource)?, .Some(taken), "stale release is a no-op")?
+}
+
+/// Renewing a lease that another owner holds, that was released, that names the wrong
+/// owner, or that was never granted fails with `lease.stale_epoch`, and releasing it
+/// leaves the current lease untouched.
+pub fn lease_store_stale_renew_and_release_are_refused() -> () needs { LeaseStoreHarness } fails { AdkError } {
+    let base = conformance_base_time()
+    let clock = LeaseStoreHarness.create_clock(base)
+    let store = LeaseStoreHarness.open(clock)?
+    defer LeaseStoreHarness.close(store)
+
+    let resource = conformance_unique_unicode("lease")
+    let never = Lease { resource: resource.clone(), owner: "w1", epoch: 7, expires_at: base }
+    lease_check_stale(try LeaseStoreHarness.renew(store, never, LEASE_CONFORM_TTL_MS), "a lease never granted")?
+    LeaseStoreHarness.release(store, never)?
+
+    let .Some(lease) = LeaseStoreHarness.acquire(store, resource, "w1", LEASE_CONFORM_TTL_MS)? else {
+        fail conformance_error("acquire granted")
+    }
+    let impostor = Lease { resource: lease.resource.clone(), owner: "w2", epoch: lease.epoch, expires_at: lease.expires_at }
+    lease_check_stale(try LeaseStoreHarness.renew(store, impostor, LEASE_CONFORM_TTL_MS), "the wrong owner")?
+    LeaseStoreHarness.release(store, impostor)?
+
+    let future = Lease { resource: lease.resource.clone(), owner: lease.owner.clone(), epoch: lease.epoch + 1, expires_at: lease.expires_at }
+    lease_check_stale(try LeaseStoreHarness.renew(store, future, LEASE_CONFORM_TTL_MS), "an epoch ahead of the store")?
+    LeaseStoreHarness.release(store, future)?
+    conformance_check_eq(LeaseStoreHarness.current(store, resource)?, .Some(lease.clone()), "current untouched")?
+
+    LeaseStoreHarness.release(store, lease)?
+    LeaseStoreHarness.release(store, lease)?
+    lease_check_stale(try LeaseStoreHarness.renew(store, lease, LEASE_CONFORM_TTL_MS), "after release")?
+}
+
+/// A lease granted before a restart still blocks other owners after it, renews through
+/// the new handle, and the next grant continues its epoch.
+pub fn lease_store_leases_survive_a_restart() -> () needs { LeaseStoreHarness } fails { AdkError } {
+    if !LeaseStoreHarness.is_durable() {
+        return
+    }
+    let clock = LeaseStoreHarness.create_clock(conformance_base_time())
+    let resource = conformance_unique_unicode("lease")
+
+    let before = LeaseStoreHarness.open(clock)?
+    let .Some(lease) = LeaseStoreHarness.acquire(before, resource, "w1", LEASE_CONFORM_TTL_MS)? else {
+        LeaseStoreHarness.close(before)
+        fail conformance_error("acquire before restart")
+    }
+    LeaseStoreHarness.close(before)
+
+    let after = LeaseStoreHarness.open(clock)?
+    defer LeaseStoreHarness.close(after)
+    conformance_check_eq(LeaseStoreHarness.current(after, resource)?, .Some(lease.clone()), "current survives restart")?
+    conformance_check(
+        LeaseStoreHarness.acquire(after, resource, "w2", LEASE_CONFORM_TTL_MS)?.is_none(),
+        "still blocks other owners after restart",
+    )?
+    let _ = LeaseStoreHarness.renew(after, lease, LEASE_CONFORM_TTL_MS)?
+    LeaseStoreHarness.release(after, lease)?
+    let .Some(next) = LeaseStoreHarness.acquire(after, resource, "w2", LEASE_CONFORM_TTL_MS)? else {
+        fail conformance_error("acquire free after restart")
+    }
+    conformance_check_eq(next.epoch, 2u64, "epoch continues after restart")?
+}
+
+/// Runs all 5 `LeaseStore` conformance cases against the provided `LeaseStoreHarness`.
+pub fn run_lease_store_conformance() -> () needs { LeaseStoreHarness, std.tasks.Tasks } fails { AdkError } {
+    lease_store_acquire_renew_release()?
+    lease_store_concurrent_acquire_has_one_winner()?
+    lease_store_expiry_takeover_bumps_epoch()?
+    lease_store_stale_renew_and_release_are_refused()?
+    lease_store_leases_survive_a_restart()?
+}
+
+// ---------------------------------------------------------------------------
+// Built-in in-memory harness layer
+// ---------------------------------------------------------------------------
+
+priv struct LeaseHandleEntry {
+    priv clock_id: u64
+    priv store: InMemoryLeaseStore
+}
+
+/// Internal state backing `LeaseStoreHarness.InMemory`.
+pub struct InMemoryLeaseHarnessState {
+    priv clocks: Map<u64, i64>
+    priv handles: Map<u64, LeaseHandleEntry>
+}
+
+/// Creates empty state for `LeaseStoreHarness.InMemory`.
+pub fn InMemoryLeaseHarnessState.new() -> InMemoryLeaseHarnessState {
+    InMemoryLeaseHarnessState { clocks: Map.new(), handles: Map.new() }
+}
+
+priv fn lease_inmem_create_clock(
+    state: std.sync.Mutex<InMemoryLeaseHarnessState>,
+    initial: UtcTimestamp,
+) -> ConformanceClockId {
+    let cid = std.sync.next_unique_id()
+    state.with { mut st =>
+        st.clocks.insert(cid, initial.millis)
+    }
+    ConformanceClockId { id: cid }
+}
+
+priv fn lease_inmem_advance_clock(
+    state: std.sync.Mutex<InMemoryLeaseHarnessState>,
+    clock: ConformanceClockId,
+    by_ms: u64,
+) {
+    state.with { mut st =>
+        let cur = st.clocks.get_cloned(clock.id) ?? 0
+        st.clocks.insert(clock.id, saturating_add_i64_u64(cur, by_ms))
+    }
+}
+
+priv fn lease_inmem_open(
+    state: std.sync.Mutex<InMemoryLeaseHarnessState>,
+    clock: ConformanceClockId,
+) -> LeaseStoreHandle {
+    let hid = std.sync.next_unique_id()
+    state.with { mut st =>
+        st.handles.insert(hid, LeaseHandleEntry { clock_id: clock.id, store: InMemoryLeaseStore.new() })
+    }
+    LeaseStoreHandle { id: hid }
+}
+
+priv fn lease_inmem_close(
+    state: std.sync.Mutex<InMemoryLeaseHarnessState>,
+    handle: LeaseStoreHandle,
+) {
+    state.with { mut st =>
+        let _ = st.handles.remove(handle.id)
+    }
+}
+
+priv fn lease_inmem_acquire(
+    state: std.sync.Mutex<InMemoryLeaseHarnessState>,
+    handle: LeaseStoreHandle,
+    resource: str,
+    owner: str,
+    ttl_ms: u64,
+) -> Option<Lease> fails { AdkError } {
+    let res: Result<Option<Lease>, AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.store.acquire_at(resource, owner, ttl_ms, now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown lease store handle"))
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn lease_inmem_renew(
+    state: std.sync.Mutex<InMemoryLeaseHarnessState>,
+    handle: LeaseStoreHandle,
+    lease: Lease,
+    ttl_ms: u64,
+) -> Lease fails { AdkError } {
+    let res: Result<Lease, AdkError> = state.with { mut st =>
+        match st.handles.remove(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                let out = try entry.store.renew_at(lease.clone(), ttl_ms, now)
+                st.handles.insert(handle.id, move entry)
+                out
+            }
+            .None => .Err(conformance_error("unknown lease store handle"))
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn lease_inmem_release(
+    state: std.sync.Mutex<InMemoryLeaseHarnessState>,
+    handle: LeaseStoreHandle,
+    lease: Lease,
+) {
+    state.with { mut st =>
+        if st.handles.remove(handle.id) is .Some(entry) {
+            entry.store.release(lease.clone())
+            st.handles.insert(handle.id, move entry)
+        }
+    }
+}
+
+priv fn lease_inmem_current(
+    state: std.sync.Mutex<InMemoryLeaseHarnessState>,
+    handle: LeaseStoreHandle,
+    resource: str,
+) -> Option<Lease> {
+    state.with { mut st =>
+        match st.handles.get_view(handle.id) {
+            .Some(entry) => {
+                let now = UtcTimestamp.from_millis(st.clocks.get_cloned(entry.clock_id) ?? 0)
+                entry.store.current_at(resource, now)
+            }
+            .None => .None
+        }
+    }
+}
+
+/// Layer backing `LeaseStoreHarness` with process-local `InMemoryLeaseStore` instances (`is_durable = false`).
+pub layer LeaseStoreHarness.InMemory(move state: std.sync.Mutex<InMemoryLeaseHarnessState>): LeaseStoreHarness {
+    fn create_clock(initial: UtcTimestamp) -> ConformanceClockId {
+        lease_inmem_create_clock(state, initial)
+    }
+
+    fn clock_advance_ms(clock: ConformanceClockId, by_ms: u64) {
+        lease_inmem_advance_clock(state, clock, by_ms)
+    }
+
+    fn open(clock: ConformanceClockId) -> LeaseStoreHandle fails { AdkError } {
+        lease_inmem_open(state, clock)
+    }
+
+    fn close(handle: LeaseStoreHandle) {
+        lease_inmem_close(state, handle)
+    }
+
+    fn is_durable() -> bool {
+        false
+    }
+
+    fn acquire(handle: LeaseStoreHandle, resource: str, owner: str, ttl_ms: u64) -> Option<Lease> fails { AdkError } {
+        lease_inmem_acquire(state, handle, resource, owner, ttl_ms)?
+    }
+
+    fn renew(handle: LeaseStoreHandle, lease: Lease, ttl_ms: u64) -> Lease fails { AdkError } {
+        lease_inmem_renew(state, handle, lease, ttl_ms)?
+    }
+
+    fn release(handle: LeaseStoreHandle, lease: Lease) -> () fails { AdkError } {
+        lease_inmem_release(state, handle, lease)
+    }
+
+    fn current(handle: LeaseStoreHandle, resource: str) -> Option<Lease> fails { AdkError } {
+        lease_inmem_current(state, handle, resource)
+    }
+}

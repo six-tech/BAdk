@@ -1,0 +1,427 @@
+/// Conformance cases for `TurnJournal` backends.
+///
+/// Covers all 5 upstream cases:
+/// - `turn_journal_claim_states_round_trip`
+/// - `turn_journal_concurrent_claims_have_one_winner`
+/// - `turn_journal_records_are_write_once`
+/// - `turn_journal_release_frees_only_unfinished_claims`
+/// - `turn_journal_survives_a_crash_at_each_kill_point`
+namespace badk_core
+
+/// Handle to an opened `TurnJournal` instance returned by `TurnJournalHarness.open`.
+@derive(Copy, Eq, Hash)
+pub struct TurnJournalHandle {
+    pub id: u64
+}
+
+/// Shareable service seam opening and driving a `TurnJournal` backend for the conformance suite.
+pub shareable service TurnJournalHarness {
+    fn open() -> TurnJournalHandle fails { AdkError }
+    fn close(handle: TurnJournalHandle)
+    fn is_durable() -> bool
+    fn claim(handle: TurnJournalHandle, key: TurnKey, now_ms: i64) -> TurnClaim fails { AdkError }
+    fn complete(handle: TurnJournalHandle, key: TurnKey, move record: TurnRecord) -> () fails { AdkError }
+    fn mark_uncertain(handle: TurnJournalHandle, key: TurnKey, now_ms: i64) -> () fails { AdkError }
+    fn release(handle: TurnJournalHandle, key: TurnKey) -> () fails { AdkError }
+}
+
+priv fn tj_new_key(turn: view str, digest: view str) -> TurnKey {
+    TurnKey.new(conformance_unique("scope"), turn, digest)
+}
+
+priv fn tj_answered(title: view str) -> TurnRecord {
+    let base_ms = conformance_base_time().millis
+    let receipt = Receipt.new("gpt-6.2-sol", "sha256:input", std.sync.next_unique_id(), base_ms)
+        .with_cost_micro_usd(1250)
+        .with_request_id("req-${title}")
+    let val = JsonValue.from_entries(["title"], [JsonValue.from_str(title)])
+    TurnRecord.answered(move val, [move receipt], base_ms).with_repaired(1)
+}
+
+priv fn tj_refused() -> TurnRecord {
+    let err = AdkError.new(
+        .Model,
+        .Forbidden,
+        "model.refusal",
+        "the model declined the decision turn",
+    )
+    TurnRecord.failed(err, [], conformance_base_time().millis)
+}
+
+/// A first claim is `Fresh`; a second sees the turn in flight, then uncertain once marked,
+/// then the record once completed. A claim with another digest is a mismatch in every state.
+pub fn turn_journal_claim_states_round_trip() -> () needs { TurnJournalHarness } fails { AdkError } {
+    let journal = TurnJournalHarness.open()?
+    defer TurnJournalHarness.close(journal)
+
+    let base_ms = conformance_base_time().millis
+    let key = tj_new_key("slot-01", "sha256:a")
+    let other = TurnKey.new(key.scope, key.turn, "sha256:b")
+
+    conformance_check_eq(TurnJournalHarness.claim(journal, key, base_ms)?, .Fresh, "first claim is Fresh")?
+    let since = match TurnJournalHarness.claim(journal, key, base_ms + 1)? {
+        .InFlight { since_ms } => since_ms
+        _ => fail conformance_error("a claimed turn is in flight")
+    }
+    conformance_check_eq(
+        TurnJournalHarness.claim(journal, other, base_ms + 2)?,
+        .DigestMismatch,
+        "other digest is mismatch while in flight",
+    )?
+
+    TurnJournalHarness.mark_uncertain(journal, key, base_ms + 5)?
+    let uncertain = match TurnJournalHarness.claim(journal, key, base_ms + 6)? {
+        .Uncertain { since_ms } => since_ms
+        _ => fail conformance_error("a marked turn is uncertain")
+    }
+    conformance_check(uncertain >= since, "uncertain timestamp >= claimed timestamp")?
+    TurnJournalHarness.mark_uncertain(journal, key, base_ms + 7)?
+    conformance_check_eq(
+        TurnJournalHarness.claim(journal, other, base_ms + 8)?,
+        .DigestMismatch,
+        "other digest is mismatch while uncertain",
+    )?
+
+    let rec = tj_answered("harbour")
+    TurnJournalHarness.complete(journal, key, rec.clone())?
+    conformance_check_eq(
+        TurnJournalHarness.claim(journal, key, base_ms + 9)?,
+        .Completed { record: rec },
+        "completed turn returns record",
+    )?
+    conformance_check_eq(
+        TurnJournalHarness.claim(journal, other, base_ms + 10)?,
+        .DigestMismatch,
+        "other digest is mismatch while completed",
+    )?
+
+    let failed_key = tj_new_key("slot-02", "sha256:a")
+    conformance_check_eq(TurnJournalHarness.claim(journal, failed_key, base_ms)?, .Fresh, "failed turn fresh")?
+    let refused = tj_refused()
+    TurnJournalHarness.complete(journal, failed_key, refused.clone())?
+    conformance_check_eq(
+        TurnJournalHarness.claim(journal, failed_key, base_ms + 1)?,
+        .Completed { record: refused },
+        "failed turn record returned",
+    )?
+}
+
+/// Concurrent claims for one turn, split across two handles when the backend is durable,
+/// admit exactly one `Fresh`; every other claim sees the turn in flight.
+pub fn turn_journal_concurrent_claims_have_one_winner() -> () needs { TurnJournalHarness, std.tasks.Tasks } fails { AdkError } {
+    let first = TurnJournalHarness.open()?
+    defer TurnJournalHarness.close(first)
+    let second = TurnJournalHarness.open()?
+    defer TurnJournalHarness.close(second)
+
+    let key = tj_new_key("slot-01", "sha256:a")
+    let base_ms = conformance_base_time().millis
+    let job_ch: std.sync.Channel<(TurnJournalHandle, TurnKey, i64)> = std.sync.Channel.new(32)
+    let j: u64 = 0
+    while j < 32 {
+        let h = if j % 2 == 0 { first } else { second }
+        let _ = job_ch.try_send((h, key.clone(), base_ms + j.to_i64()))
+        j += 1
+    }
+    let fresh = std.sync.Atomic.new(0u64)
+    let unexpected = std.sync.Atomic.new(0u64)
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let i: u64 = 0
+        while i < 32 {
+            let t = fork {
+                if (try job_ch.recv()).ok() is .Some(job) {
+                    let (h, k, ts) = job
+                    match (try TurnJournalHarness.claim(h, k, ts)) {
+                        .Ok(.Fresh) => { let _ = fresh.fetch_add(1, .SeqCst) }
+                        .Ok(.InFlight { .. }) => ()
+                        _ => { let _ = unexpected.fetch_add(1, .SeqCst) }
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+            i += 1
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    job_ch.release()
+
+    conformance_check_eq(unexpected.load(.SeqCst), 0u64, "concurrent claim must be Fresh or InFlight")?
+    conformance_check_eq(fresh.load(.SeqCst), 1u64, "exactly one claim wins")?
+}
+
+/// `complete` and `mark_uncertain` fail for an unclaimed turn, a completed turn, and another
+/// digest; concurrent completes of one turn admit exactly one.
+pub fn turn_journal_records_are_write_once() -> () needs { TurnJournalHarness, std.tasks.Tasks } fails { AdkError } {
+    let journal = TurnJournalHarness.open()?
+    defer TurnJournalHarness.close(journal)
+
+    let base_ms = conformance_base_time().millis
+    let unclaimed = tj_new_key("slot-01", "sha256:a")
+    match (try TurnJournalHarness.complete(journal, unclaimed, tj_answered("x"))) {
+        .Ok(_) => fail conformance_error("complete on unclaimed turn must fail")
+        .Err(err) => conformance_check(err.category == .NotFound, "unclaimed complete must be NotFound")?
+    }
+    match (try TurnJournalHarness.mark_uncertain(journal, unclaimed, base_ms)) {
+        .Ok(_) => fail conformance_error("mark_uncertain on unclaimed turn must fail")
+        .Err(err) => conformance_check(err.category == .NotFound, "unclaimed mark_uncertain must be NotFound")?
+    }
+
+    let key = tj_new_key("slot-02", "sha256:a")
+    let other = TurnKey.new(key.scope, key.turn, "sha256:b")
+    conformance_check_eq(TurnJournalHarness.claim(journal, key, base_ms)?, .Fresh, "claim slot-02")?
+
+    match (try TurnJournalHarness.complete(journal, other, tj_answered("x"))) {
+        .Ok(_) => fail conformance_error("complete with wrong digest must fail")
+        .Err(err) => conformance_check_eq(err.code, "turn_journal.digest_mismatch", "expected digest_mismatch")?
+    }
+    match (try TurnJournalHarness.mark_uncertain(journal, other, base_ms + 1)) {
+        .Ok(_) => fail conformance_error("mark_uncertain with wrong digest must fail")
+        .Err(err) => conformance_check_eq(err.code, "turn_journal.digest_mismatch", "expected digest_mismatch")?
+    }
+
+    let first = tj_answered("first")
+    TurnJournalHarness.complete(journal, key, first.clone())?
+    match (try TurnJournalHarness.complete(journal, key, tj_answered("second"))) {
+        .Ok(_) => fail conformance_error("write-once complete")
+        .Err(err) => conformance_check_eq(err.code, "turn_journal.already_completed", "expected already_completed")?
+    }
+    match (try TurnJournalHarness.mark_uncertain(journal, key, base_ms + 2)) {
+        .Ok(_) => fail conformance_error("completed record is final")
+        .Err(err) => conformance_check_eq(err.code, "turn_journal.already_completed", "expected already_completed")?
+    }
+    conformance_check_eq(
+        TurnJournalHarness.claim(journal, key, base_ms + 3)?,
+        .Completed { record: first },
+        "first record stands",
+    )?
+
+    let raced = TurnKey.new(key.scope, "slot-03", "sha256:a")
+    conformance_check_eq(TurnJournalHarness.claim(journal, raced, base_ms)?, .Fresh, "claim raced slot")?
+    let second = TurnJournalHarness.open()?
+    defer TurnJournalHarness.close(second)
+
+    let job_ch: std.sync.Channel<(TurnJournalHandle, TurnKey, TurnRecord)> = std.sync.Channel.new(16)
+    let j: u64 = 0
+    while j < 16 {
+        let h = if j % 2 == 0 { journal } else { second }
+        let _ = job_ch.try_send((h, raced.clone(), tj_answered("writer-${j}")))
+        j += 1
+    }
+    let winner_ch: std.sync.Channel<TurnRecord> = std.sync.Channel.new(16)
+    let wrong_code = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let i: u64 = 0
+        while i < 16 {
+            let t = fork {
+                if (try job_ch.recv()).ok() is .Some(job) {
+                    let (h, k, rec) = job
+                    match (try TurnJournalHarness.complete(h, k, rec.clone())) {
+                        .Ok(_) => { let _ = winner_ch.try_send(rec) }
+                        .Err(err) => {
+                            if err.code != "turn_journal.already_completed" {
+                                let _ = wrong_code.fetch_add(1, .SeqCst)
+                            }
+                        }
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+            i += 1
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    job_ch.release()
+    let winners = std.sync.Channel.into_vec(move winner_ch)
+    conformance_check_eq(wrong_code.load(.SeqCst), 0u64, "losing completes fail with already_completed")?
+    conformance_check_eq(winners.len(), 1u64, "exactly one complete wins")?
+    conformance_check_eq(
+        TurnJournalHarness.claim(journal, raced, base_ms + 10)?,
+        .Completed { record: winners[0].clone() },
+        "winning record persisted",
+    )?
+}
+
+/// `release` turns an in-flight or uncertain claim back into `Fresh`, does nothing for an
+/// unclaimed turn, and never removes a completed record.
+pub fn turn_journal_release_frees_only_unfinished_claims() -> () needs { TurnJournalHarness } fails { AdkError } {
+    let journal = TurnJournalHarness.open()?
+    defer TurnJournalHarness.close(journal)
+
+    let base_ms = conformance_base_time().millis
+    let key = tj_new_key("slot-01", "sha256:a")
+    TurnJournalHarness.release(journal, key)?
+
+    conformance_check_eq(TurnJournalHarness.claim(journal, key, base_ms)?, .Fresh, "claim")?
+    let other = TurnKey.new(key.scope, key.turn, "sha256:b")
+    match (try TurnJournalHarness.release(journal, other)) {
+        .Ok(_) => fail conformance_error("release with another digest must fail")
+        .Err(err) => conformance_check_eq(err.code, "turn_journal.digest_mismatch", "expected digest_mismatch")?
+    }
+    TurnJournalHarness.release(journal, key)?
+    conformance_check_eq(TurnJournalHarness.claim(journal, key, base_ms + 1)?, .Fresh, "released, so fresh again")?
+
+    TurnJournalHarness.mark_uncertain(journal, key, base_ms + 2)?
+    TurnJournalHarness.release(journal, key)?
+    conformance_check_eq(TurnJournalHarness.claim(journal, other, base_ms + 3)?, .Fresh, "new input after release")?
+
+    let rec = tj_answered("kept")
+    TurnJournalHarness.complete(journal, other, rec.clone())?
+    match (try TurnJournalHarness.release(journal, other)) {
+        .Ok(_) => fail conformance_error("a record is never released")
+        .Err(err) => conformance_check_eq(err.code, "turn_journal.already_completed", "expected already_completed")?
+    }
+    conformance_check_eq(
+        TurnJournalHarness.claim(journal, other, base_ms + 4)?,
+        .Completed { record: rec },
+        "completed record still intact",
+    )?
+}
+
+/// Spec 3.8 S3's kill points, as a restart sees them: a turn killed after its claim is in
+/// flight with its claim time, one killed after the provider answered is uncertain, and one
+/// killed after its record is completed with that record.
+pub fn turn_journal_survives_a_crash_at_each_kill_point() -> () needs { TurnJournalHarness } fails { AdkError } {
+    if !TurnJournalHarness.is_durable() {
+        return
+    }
+    let base_ms = conformance_base_time().millis
+    let claimed = tj_new_key("after-claim", "sha256:a")
+    let answered_key = tj_new_key("after-answer", "sha256:a")
+    let recorded = tj_new_key("after-record", "sha256:a")
+    let rec = tj_answered("recorded")
+
+    let before = TurnJournalHarness.open()?
+    conformance_check_eq(TurnJournalHarness.claim(before, claimed, base_ms)?, .Fresh, "claim 1")?
+    conformance_check_eq(TurnJournalHarness.claim(before, answered_key, base_ms + 1)?, .Fresh, "claim 2")?
+    conformance_check_eq(TurnJournalHarness.claim(before, recorded, base_ms + 2)?, .Fresh, "claim 3")?
+    TurnJournalHarness.mark_uncertain(before, answered_key, base_ms + 3)?
+    TurnJournalHarness.complete(before, recorded, rec.clone())?
+    let before_claimed = TurnJournalHarness.claim(before, claimed, base_ms + 4)?
+    let before_answered = TurnJournalHarness.claim(before, answered_key, base_ms + 5)?
+    TurnJournalHarness.close(before)
+
+    let after = TurnJournalHarness.open()?
+    defer TurnJournalHarness.close(after)
+    let after_claimed = TurnJournalHarness.claim(after, claimed, base_ms + 6)?
+    let after_answered = TurnJournalHarness.claim(after, answered_key, base_ms + 7)?
+    conformance_check_eq(after_claimed, before_claimed, "claim state and time survive restart")?
+    conformance_check_eq(after_answered, before_answered, "uncertain state and time survive restart")?
+    conformance_check(after_claimed is .InFlight { .. }, "after-claim is InFlight")?
+    conformance_check(after_answered is .Uncertain { .. }, "after-answer is Uncertain")?
+    conformance_check_eq(
+        TurnJournalHarness.claim(after, recorded, base_ms + 8)?,
+        .Completed { record: rec },
+        "after-record is Completed",
+    )?
+}
+
+/// Runs all 5 `TurnJournal` conformance cases against the provided `TurnJournalHarness`.
+pub fn run_turn_journal_conformance() -> () needs { TurnJournalHarness, std.tasks.Tasks } fails { AdkError } {
+    turn_journal_claim_states_round_trip()?
+    turn_journal_concurrent_claims_have_one_winner()?
+    turn_journal_records_are_write_once()?
+    turn_journal_release_frees_only_unfinished_claims()?
+    turn_journal_survives_a_crash_at_each_kill_point()?
+}
+
+// ---------------------------------------------------------------------------
+// Built-in in-memory harness layer
+// ---------------------------------------------------------------------------
+
+priv fn tj_inmem_claim(
+    store: std.sync.Mutex<InMemoryTurnJournal>,
+    key: TurnKey,
+    now_ms: i64,
+) -> TurnClaim {
+    store.with { mut j =>
+        j.claim(key.clone(), now_ms)
+    }
+}
+
+priv fn tj_inmem_complete(
+    store: std.sync.Mutex<InMemoryTurnJournal>,
+    key: TurnKey,
+    move record: TurnRecord,
+) -> () fails { AdkError } {
+    let ch: std.sync.Channel<TurnRecord> = std.sync.Channel.new(1)
+    let _ = ch.send(move record)
+    let res: Result<(), AdkError> = store.with { mut j =>
+        match (try ch.recv()).ok() {
+            .Some(r) => try j.complete(key.clone(), move r)
+            .None => .Err(conformance_error("turn record staging channel empty"))
+        }
+    }
+    ch.release()
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn tj_inmem_mark_uncertain(
+    store: std.sync.Mutex<InMemoryTurnJournal>,
+    key: TurnKey,
+    now_ms: i64,
+) -> () fails { AdkError } {
+    let res: Result<(), AdkError> = store.with { mut j =>
+        try j.mark_uncertain(key.clone(), now_ms)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn tj_inmem_release(
+    store: std.sync.Mutex<InMemoryTurnJournal>,
+    key: TurnKey,
+) -> () fails { AdkError } {
+    let res: Result<(), AdkError> = store.with { mut j =>
+        try j.release(key.clone())
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Layer backing `TurnJournalHarness` with a thread-safe `InMemoryTurnJournal`.
+pub layer TurnJournalHarness.InMemory(
+    move store: std.sync.Mutex<InMemoryTurnJournal>,
+    durable: bool,
+): TurnJournalHarness {
+    fn open() -> TurnJournalHandle fails { AdkError } {
+        TurnJournalHandle { id: std.sync.next_unique_id() }
+    }
+
+    fn close(handle: TurnJournalHandle) {
+        let _ = handle
+    }
+
+    fn is_durable() -> bool {
+        durable
+    }
+
+    fn claim(handle: TurnJournalHandle, key: TurnKey, now_ms: i64) -> TurnClaim fails { AdkError } {
+        let _ = handle
+        tj_inmem_claim(store, key, now_ms)
+    }
+
+    fn complete(handle: TurnJournalHandle, key: TurnKey, move record: TurnRecord) -> () fails { AdkError } {
+        let _ = handle
+        tj_inmem_complete(store, key, move record)?
+    }
+
+    fn mark_uncertain(handle: TurnJournalHandle, key: TurnKey, now_ms: i64) -> () fails { AdkError } {
+        let _ = handle
+        tj_inmem_mark_uncertain(store, key, now_ms)?
+    }
+
+    fn release(handle: TurnJournalHandle, key: TurnKey) -> () fails { AdkError } {
+        let _ = handle
+        tj_inmem_release(store, key)?
+    }
+}

@@ -1,0 +1,1752 @@
+/// Durable runs: a queue of agent or workflow runs claimed by workers under fenced leases,
+/// with idempotency keys, double-texting concurrency policies, checkpoints, wait/wake,
+/// cancellation, retry backoff, and pruning.
+namespace badk_core
+
+/// Error code returned when a worker write carries an epoch that is not current.
+pub const RUN_STALE_EPOCH_CODE: str = "run_store.stale_epoch"
+
+/// Error code returned for an unknown run identifier.
+pub const RUN_NOT_FOUND_CODE: str = "run_store.not_found"
+
+/// Error code returned for a `NewRun` that fails validation.
+pub const INVALID_RUN_CODE: str = "run_store.invalid_run"
+
+/// Error code returned when a claim or heartbeat TTL is zero or overflows.
+pub const RUN_INVALID_TTL_CODE: str = "run_store.invalid_ttl"
+
+/// Default `max_attempts` assigned by `NewRun.new`.
+pub const DEFAULT_RUN_MAX_ATTEMPTS: u32 = 3
+
+/// Where a run is in its lifecycle.
+@derive(Copy, Eq, Hash)
+pub enum RunState {
+    Queued
+    Running
+    Waiting
+    Completed
+    Failed
+    Cancelled
+}
+
+/// Returns true when the run has finished and will never change state again.
+pub fn RunState.is_terminal(me: RunState) -> bool {
+    match me {
+        .Completed => true
+        .Failed => true
+        .Cancelled => true
+        _ => false
+    }
+}
+
+/// Returns the camelCase wire name of `RunState`.
+pub fn RunState.as_str_view(me: RunState) -> view str {
+    match me {
+        .Queued => "queued"
+        .Running => "running"
+        .Waiting => "waiting"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+    }
+}
+
+/// Parses a `RunState` from its camelCase wire name.
+pub fn RunState.from_str(raw: view str) -> Option<RunState> {
+    match raw {
+        "queued" => .Some(.Queued)
+        "running" => .Some(.Running)
+        "waiting" => .Some(.Waiting)
+        "completed" => .Some(.Completed)
+        "failed" => .Some(.Failed)
+        "cancelled" => .Some(.Cancelled)
+        _ => .None
+    }
+}
+
+impl std.Show for RunState {
+    fn show(st: RunState, mut s: str) {
+        s.push(st.as_str_view())
+    }
+}
+
+/// Encodes `RunState` as a JSON string.
+pub fn RunState.to_json_value(me: RunState) -> JsonValue {
+    JsonValue.from_str(me.as_str_view())
+}
+
+/// Decodes `RunState` from a JSON string.
+pub fn RunState.from_json_value(v: JsonValue) -> RunState fails { AdkError } {
+    let s = v.as_str_view()
+        ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "RunState must be string")
+    RunState.from_str(s)
+        ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "unknown RunState: ${s}")
+}
+
+/// Where a run's progress is checkpointed so a recovering worker can resume it.
+@derive(Eq)
+pub enum RunCheckpointRef {
+    Session {
+        session_id: str
+        invocation_id: Option<str>
+    }
+    AwaitingApproval {
+        session_id: str
+        invocation_id: Option<str>
+        fingerprints: Vec<str>
+        expires_at: Option<UtcTimestamp>
+    }
+    Graph {
+        thread_id: str
+        checkpoint_id: Option<str>
+    }
+}
+
+/// Encodes `RunCheckpointRef` in camelCase JSON tagged by `"kind"`.
+pub fn RunCheckpointRef.to_json_value(me: RunCheckpointRef) -> JsonValue {
+    match me {
+        .Session { session_id, invocation_id } => {
+            let keys: Vec<str> = ["kind", "sessionId"]
+            let vals: Vec<JsonValue> = [JsonValue.from_str("session"), JsonValue.from_str(session_id)]
+            if invocation_id is .Some(inv) {
+                keys.push("invocationId")
+                vals.push(JsonValue.from_str(inv))
+            }
+            JsonValue.from_entries(move keys, move vals)
+        }
+        .AwaitingApproval { session_id, invocation_id, fingerprints, expires_at } => {
+            let keys: Vec<str> = ["kind", "sessionId"]
+            let vals: Vec<JsonValue> = [JsonValue.from_str("awaitingApproval"), JsonValue.from_str(session_id)]
+            if invocation_id is .Some(inv) {
+                keys.push("invocationId")
+                vals.push(JsonValue.from_str(inv))
+            }
+            let fps: Vec<JsonValue> = Vec.with_capacity(fingerprints.len())
+            for fp in fingerprints {
+                fps.push(JsonValue.from_str(fp))
+            }
+            keys.push("fingerprints")
+            vals.push(JsonValue.from_list(move fps))
+            if expires_at is .Some(exp) {
+                keys.push("expiresAt")
+                vals.push(JsonValue.from_str(exp.to_rfc3339()))
+            }
+            JsonValue.from_entries(move keys, move vals)
+        }
+        .Graph { thread_id, checkpoint_id } => {
+            let keys: Vec<str> = ["kind", "threadId"]
+            let vals: Vec<JsonValue> = [JsonValue.from_str("graph"), JsonValue.from_str(thread_id)]
+            if checkpoint_id is .Some(cid) {
+                keys.push("checkpointId")
+                vals.push(JsonValue.from_str(cid))
+            }
+            JsonValue.from_entries(move keys, move vals)
+        }
+    }
+}
+
+priv fn run_opt_str_field(v: JsonValue, field: view str) -> Option<str> fails { AdkError } {
+    match v.get_cloned(field) {
+        .Some(fv) => if fv.is_null() {
+            .None
+        } else {
+            let s = fv.as_str()
+                ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "${field} must be string")
+            .Some(s)
+        }
+        .None => .None
+    }
+}
+
+priv fn run_opt_ts_field(v: JsonValue, field: view str) -> Option<UtcTimestamp> fails { AdkError } {
+    match run_opt_str_field(v, field)? {
+        .Some(raw) => {
+            let ts = UtcTimestamp.parse_rfc3339(raw)
+                ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "${field} is not RFC3339")
+            .Some(ts)
+        }
+        .None => .None
+    }
+}
+
+/// Decodes `RunCheckpointRef` from camelCase JSON tagged by `"kind"`.
+pub fn RunCheckpointRef.from_json_value(v: JsonValue) -> RunCheckpointRef fails { AdkError } {
+    let kv = v.get_cloned("kind")
+        ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "RunCheckpointRef.kind missing")
+    let kind = kv.as_str_view()
+        ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "RunCheckpointRef.kind must be string")
+    match kind {
+        "session" => {
+            let sv = v.get_cloned("sessionId")
+                ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "Session.sessionId missing")
+            let session_id = sv.as_str()
+                ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "Session.sessionId must be string")
+            .Session { session_id, invocation_id: run_opt_str_field(v, "invocationId")? }
+        }
+        "awaitingApproval" => {
+            let sv = v.get_cloned("sessionId")
+                ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "AwaitingApproval.sessionId missing")
+            let session_id = sv.as_str()
+                ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "AwaitingApproval.sessionId must be string")
+            let fpv = v.get_cloned("fingerprints")
+                ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "AwaitingApproval.fingerprints missing")
+            if !fpv.is_array() {
+                fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "AwaitingApproval.fingerprints must be array")
+            }
+            let n = fpv.len()
+            let fingerprints: Vec<str> = Vec.with_capacity(n)
+            let i: u64 = 0
+            while i < n {
+                let elem = fpv.at_cloned(i) ?? JsonValue.null()
+                let s = elem.as_str()
+                    ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "fingerprint must be string")
+                fingerprints.push(s)
+                i += 1
+            }
+            .AwaitingApproval {
+                session_id
+                invocation_id: run_opt_str_field(v, "invocationId")?
+                fingerprints
+                expires_at: run_opt_ts_field(v, "expiresAt")?
+            }
+        }
+        "graph" => {
+            let tv = v.get_cloned("threadId")
+                ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "Graph.threadId missing")
+            let thread_id = tv.as_str()
+                ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "Graph.threadId must be string")
+            .Graph { thread_id, checkpoint_id: run_opt_str_field(v, "checkpointId")? }
+        }
+        _ => fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "unknown RunCheckpointRef.kind: ${kind}")
+    }
+}
+
+/// What `enqueue` does when an unfinished run holds the same concurrency key.
+@derive(Copy, Eq, Hash)
+pub enum OnConflict {
+    Reject
+    Enqueue
+    Interrupt
+}
+
+/// Returns the default `OnConflict` (`Enqueue`).
+pub fn OnConflict.default() -> OnConflict {
+    .Enqueue
+}
+
+/// Returns the camelCase wire name of `OnConflict`.
+pub fn OnConflict.as_str_view(me: OnConflict) -> view str {
+    match me {
+        .Reject => "reject"
+        .Enqueue => "enqueue"
+        .Interrupt => "interrupt"
+    }
+}
+
+/// Parses an `OnConflict` from its camelCase wire name.
+pub fn OnConflict.from_str(raw: view str) -> Option<OnConflict> {
+    match raw {
+        "reject" => .Some(.Reject)
+        "enqueue" => .Some(.Enqueue)
+        "interrupt" => .Some(.Interrupt)
+        _ => .None
+    }
+}
+
+impl std.Show for OnConflict {
+    fn show(p: OnConflict, mut s: str) {
+        s.push(p.as_str_view())
+    }
+}
+
+/// Encodes `OnConflict` as a JSON string.
+pub fn OnConflict.to_json_value(me: OnConflict) -> JsonValue {
+    JsonValue.from_str(me.as_str_view())
+}
+
+/// Decodes `OnConflict` from a JSON string.
+pub fn OnConflict.from_json_value(v: JsonValue) -> OnConflict fails { AdkError } {
+    let s = v.as_str_view()
+        ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "OnConflict must be string")
+    OnConflict.from_str(s)
+        ?? fail AdkError.invalid_input(.Agent, INVALID_RUN_CODE, "unknown OnConflict: ${s}")
+}
+
+/// Builds the error a run store returns when a worker write carries a stale epoch.
+pub fn run_stale_epoch_error(run_id: view str, epoch: u64) -> AdkError {
+    AdkError.new(
+        .Agent,
+        .Conflict,
+        RUN_STALE_EPOCH_CODE,
+        "run '${run_id}' is no longer held at epoch ${epoch}; another worker recovered it or it finished, so stop work on it without writing results",
+    )
+}
+
+/// Builds the error a run store returns for an unknown run.
+pub fn run_not_found_error(run_id: view str) -> AdkError {
+    AdkError.not_found(
+        .Agent,
+        RUN_NOT_FOUND_CODE,
+        "run store has no run '${run_id}'; it was never enqueued or was pruned",
+    )
+}
+
+/// Builds the error a run store returns for an invalid `NewRun`.
+pub fn invalid_run_error(reason: view str) -> AdkError {
+    AdkError.new(
+        .Agent,
+        .InvalidInput,
+        INVALID_RUN_CODE,
+        "cannot enqueue run: ${reason}",
+    )
+}
+
+/// A run to enqueue.
+@derive(Eq)
+pub struct NewRun {
+    pub queue: str
+    pub app_name: str
+    pub user_id: str
+    pub session_id: Option<str>
+    pub target: str
+    pub input: JsonValue
+    pub idempotency_key: Option<str>
+    pub concurrency_key: Option<str>
+    pub on_conflict: OnConflict
+    pub not_before: Option<UtcTimestamp>
+    pub max_attempts: u32
+    pub principal: Option<ActingContext>
+    pub authenticated: bool
+}
+
+/// Identifies the application, user, and agent/workflow target for a `NewRun`.
+@derive(Eq, Hash)
+pub struct RunTarget {
+    pub app_name: str
+    pub user_id: str
+    pub target: str
+}
+
+/// Constructs a `RunTarget` for `(app_name, user_id, target)`.
+pub fn RunTarget.new(app_name: view str, user_id: view str, target: view str) -> RunTarget {
+    RunTarget {
+        app_name: app_name.to_owned()
+        user_id: user_id.to_owned()
+        target: target.to_owned()
+    }
+}
+
+/// Creates a `NewRun` with no keys, no delay, no principal, `OnConflict.Enqueue`,
+/// `max_attempts = DEFAULT_RUN_MAX_ATTEMPTS`, and `authenticated = false`.
+pub fn NewRun.new(
+    queue: view str,
+    move target: RunTarget,
+    move input: JsonValue,
+) -> NewRun {
+    NewRun {
+        queue: queue.to_owned()
+        app_name: target.app_name
+        user_id: target.user_id
+        session_id: .None
+        target: target.target
+        input
+        idempotency_key: .None
+        concurrency_key: .None
+        on_conflict: .Enqueue
+        not_before: .None
+        max_attempts: DEFAULT_RUN_MAX_ATTEMPTS
+        principal: .None
+        authenticated: false
+    }
+}
+
+/// Sets the session the run continues.
+pub fn NewRun.with_session_id(move me: NewRun, session_id: view str) -> NewRun {
+    NewRun {
+        queue: me.queue
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: .Some(session_id.to_owned())
+        target: me.target
+        input: me.input
+        idempotency_key: me.idempotency_key
+        concurrency_key: me.concurrency_key
+        on_conflict: me.on_conflict
+        not_before: me.not_before
+        max_attempts: me.max_attempts
+        principal: me.principal
+        authenticated: me.authenticated
+    }
+}
+
+/// Sets the idempotency key.
+pub fn NewRun.with_idempotency_key(move me: NewRun, key: view str) -> NewRun {
+    NewRun {
+        queue: me.queue
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        target: me.target
+        input: me.input
+        idempotency_key: .Some(key.to_owned())
+        concurrency_key: me.concurrency_key
+        on_conflict: me.on_conflict
+        not_before: me.not_before
+        max_attempts: me.max_attempts
+        principal: me.principal
+        authenticated: me.authenticated
+    }
+}
+
+/// Sets the concurrency key and the policy applied when it is held.
+pub fn NewRun.with_concurrency_key(move me: NewRun, key: view str, on_conflict: OnConflict) -> NewRun {
+    NewRun {
+        queue: me.queue
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        target: me.target
+        input: me.input
+        idempotency_key: me.idempotency_key
+        concurrency_key: .Some(key.to_owned())
+        on_conflict
+        not_before: me.not_before
+        max_attempts: me.max_attempts
+        principal: me.principal
+        authenticated: me.authenticated
+    }
+}
+
+/// Delays the run until `at`.
+pub fn NewRun.with_not_before(move me: NewRun, at: UtcTimestamp) -> NewRun {
+    NewRun {
+        queue: me.queue
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        target: me.target
+        input: me.input
+        idempotency_key: me.idempotency_key
+        concurrency_key: me.concurrency_key
+        on_conflict: me.on_conflict
+        not_before: .Some(at)
+        max_attempts: me.max_attempts
+        principal: me.principal
+        authenticated: me.authenticated
+    }
+}
+
+/// Sets the most attempts the run may take.
+pub fn NewRun.with_max_attempts(move me: NewRun, max_attempts: u32) -> NewRun {
+    NewRun {
+        queue: me.queue
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        target: me.target
+        input: me.input
+        idempotency_key: me.idempotency_key
+        concurrency_key: me.concurrency_key
+        on_conflict: me.on_conflict
+        not_before: me.not_before
+        max_attempts
+        principal: me.principal
+        authenticated: me.authenticated
+    }
+}
+
+/// Sets the agent identity the run acts under.
+pub fn NewRun.with_principal(move me: NewRun, move principal: ActingContext) -> NewRun {
+    NewRun {
+        queue: me.queue
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        target: me.target
+        input: me.input
+        idempotency_key: me.idempotency_key
+        concurrency_key: me.concurrency_key
+        on_conflict: me.on_conflict
+        not_before: me.not_before
+        max_attempts: me.max_attempts
+        principal: .Some(principal)
+        authenticated: me.authenticated
+    }
+}
+
+/// Marks the run as created by a service rather than a person: it acts for its
+/// `user_id` as a `SubjectKind.Service`.
+pub fn NewRun.with_service_subject(move me: NewRun) -> NewRun {
+    let subject = SubjectRef.service(me.user_id)
+    let updated_principal: ActingContext = match me.principal {
+        .Some(p) => match p.on_behalf_of {
+            .Some(_) => p
+            .None => p.on_behalf_of(move subject)
+        }
+        .None => ActingContext.new(AgentPrincipal.derived(me.app_name, me.target))
+            .on_behalf_of(move subject)
+    }
+    NewRun {
+        queue: me.queue
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        target: me.target
+        input: me.input
+        idempotency_key: me.idempotency_key
+        concurrency_key: me.concurrency_key
+        on_conflict: me.on_conflict
+        not_before: me.not_before
+        max_attempts: me.max_attempts
+        principal: .Some(updated_principal)
+        authenticated: me.authenticated
+    }
+}
+
+/// Marks `user_id` as an identity authenticated when the run was enqueued (spec 3.1 I6).
+pub fn NewRun.with_authenticated_user(move me: NewRun) -> NewRun {
+    NewRun {
+        queue: me.queue
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        target: me.target
+        input: me.input
+        idempotency_key: me.idempotency_key
+        concurrency_key: me.concurrency_key
+        on_conflict: me.on_conflict
+        not_before: me.not_before
+        max_attempts: me.max_attempts
+        principal: me.principal
+        authenticated: true
+    }
+}
+
+/// Validates required fields of a `NewRun`.
+pub fn NewRun.validate(me: NewRun) -> () fails { AdkError } {
+    if me.queue.is_empty() {
+        fail invalid_run_error("queue must not be empty")
+    }
+    if me.app_name.is_empty() {
+        fail invalid_run_error("appName must not be empty")
+    }
+    if me.user_id.is_empty() {
+        fail invalid_run_error("userId must not be empty")
+    }
+    if me.target.is_empty() {
+        fail invalid_run_error("target must not be empty")
+    }
+    if me.idempotency_key is .Some(k) {
+        if k.is_empty() {
+            fail invalid_run_error("idempotencyKey must not be empty")
+        }
+    }
+    if me.concurrency_key is .Some(k) {
+        if k.is_empty() {
+            fail invalid_run_error("concurrencyKey must not be empty")
+        }
+    }
+    if me.max_attempts == 0 {
+        fail invalid_run_error("maxAttempts must be at least 1")
+    }
+}
+
+/// Encodes `NewRun` in camelCase JSON.
+pub fn NewRun.to_json_value(me: NewRun) -> JsonValue {
+    let keys: Vec<str> = ["queue", "appName", "userId"]
+    let vals: Vec<JsonValue> = [
+        JsonValue.from_str(me.queue),
+        JsonValue.from_str(me.app_name),
+        JsonValue.from_str(me.user_id),
+    ]
+    if me.session_id is .Some(s) {
+        keys.push("sessionId")
+        vals.push(JsonValue.from_str(s))
+    }
+    keys.push("target")
+    vals.push(JsonValue.from_str(me.target))
+    keys.push("input")
+    vals.push(me.input.clone())
+    if me.idempotency_key is .Some(k) {
+        keys.push("idempotencyKey")
+        vals.push(JsonValue.from_str(k))
+    }
+    if me.concurrency_key is .Some(k) {
+        keys.push("concurrencyKey")
+        vals.push(JsonValue.from_str(k))
+    }
+    keys.push("onConflict")
+    vals.push(me.on_conflict.to_json_value())
+    if me.not_before is .Some(nb) {
+        keys.push("notBefore")
+        vals.push(JsonValue.from_str(nb.to_rfc3339()))
+    }
+    keys.push("maxAttempts")
+    vals.push(JsonValue.from_u64(me.max_attempts.to_u64()))
+    if me.principal is .Some(p) {
+        keys.push("principal")
+        vals.push(p.to_json_value())
+    }
+    if me.authenticated {
+        keys.push("authenticated")
+        vals.push(JsonValue.from_bool(true))
+    }
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes `NewRun` from camelCase JSON.
+pub fn NewRun.from_json_value(v: JsonValue) -> NewRun fails { AdkError } {
+    let queue = (v.get_cloned("queue") ?? JsonValue.null()).as_str()
+        ?? fail invalid_run_error("queue must be string")
+    let app_name = (v.get_cloned("appName") ?? JsonValue.null()).as_str()
+        ?? fail invalid_run_error("appName must be string")
+    let user_id = (v.get_cloned("userId") ?? JsonValue.null()).as_str()
+        ?? fail invalid_run_error("userId must be string")
+    let target = (v.get_cloned("target") ?? JsonValue.null()).as_str()
+        ?? fail invalid_run_error("target must be string")
+    let input = v.get_cloned("input") ?? fail invalid_run_error("input missing")
+    let on_conflict: OnConflict = match v.get_cloned("onConflict") {
+        .Some(cv) => if cv.is_null() { .Enqueue } else { OnConflict.from_json_value(cv)? }
+        .None => .Enqueue
+    }
+    let max_u64 = (v.get_cloned("maxAttempts") ?? JsonValue.null()).as_u64()
+        ?? fail invalid_run_error("maxAttempts must be u32")
+    if max_u64 > 4294967295u64 {
+        fail invalid_run_error("maxAttempts out of u32 range")
+    }
+    let principal: Option<ActingContext> = match v.get_cloned("principal") {
+        .Some(pv) => if pv.is_null() { .None } else { .Some(ActingContext.from_json_value(pv)?) }
+        .None => .None
+    }
+    let authenticated = match v.get_cloned("authenticated") {
+        .Some(av) => av.as_bool() ?? false
+        .None => false
+    }
+    NewRun {
+        queue
+        app_name
+        user_id
+        session_id: run_opt_str_field(v, "sessionId")?
+        target
+        input
+        idempotency_key: run_opt_str_field(v, "idempotencyKey")?
+        concurrency_key: run_opt_str_field(v, "concurrencyKey")?
+        on_conflict
+        not_before: run_opt_ts_field(v, "notBefore")?
+        max_attempts: max_u64.to_u32()
+        principal
+        authenticated
+    }
+}
+
+/// A run as the store holds it.
+@derive(Eq)
+pub struct RunRecord {
+    pub run_id: str
+    pub queue: str
+    pub app_name: str
+    pub user_id: str
+    pub session_id: Option<str>
+    pub target: str
+    pub input: JsonValue
+    pub idempotency_key: Option<str>
+    pub concurrency_key: Option<str>
+    pub on_conflict: OnConflict
+    pub not_before: Option<UtcTimestamp>
+    pub max_attempts: u32
+    pub principal: Option<ActingContext>
+    pub authenticated: bool
+    pub state: RunState
+    pub attempt: u32
+    pub lease_owner: Option<str>
+    pub lease_epoch: u64
+    pub lease_expires_at: Option<UtcTimestamp>
+    pub heartbeat_at: Option<UtcTimestamp>
+    pub checkpoint: Option<RunCheckpointRef>
+    pub cancel_requested: bool
+    pub wake_pending: bool
+    pub result: Option<JsonValue>
+    pub error: Option<str>
+    pub created_at: UtcTimestamp
+    pub updated_at: UtcTimestamp
+    pub revision: u64
+}
+
+/// Builds the initial `Queued` record written for a newly enqueued run.
+pub fn RunRecord.queued(run_id: view str, move run: NewRun, now: UtcTimestamp) -> RunRecord {
+    RunRecord {
+        run_id: run_id.to_owned()
+        queue: run.queue
+        app_name: run.app_name
+        user_id: run.user_id
+        session_id: run.session_id
+        target: run.target
+        input: run.input
+        idempotency_key: run.idempotency_key
+        concurrency_key: run.concurrency_key
+        on_conflict: run.on_conflict
+        not_before: run.not_before
+        max_attempts: run.max_attempts
+        principal: run.principal
+        authenticated: run.authenticated
+        state: .Queued
+        attempt: 0
+        lease_owner: .None
+        lease_epoch: 0
+        lease_expires_at: .None
+        heartbeat_at: .None
+        checkpoint: .None
+        cancel_requested: false
+        wake_pending: false
+        result: .None
+        error: .None
+        created_at: now
+        updated_at: now
+        revision: 1
+    }
+}
+
+/// The result of `DurableRunStore.enqueue`.
+@derive(Eq)
+pub enum Enqueued {
+    Created { record: RunRecord }
+    Existing { record: RunRecord }
+    Rejected { blocking_run_id: str }
+}
+
+/// Returns the created or existing `RunRecord`, or `.None` when rejected.
+pub fn Enqueued.record(me: Enqueued) -> Option<RunRecord> {
+    match me {
+        .Created { record } => .Some(record.clone())
+        .Existing { record } => .Some(record.clone())
+        .Rejected { .. } => .None
+    }
+}
+
+/// A run a worker claimed, with the fencing epoch its writes must carry.
+@derive(Eq)
+pub struct ClaimedRun {
+    pub record: RunRecord
+    pub epoch: u64
+}
+
+/// How a worker ends an attempt.
+@derive(Eq)
+pub enum RunOutcome {
+    Completed { result: JsonValue }
+    Failed {
+        error: str
+        retryable: bool
+        backoff_ms: Option<u64>
+    }
+    Cancelled
+}
+
+/// Exponential backoff with jitter between retryable attempts of a run.
+@derive(Copy)
+pub struct RetryBackoff {
+    pub initial_ms: u64
+    pub max_ms: u64
+    pub multiplier: f64
+}
+
+/// Returns the default `RetryBackoff` (5s initial, 600s max, 2.0 multiplier).
+pub fn RetryBackoff.default() -> RetryBackoff {
+    RetryBackoff { initial_ms: 5000, max_ms: 600000, multiplier: 2.0 }
+}
+
+/// Constructs a `RetryBackoff` doubling from `initial_ms` up to `max_ms`.
+pub fn RetryBackoff.new(initial_ms: u64, max_ms: u64) -> RetryBackoff {
+    RetryBackoff { initial_ms, max_ms, multiplier: 2.0 }
+}
+
+/// Constructs a zero-wait `RetryBackoff`.
+pub fn RetryBackoff.none() -> RetryBackoff {
+    RetryBackoff { initial_ms: 0, max_ms: 0, multiplier: 2.0 }
+}
+
+/// Sets the per-attempt growth multiplier.
+pub fn RetryBackoff.with_multiplier(me: RetryBackoff, multiplier: f64) -> RetryBackoff {
+    RetryBackoff { initial_ms: me.initial_ms, max_ms: me.max_ms, multiplier }
+}
+
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    let z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+/// Computes the retry delay in milliseconds after 1-based `attempt` failed,
+/// respecting an optional `retry_after_ms` hint and deterministic `jitter_seed`.
+pub fn RetryBackoff.delay_ms_seeded(
+    me: RetryBackoff,
+    attempt: u32,
+    retry_after_ms: Option<u64>,
+    jitter_seed: u64,
+) -> u64 {
+    if me.max_ms == 0 {
+        return 0
+    }
+    let exp = if attempt > 0 { attempt - 1 } else { 0 }
+    let mult = if me.multiplier < 1.0 { 1.0 } else { me.multiplier }
+    let base: f64 = me.initial_ms.to_f64()
+    let max_f: f64 = me.max_ms.to_f64()
+    let i: u32 = 0
+    while i < exp && base < max_f {
+        base = base * mult
+        i += 1
+    }
+    if base > max_f {
+        base = max_f
+    }
+    let h = splitmix64(jitter_seed ^ attempt.to_u64())
+    let unit: f64 = (h >> 11).to_f64() / 9007199254740992.0
+    let jittered_f = base * (0.5 + 0.5 * unit)
+    let jittered: u64 = if jittered_f <= 0.0 {
+        0
+    } else if jittered_f >= max_f {
+        me.max_ms
+    } else {
+        jittered_f.to_u64()
+    }
+    let hint = retry_after_ms ?? 0
+    let chosen = std.num.max(jittered, hint)
+    std.num.min(chosen, me.max_ms)
+}
+
+/// Convenience wrapper over `delay_ms_seeded` with a fixed default seed.
+pub fn RetryBackoff.delay_ms(me: RetryBackoff, attempt: u32, retry_after_ms: Option<u64>) -> u64 {
+    me.delay_ms_seeded(attempt, retry_after_ms, 0x517cc1b727220a95u64)
+}
+
+/// Selects runs for `DurableRunStore.list`. Every set field must match.
+@derive(Eq)
+pub struct RunFilter {
+    pub queue: Option<str>
+    pub states: Vec<RunState>
+    pub app_name: Option<str>
+    pub user_id: Option<str>
+    pub session_id: Option<str>
+    pub concurrency_key: Option<str>
+    pub limit: Option<u64>
+}
+
+/// Returns an empty `RunFilter` matching every run.
+pub fn RunFilter.default() -> RunFilter {
+    RunFilter {
+        queue: .None
+        states: []
+        app_name: .None
+        user_id: .None
+        session_id: .None
+        concurrency_key: .None
+        limit: .None
+    }
+}
+
+/// Restricts the filter to runs in `queue`.
+pub fn RunFilter.queue(move me: RunFilter, queue: view str) -> RunFilter {
+    RunFilter {
+        queue: .Some(queue.to_owned())
+        states: me.states
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        concurrency_key: me.concurrency_key
+        limit: me.limit
+    }
+}
+
+/// Restricts the filter to runs in one of `states`.
+pub fn RunFilter.states(move me: RunFilter, move states: Vec<RunState>) -> RunFilter {
+    RunFilter {
+        queue: me.queue
+        states
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        concurrency_key: me.concurrency_key
+        limit: me.limit
+    }
+}
+
+/// Restricts the filter to runs of `app_name`.
+pub fn RunFilter.app_name(move me: RunFilter, app_name: view str) -> RunFilter {
+    RunFilter {
+        queue: me.queue
+        states: me.states
+        app_name: .Some(app_name.to_owned())
+        user_id: me.user_id
+        session_id: me.session_id
+        concurrency_key: me.concurrency_key
+        limit: me.limit
+    }
+}
+
+/// Restricts the filter to runs of `user_id`.
+pub fn RunFilter.user_id(move me: RunFilter, user_id: view str) -> RunFilter {
+    RunFilter {
+        queue: me.queue
+        states: me.states
+        app_name: me.app_name
+        user_id: .Some(user_id.to_owned())
+        session_id: me.session_id
+        concurrency_key: me.concurrency_key
+        limit: me.limit
+    }
+}
+
+/// Restricts the filter to runs continuing `session_id`.
+pub fn RunFilter.session_id(move me: RunFilter, session_id: view str) -> RunFilter {
+    RunFilter {
+        queue: me.queue
+        states: me.states
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: .Some(session_id.to_owned())
+        concurrency_key: me.concurrency_key
+        limit: me.limit
+    }
+}
+
+/// Restricts the filter to runs holding `key`.
+pub fn RunFilter.concurrency_key(move me: RunFilter, key: view str) -> RunFilter {
+    RunFilter {
+        queue: me.queue
+        states: me.states
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        concurrency_key: .Some(key.to_owned())
+        limit: me.limit
+    }
+}
+
+/// Caps the number of runs returned to `limit`.
+pub fn RunFilter.limit(move me: RunFilter, limit: u64) -> RunFilter {
+    RunFilter {
+        queue: me.queue
+        states: me.states
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        concurrency_key: me.concurrency_key
+        limit: .Some(limit)
+    }
+}
+
+priv fn filter_opt_eq(want: Option<str>, have: Option<str>) -> bool {
+    match want {
+        .None => true
+        .Some(w) => match have {
+            .Some(h) => w == h
+            .None => false
+        }
+    }
+}
+
+/// Returns true when `record` matches every set field of `me` (excluding `limit`).
+pub fn RunFilter.matches(me: RunFilter, record: RunRecord) -> bool {
+    if me.queue is .Some(q) {
+        if record.queue != q {
+            return false
+        }
+    }
+    if !me.states.is_empty() && !me.states.contains(record.state) {
+        return false
+    }
+    if me.app_name is .Some(a) {
+        if record.app_name != a {
+            return false
+        }
+    }
+    if me.user_id is .Some(u) {
+        if record.user_id != u {
+            return false
+        }
+    }
+    if !filter_opt_eq(me.session_id, record.session_id) {
+        return false
+    }
+    if !filter_opt_eq(me.concurrency_key, record.concurrency_key) {
+        return false
+    }
+    true
+}
+
+/// Shareable service seam for durable queues of fenced runs.
+pub shareable service DurableRunStore {
+    fn enqueue(run: NewRun) -> Enqueued fails { AdkError }
+    fn claim(queue: str, worker: str, ttl_ms: u64) -> Option<ClaimedRun> fails { AdkError }
+    fn heartbeat(run_id: str, epoch: u64, ttl_ms: u64) -> bool fails { AdkError }
+    fn set_checkpoint(run_id: str, epoch: u64, checkpoint: RunCheckpointRef) fails { AdkError }
+    fn wait(run_id: str, epoch: u64, until: Option<UtcTimestamp>) fails { AdkError }
+    fn wake(run_id: str) fails { AdkError }
+    fn finish(run_id: str, epoch: u64, outcome: RunOutcome) -> RunRecord fails { AdkError }
+    fn request_cancel(run_id: str) fails { AdkError }
+    fn get(run_id: str) -> Option<RunRecord> fails { AdkError }
+    fn list(filter: RunFilter) -> Vec<RunRecord> fails { AdkError }
+    fn prune(finished_before: UtcTimestamp) -> u64 fails { AdkError }
+}
+
+@derive(Eq)
+priv struct RunEntry {
+    priv record: RunRecord
+    priv seq: u64
+}
+
+@derive(Eq)
+priv struct RunOrderKey {
+    priv created_ms: i64
+    priv seq: u64
+    priv run_id: str
+}
+
+priv fn cmp_run_order(a: RunOrderKey, b: RunOrderKey) -> Ordering {
+    if a.created_ms < b.created_ms { return .Less }
+    if a.created_ms > b.created_ms { return .Greater }
+    if a.seq < b.seq { return .Less }
+    if a.seq > b.seq { return .Greater }
+    .Equal
+}
+
+priv fn idempotency_composite_key(queue: view str, key: view str) -> str {
+    "${queue}\u{001f}${key}"
+}
+
+priv fn touch_record(mut record: RunRecord, now: UtcTimestamp) {
+    record.updated_at = now
+    record.revision += 1
+}
+
+priv fn clear_lease(mut record: RunRecord) {
+    record.lease_owner = .None
+    record.lease_expires_at = .None
+}
+
+/// Pure inner table for `InMemoryRunStore` and `SharedRunStore`.
+pub struct RunStoreTable {
+    priv runs: Map<str, RunEntry>
+    priv by_idempotency_key: Map<str, str>
+    priv next_seq: u64
+}
+
+/// Creates an empty `RunStoreTable`.
+pub fn RunStoreTable.new() -> RunStoreTable {
+    RunStoreTable {
+        runs: Map.new()
+        by_idempotency_key: Map.new()
+        next_seq: 0
+    }
+}
+
+priv fn RunStoreTable.holders(me: RunStoreTable, queue: view str, key: view str) -> Vec<RunOrderKey> {
+    let out: Vec<RunOrderKey> = []
+    me.runs.for_each { _, entry =>
+        if entry.record.queue == queue && !entry.record.state.is_terminal() {
+            if entry.record.concurrency_key is .Some(ck) {
+                if ck == key {
+                    out.push(RunOrderKey {
+                        created_ms: entry.record.created_at.millis
+                        seq: entry.seq
+                        run_id: entry.record.run_id.clone()
+                    })
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => cmp_run_order(a, b) }
+    out
+}
+
+priv fn RunStoreTable.take_fenced(
+    mut me: RunStoreTable,
+    run_id: view str,
+    epoch: u64,
+) -> RunEntry fails { AdkError } {
+    let key = run_id.to_owned()
+    let entry = me.runs.get_cloned(key) ?? fail run_not_found_error(run_id)
+    if entry.record.state != .Running || entry.record.lease_epoch != epoch {
+        fail run_stale_epoch_error(run_id, epoch)
+    }
+    entry
+}
+
+/// Enqueues `run` at timestamp `now`.
+pub fn RunStoreTable.enqueue_at(
+    mut me: RunStoreTable,
+    move run: NewRun,
+    now: UtcTimestamp,
+) -> Enqueued fails { AdkError } {
+    run.validate()?
+    if run.idempotency_key is .Some(ik) {
+        let comp = idempotency_composite_key(run.queue, ik)
+        if me.by_idempotency_key.get_cloned(comp) is .Some(existing_id) {
+            if me.runs.get_cloned(existing_id) is .Some(entry) {
+                return .Existing { record: entry.record }
+            }
+        }
+    }
+    if run.concurrency_key is .Some(ck) {
+        let holders = me.holders(run.queue, ck)
+        match run.on_conflict {
+            .Reject => {
+                if holders.get_view(0) is .Some(first) {
+                    return .Rejected { blocking_run_id: first.run_id.clone() }
+                }
+            }
+            .Interrupt => {
+                for h in holders {
+                    if me.runs.get_cloned(h.run_id.clone()) is .Some(entry) {
+                        let rec = entry.record
+                        if rec.state == .Running {
+                            rec.cancel_requested = true
+                        } else {
+                            rec.state = .Cancelled
+                            clear_lease(mut rec)
+                        }
+                        touch_record(mut rec, now)
+                        me.runs.insert(h.run_id.clone(), RunEntry { record: rec, seq: entry.seq })
+                    }
+                }
+            }
+            .Enqueue => ()
+        }
+    }
+    let seq = me.next_seq
+    me.next_seq += 1
+    let run_id = "run-${seq + 1}"
+    if run.idempotency_key is .Some(ik) {
+        let comp = idempotency_composite_key(run.queue, ik)
+        me.by_idempotency_key.insert(comp, run_id.clone())
+    }
+    let record = RunRecord.queued(run_id, move run, now)
+    me.runs.insert(run_id, RunEntry { record: record.clone(), seq })
+    .Created { record }
+}
+
+/// Claims the oldest claimable run in `queue` for `worker` with lease `ttl_ms` at `now`.
+pub fn RunStoreTable.claim_at(
+    mut me: RunStoreTable,
+    queue: view str,
+    worker: view str,
+    ttl_ms: u64,
+    now: UtcTimestamp,
+) -> Option<ClaimedRun> fails { AdkError } {
+    let expires_at = lease_deadline(now, ttl_ms, RUN_INVALID_TTL_CODE)?
+    let candidates: Vec<RunOrderKey> = []
+    me.runs.for_each { _, entry =>
+        if entry.record.queue == queue && !entry.record.state.is_terminal() {
+            candidates.push(RunOrderKey {
+                created_ms: entry.record.created_at.millis
+                seq: entry.seq
+                run_id: entry.record.run_id.clone()
+            })
+        }
+    }
+    candidates.sort_by { a, b => cmp_run_order(a, b) }
+    for cand in candidates {
+        let .Some(entry) = me.runs.get_cloned(cand.run_id.clone()) else {
+            continue
+        }
+        let rec = entry.record
+        let started: u32 = match rec.state {
+            .Queued => {
+                let delayed = match rec.not_before {
+                    .Some(at) => at.millis > now.millis
+                    .None => false
+                }
+                let blocked = match rec.concurrency_key {
+                    .Some(ck) => {
+                        let hs = me.holders(queue, ck)
+                        match hs.get_view(0) {
+                            .Some(first) => cmp_run_order(first.to_owned(), cand) == .Less
+                            .None => false
+                        }
+                    }
+                    .None => false
+                }
+                if delayed || blocked {
+                    continue
+                }
+                1
+            }
+            .Waiting => {
+                let ready = match rec.not_before {
+                    .Some(at) => at.millis <= now.millis
+                    .None => false
+                }
+                if !ready {
+                    continue
+                }
+                0
+            }
+            .Running => {
+                let still_live = match rec.lease_expires_at {
+                    .Some(at) => at.millis > now.millis
+                    .None => false
+                }
+                if still_live {
+                    continue
+                }
+                1
+            }
+            _ => continue
+        }
+        if rec.state == .Running && rec.attempt >= rec.max_attempts {
+            rec.state = .Failed
+            rec.error = .Some("attempts exhausted: the lease of attempt ${rec.attempt} of ${rec.max_attempts} expired")
+            clear_lease(mut rec)
+            touch_record(mut rec, now)
+            me.runs.insert(cand.run_id.clone(), RunEntry { record: rec, seq: entry.seq })
+            continue
+        }
+        rec.state = .Running
+        rec.attempt += started
+        rec.lease_epoch += 1
+        rec.lease_owner = .Some(worker.to_owned())
+        rec.lease_expires_at = .Some(expires_at)
+        rec.heartbeat_at = .Some(now)
+        rec.not_before = .None
+        touch_record(mut rec, now)
+        let epoch = rec.lease_epoch
+        let out_rec = rec.clone()
+        me.runs.insert(cand.run_id.clone(), RunEntry { record: rec, seq: entry.seq })
+        return .Some(ClaimedRun { record: out_rec, epoch })
+    }
+    .None
+}
+
+/// Extends the lease of `run_id` at `epoch` by `ttl_ms` from `now`, returning `cancel_requested`.
+pub fn RunStoreTable.heartbeat_at(
+    mut me: RunStoreTable,
+    run_id: view str,
+    epoch: u64,
+    ttl_ms: u64,
+    now: UtcTimestamp,
+) -> bool fails { AdkError } {
+    let expires_at = lease_deadline(now, ttl_ms, RUN_INVALID_TTL_CODE)?
+    let entry = me.take_fenced(run_id, epoch)?
+    let rec = entry.record
+    rec.lease_expires_at = .Some(expires_at)
+    rec.heartbeat_at = .Some(now)
+    touch_record(mut rec, now)
+    let cancelled = rec.cancel_requested
+    me.runs.insert(run_id.to_owned(), RunEntry { record: rec, seq: entry.seq })
+    cancelled
+}
+
+/// Stores `checkpoint` for a running `run_id` at `epoch`.
+pub fn RunStoreTable.set_checkpoint_at(
+    mut me: RunStoreTable,
+    run_id: view str,
+    epoch: u64,
+    move checkpoint: RunCheckpointRef,
+    now: UtcTimestamp,
+) -> () fails { AdkError } {
+    let entry = me.take_fenced(run_id, epoch)?
+    let rec = entry.record
+    rec.checkpoint = .Some(checkpoint)
+    touch_record(mut rec, now)
+    me.runs.insert(run_id.to_owned(), RunEntry { record: rec, seq: entry.seq })
+}
+
+/// Releases the lease and parks `run_id` until `until` or `wake`.
+pub fn RunStoreTable.wait_at(
+    mut me: RunStoreTable,
+    run_id: view str,
+    epoch: u64,
+    until: Option<UtcTimestamp>,
+    now: UtcTimestamp,
+) -> () fails { AdkError } {
+    let entry = me.take_fenced(run_id, epoch)?
+    let rec = entry.record
+    rec.state = .Waiting
+    rec.not_before = if rec.wake_pending { .Some(now) } else { until }
+    rec.wake_pending = false
+    clear_lease(mut rec)
+    touch_record(mut rec, now)
+    me.runs.insert(run_id.to_owned(), RunEntry { record: rec, seq: entry.seq })
+}
+
+/// Wakes a `Waiting` run immediately, or sets `wake_pending` on a `Running` run.
+pub fn RunStoreTable.wake_at(
+    mut me: RunStoreTable,
+    run_id: view str,
+    now: UtcTimestamp,
+) -> () fails { AdkError } {
+    let key = run_id.to_owned()
+    let entry = me.runs.get_cloned(key) ?? fail run_not_found_error(run_id)
+    let rec = entry.record
+    match rec.state {
+        .Waiting => rec.not_before = .Some(now)
+        .Running => rec.wake_pending = true
+        _ => return
+    }
+    touch_record(mut rec, now)
+    me.runs.insert(run_id.to_owned(), RunEntry { record: rec, seq: entry.seq })
+}
+
+/// Finishes an attempt with `outcome` at `now`.
+pub fn RunStoreTable.finish_at(
+    mut me: RunStoreTable,
+    run_id: view str,
+    epoch: u64,
+    move outcome: RunOutcome,
+    now: UtcTimestamp,
+) -> RunRecord fails { AdkError } {
+    let entry = me.take_fenced(run_id, epoch)?
+    let rec = entry.record
+    match outcome {
+        .Completed { result } => {
+            rec.state = .Completed
+            rec.result = .Some(result)
+        }
+        .Failed { error, retryable, backoff_ms } => {
+            let retry = retryable && rec.attempt < rec.max_attempts && !rec.cancel_requested
+            rec.state = if retry { .Queued } else { .Failed }
+            if retry {
+                rec.not_before = match backoff_ms {
+                    .Some(ms) => .Some(now.add_millis_saturating(ms))
+                    .None => .None
+                }
+            }
+            rec.error = .Some(error)
+        }
+        .Cancelled => {
+            rec.state = .Cancelled
+        }
+    }
+    rec.wake_pending = false
+    clear_lease(mut rec)
+    touch_record(mut rec, now)
+    let out = rec.clone()
+    me.runs.insert(run_id.to_owned(), RunEntry { record: rec, seq: entry.seq })
+    out
+}
+
+/// Cancels a queued/waiting run immediately or flags a running one.
+pub fn RunStoreTable.request_cancel_at(
+    mut me: RunStoreTable,
+    run_id: view str,
+    now: UtcTimestamp,
+) -> () fails { AdkError } {
+    let key = run_id.to_owned()
+    let entry = me.runs.get_cloned(key) ?? fail run_not_found_error(run_id)
+    let rec = entry.record
+    match rec.state {
+        .Queued => {
+            rec.state = .Cancelled
+            clear_lease(mut rec)
+        }
+        .Waiting => {
+            rec.state = .Cancelled
+            clear_lease(mut rec)
+        }
+        .Running => {
+            rec.cancel_requested = true
+        }
+        _ => return
+    }
+    touch_record(mut rec, now)
+    me.runs.insert(run_id.to_owned(), RunEntry { record: rec, seq: entry.seq })
+}
+
+/// Returns the run with `run_id`, if present.
+pub fn RunStoreTable.get(me: RunStoreTable, run_id: view str) -> Option<RunRecord> {
+    match me.runs.get_view(run_id.to_owned()) {
+        .Some(entry) => .Some(entry.record.clone())
+        .None => .None
+    }
+}
+
+/// Lists all runs matching `filter`, oldest enqueued first.
+pub fn RunStoreTable.list(me: RunStoreTable, filter: RunFilter) -> Vec<RunRecord> {
+    let matched: Vec<RunOrderKey> = []
+    me.runs.for_each { _, entry =>
+        if filter.matches(entry.record) {
+            matched.push(RunOrderKey {
+                created_ms: entry.record.created_at.millis
+                seq: entry.seq
+                run_id: entry.record.run_id.clone()
+            })
+        }
+    }
+    matched.sort_by { a, b => cmp_run_order(a, b) }
+    let limit = filter.limit ?? matched.len()
+    let n = std.num.min(matched.len(), limit)
+    let out: Vec<RunRecord> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if me.runs.get_view(matched[i].run_id.clone()) is .Some(entry) {
+            out.push(entry.record.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Deletes finished runs whose `updated_at < finished_before` and frees their idempotency keys.
+pub fn RunStoreTable.prune(mut me: RunStoreTable, finished_before: UtcTimestamp) -> u64 {
+    let doomed: Vec<str> = []
+    me.runs.for_each { _, entry =>
+        if entry.record.state.is_terminal() && entry.record.updated_at.millis < finished_before.millis {
+            doomed.push(entry.record.run_id.clone())
+        }
+    }
+    let count: u64 = 0
+    for run_id in doomed {
+        if me.runs.remove(run_id.clone()) is .Some(entry) {
+            if entry.record.idempotency_key is .Some(ik) {
+                let comp = idempotency_composite_key(entry.record.queue, ik)
+                let _ = me.by_idempotency_key.remove(comp)
+            }
+            count += 1
+        }
+    }
+    count
+}
+
+/// Process-local single-thread in-memory `DurableRunStore` with deterministic `ManualClock`.
+pub struct InMemoryRunStore {
+    priv table: RunStoreTable
+    priv clock: ManualClock
+}
+
+/// Creates an empty `InMemoryRunStore` at Unix epoch.
+pub fn InMemoryRunStore.new() -> InMemoryRunStore {
+    InMemoryRunStore {
+        table: RunStoreTable.new()
+        clock: ManualClock.new(UtcTimestamp.epoch())
+    }
+}
+
+/// Creates an empty `InMemoryRunStore` initialized at `initial`.
+pub fn InMemoryRunStore.at(initial: UtcTimestamp) -> InMemoryRunStore {
+    InMemoryRunStore {
+        table: RunStoreTable.new()
+        clock: ManualClock.new(initial)
+    }
+}
+
+/// Sets the store's clock to `at`.
+pub fn InMemoryRunStore.set_clock(me: InMemoryRunStore, at: UtcTimestamp) {
+    me.clock.set(at)
+}
+
+/// Advances the store's clock by `by_ms` milliseconds.
+pub fn InMemoryRunStore.advance_ms(me: InMemoryRunStore, by_ms: u64) {
+    me.clock.advance_ms(by_ms)
+}
+
+/// Advances the store's clock by `by_secs` seconds.
+pub fn InMemoryRunStore.advance_secs(me: InMemoryRunStore, by_secs: u64) {
+    me.clock.advance_secs(by_secs)
+}
+
+/// Returns the current clock timestamp.
+pub fn InMemoryRunStore.now(me: InMemoryRunStore) -> UtcTimestamp {
+    me.clock.now()
+}
+
+/// Enqueues `run` using the store's clock.
+pub fn InMemoryRunStore.enqueue(mut me: InMemoryRunStore, move run: NewRun) -> Enqueued fails { AdkError } {
+    let now = me.clock.now()
+    me.table.enqueue_at(move run, now)?
+}
+
+/// Claims the oldest claimable run in `queue`.
+pub fn InMemoryRunStore.claim(
+    mut me: InMemoryRunStore,
+    queue: view str,
+    worker: view str,
+    ttl_ms: u64,
+) -> Option<ClaimedRun> fails { AdkError } {
+    let now = me.clock.now()
+    me.table.claim_at(queue, worker, ttl_ms, now)?
+}
+
+/// Extends a run's lease and returns whether cancellation was requested.
+pub fn InMemoryRunStore.heartbeat(
+    mut me: InMemoryRunStore,
+    run_id: view str,
+    epoch: u64,
+    ttl_ms: u64,
+) -> bool fails { AdkError } {
+    let now = me.clock.now()
+    me.table.heartbeat_at(run_id, epoch, ttl_ms, now)?
+}
+
+/// Updates a running run's checkpoint.
+pub fn InMemoryRunStore.set_checkpoint(
+    mut me: InMemoryRunStore,
+    run_id: view str,
+    epoch: u64,
+    move checkpoint: RunCheckpointRef,
+) -> () fails { AdkError } {
+    let now = me.clock.now()
+    me.table.set_checkpoint_at(run_id, epoch, move checkpoint, now)?
+}
+
+/// Parks a running run until `until` or `wake`.
+pub fn InMemoryRunStore.wait(
+    mut me: InMemoryRunStore,
+    run_id: view str,
+    epoch: u64,
+    until: Option<UtcTimestamp>,
+) -> () fails { AdkError } {
+    let now = me.clock.now()
+    me.table.wait_at(run_id, epoch, until, now)?
+}
+
+/// Wakes a waiting run or marks a running run with `wake_pending`.
+pub fn InMemoryRunStore.wake(mut me: InMemoryRunStore, run_id: view str) -> () fails { AdkError } {
+    let now = me.clock.now()
+    me.table.wake_at(run_id, now)?
+}
+
+/// Finishes a running run with `outcome`.
+pub fn InMemoryRunStore.finish(
+    mut me: InMemoryRunStore,
+    run_id: view str,
+    epoch: u64,
+    move outcome: RunOutcome,
+) -> RunRecord fails { AdkError } {
+    let now = me.clock.now()
+    me.table.finish_at(run_id, epoch, move outcome, now)?
+}
+
+/// Requests cancellation of `run_id`.
+pub fn InMemoryRunStore.request_cancel(mut me: InMemoryRunStore, run_id: view str) -> () fails { AdkError } {
+    let now = me.clock.now()
+    me.table.request_cancel_at(run_id, now)?
+}
+
+/// Returns a run by id, or `.None`.
+pub fn InMemoryRunStore.get(me: InMemoryRunStore, run_id: view str) -> Option<RunRecord> {
+    me.table.get(run_id)
+}
+
+/// Lists runs matching `filter`, oldest first.
+pub fn InMemoryRunStore.list(me: InMemoryRunStore, filter: RunFilter) -> Vec<RunRecord> {
+    me.table.list(filter)
+}
+
+/// Prunes terminal runs older than `finished_before`.
+pub fn InMemoryRunStore.prune(mut me: InMemoryRunStore, finished_before: UtcTimestamp) -> u64 {
+    me.table.prune(finished_before)
+}
+
+/// Thread-safe shared in-memory `DurableRunStore` for multi-task concurrency and conformance tests.
+pub linear struct SharedRunStore {
+    priv table: std.sync.Shared<std.sync.Mutex<RunStoreTable>>
+    priv clock: SharedManualClock
+}
+
+/// Creates a `SharedRunStore` initialized at `initial`.
+pub fn SharedRunStore.new(initial: UtcTimestamp) -> SharedRunStore {
+    SharedRunStore {
+        table: std.sync.Shared.new_mutex(RunStoreTable.new())
+        clock: SharedManualClock.new(initial)
+    }
+}
+
+/// Creates a `SharedRunStore` sharing an existing `SharedManualClock`.
+pub fn SharedRunStore.with_clock(move clock: SharedManualClock) -> SharedRunStore {
+    SharedRunStore {
+        table: std.sync.Shared.new_mutex(RunStoreTable.new())
+        clock
+    }
+}
+
+/// Clones a shared handle to the same underlying run store and clock.
+pub fn SharedRunStore.share(me: SharedRunStore) -> SharedRunStore {
+    SharedRunStore {
+        table: me.table.share()
+        clock: me.clock.share()
+    }
+}
+
+/// Reads the shared clock timestamp.
+pub fn SharedRunStore.now(me: SharedRunStore) -> UtcTimestamp {
+    me.clock.now()
+}
+
+/// Sets the shared clock timestamp.
+pub fn SharedRunStore.set_clock(me: SharedRunStore, at: UtcTimestamp) {
+    me.clock.set(at)
+}
+
+/// Advances the shared clock by `by_ms` milliseconds.
+pub fn SharedRunStore.advance_ms(me: SharedRunStore, by_ms: u64) {
+    me.clock.advance_ms(by_ms)
+}
+
+/// Advances the shared clock by `by_secs` seconds.
+pub fn SharedRunStore.advance_secs(me: SharedRunStore, by_secs: u64) {
+    me.clock.advance_secs(by_secs)
+}
+
+/// Atomically enqueues `run`.
+pub fn SharedRunStore.enqueue(me: SharedRunStore, run: NewRun) -> Enqueued fails { AdkError } {
+    let now = me.clock.now()
+    let r = run.clone()
+    let res: Result<Enqueued, AdkError> = me.table.with_mutex { mut t =>
+        try t.enqueue_at(r.clone(), now)
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically claims the oldest claimable run in `queue`.
+pub fn SharedRunStore.claim(
+    me: SharedRunStore,
+    queue: view str,
+    worker: view str,
+    ttl_ms: u64,
+) -> Option<ClaimedRun> fails { AdkError } {
+    let now = me.clock.now()
+    let q = queue.to_owned()
+    let w = worker.to_owned()
+    let res: Result<Option<ClaimedRun>, AdkError> = me.table.with_mutex { mut t =>
+        try t.claim_at(q, w, ttl_ms, now)
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically heartbeats `run_id` at `epoch`.
+pub fn SharedRunStore.heartbeat(
+    me: SharedRunStore,
+    run_id: view str,
+    epoch: u64,
+    ttl_ms: u64,
+) -> bool fails { AdkError } {
+    let now = me.clock.now()
+    let rid = run_id.to_owned()
+    let res: Result<bool, AdkError> = me.table.with_mutex { mut t =>
+        try t.heartbeat_at(rid, epoch, ttl_ms, now)
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically records `checkpoint` for `run_id` at `epoch`.
+pub fn SharedRunStore.set_checkpoint(
+    me: SharedRunStore,
+    run_id: view str,
+    epoch: u64,
+    checkpoint: RunCheckpointRef,
+) -> () fails { AdkError } {
+    let now = me.clock.now()
+    let rid = run_id.to_owned()
+    let cp = checkpoint.clone()
+    let res: Result<(), AdkError> = me.table.with_mutex { mut t =>
+        try t.set_checkpoint_at(rid, epoch, cp.clone(), now)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically parks `run_id` until `until` or `wake`.
+pub fn SharedRunStore.wait(
+    me: SharedRunStore,
+    run_id: view str,
+    epoch: u64,
+    until: Option<UtcTimestamp>,
+) -> () fails { AdkError } {
+    let now = me.clock.now()
+    let rid = run_id.to_owned()
+    let res: Result<(), AdkError> = me.table.with_mutex { mut t =>
+        try t.wait_at(rid, epoch, until, now)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically wakes `run_id`.
+pub fn SharedRunStore.wake(me: SharedRunStore, run_id: view str) -> () fails { AdkError } {
+    let now = me.clock.now()
+    let rid = run_id.to_owned()
+    let res: Result<(), AdkError> = me.table.with_mutex { mut t =>
+        try t.wake_at(rid, now)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically finishes `run_id` at `epoch` with `outcome`.
+pub fn SharedRunStore.finish(
+    me: SharedRunStore,
+    run_id: view str,
+    epoch: u64,
+    outcome: RunOutcome,
+) -> RunRecord fails { AdkError } {
+    let now = me.clock.now()
+    let rid = run_id.to_owned()
+    let outc = outcome.clone()
+    let res: Result<RunRecord, AdkError> = me.table.with_mutex { mut t =>
+        try t.finish_at(rid, epoch, outc.clone(), now)
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically requests cancellation of `run_id`.
+pub fn SharedRunStore.request_cancel(me: SharedRunStore, run_id: view str) -> () fails { AdkError } {
+    let now = me.clock.now()
+    let rid = run_id.to_owned()
+    let res: Result<(), AdkError> = me.table.with_mutex { mut t =>
+        try t.request_cancel_at(rid, now)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically retrieves `run_id`.
+pub fn SharedRunStore.get(me: SharedRunStore, run_id: view str) -> Option<RunRecord> {
+    let rid = run_id.to_owned()
+    me.table.with_mutex { mut t =>
+        t.get(rid)
+    }
+}
+
+/// Atomically lists runs matching `filter`.
+pub fn SharedRunStore.list(me: SharedRunStore, filter: RunFilter) -> Vec<RunRecord> {
+    let f = filter.clone()
+    me.table.with_mutex { mut t =>
+        t.list(f)
+    }
+}
+
+/// Atomically prunes terminal runs older than `finished_before`.
+pub fn SharedRunStore.prune(me: SharedRunStore, finished_before: UtcTimestamp) -> u64 {
+    me.table.with_mutex { mut t =>
+        t.prune(finished_before)
+    }
+}
+
+/// Releases this shared run store handle.
+pub fn SharedRunStore.release(move me: SharedRunStore) {
+    let SharedRunStore { table, clock } = me
+    std.sync.Shared.release_mutex(move table)
+    clock.release()
+}

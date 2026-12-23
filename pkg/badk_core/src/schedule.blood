@@ -1,0 +1,1452 @@
+/// Schedules that enqueue durable runs: cron (5/6/7-field with IANA time zones & DST),
+/// one-shot `At`, and fixed-interval `Every`, plus deterministic `Jitter`, `plan_fires`,
+/// `ScheduleStore` service seam, `InMemoryScheduleStore`, and `SharedScheduleStore`.
+namespace badk_core
+
+/// Error code returned for an unknown schedule identifier.
+pub const SCHEDULE_NOT_FOUND_CODE: str = "schedule.not_found"
+
+/// Error code returned for an invalid schedule or spec.
+pub const INVALID_SCHEDULE_CODE: str = "schedule.invalid"
+
+/// Default grace window for `MissedFirePolicy.Skip` (60 seconds in milliseconds).
+pub const DEFAULT_MISFIRE_GRACE_MS: u64 = 60000
+
+/// Default jitter share (15 percent).
+pub const JITTER_DEFAULT_PERCENT: u8 = 15
+
+/// Default maximum jitter delay (9 minutes in milliseconds).
+pub const JITTER_DEFAULT_MAX_MS: u64 = 540000
+
+/// Maximum jitter share (50 percent, keeping a delayed fire clear of the next occurrence).
+pub const JITTER_MAX_PERCENT: u8 = 50
+
+priv const JITTER_FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const JITTER_FNV_PRIME: u64 = 0x0100000001b3u64
+
+/// Builds the error a schedule store returns for an unknown schedule.
+pub fn schedule_not_found_error(id: view str) -> AdkError {
+    AdkError.not_found(
+        .Agent,
+        SCHEDULE_NOT_FOUND_CODE,
+        "schedule store has no schedule '${id}'; upsert it first",
+    )
+}
+
+/// Builds the error returned for an invalid schedule.
+pub fn invalid_schedule_error(reason: view str) -> AdkError {
+    AdkError.new(
+        .Agent,
+        .InvalidInput,
+        INVALID_SCHEDULE_CODE,
+        "invalid schedule: ${reason}",
+    )
+}
+
+/// When a schedule fires.
+@derive(Eq)
+pub enum ScheduleSpec {
+    Cron { expr: str, timezone: str }
+    At { at: UtcTimestamp }
+    Every { interval_ms: u64 }
+}
+
+/// Encodes `ScheduleSpec` in camelCase JSON matching upstream serde representation.
+pub fn ScheduleSpec.to_json_value(me: ScheduleSpec) -> JsonValue {
+    match me {
+        .Cron { expr, timezone } => {
+            let inner = JsonValue.from_entries(
+                ["expr", "timezone"],
+                [JsonValue.from_str(expr), JsonValue.from_str(timezone)],
+            )
+            JsonValue.from_entries(["cron"], [move inner])
+        }
+        .At { at } => JsonValue.from_entries(["at"], [JsonValue.from_str(at.to_rfc3339())])
+        .Every { interval_ms } => {
+            let secs = interval_ms / 1000
+            let nanos = (interval_ms % 1000) * 1000000
+            let dur = JsonValue.from_entries(
+                ["secs", "nanos"],
+                [JsonValue.from_u64(secs), JsonValue.from_u64(nanos)],
+            )
+            JsonValue.from_entries(["every"], [move dur])
+        }
+    }
+}
+
+/// Decodes `ScheduleSpec` from camelCase JSON.
+pub fn ScheduleSpec.from_json_value(v: JsonValue) -> ScheduleSpec fails { AdkError } {
+    if v.get_cloned("cron") is .Some(cv) {
+        let expr = (cv.get_cloned("expr") ?? JsonValue.null()).as_str()
+            ?? fail invalid_schedule_error("cron.expr must be string")
+        let timezone = (cv.get_cloned("timezone") ?? JsonValue.null()).as_str()
+            ?? fail invalid_schedule_error("cron.timezone must be string")
+        return .Cron { expr, timezone }
+    }
+    if v.get_cloned("at") is .Some(av) {
+        let raw = av.as_str() ?? fail invalid_schedule_error("at must be RFC3339 string")
+        let at = UtcTimestamp.parse_rfc3339(raw)
+            ?? fail invalid_schedule_error("at is not valid RFC3339")
+        return .At { at }
+    }
+    if v.get_cloned("every") is .Some(ev) {
+        if ev.as_u64() is .Some(ms) {
+            return .Every { interval_ms: ms }
+        }
+        let secs = (ev.get_cloned("secs") ?? JsonValue.null()).as_u64()
+            ?? fail invalid_schedule_error("every.secs must be u64")
+        let nanos = (ev.get_cloned("nanos") ?? JsonValue.null()).as_u64()
+            ?? fail invalid_schedule_error("every.nanos must be u64")
+        return .Every { interval_ms: secs * 1000 + nanos / 1000000 }
+    }
+    fail invalid_schedule_error("unknown ScheduleSpec variant")
+}
+
+/// Which due occurrences fire when several are due at once.
+@derive(Copy, Eq, Hash)
+pub enum MissedFirePolicy {
+    Skip
+    FireOnce
+    CatchUp { count: u32 }
+}
+
+/// Encodes `MissedFirePolicy` in camelCase JSON.
+pub fn MissedFirePolicy.to_json_value(me: MissedFirePolicy) -> JsonValue {
+    match me {
+        .Skip => JsonValue.from_str("skip")
+        .FireOnce => JsonValue.from_str("fireOnce")
+        .CatchUp { count } => JsonValue.from_entries(["catchUp"], [JsonValue.from_u64(count.to_u64())])
+    }
+}
+
+/// Decodes `MissedFirePolicy` from camelCase JSON.
+pub fn MissedFirePolicy.from_json_value(v: JsonValue) -> MissedFirePolicy fails { AdkError } {
+    if v.as_str_view() is .Some(s) {
+        match s {
+            "skip" => return .Skip
+            "fireOnce" => return .FireOnce
+            _ => fail invalid_schedule_error("unknown MissedFirePolicy: ${s}")
+        }
+    }
+    if v.get_cloned("catchUp") is .Some(cv) {
+        let c = cv.as_u64() ?? fail invalid_schedule_error("catchUp must be u32")
+        if c > 4294967295u64 {
+            fail invalid_schedule_error("catchUp out of u32 range")
+        }
+        return .CatchUp { count: c.to_u32() }
+    }
+    fail invalid_schedule_error("invalid MissedFirePolicy")
+}
+
+/// Deterministic jitter spreading fires of schedules that share a cadence.
+@derive(Copy, Eq, Hash)
+pub struct Jitter {
+    pub percent: u8
+    pub max_ms: u64
+    pub seed: u64
+}
+
+/// Returns the default `Jitter` (15% of the gap, at most 9 minutes).
+pub fn Jitter.default() -> Jitter {
+    Jitter.new(JITTER_DEFAULT_PERCENT, JITTER_DEFAULT_MAX_MS)
+}
+
+/// Creates a `Jitter` with `percent` clamped to `JITTER_MAX_PERCENT` (50%).
+pub fn Jitter.new(percent: u8, max_ms: u64) -> Jitter {
+    let clamped = if percent > JITTER_MAX_PERCENT { JITTER_MAX_PERCENT } else { percent }
+    Jitter { percent: clamped, max_ms, seed: 0 }
+}
+
+@overflow(wrap)
+priv fn jitter_fnv1a(state: u64, text: view str) -> u64 {
+    let h = state
+    let i: u64 = 0
+    while i < text.len() {
+        h = h ^ text.byte(i).to_u64()
+        h = h * JITTER_FNV_PRIME
+        i += 1
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn jitter_mix(hash: u64) -> u64 {
+    let h = hash
+    h = h ^ (h >> 33)
+    h = h * 0xff51afd7ed558ccdu64
+    h = h ^ (h >> 33)
+    h = h * 0xc4ceb9fe1a85ec53u64
+    h ^ (h >> 33)
+}
+
+/// Computes `(a * b) >> 64` exactly without overflow using 32-bit limbs.
+priv fn mulhi_u64(a: u64, b: u64) -> u64 {
+    let a_lo = a & 0xFFFFFFFFu64
+    let a_hi = a >> 32
+    let b_lo = b & 0xFFFFFFFFu64
+    let b_hi = b >> 32
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32) + (p1 & 0xFFFFFFFFu64) + (p2 & 0xFFFFFFFFu64)
+    p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+}
+
+/// Folds `salt` into `me.seed` using FNV-1a.
+pub fn Jitter.salted(me: Jitter, salt: view str) -> Jitter {
+    Jitter {
+        percent: me.percent
+        max_ms: me.max_ms
+        seed: jitter_fnv1a(me.seed ^ JITTER_FNV_OFFSET, salt)
+    }
+}
+
+/// Returns the delay window in milliseconds for a fire at `at` followed by `next`:
+/// `min(gap_ms * min(percent, 50) / 100, max_ms)`, or 0 without a future `next`.
+pub fn Jitter.window_ms(me: Jitter, at: UtcTimestamp, next: Option<UtcTimestamp>) -> u64 {
+    let .Some(nxt) = next else {
+        return 0
+    }
+    if nxt.millis <= at.millis {
+        return 0
+    }
+    let gap_ms = (nxt.millis - at.millis).to_u64()
+    let pct = std.num.min(me.percent, JITTER_MAX_PERCENT).to_u64()
+    // Multiply without overflow: gap_ms * pct / 100
+    let q = gap_ms / 100
+    let r = gap_ms % 100
+    let share = q * pct + (r * pct) / 100
+    std.num.min(share, me.max_ms)
+}
+
+/// Returns the deterministic whole-millisecond delay offset strictly inside `window_ms`
+/// (or 0 when `window_ms == 0`).
+pub fn Jitter.offset_ms(me: Jitter, key: view str, at: UtcTimestamp, next: Option<UtcTimestamp>) -> u64 {
+    let win_ms = me.window_ms(at, next)
+    if win_ms == 0 {
+        return 0
+    }
+    let share = jitter_mix(jitter_fnv1a(me.seed ^ JITTER_FNV_OFFSET, key))
+    // (win_ms * share) >> 64 is strictly < win_ms because share < 2^64.
+    mulhi_u64(win_ms, share)
+}
+
+/// Computes `offset_ms` using the next occurrence computed from `spec`.
+pub fn Jitter.offset_in_ms(me: Jitter, spec: ScheduleSpec, key: view str, at: UtcTimestamp) -> u64 {
+    let next = try {
+        spec.next_after(at)?
+    } catch {
+        AdkError { .. } => .None
+    }
+    me.offset_ms(key, at, next)
+}
+
+/// Returns the canonical idempotency key for a scheduled fire:
+/// `schedule:{schedule_id}:{fire_time RFC 3339}`.
+pub fn firing_idempotency_key(schedule_id: view str, fire_time: UtcTimestamp) -> str {
+    "schedule:${schedule_id}:${fire_time.to_rfc3339()}"
+}
+
+/// Returns the canonical idempotency key for a manual run-now request:
+/// `schedule:{schedule_id}:manual:{request_id}`.
+pub fn manual_idempotency_key(schedule_id: view str, request_id: view str) -> str {
+    "schedule:${schedule_id}:manual:${request_id}"
+}
+
+/// A schedule and the run template it enqueues.
+@derive(Eq)
+pub struct Schedule {
+    pub id: str
+    pub spec: ScheduleSpec
+    pub run: NewRun
+    pub missed: MissedFirePolicy
+    pub paused: bool
+    pub next_fire_at: Option<UtcTimestamp>
+    pub revision: u64
+}
+
+/// Creates an unpaused `Schedule` with no `next_fire_at` and `revision = 0`.
+pub fn Schedule.new(
+    id: view str,
+    move spec: ScheduleSpec,
+    move run: NewRun,
+    missed: MissedFirePolicy,
+) -> Schedule {
+    Schedule {
+        id: id.to_owned()
+        spec
+        run
+        missed
+        paused: false
+        next_fire_at: .None
+        revision: 0
+    }
+}
+
+/// Sets `next_fire_at`.
+pub fn Schedule.with_next_fire_at(move me: Schedule, at: UtcTimestamp) -> Schedule {
+    Schedule {
+        id: me.id
+        spec: me.spec
+        run: me.run
+        missed: me.missed
+        paused: me.paused
+        next_fire_at: .Some(at)
+        revision: me.revision
+    }
+}
+
+/// Sets `paused`.
+pub fn Schedule.with_paused(move me: Schedule, paused: bool) -> Schedule {
+    Schedule {
+        id: me.id
+        spec: me.spec
+        run: me.run
+        missed: me.missed
+        paused
+        next_fire_at: me.next_fire_at
+        revision: me.revision
+    }
+}
+
+/// Returns the `NewRun` to enqueue for `fire_time` (service subject + firing idempotency key).
+pub fn Schedule.run_for(me: Schedule, fire_time: UtcTimestamp) -> NewRun {
+    me.run.clone()
+        .with_service_subject()
+        .with_idempotency_key(firing_idempotency_key(me.id, fire_time))
+}
+
+/// Returns the `NewRun` for a manual "run now" request (preserving concurrency key).
+pub fn Schedule.run_now(me: Schedule, request_id: view str) -> NewRun {
+    me.run.clone()
+        .with_service_subject()
+        .with_idempotency_key(manual_idempotency_key(me.id, request_id))
+}
+
+/// Validates required schedule fields (`id`, positive `Every`, non-zero `CatchUp`, valid `run`).
+pub fn Schedule.validate(me: Schedule) -> () fails { AdkError } {
+    if me.id.is_empty() {
+        fail invalid_schedule_error("id must not be empty")
+    }
+    if me.spec is .Every { interval_ms } {
+        if interval_ms == 0 {
+            fail invalid_schedule_error("an Every interval must be greater than zero")
+        }
+    }
+    if me.missed is .CatchUp { count } {
+        if count == 0 {
+            fail invalid_schedule_error("CatchUp must fire at least one occurrence")
+        }
+    }
+    me.run.validate()?
+}
+
+/// Returns true when two schedules have identical definitions (ignoring `revision`).
+pub fn Schedule.same_definition(me: Schedule, other: Schedule) -> bool {
+    me.spec == other.spec
+        && me.run == other.run
+        && me.missed == other.missed
+        && me.paused == other.paused
+        && me.next_fire_at == other.next_fire_at
+}
+
+/// The fire times a scheduler enqueues for one due schedule, and its next fire time.
+@derive(Eq)
+pub struct FirePlan {
+    pub fire_times: Vec<UtcTimestamp>
+    pub next_fire_at: Option<UtcTimestamp>
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood IANA Time Zone & DST Rules + 5/6/7-Field Cron Engine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum TzRule {
+    Fixed { offset_min: i64 }
+    EuDst { std_offset_min: i64 }
+    UsDst { std_offset_min: i64 }
+}
+
+priv fn parse_tz_rule(tz: view str) -> Option<TzRule> {
+    match tz {
+        "UTC" => .Some(.Fixed { offset_min: 0 })
+        "Etc/UTC" => .Some(.Fixed { offset_min: 0 })
+        "Etc/GMT" => .Some(.Fixed { offset_min: 0 })
+        "GMT" => .Some(.Fixed { offset_min: 0 })
+        "Africa/Nairobi" => .Some(.Fixed { offset_min: 180 })
+        "Africa/Lagos" => .Some(.Fixed { offset_min: 60 })
+        "Africa/Johannesburg" => .Some(.Fixed { offset_min: 120 })
+        "Asia/Tokyo" => .Some(.Fixed { offset_min: 540 })
+        "Asia/Seoul" => .Some(.Fixed { offset_min: 540 })
+        "Asia/Singapore" => .Some(.Fixed { offset_min: 480 })
+        "Asia/Shanghai" => .Some(.Fixed { offset_min: 480 })
+        "Asia/Dubai" => .Some(.Fixed { offset_min: 240 })
+        "Asia/Kolkata" => .Some(.Fixed { offset_min: 330 })
+        "Asia/Calcutta" => .Some(.Fixed { offset_min: 330 })
+        "Asia/Riyadh" => .Some(.Fixed { offset_min: 180 })
+        "Pacific/Honolulu" => .Some(.Fixed { offset_min: -600 })
+        "America/Phoenix" => .Some(.Fixed { offset_min: -420 })
+        "America/Sao_Paulo" => .Some(.Fixed { offset_min: -180 })
+        "Europe/London" => .Some(.EuDst { std_offset_min: 0 })
+        "Europe/Dublin" => .Some(.EuDst { std_offset_min: 0 })
+        "Europe/Lisbon" => .Some(.EuDst { std_offset_min: 0 })
+        "Europe/Berlin" => .Some(.EuDst { std_offset_min: 60 })
+        "Europe/Paris" => .Some(.EuDst { std_offset_min: 60 })
+        "Europe/Zurich" => .Some(.EuDst { std_offset_min: 60 })
+        "Europe/Amsterdam" => .Some(.EuDst { std_offset_min: 60 })
+        "Europe/Madrid" => .Some(.EuDst { std_offset_min: 60 })
+        "Europe/Rome" => .Some(.EuDst { std_offset_min: 60 })
+        "Europe/Vienna" => .Some(.EuDst { std_offset_min: 60 })
+        "Europe/Warsaw" => .Some(.EuDst { std_offset_min: 60 })
+        "Europe/Athens" => .Some(.EuDst { std_offset_min: 120 })
+        "Europe/Helsinki" => .Some(.EuDst { std_offset_min: 120 })
+        "America/New_York" => .Some(.UsDst { std_offset_min: -300 })
+        "America/Toronto" => .Some(.UsDst { std_offset_min: -300 })
+        "America/Chicago" => .Some(.UsDst { std_offset_min: -360 })
+        "America/Denver" => .Some(.UsDst { std_offset_min: -420 })
+        "America/Los_Angeles" => .Some(.UsDst { std_offset_min: -480 })
+        "America/Vancouver" => .Some(.UsDst { std_offset_min: -480 })
+        _ => .None
+    }
+}
+
+/// Day of week from days since 1970-01-01: 0 = Sun, 1 = Mon, ..., 6 = Sat.
+priv fn dow_from_days(days: i64) -> i64 {
+    let m = (days + 4) % 7
+    if m < 0 { m + 7 } else { m }
+}
+
+priv fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 => 31
+        2 => {
+            let y = year.to_i64()
+            let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+            if leap { 29 } else { 28 }
+        }
+        3 => 31
+        4 => 30
+        5 => 31
+        6 => 30
+        7 => 31
+        8 => 31
+        9 => 30
+        10 => 31
+        11 => 30
+        _ => 31
+    }
+}
+
+priv fn civil_day_num(year: i32, month: u8, day: u8) -> i64 {
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return 0
+    }
+    let m: std.time.Month = month
+    let d: std.time.Day = day
+    let dt = try { std.time.date(year, m, d)? } catch { std.Malformed { .. } => return 0 }
+    std.time.days_from_civil(dt)
+}
+
+/// Last Sunday of `(year, month)` as UTC epoch seconds at `utc_hour:00:00`.
+priv fn last_sunday_utc_secs(year: i32, month: u8, utc_hour: i64) -> i64 {
+    let last_day = days_in_month(year, month)
+    let days = civil_day_num(year, month, last_day)
+    let dow = dow_from_days(days)
+    let sun_days = days - dow
+    sun_days * 86400 + utc_hour * 3600
+}
+
+/// Nth Sunday (1-based) of `(year, month)` as UTC day index.
+priv fn nth_sunday_days(year: i32, month: u8, nth: i64) -> i64 {
+    let first_days = civil_day_num(year, month, 1)
+    let dow = dow_from_days(first_days)
+    let offset = (7 - dow) % 7
+    first_days + offset + (nth - 1) * 7
+}
+
+/// Returns the UTC offset in minutes for `rule` at Unix epoch `utc_secs`.
+priv fn tz_offset_minutes_at_utc(rule: TzRule, utc_secs: i64) -> i64 {
+    match rule {
+        .Fixed { offset_min } => offset_min
+        .EuDst { std_offset_min } => {
+            let day_idx = if utc_secs >= 0 { utc_secs / 86400 } else { (utc_secs - 86399) / 86400 }
+            let civil = std.time.civil_from_days(day_idx)
+            let start_utc = last_sunday_utc_secs(civil.year, 3, 1)
+            let end_utc = last_sunday_utc_secs(civil.year, 10, 1)
+            if utc_secs >= start_utc && utc_secs < end_utc {
+                std_offset_min + 60
+            } else {
+                std_offset_min
+            }
+        }
+        .UsDst { std_offset_min } => {
+            let day_idx = if utc_secs >= 0 { utc_secs / 86400 } else { (utc_secs - 86399) / 86400 }
+            let civil = std.time.civil_from_days(day_idx)
+            // 2nd Sunday of March at 02:00 standard time
+            let mar_sun = nth_sunday_days(civil.year, 3, 2)
+            let start_utc = mar_sun * 86400 + 2 * 3600 - std_offset_min * 60
+            // 1st Sunday of November at 02:00 DST (= 01:00 standard time)
+            let nov_sun = nth_sunday_days(civil.year, 11, 1)
+            let end_utc = nov_sun * 86400 + 1 * 3600 - std_offset_min * 60
+            if utc_secs >= start_utc && utc_secs < end_utc {
+                std_offset_min + 60
+            } else {
+                std_offset_min
+            }
+        }
+    }
+}
+
+/// Resolves a local civil date-time `(year, month, day, hour, minute, second)` in `rule`
+/// to its earliest valid UTC epoch seconds.
+/// - Spring-forward non-existent local times return `.None`.
+/// - Fall-back repeated local times return the FIRST (DST) UTC instant.
+priv fn local_to_first_utc_secs(
+    rule: TzRule,
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> Option<i64> {
+    let days = civil_day_num(year, month, day)
+    let local_secs = days * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+    match rule {
+        .Fixed { offset_min } => .Some(local_secs - offset_min * 60)
+        .EuDst { std_offset_min } => {
+            let dst_off = std_offset_min + 60
+            let cand_dst = local_secs - dst_off * 60
+            if tz_offset_minutes_at_utc(rule, cand_dst) == dst_off {
+                return .Some(cand_dst)
+            }
+            let cand_std = local_secs - std_offset_min * 60
+            if tz_offset_minutes_at_utc(rule, cand_std) == std_offset_min {
+                return .Some(cand_std)
+            }
+            .None
+        }
+        .UsDst { std_offset_min } => {
+            let dst_off = std_offset_min + 60
+            let cand_dst = local_secs - dst_off * 60
+            if tz_offset_minutes_at_utc(rule, cand_dst) == dst_off {
+                return .Some(cand_dst)
+            }
+            let cand_std = local_secs - std_offset_min * 60
+            if tz_offset_minutes_at_utc(rule, cand_std) == std_offset_min {
+                return .Some(cand_std)
+            }
+            .None
+        }
+    }
+}
+
+/// Bitset-backed parsed cron schedule (seconds, minutes, hours, dom, months, dow, optional year).
+priv struct ParsedCron {
+    priv sec_mask: u64
+    priv min_mask: u64
+    priv hour_mask: u32
+    priv dom_mask: u32
+    priv month_mask: u16
+    priv dow_mask: u8
+    priv year_filter: Option<Vec<i32>>
+    priv tz: TzRule
+}
+
+priv fn ascii_lower(s: view str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            bytes.push_byte(b + 32)
+        } else {
+            bytes.push_byte(b)
+        }
+        i += 1
+    }
+    try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => s.to_owned()
+    }
+}
+
+priv fn split_whitespace(s: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' {
+            i += 1
+        }
+        if i > start {
+            let part: view str = s[start..i]
+            out.push(part.to_owned())
+        }
+    }
+    out
+}
+
+priv fn parse_small_u64(raw: view str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1
+    }
+    try {
+        .Some(std.num.parse_u64(raw.to_owned())?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn split_once_char(s: view str, sep: u8) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == sep {
+            let left: view str = s[0..i]
+            let right: view str = s[(i + 1)..s.len()]
+            return .Some((left.to_owned(), right.to_owned()))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_month_atom(raw: view str) -> Option<u64> {
+    if parse_small_u64(raw) is .Some(n) {
+        if n >= 1 && n <= 12 {
+            return .Some(n)
+        }
+        return .None
+    }
+    match ascii_lower(raw) {
+        "jan" => .Some(1)
+        "feb" => .Some(2)
+        "mar" => .Some(3)
+        "apr" => .Some(4)
+        "may" => .Some(5)
+        "jun" => .Some(6)
+        "jul" => .Some(7)
+        "aug" => .Some(8)
+        "sep" => .Some(9)
+        "oct" => .Some(10)
+        "nov" => .Some(11)
+        "dec" => .Some(12)
+        _ => .None
+    }
+}
+
+/// Parses a Unix 5-field day-of-week field (`0` and `7` = Sun, `1..=6` = Mon..Sat, names)
+/// into a 7-bit mask (bit 0 = Sun .. bit 6 = Sat).
+priv fn parse_unix_dow(expr: view str, field: view str) -> u8 fails { AdkError } {
+    if field == "*" || field == "?" {
+        return 0x7Fu8
+    }
+    let mask: u8 = 0
+    let parts = field.to_owned().split(",")
+    for part in parts {
+        if part.is_empty() {
+            fail invalid_schedule_error("cron expression '${expr}' does not parse: the day of the week '${field}' holds '', which is neither a day number nor a day name")
+        }
+        let base: str = part.clone()
+        let step_opt: Option<u64> = .None
+        if split_once_char(part, '/') is .Some((b, st)) {
+            base = b
+            let parsed_step = parse_small_u64(st) ?? 0
+            if parsed_step == 0 {
+                fail invalid_schedule_error("cron expression '${expr}' does not parse: the day of the week '${field}' has the step '${st}'; a step is 1 or more")
+            }
+            step_opt = .Some(parsed_step)
+        }
+        let start: u64 = 0
+        let end: u64 = 7
+        if base == "*" || base == "?" {
+            start = 0
+            end = 7
+        } else if split_once_char(base, '-') is .Some((lo_s, hi_s)) {
+            start = parse_unix_dow_atom(expr, field, lo_s)?
+            end = parse_unix_dow_atom(expr, field, hi_s)?
+        } else {
+            start = parse_unix_dow_atom(expr, field, base)?
+            end = if step_opt.is_some() { 7 } else { start }
+        }
+        if start > end {
+            fail invalid_schedule_error("cron expression '${expr}' does not parse: the day of the week '${field}' has the range '${base}', which runs backwards")
+        }
+        let step = step_opt ?? 1
+        let v = start
+        while v <= end {
+            let bit: u8 = (1u64 << (v % 7)).to_u8()
+            mask = mask | bit
+            v += step
+        }
+    }
+    mask
+}
+
+priv fn parse_unix_dow_atom(expr: view str, field: view str, text: view str) -> u64 fails { AdkError } {
+    if parse_small_u64(text) is .Some(n) {
+        if n <= 7 {
+            return n
+        }
+        fail invalid_schedule_error("cron expression '${expr}' does not parse: the day of the week '${field}' names day ${n}; days are 0 to 7, 0 and 7 Sunday")
+    }
+    match ascii_lower(text) {
+        "sun" => 0
+        "sunday" => 0
+        "mon" => 1
+        "monday" => 1
+        "tue" => 2
+        "tues" => 2
+        "tuesday" => 2
+        "wed" => 3
+        "wednesday" => 3
+        "thu" => 4
+        "thurs" => 4
+        "thursday" => 4
+        "fri" => 5
+        "friday" => 5
+        "sat" => 6
+        "saturday" => 6
+        _ => fail invalid_schedule_error("cron expression '${expr}' does not parse: the day of the week '${field}' holds '${text}', which is neither a day number nor a day name")
+    }
+}
+
+/// Parses a 6/7-field day-of-week field (`1` = Sun .. `7` = Sat, or names) into bit 0 = Sun .. bit 6 = Sat.
+priv fn parse_crate_dow(expr: view str, field: view str) -> u8 fails { AdkError } {
+    if field == "*" || field == "?" {
+        return 0x7Fu8
+    }
+    let mask: u8 = 0
+    let parts = field.to_owned().split(",")
+    for part in parts {
+        if part.is_empty() {
+            fail invalid_schedule_error("cron expression '${expr}' does not parse: empty day of week item")
+        }
+        let base: str = part.clone()
+        let step_opt: Option<u64> = .None
+        if split_once_char(part, '/') is .Some((b, st)) {
+            base = b
+            let parsed_step = parse_small_u64(st) ?? 0
+            if parsed_step == 0 {
+                fail invalid_schedule_error("cron expression '${expr}' does not parse: invalid step '${st}'")
+            }
+            step_opt = .Some(parsed_step)
+        }
+        let start: u64 = 1
+        let end: u64 = 7
+        if base == "*" || base == "?" {
+            start = 1
+            end = 7
+        } else if split_once_char(base, '-') is .Some((lo_s, hi_s)) {
+            start = parse_crate_dow_atom(expr, lo_s)?
+            end = parse_crate_dow_atom(expr, hi_s)?
+        } else {
+            start = parse_crate_dow_atom(expr, base)?
+            end = if step_opt.is_some() { 7 } else { start }
+        }
+        if start > end {
+            fail invalid_schedule_error("cron expression '${expr}' does not parse: backwards range '${base}'")
+        }
+        let step = step_opt ?? 1
+        let v = start
+        while v <= end {
+            let dow0 = (v - 1) % 7
+            let bit: u8 = (1u64 << dow0).to_u8()
+            mask = mask | bit
+            v += step
+        }
+    }
+    mask
+}
+
+priv fn parse_crate_dow_atom(expr: view str, text: view str) -> u64 fails { AdkError } {
+    if parse_small_u64(text) is .Some(n) {
+        if n >= 1 && n <= 7 {
+            return n
+        }
+        fail invalid_schedule_error("cron expression '${expr}' does not parse: day of week ${n} out of 1..=7")
+    }
+    match ascii_lower(text) {
+        "sun" => 1
+        "sunday" => 1
+        "mon" => 2
+        "monday" => 2
+        "tue" => 3
+        "tues" => 3
+        "tuesday" => 3
+        "wed" => 4
+        "wednesday" => 4
+        "thu" => 5
+        "thurs" => 5
+        "thursday" => 5
+        "fri" => 6
+        "friday" => 6
+        "sat" => 7
+        "saturday" => 7
+        _ => fail invalid_schedule_error("cron expression '${expr}' does not parse: invalid day of week '${text}'")
+    }
+}
+
+priv fn parse_numeric_mask(
+    expr: view str,
+    field: view str,
+    min_v: u64,
+    max_v: u64,
+    allow_month_names: bool,
+) -> u64 fails { AdkError } {
+    let mask: u64 = 0
+    let parts = field.to_owned().split(",")
+    for part in parts {
+        if part.is_empty() {
+            fail invalid_schedule_error("cron expression '${expr}' does not parse: empty field item")
+        }
+        let base: str = part.clone()
+        let step_opt: Option<u64> = .None
+        if split_once_char(part, '/') is .Some((b, st)) {
+            base = b
+            let parsed_step = parse_small_u64(st) ?? 0
+            if parsed_step == 0 {
+                fail invalid_schedule_error("cron expression '${expr}' does not parse: invalid step '${st}'")
+            }
+            step_opt = .Some(parsed_step)
+        }
+        let start: u64 = min_v
+        let end: u64 = max_v
+        if base == "*" || base == "?" {
+            start = min_v
+            end = max_v
+        } else if split_once_char(base, '-') is .Some((lo_s, hi_s)) {
+            let lo = if allow_month_names { parse_month_atom(lo_s) } else { parse_small_u64(lo_s) }
+            let hi = if allow_month_names { parse_month_atom(hi_s) } else { parse_small_u64(hi_s) }
+            start = lo ?? fail invalid_schedule_error("cron expression '${expr}' does not parse: bad value '${lo_s}'")
+            end = hi ?? fail invalid_schedule_error("cron expression '${expr}' does not parse: bad value '${hi_s}'")
+        } else {
+            let single = if allow_month_names { parse_month_atom(base) } else { parse_small_u64(base) }
+            start = single ?? fail invalid_schedule_error("cron expression '${expr}' does not parse: bad value '${base}'")
+            end = if step_opt.is_some() { max_v } else { start }
+        }
+        if start < min_v || end > max_v || start > end {
+            fail invalid_schedule_error("cron expression '${expr}' does not parse: range '${base}' out of bounds")
+        }
+        let step = step_opt ?? 1
+        let v = start
+        while v <= end {
+            mask = mask | (1u64 << v)
+            v += step
+        }
+    }
+    mask
+}
+
+priv fn parse_year_filter(expr: view str, field: view str) -> Option<Vec<i32>> fails { AdkError } {
+    if field == "*" {
+        return .None
+    }
+    let years: Vec<i32> = []
+    let parts = field.to_owned().split(",")
+    for part in parts {
+        if split_once_char(part, '-') is .Some((lo_s, hi_s)) {
+            let lo = parse_small_u64(lo_s) ?? fail invalid_schedule_error("cron expression '${expr}' does not parse: bad year '${lo_s}'")
+            let hi = parse_small_u64(hi_s) ?? fail invalid_schedule_error("cron expression '${expr}' does not parse: bad year '${hi_s}'")
+            if lo < 1970 || hi > 3000 || lo > hi {
+                fail invalid_schedule_error("cron expression '${expr}' does not parse: year range out of bounds")
+            }
+            let y = lo
+            while y <= hi {
+                years.push(y.to_i32())
+                y += 1
+            }
+        } else {
+            let y = parse_small_u64(part) ?? fail invalid_schedule_error("cron expression '${expr}' does not parse: bad year '${part}'")
+            if y < 1970 || y > 3000 {
+                fail invalid_schedule_error("cron expression '${expr}' does not parse: year out of bounds")
+            }
+            years.push(y.to_i32())
+        }
+    }
+    .Some(years)
+}
+
+priv fn parse_cron(expr: view str, timezone: view str) -> ParsedCron fails { AdkError } {
+    let fields = split_whitespace(expr)
+    let sec_mask: u64 = 1u64
+    let min_str: str = ""
+    let hour_str: str = ""
+    let dom_str: str = ""
+    let mon_str: str = ""
+    let dow_mask: u8 = 0
+    let year_filter: Option<Vec<i32>> = .None
+    if fields.len() == 5 {
+        sec_mask = 1u64
+        min_str = fields[0].clone()
+        hour_str = fields[1].clone()
+        dom_str = fields[2].clone()
+        mon_str = fields[3].clone()
+        dow_mask = parse_unix_dow(expr, fields[4])?
+    } else if fields.len() == 6 {
+        sec_mask = parse_numeric_mask(expr, fields[0], 0, 59, false)?
+        min_str = fields[1].clone()
+        hour_str = fields[2].clone()
+        dom_str = fields[3].clone()
+        mon_str = fields[4].clone()
+        dow_mask = parse_crate_dow(expr, fields[5])?
+    } else if fields.len() == 7 {
+        sec_mask = parse_numeric_mask(expr, fields[0], 0, 59, false)?
+        min_str = fields[1].clone()
+        hour_str = fields[2].clone()
+        dom_str = fields[3].clone()
+        mon_str = fields[4].clone()
+        dow_mask = parse_crate_dow(expr, fields[5])?
+        year_filter = parse_year_filter(expr, fields[6])?
+    } else {
+        fail invalid_schedule_error("cron expression '${expr}' does not parse: expected 5, 6, or 7 fields")
+    }
+    let min_mask = parse_numeric_mask(expr, min_str, 0, 59, false)?
+    let hour_mask = parse_numeric_mask(expr, hour_str, 0, 23, false)?.to_u32()
+    let dom_mask = parse_numeric_mask(expr, dom_str, 1, 31, false)?.to_u32()
+    let month_mask = parse_numeric_mask(expr, mon_str, 1, 12, true)?.to_u16()
+    let tz = parse_tz_rule(timezone)
+        ?? fail invalid_schedule_error("time zone '${timezone}' is not an IANA name such as 'UTC' or 'Europe/Berlin'")
+    ParsedCron { sec_mask, min_mask, hour_mask, dom_mask, month_mask, dow_mask, year_filter, tz }
+}
+
+priv fn ParsedCron.year_allowed(me: ParsedCron, year: i32) -> bool {
+    match me.year_filter {
+        .None => true
+        .Some(ys) => ys.contains(year)
+    }
+}
+
+priv fn ParsedCron.max_year(me: ParsedCron, start_year: i32) -> i32 {
+    match me.year_filter {
+        .None => start_year + 8
+        .Some(ys) => {
+            let best = start_year
+            for y in ys {
+                if y > best {
+                    best = y
+                }
+            }
+            best
+        }
+    }
+}
+
+priv fn ParsedCron.day_matches(me: ParsedCron, year: i32, month: u8, day: u8) -> bool {
+    let m_bit: u16 = (1u64 << month.to_u64()).to_u16()
+    if (me.month_mask & m_bit) == 0 {
+        return false
+    }
+    let d_bit: u32 = (1u64 << day.to_u64()).to_u32()
+    if (me.dom_mask & d_bit) == 0 {
+        return false
+    }
+    let dow = dow_from_days(civil_day_num(year, month, day))
+    let w_bit: u8 = (1u64 << dow.to_u64()).to_u8()
+    (me.dow_mask & w_bit) != 0
+}
+
+/// Finds the first cron occurrence strictly after `after` (at millisecond resolution).
+priv fn ParsedCron.next_after(me: ParsedCron, after: UtcTimestamp) -> Option<UtcTimestamp> {
+    // Earliest whole-second UTC timestamp strictly greater than `after`.
+    let target_sec = if after.millis >= 0 {
+        (after.millis / 1000) + 1
+    } else {
+        (after.millis - 999) / 1000 + 1
+    }
+    // Start local day scan 1 day before target_sec's local date to handle DST offsets safely.
+    let off0 = tz_offset_minutes_at_utc(me.tz, target_sec)
+    let local_sec0 = target_sec + off0 * 60
+    let start_day = (if local_sec0 >= 0 { local_sec0 / 86400 } else { (local_sec0 - 86399) / 86400 }) - 1
+    let start_civil = std.time.civil_from_days(start_day)
+    let max_y = me.max_year(start_civil.year)
+    let best: Option<i64> = .None
+    let y = start_civil.year
+    while y <= max_y {
+        if !me.year_allowed(y) {
+            y += 1
+            continue
+        }
+        let m_start: u8 = if y == start_civil.year { start_civil.month.to_i64().to_u8() } else { 1 }
+        let m = m_start
+        while m <= 12 {
+            let m_bit: u16 = (1u64 << m.to_u64()).to_u16()
+            if (me.month_mask & m_bit) == 0 {
+                m += 1
+                continue
+            }
+            let dim = days_in_month(y, m)
+            let d_start: u8 = if y == start_civil.year && m == start_civil.month.to_i64().to_u8() { start_civil.day.to_i64().to_u8() } else { 1 }
+            let d = d_start
+            while d <= dim {
+                if me.day_matches(y, m, d) {
+                    let h: u8 = 0
+                    while h < 24 {
+                        if (me.hour_mask & (1u64 << h.to_u64()).to_u32()) != 0 {
+                            let min: u8 = 0
+                            while min < 60 {
+                                if (me.min_mask & (1u64 << min.to_u64())) != 0 {
+                                    let sec: u8 = 0
+                                    while sec < 60 {
+                                        if (me.sec_mask & (1u64 << sec.to_u64())) != 0 {
+                                            if local_to_first_utc_secs(me.tz, y, m, d, h, min, sec) is .Some(utc_s) {
+                                                if utc_s >= target_sec {
+                                                    let better = match best {
+                                                        .None => true
+                                                        .Some(cur) => utc_s < cur
+                                                    }
+                                                    if better {
+                                                        best = .Some(utc_s)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        sec += 1
+                                    }
+                                }
+                                min += 1
+                            }
+                        }
+                        h += 1
+                    }
+                    // Once we have a candidate and have checked the next day too (for DST/offset), return.
+                    if best is .Some(b) {
+                        let day_start_utc = civil_day_num(y, m, d) * 86400 - 86400
+                        if day_start_utc > b {
+                            return .Some(UtcTimestamp.from_secs(b))
+                        }
+                    }
+                }
+                d += 1
+            }
+            m += 1
+        }
+        y += 1
+    }
+    match best {
+        .Some(b) => .Some(UtcTimestamp.from_secs(b))
+        .None => .None
+    }
+}
+
+/// Computes up to `wanted` occurrences in `[due_at, now]` (always including `due_at` when wanted > 0)
+/// and the first occurrence strictly after `now`.
+priv fn cron_latest_and_next(
+    expr: view str,
+    timezone: view str,
+    due_at: UtcTimestamp,
+    now: UtcTimestamp,
+    wanted: u64,
+) -> FirePlan fails { AdkError } {
+    let parsed = parse_cron(expr, timezone)?
+    let next = parsed.next_after(now)
+    if wanted == 0 {
+        return FirePlan { fire_times: [], next_fire_at: next }
+    }
+    let collected: Vec<UtcTimestamp> = [due_at]
+    let cursor = due_at
+    loop () {
+        let .Some(nxt) = parsed.next_after(cursor) else {
+            break
+        }
+        if nxt.millis > now.millis {
+            break
+        }
+        collected.push(nxt)
+        cursor = nxt
+        // Keep bounded memory if a huge range is scanned: keep at most 2*wanted then trim.
+        if collected.len() > wanted * 2 && wanted < 1000000 {
+            let keep_from = collected.len() - wanted
+            let trimmed: Vec<UtcTimestamp> = Vec.with_capacity(wanted)
+            let i = keep_from
+            while i < collected.len() {
+                trimmed.push(collected[i])
+                i += 1
+            }
+            collected = trimmed
+        }
+    }
+    let fire_times: Vec<UtcTimestamp> = if collected.len() <= wanted {
+        collected
+    } else {
+        let start = collected.len() - wanted
+        let trimmed: Vec<UtcTimestamp> = Vec.with_capacity(wanted)
+        let i = start
+        while i < collected.len() {
+            trimmed.push(collected[i])
+            i += 1
+        }
+        trimmed
+    }
+    FirePlan { fire_times, next_fire_at: next }
+}
+
+/// Returns the first occurrence strictly after `after`.
+pub fn ScheduleSpec.next_after(me: ScheduleSpec, after: UtcTimestamp) -> Option<UtcTimestamp> fails { AdkError } {
+    match me {
+        .At { at } => if at.millis > after.millis { .Some(at) } else { .None }
+        .Every { interval_ms } => {
+            if interval_ms == 0 {
+                fail invalid_schedule_error("an Every interval must be positive")
+            }
+            after.add_millis_checked(interval_ms)
+        }
+        .Cron { expr, timezone } => {
+            let plan = cron_latest_and_next(expr, timezone, after, after, 0)?
+            plan.next_fire_at
+        }
+    }
+}
+
+/// Plans the firings of a schedule due at `due_at`, as seen at `now`.
+pub fn plan_fires(
+    spec: ScheduleSpec,
+    missed: MissedFirePolicy,
+    due_at: UtcTimestamp,
+    now: UtcTimestamp,
+    grace_ms: u64,
+) -> FirePlan fails { AdkError } {
+    if due_at.millis > now.millis {
+        return FirePlan { fire_times: [], next_fire_at: .Some(due_at) }
+    }
+    let wanted: u64 = match missed {
+        .Skip => 1
+        .FireOnce => 1
+        .CatchUp { count } => {
+            if count == 0 {
+                fail invalid_schedule_error("CatchUp must fire at least one occurrence")
+            }
+            count.to_u64()
+        }
+    }
+    let plan: FirePlan = match spec {
+        .At { .. } => FirePlan { fire_times: [due_at], next_fire_at: .None }
+        .Every { interval_ms } => {
+            if interval_ms == 0 {
+                fail invalid_schedule_error("an Every interval must be positive")
+            }
+            let step = interval_ms
+            let elapsed = (now.millis - due_at.millis).to_u64()
+            let latest = elapsed / step
+            let first = if latest + 1 > wanted { latest + 1 - wanted } else { 0 }
+            let fire_times: Vec<UtcTimestamp> = []
+            let k = first
+            while k <= latest {
+                if due_at.add_millis_checked(k * step) is .Some(ts) {
+                    fire_times.push(ts)
+                }
+                k += 1
+            }
+            let next_fire_at = due_at.add_millis_checked((latest + 1) * step)
+            FirePlan { fire_times, next_fire_at }
+        }
+        .Cron { expr, timezone } => cron_latest_and_next(expr, timezone, due_at, now, wanted)?
+    }
+    if missed == .Skip {
+        if plan.fire_times.len() > 0 {
+            let last = plan.fire_times[plan.fire_times.len() - 1]
+            let late_ms = if now.millis > last.millis { (now.millis - last.millis).to_u64() } else { 0 }
+            if late_ms > grace_ms {
+                plan.fire_times = []
+            }
+        }
+    }
+    plan
+}
+
+/// Shareable service seam storing schedules and allowing one replica at a time to advance each.
+pub shareable service ScheduleStore {
+    fn upsert(schedule: Schedule) -> Schedule fails { AdkError }
+    fn get(id: str) -> Option<Schedule> fails { AdkError }
+    fn list() -> Vec<Schedule> fails { AdkError }
+    fn delete(id: str) fails { AdkError }
+    fn set_paused(id: str, paused: bool) -> Schedule fails { AdkError }
+    fn due(now: UtcTimestamp, limit: u64) -> Vec<Schedule> fails { AdkError }
+    fn advance(id: str, expected_revision: u64, next_fire_at: Option<UtcTimestamp>) -> bool fails { AdkError }
+}
+
+priv fn cmp_str_sched(a: str, b: str) -> Ordering {
+    let an = a.len()
+    let bn = b.len()
+    let m = std.num.min(an, bn)
+    let i: u64 = 0
+    while i < m {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+        i += 1
+    }
+    if an < bn {
+        .Less
+    } else if an > bn {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_due_schedule(a: Schedule, b: Schedule) -> Ordering {
+    let am = match a.next_fire_at {
+        .Some(t) => t.millis
+        .None => MAX_TIMESTAMP_MS
+    }
+    let bm = match b.next_fire_at {
+        .Some(t) => t.millis
+        .None => MAX_TIMESTAMP_MS
+    }
+    if am < bm { return .Less }
+    if am > bm { return .Greater }
+    cmp_str_sched(a.id, b.id)
+}
+
+/// Process-local in-memory `ScheduleStore`.
+pub struct InMemoryScheduleStore {
+    priv schedules: Map<str, Schedule>
+}
+
+/// Creates an empty `InMemoryScheduleStore`.
+pub fn InMemoryScheduleStore.new() -> InMemoryScheduleStore {
+    InMemoryScheduleStore { schedules: Map.new() }
+}
+
+/// Inserts or updates `schedule`, assigning revision 1 on insert or `prev + 1` on change.
+/// An identical definition leaves the stored schedule and revision untouched.
+pub fn InMemoryScheduleStore.upsert(
+    mut me: InMemoryScheduleStore,
+    move schedule: Schedule,
+) -> Schedule fails { AdkError } {
+    schedule.validate()?
+    let rev: u64 = match me.schedules.get_cloned(schedule.id.clone()) {
+        .Some(existing) => {
+            if existing.same_definition(schedule) {
+                return existing
+            }
+            existing.revision + 1
+        }
+        .None => 1
+    }
+    let stored = Schedule {
+        id: schedule.id
+        spec: schedule.spec
+        run: schedule.run
+        missed: schedule.missed
+        paused: schedule.paused
+        next_fire_at: schedule.next_fire_at
+        revision: rev
+    }
+    me.schedules.insert(stored.id.clone(), stored.clone())
+    stored
+}
+
+/// Returns the schedule with `id`, or `.None`.
+pub fn InMemoryScheduleStore.get(me: InMemoryScheduleStore, id: view str) -> Option<Schedule> {
+    me.schedules.get_cloned(id.to_owned())
+}
+
+/// Returns every schedule ordered by `id`.
+pub fn InMemoryScheduleStore.list(me: InMemoryScheduleStore) -> Vec<Schedule> {
+    let out: Vec<Schedule> = []
+    me.schedules.for_each { _, sched =>
+        out.push(sched.clone())
+    }
+    out.sort_by { a, b => cmp_str_sched(a.id, b.id) }
+    out
+}
+
+/// Deletes schedule `id`, failing with `SCHEDULE_NOT_FOUND_CODE` if unknown.
+pub fn InMemoryScheduleStore.delete(mut me: InMemoryScheduleStore, id: view str) -> () fails { AdkError } {
+    if me.schedules.remove(id.to_owned()).is_none() {
+        fail schedule_not_found_error(id)
+    }
+}
+
+/// Sets `paused` on schedule `id`, bumping revision only when the flag changes.
+pub fn InMemoryScheduleStore.set_paused(
+    mut me: InMemoryScheduleStore,
+    id: view str,
+    paused: bool,
+) -> Schedule fails { AdkError } {
+    let key = id.to_owned()
+    let cur = me.schedules.get_cloned(key) ?? fail schedule_not_found_error(id)
+    if cur.paused == paused {
+        return cur
+    }
+    let updated = Schedule {
+        id: cur.id
+        spec: cur.spec
+        run: cur.run
+        missed: cur.missed
+        paused
+        next_fire_at: cur.next_fire_at
+        revision: cur.revision + 1
+    }
+    me.schedules.insert(updated.id.clone(), updated.clone())
+    updated
+}
+
+/// Returns up to `limit` unpaused schedules whose `next_fire_at <= now`, earliest first, ties by `id`.
+pub fn InMemoryScheduleStore.due(
+    me: InMemoryScheduleStore,
+    now: UtcTimestamp,
+    limit: u64,
+) -> Vec<Schedule> {
+    let out: Vec<Schedule> = []
+    me.schedules.for_each { _, sched =>
+        if !sched.paused {
+            if sched.next_fire_at is .Some(at) {
+                if at.millis <= now.millis {
+                    out.push(sched.clone())
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => cmp_due_schedule(a, b) }
+    if out.len() <= limit {
+        return out
+    }
+    let trimmed: Vec<Schedule> = Vec.with_capacity(limit)
+    let i: u64 = 0
+    while i < limit {
+        trimmed.push(out[i].clone())
+        i += 1
+    }
+    trimmed
+}
+
+/// CAS-advances `next_fire_at` if stored `revision == expected_revision`.
+pub fn InMemoryScheduleStore.advance(
+    mut me: InMemoryScheduleStore,
+    id: view str,
+    expected_revision: u64,
+    next_fire_at: Option<UtcTimestamp>,
+) -> bool fails { AdkError } {
+    let key = id.to_owned()
+    let cur = me.schedules.get_cloned(key) ?? fail schedule_not_found_error(id)
+    if cur.revision != expected_revision {
+        return false
+    }
+    let updated = Schedule {
+        id: cur.id
+        spec: cur.spec
+        run: cur.run
+        missed: cur.missed
+        paused: cur.paused
+        next_fire_at
+        revision: cur.revision + 1
+    }
+    me.schedules.insert(updated.id.clone(), updated)
+    true
+}
+
+/// Thread-safe shared `InMemoryScheduleStore` for concurrent CAS advance tests.
+pub linear struct SharedScheduleStore {
+    priv store: std.sync.Shared<std.sync.Mutex<InMemoryScheduleStore>>
+}
+
+/// Creates a new `SharedScheduleStore`.
+pub fn SharedScheduleStore.new() -> SharedScheduleStore {
+    SharedScheduleStore { store: std.sync.Shared.new_mutex(InMemoryScheduleStore.new()) }
+}
+
+/// Clones a shared handle to the same underlying schedule store.
+pub fn SharedScheduleStore.share(me: SharedScheduleStore) -> SharedScheduleStore {
+    SharedScheduleStore { store: me.store.share() }
+}
+
+/// Atomically upserts `schedule`.
+pub fn SharedScheduleStore.upsert(me: SharedScheduleStore, schedule: Schedule) -> Schedule fails { AdkError } {
+    let s = schedule.clone()
+    let res: Result<Schedule, AdkError> = me.store.with_mutex { mut st =>
+        try st.upsert(s.clone())
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically gets schedule `id`.
+pub fn SharedScheduleStore.get(me: SharedScheduleStore, id: view str) -> Option<Schedule> {
+    let k = id.to_owned()
+    me.store.with_mutex { mut st =>
+        st.get(k)
+    }
+}
+
+/// Atomically lists all schedules ordered by `id`.
+pub fn SharedScheduleStore.list(me: SharedScheduleStore) -> Vec<Schedule> {
+    me.store.with_mutex { mut st =>
+        st.list()
+    }
+}
+
+/// Atomically deletes schedule `id`.
+pub fn SharedScheduleStore.delete(me: SharedScheduleStore, id: view str) -> () fails { AdkError } {
+    let k = id.to_owned()
+    let res: Result<(), AdkError> = me.store.with_mutex { mut st =>
+        try st.delete(k)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically sets `paused` on schedule `id`.
+pub fn SharedScheduleStore.set_paused(me: SharedScheduleStore, id: view str, paused: bool) -> Schedule fails { AdkError } {
+    let k = id.to_owned()
+    let res: Result<Schedule, AdkError> = me.store.with_mutex { mut st =>
+        try st.set_paused(k, paused)
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically lists due schedules up to `limit`.
+pub fn SharedScheduleStore.due(me: SharedScheduleStore, now: UtcTimestamp, limit: u64) -> Vec<Schedule> {
+    me.store.with_mutex { mut st =>
+        st.due(now, limit)
+    }
+}
+
+/// Atomically performs a revision-fenced CAS advance.
+pub fn SharedScheduleStore.advance(
+    me: SharedScheduleStore,
+    id: view str,
+    expected_revision: u64,
+    next_fire_at: Option<UtcTimestamp>,
+) -> bool fails { AdkError } {
+    let k = id.to_owned()
+    let res: Result<bool, AdkError> = me.store.with_mutex { mut st =>
+        try st.advance(k, expected_revision, next_fire_at)
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Releases this shared schedule store handle.
+pub fn SharedScheduleStore.release(move me: SharedScheduleStore) {
+    let SharedScheduleStore { store } = me
+    std.sync.Shared.release_mutex(move store)
+}
