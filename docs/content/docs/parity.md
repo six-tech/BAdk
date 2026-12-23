@@ -5,35 +5,34 @@ group: Start
 order: 40
 ---
 
-:::warning Initial vertical-slice release (`v0.1.0`)
-`BAdk v0.1.0` is an **initial foundational vertical slice** — **not** yet a full file-by-file or feature-by-feature port of `adk-rust v3.1.0` (`53dface6`). All 51 workspace package boundaries, core types, InMemory + SQLite FTS5 storage, baseline provider codecs, core agent/graph/runner flows, loopback SSE/WS tests, and 9 upstream regression fixes compile and pass CI (`167/167`), representing roughly **2.3% of upstream `src/` LOC** (`27,577` vs `1,195,334` LOC) and **1.0% of upstream tests** (`167` vs `16,904`).
+:::note Deep-port campaign in progress (`main`: Epics 1 & 2 complete)
+`BAdk v0.1.0` shipped as an initial vertical slice (`27,577` `src/` LOC, `167` tests). On `main`, **Epic 1** (core ontology & governance) and **Epic 2** (full storage backends + `.NET Aspire` Postgres/Redis E2E) are now at **100% file-by-file parity**, bringing `main` to **`145,056` `src/` LOC** (`12.1%` of upstream `adk-rust v3.1.0` `53dface6`) and **`627` passing Blood tests** (`0` lint findings, `0` `unsafe`) while Epics 3–8 proceed.
 :::
 
-## Current numbers (`v0.1.0` vs. `adk-rust` `53dface6`)
+## Current numbers (`main` vs. `v0.1.0` vs. `adk-rust` `53dface6`)
 
-| Metric | `adk-rust` (`53dface6`) | `BAdk` (`v0.1.0`) | Coverage |
-| --- | ---: | ---: | ---: |
-| Crates / packages | `53` *(incl. `awp-types`)* | `51` | `96.2%` |
-| `src/` files / LOC | `2,439` / `1,195,334` | `181` / `27,577` | `7.4%` / `2.3%` |
-| `tests/` files / LOC | `1,273` / `418,017` | `52` / `4,474` | `4.1%` / `1.1%` |
-| Test functions | `16,904` | `167` | `1.0%` |
-| `benches/` | `8` files (`1,508` LOC) | `1` file (`84` LOC) | `5.6%` |
-| `examples/` | `123` files (`18,623` LOC) | `0` | `0.0%` |
-| Fixtures (`*/fixtures/`) | `714` files | `44` files | `6.2%` |
+| Metric | `adk-rust` (`53dface6`) | `BAdk` (`v0.1.0`) | `BAdk` (`main`) | Coverage (`main`) |
+| --- | ---: | ---: | ---: | ---: |
+| Crates / packages | `53` *(incl. `awp-types`)* | `51` | `51` | `96.2%` |
+| `src/` files / LOC | `2,439` / `1,195,334` | `181` / `27,577` | `360` / `145,056` | `14.8%` / `12.1%` |
+| `tests/` files / LOC | `1,273` / `418,017` | `52` / `4,474` | `89` / `24,887` | `7.0%` / `6.0%` |
+| Blood test functions | `16,904` | `167` | `627` | `3.7%` |
+| `benches/` | `8` files (`1,508` LOC) | `1` file (`84` LOC) | `1` file (`84` LOC) | `5.6%` |
+| `examples/` | `123` files (`18,623` LOC) | `0` | `0` | `0.0%` |
+| Fixtures (`*/fixtures/`) | `714` files | `44` files | `44` files | `6.2%` |
 
-## Known stubbed or partial areas in `v0.1.0`
+## Remaining partial areas (Epics 3–8)
 
-- **`badk_storage`:** SQLite (`bsqlite` + FTS5) and `InMemory*` implement `SessionService`/`MemoryService`/`ArtifactService`; Postgres (`pkg/pg`), Redis (`pkg/redis`), and KV (`pkg/kv`) currently provide URL/DDL/key helpers only (not full service implementations yet). Firestore, MongoDB, Neo4j, and Vertex AI backends are not yet ported.
-- **`badk_cli`:** Subcommand parsing and offline smoke handlers only — `serve`, `new`, `tui`, `bench`, and `run` do not yet bind a live server, write scaffold files to disk, launch an interactive TUI, or execute configured LLM providers.
-- **Core, providers, server, protocols & platform crates:** Packages currently implement core domain types, state machines, and vertical-slice happy paths rather than full module-by-module parity with upstream `adk-core`, `adk-model`, `adk-server`, `adk-agent`, `adk-graph`, `adk-tool`, `adk-harness`, `adk-kernel`, `adk-surface`, `adk-site`, `adk-website`, `adk-vision`, `adk-audio`, `adk-payments`, `adk-awp`, and `adk-acp`.
+- **`badk_cli`:** Subcommand parsing and offline smoke handlers only — `serve`, `new`, `tui`, `bench`, and `run` will be wired end-to-end in Epic 8.
+- **Tools, providers, agents, server, protocols & platform crates (Epics 3–8):** Packages outside Epics 1–2 currently implement core domain types, state machines, and vertical-slice happy paths and are being deepened crate-by-crate across Epics 3–8.
 
 ## 8-Epic deep-port roadmap
 
 Full parity is being built crate-by-crate with mandatory module-by-module checklists:
 
 1. **Epic 1 — Core Ontology & Governance (`Done — 100%`):** `badk_core` (`69,364` src LOC, `212` tests, all `19` conformance suites), `badk_awp_types` (`9,110` src LOC, `37` tests), `badk_action` (`2,013` src LOC, `41` tests)
-2. **Epic 2 — Storage & Persistence (`In Progress`):** `badk_session`, `badk_memory`, `badk_artifact`, `badk_storage` (real PG/Redis/KV/SQLite/file backends + Aspire Postgres/Redis E2E)
-3. **Epic 3 — Tools, MCP, Devtools, Code, Sandbox & RAG:** `badk_tool`, `badk_tool_mcp`, `badk_devtools`, `badk_code`, `badk_codeact`, `badk_sandbox`, `badk_rag`
+2. **Epic 2 — Storage & Persistence (`Done — 100%`):** `badk_session` (`10,289` src LOC, `52` tests), `badk_memory` (`4,681` src LOC, `51` tests), `badk_artifact` (`3,488` src LOC, `52` tests), `badk_storage` (`24,919` src LOC, `49` tests: real SQLite/PG/Redis/KV/NoSQL/Vertex + all 13 durable stores) + `.NET Aspire` live Postgres/Redis E2E harness (`13` unit tests + live container E2E workflow)
+3. **Epic 3 — Tools, MCP, Devtools, Code, Sandbox & RAG (`In Progress`):** `badk_tool`, `badk_tool_mcp`, `badk_devtools`, `badk_code`, `badk_codeact`, `badk_sandbox`, `badk_rag`
 4. **Epic 4 — LLM Providers, Local LLM, GCP & Telemetry:** `badk_gemini`, `badk_anthropic`, `badk_model`, `badk_local_llm`, `badk_gcp`, `badk_telemetry`
 5. **Epic 5 — Agents, Graph, Runner, Governance & Eval:** `badk_plugin`, `badk_retry_reflect`, `badk_guardrail`, `badk_skill`, `badk_auth`, `badk_agent`, `badk_graph`, `badk_runner`, `badk_managed`, `badk_eval`
 6. **Epic 6 — Realtime, Server, AWP, ACP & Payments:** `badk_realtime`, `badk_realtime_ws`, `badk_server`, `badk_awp`, `badk_acp`, `badk_payments`
