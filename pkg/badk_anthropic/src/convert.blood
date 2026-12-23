@@ -1,0 +1,534 @@
+/// Anthropic Messages API wire conversion, adaptive thinking, prompt caching, and SSE accumulation.
+namespace badk_anthropic
+
+priv fn a_obj(move keys: Vec<str>, move vals: Vec<std.json.Value>) -> std.json.Value {
+    let kb: buf<str> = std.buf.new()
+    let vb: buf<std.json.Value> = std.buf.new()
+    for k in keys { std.buf.push(mut kb, k.clone()) }
+    for v in vals { std.buf.push(mut vb, v.clone()) }
+    .Object { keys: kb, values: vb }
+}
+
+priv fn a_opt_i32(obj: std.json.Value, key: view str) -> Option<i32> {
+    match obj.get_view(key.to_owned()) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => {
+                if n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() {
+                    .Some(n.to_i32())
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Converts Anthropic `usage` object into normalized `UsageMetadata`.
+/// Note: Anthropic reports `input_tokens` *excluding* cache reads and cache writes, so total
+/// `prompt_token_count = input + cache_read + cache_creation`.
+pub fn parse_anthropic_usage(v: std.json.Value) -> Option<badk_core.UsageMetadata> {
+    if !v.is_object() {
+        return .None
+    }
+    let inp = a_opt_i32(v, "input_tokens") ?? 0
+    let out = a_opt_i32(v, "output_tokens") ?? 0
+    let cache_read = a_opt_i32(v, "cache_read_input_tokens")
+    let cache_create = a_opt_i32(v, "cache_creation_input_tokens")
+    let prompt_total = inp + (cache_read ?? 0) + (cache_create ?? 0)
+    .Some(badk_core.UsageMetadata {
+        prompt_token_count: prompt_total
+        candidates_token_count: out
+        total_token_count: prompt_total + out
+        cache_read_input_token_count: cache_read
+        cache_creation_input_token_count: cache_create
+        thinking_token_count: .None
+        audio_input_token_count: .None
+        audio_output_token_count: .None
+        cost: .None
+        is_byok: .None
+        provider_usage: .Some(badk_core.JsonValue.from_raw(v.clone()))
+        builtin_tool_uses: []
+    })
+}
+
+priv fn map_stop_reason(raw: view str) -> badk_core.FinishReason {
+    match raw {
+        "end_turn" => .Stop
+        "stop_sequence" => .Stop
+        "tool_use" => .Stop
+        "max_tokens" => .MaxTokens
+        "refusal" => .Refusal
+        _ => .Other
+    }
+}
+
+priv fn decode_tool_input_or_mark(raw_json: view str) -> badk_core.JsonValue {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return badk_core.JsonValue.empty_object()
+    }
+    let parsed: Option<badk_core.JsonValue> = try { .Some(badk_core.JsonValue.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(jv) => {
+            if jv.is_object() {
+                jv
+            } else {
+                // #1573: preserve non-object tool arguments with sentinel instead of dropping
+                badk_core.JsonValue.from_entries(
+                    ["__badk_invalid_tool_arguments"],
+                    [badk_core.JsonValue.from_entries(
+                        ["reason", "raw"],
+                        [
+                            badk_core.JsonValue.from_str("arguments must decode to a JSON object")
+                            badk_core.JsonValue.from_str(raw_json)
+                        ],
+                    )],
+                )
+            }
+        }
+        .None => badk_core.JsonValue.from_entries(
+            ["__badk_invalid_tool_arguments"],
+            [badk_core.JsonValue.from_entries(
+                ["reason", "raw"],
+                [
+                    badk_core.JsonValue.from_str("arguments are not valid JSON")
+                    badk_core.JsonValue.from_str(raw_json)
+                ],
+            )],
+        )
+    }
+}
+
+/// Encodes an `LlmRequest` into Anthropic Messages API JSON enforcing `#527` prefix order
+/// (system -> insertion-ordered tools -> dynamic skills -> messages) and optional `cache_control`.
+pub fn request_to_anthropic_json(
+    req: badk_core.LlmRequest,
+    config: AnthropicConfig,
+    stream: bool,
+) -> badk_core.JsonValue {
+    let adapter = AnthropicSchemaAdapter {}
+    let keys: Vec<str> = ["model", "max_tokens", "stream"]
+    let vals: Vec<std.json.Value> = [
+        .Str { value: config.model.clone() }
+        std.json.Value.from_u64(config.max_tokens.to_u64())
+        .Bool { value: stream }
+    ]
+
+    // 1. Static system blocks (with optional cache_control breakpoint)
+    let sys_blocks: buf<std.json.Value> = std.buf.new()
+    if req.global_instruction is .Some(gi) {
+        std.buf.push(mut sys_blocks, a_obj(["type", "text"], [.Str { value: "text" }, .Str { value: gi.clone() }]))
+    }
+    if req.agent_instruction is .Some(ai) {
+        let sk: Vec<str> = ["type", "text"]
+        let sv: Vec<std.json.Value> = [.Str { value: "text" }, .Str { value: ai.clone() }]
+        if config.auto_cache {
+            sk.push("cache_control")
+            sv.push(CacheControl { ttl: config.cache_ttl }.to_json())
+        }
+        std.buf.push(mut sys_blocks, a_obj(move sk, move sv))
+    }
+    if std.buf.len(sys_blocks) > 0 {
+        keys.push("system")
+        vals.push(.List { items: sys_blocks })
+    }
+
+    // 2. Insertion-ordered tools
+    if !req.tools.is_empty() {
+        let tools_buf: buf<std.json.Value> = std.buf.new()
+        let i: u64 = 0
+        while i < req.tools.len() {
+            if req.tools.at_view(i) is .Some(entry) {
+                let name = normalize_anthropic_tool_name(entry.name)
+                let norm = nest_root_composition(adapter.normalize_schema(entry.schema.clone()))
+                std.buf.push(mut tools_buf, a_obj(["name", "input_schema"], [.Str { value: name }, norm.inner]))
+            }
+            i += 1
+        }
+        keys.push("tools")
+        vals.push(.List { items: tools_buf })
+    }
+
+    // 3. Thinking / adaptive effort
+    match config.thinking {
+        .Disabled => ()
+        .Enabled { budget_tokens } => {
+            keys.push("thinking")
+            vals.push(a_obj(["type", "budget_tokens"], [.Str { value: "enabled" }, std.json.Value.from_u64(budget_tokens.to_u64())]))
+        }
+        .Adaptive { effort } => {
+            keys.push("thinking")
+            vals.push(a_obj(["type"], [.Str { value: "adaptive" }]))
+            keys.push("output_config")
+            vals.push(a_obj(["effort"], [.Str { value: effort.as_str_view().to_owned() }]))
+        }
+    }
+
+    // 4. Dynamic skills (after static prefix per #527) followed by conversation messages
+    let msgs: buf<std.json.Value> = std.buf.new()
+    for sk in req.dynamic_skills {
+        let blk: buf<std.json.Value> = std.buf.new()
+        std.buf.push(mut blk, a_obj(["type", "text"], [.Str { value: "text" }, .Str { value: sk.clone() }]))
+        std.buf.push(mut msgs, a_obj(["role", "content"], [.Str { value: "user" }, .List { items: blk }]))
+    }
+    for c in req.contents {
+        let role = match c.role {
+            .Model => "assistant"
+            _ => "user"
+        }
+        let blocks: buf<std.json.Value> = std.buf.new()
+        for p in c.parts {
+            match p {
+                .Text { text } => {
+                    std.buf.push(mut blocks, a_obj(["type", "text"], [.Str { value: "text" }, .Str { value: text.clone() }]))
+                }
+                .Thinking { thinking, signature } => {
+                    let tk: Vec<str> = ["type", "thinking"]
+                    let tv: Vec<std.json.Value> = [.Str { value: "thinking" }, .Str { value: thinking.clone() }]
+                    if signature is .Some(sig) {
+                        tk.push("signature")
+                        tv.push(.Str { value: sig.clone() })
+                    }
+                    std.buf.push(mut blocks, a_obj(move tk, move tv))
+                }
+                .FunctionCall { name, args, id, .. } => {
+                    let cid = match id { .Some(s) => s.clone(), .None => "toolu_unknown" }
+                    std.buf.push(mut blocks, a_obj(["type", "id", "name", "input"], [.Str { value: "tool_use" }, .Str { value: cid }, .Str { value: name.clone() }, args.inner.clone()]))
+                }
+                .FunctionResponse { function_response, id, .. } => {
+                    let cid = match id { .Some(s) => s.clone(), .None => "toolu_unknown" }
+                    std.buf.push(mut blocks, a_obj(["type", "tool_use_id", "content"], [.Str { value: "tool_result" }, .Str { value: cid }, .Str { value: function_response.response.encode() }]))
+                }
+                _ => ()
+            }
+        }
+        if std.buf.len(blocks) > 0 {
+            std.buf.push(mut msgs, a_obj(["role", "content"], [.Str { value: role }, .List { items: blocks }]))
+        }
+    }
+    let final_msgs: std.json.Value = .List { items: msgs }
+    if config.auto_cache {
+        final_msgs = prune_cache_controls_json(final_msgs, MAX_CACHE_BREAKPOINTS - 1)
+    }
+    keys.push("messages")
+    vals.push(final_msgs)
+
+    if req.config is .Some(gcfg) {
+        if gcfg.temperature is .Some(t) {
+            keys.push("temperature")
+            vals.push(std.json.Value.from_f64(t.to_f64()))
+        }
+        if gcfg.top_p is .Some(tp) {
+            keys.push("top_p")
+            vals.push(std.json.Value.from_f64(tp.to_f64()))
+        }
+        if gcfg.response_schema is .Some(rs) {
+            if structured_output_schema(rs) is .Some(closed) {
+                keys.push("output_config")
+                vals.push(a_obj(["format"], [a_obj(["type", "schema"], [.Str { value: "json_schema" }, closed.inner])]))
+            }
+        }
+    }
+
+    badk_core.JsonValue.from_raw(a_obj(move keys, move vals))
+}
+
+/// Parses a non-streaming Anthropic Messages JSON response preserving `#1573`, `#1583`, and `#401`.
+pub fn parse_anthropic_response(raw_json: view str, model: view str) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    let root = try { std.json.Value.parse(raw_json.to_owned())? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.anthropic.parse", "invalid Anthropic JSON response").with_provider("anthropic")
+    }
+    let usage: Option<badk_core.UsageMetadata> = match root.get_view("usage") {
+        .Some(uv) => parse_anthropic_usage(uv.to_owned())
+        .None => .None
+    }
+    if root.get_view("type") is .Some(tv) {
+        if tv.as_str_view() == .Some("error") {
+            let err_obj = root.get_view("error")
+            let msg = match err_obj {
+                .Some(eo) => match eo.get_view("message") { .Some(m) => m.as_str() ?? "Anthropic error", .None => "Anthropic error" }
+                .None => "Anthropic error"
+            }
+            let err = badk_core.AdkError.new(.Model, .Internal, "model.anthropic.api_error", msg).with_provider("anthropic")
+            if usage is .Some(u) {
+                let uval = badk_core.JsonValue.from_entries(
+                    ["prompt_token_count", "candidates_token_count", "total_token_count"],
+                    [
+                        badk_core.JsonValue.from_i64(u.prompt_token_count.to_i64())
+                        badk_core.JsonValue.from_i64(u.candidates_token_count.to_i64())
+                        badk_core.JsonValue.from_i64(u.total_token_count.to_i64())
+                    ],
+                )
+                err = err.with_metadata(badk_core.USAGE_METADATA_KEY, uval)
+            }
+            fail err
+        }
+    }
+
+    let parts: Vec<badk_core.Part> = []
+    if root.get_view("content") is .Some(cv) {
+        let i: u64 = 0
+        while i < cv.len() {
+            if cv.at_view(i) is .Some(blk) {
+                let btype: str = match blk.get_view("type") { .Some(bt) => bt.as_str() ?? "", .None => "" }
+                if btype == "text" {
+                    let text = match blk.get_view("text") { .Some(t) => t.as_str() ?? "", .None => "" }
+                    parts.push(.Text { text })
+                } else if btype == "thinking" {
+                    let thinking = match blk.get_view("thinking") { .Some(t) => t.as_str() ?? "", .None => "" }
+                    let sig: Option<str> = match blk.get_view("signature") { .Some(s) => s.as_str(), .None => .None }
+                    parts.push(.Thinking { thinking, signature: sig })
+                } else if btype == "redacted_thinking" {
+                    let data = match blk.get_view("data") { .Some(d) => d.as_str() ?? "", .None => "" }
+                    parts.push(.Thinking { thinking: "[redacted]", signature: .Some(data) })
+                } else if btype == "tool_use" {
+                    let name = match blk.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+                    let cid: Option<str> = match blk.get_view("id") { .Some(idv) => idv.as_str(), .None => .None }
+                    let args = match blk.get_view("input") {
+                        .Some(iv) => if iv.is_object() {
+                            badk_core.JsonValue.from_raw(iv.to_owned())
+                        } else {
+                            decode_tool_input_or_mark(iv.encode())
+                        }
+                        .None => badk_core.JsonValue.empty_object()
+                    }
+                    parts.push(.FunctionCall { name, args, id: cid, thought_signature: .None })
+                }
+            }
+            i += 1
+        }
+    }
+    let finish: Option<badk_core.FinishReason> = match root.get_view("stop_reason") {
+        .Some(sr) => match sr.as_str_view() {
+            .Some(s) => .Some(map_stop_reason(s))
+            .None => .None
+        }
+        .None => .None
+    }
+    let resp = badk_core.LlmResponse {
+        content: if parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts }) }
+        usage_metadata: usage
+        finish_reason: finish
+        citation_metadata: .None
+        turn_complete: finish.is_some()
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: .None
+        interaction_id: match root.get_view("id") { .Some(v) => v.as_str(), .None => .None }
+        model: .Some(match root.get_view("model") { .Some(v) => v.as_str() ?? model.to_owned(), .None => model.to_owned() })
+        provider: .Some("anthropic")
+    }
+    resp.normalized_turn_complete()
+}
+
+/// Active block builder used during Anthropic SSE streaming.
+@derive(Eq)
+priv struct StreamBlock {
+    priv kind: str
+    priv text: str
+    priv signature: Option<str>
+    priv tool_id: Option<str>
+    priv tool_name: str
+    priv tool_json: str
+}
+
+/// Accumulates Anthropic SSE events (`message_start`, `content_block_*`, `message_delta`, `message_stop`)
+/// into a complete normalized `LlmResponse`.
+pub struct AnthropicStreamAccumulator {
+    priv model: str
+    priv message_id: Option<str>
+    priv blocks: Map<u64, StreamBlock>
+    priv order: Vec<u64>
+    priv usage: Option<badk_core.UsageMetadata>
+    priv finish_reason: Option<badk_core.FinishReason>
+    priv stopped: bool
+}
+
+/// Constructs an empty `AnthropicStreamAccumulator`.
+pub fn AnthropicStreamAccumulator.new(model: view str) -> AnthropicStreamAccumulator {
+    AnthropicStreamAccumulator {
+        model: model.to_owned()
+        message_id: .None
+        blocks: Map.new()
+        order: []
+        usage: .None
+        finish_reason: .None
+        stopped: false
+    }
+}
+
+/// Feeds one SSE `(event_type, data_json)` frame, emitting live `StreamDelta` values into `sink`.
+pub fn AnthropicStreamAccumulator.apply_event(
+    mut acc: AnthropicStreamAccumulator,
+    event_type: view str,
+    data_json: view str,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) fails { badk_core.AdkError } {
+    if event_type == "ping" {
+        return
+    }
+    if event_type == "message_stop" {
+        acc.stopped = true
+        return
+    }
+    let root = try { std.json.Value.parse(data_json.to_owned())? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.anthropic.sse_json", "invalid Anthropic SSE JSON payload").with_provider("anthropic")
+    }
+    if event_type == "error" {
+        let msg = match root.get_view("error") {
+            .Some(eo) => match eo.get_view("message") { .Some(m) => m.as_str() ?? "Anthropic stream error", .None => "Anthropic stream error" }
+            .None => "Anthropic stream error"
+        }
+        let err = badk_core.AdkError.new(.Model, .Internal, "model.anthropic.stream_error", msg).with_provider("anthropic")
+        if acc.usage is .Some(u) {
+            let uval = badk_core.JsonValue.from_entries(
+                ["prompt_token_count", "candidates_token_count", "total_token_count"],
+                [
+                    badk_core.JsonValue.from_i64(u.prompt_token_count.to_i64())
+                    badk_core.JsonValue.from_i64(u.candidates_token_count.to_i64())
+                    badk_core.JsonValue.from_i64(u.total_token_count.to_i64())
+                ],
+            )
+            err = err.with_metadata(badk_core.USAGE_METADATA_KEY, uval)
+        }
+        fail err
+    }
+    if event_type == "message_start" {
+        if root.get_view("message") is .Some(msg) {
+            acc.message_id = match msg.get_view("id") { .Some(v) => v.as_str(), .None => acc.message_id }
+            if msg.get_view("model") is .Some(mv) {
+                if mv.as_str() is .Some(ms) { acc.model = ms }
+            }
+            if msg.get_view("usage") is .Some(uv) {
+                acc.usage = parse_anthropic_usage(uv.to_owned())
+            }
+        }
+        return
+    }
+    if event_type == "content_block_start" {
+        let idx = match root.get_view("index") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        if root.get_view("content_block") is .Some(cb) {
+            let kind = match cb.get_view("type") { .Some(v) => v.as_str() ?? "text", .None => "text" }
+            let blk = StreamBlock {
+                kind
+                text: match cb.get_view("text") { .Some(v) => v.as_str() ?? "", .None => match cb.get_view("thinking") { .Some(tv) => tv.as_str() ?? "", .None => "" } }
+                signature: match cb.get_view("signature") { .Some(v) => v.as_str(), .None => .None }
+                tool_id: match cb.get_view("id") { .Some(v) => v.as_str(), .None => .None }
+                tool_name: match cb.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+                tool_json: ""
+            }
+            if !acc.blocks.contains(idx) {
+                acc.order.push(idx)
+            }
+            acc.blocks.insert(idx, blk)
+        }
+        return
+    }
+    if event_type == "content_block_delta" {
+        let idx = match root.get_view("index") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        if root.get_view("delta") is .Some(dv) {
+            let dtype: str = match dv.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if acc.blocks.get_cloned(idx) is .Some(blk) {
+                if dtype == "text_delta" {
+                    let chunk = match dv.get_view("text") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    blk.text.push(chunk)
+                    let _ = sink.try_send(.TextDelta { text: chunk })
+                } else if dtype == "thinking_delta" {
+                    let chunk = match dv.get_view("thinking") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    blk.text.push(chunk)
+                    let _ = sink.try_send(.ThinkingDelta { text: chunk })
+                } else if dtype == "signature_delta" {
+                    let sig_chunk = match dv.get_view("signature") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    match blk.signature {
+                        .Some(existing) => {
+                            let merged = existing.clone()
+                            merged.push(sig_chunk)
+                            blk.signature = .Some(merged)
+                        }
+                        .None => { blk.signature = .Some(sig_chunk) }
+                    }
+                } else if dtype == "input_json_delta" {
+                    let pj = match dv.get_view("partial_json") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    blk.tool_json.push(pj)
+                    let cid: str = match blk.tool_id { .Some(s) => s.clone(), .None => "" }
+                    let _ = sink.try_send(.ToolProgress { call_id: cid, stream: "input_json", chunk: pj })
+                }
+                acc.blocks.insert(idx, blk)
+            }
+        }
+        return
+    }
+    if event_type == "message_delta" {
+        if root.get_view("delta") is .Some(dv) {
+            if dv.get_view("stop_reason") is .Some(sr) {
+                if sr.as_str_view() is .Some(srs) {
+                    acc.finish_reason = .Some(map_stop_reason(srs))
+                }
+            }
+        }
+        if root.get_view("usage") is .Some(uv) {
+            let out_toks = a_opt_i32(uv, "output_tokens")
+            if out_toks is .Some(ot) {
+                let updated = match acc.usage {
+                    .Some(prev) => {
+                        let u = prev.clone()
+                        u.candidates_token_count = ot
+                        u.total_token_count = u.prompt_token_count + ot
+                        u
+                    }
+                    .None => badk_core.UsageMetadata {
+                        prompt_token_count: 0
+                        candidates_token_count: ot
+                        total_token_count: ot
+                        cache_read_input_token_count: .None
+                        cache_creation_input_token_count: .None
+                        thinking_token_count: .None
+                        audio_input_token_count: .None
+                        audio_output_token_count: .None
+                        cost: .None
+                        is_byok: .None
+                        provider_usage: .None
+                        builtin_tool_uses: []
+                    }
+                }
+                let _ = sink.try_send(.UsageDelta { usage: updated.clone() })
+                acc.usage = .Some(updated)
+            }
+        }
+    }
+}
+
+/// Finalizes the accumulated SSE stream into a normalized `LlmResponse` (`#401` enforced).
+pub fn AnthropicStreamAccumulator.finish(acc: AnthropicStreamAccumulator) -> badk_core.LlmResponse {
+    let parts: Vec<badk_core.Part> = []
+    for idx in acc.order {
+        if acc.blocks.get_cloned(idx) is .Some(blk) {
+            if blk.kind == "text" {
+                parts.push(.Text { text: blk.text })
+            } else if blk.kind == "thinking" {
+                parts.push(.Thinking { thinking: blk.text, signature: blk.signature })
+            } else if blk.kind == "tool_use" {
+                let args = decode_tool_input_or_mark(blk.tool_json)
+                parts.push(.FunctionCall { name: blk.tool_name, args, id: blk.tool_id, thought_signature: .None })
+            }
+        }
+    }
+    let resp = badk_core.LlmResponse {
+        content: if parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts }) }
+        usage_metadata: acc.usage.clone()
+        finish_reason: acc.finish_reason
+        citation_metadata: .None
+        turn_complete: acc.stopped || acc.finish_reason.is_some()
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: .None
+        interaction_id: acc.message_id.clone()
+        model: .Some(acc.model.clone())
+        provider: .Some("anthropic")
+    }
+    resp.normalized_turn_complete()
+}

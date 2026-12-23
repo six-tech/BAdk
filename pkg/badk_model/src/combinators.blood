@@ -1,0 +1,237 @@
+/// `FallbackLlm` and `RoutedLlm` combinators (zero-loss policy-stop guard, decision routing, cache).
+namespace badk_model
+
+/// `provider_metadata` key recording which fallback model served the turn.
+pub const FALLBACK_METADATA_KEY: str = "fallback"
+/// `provider_metadata` key recording which route served the turn.
+pub const ROUTED_METADATA_KEY: str = "routed"
+/// Error code emitted when `RoutedLlm` receives an unknown model override.
+pub const UNKNOWN_ROUTE_CODE: str = "model.routed.unknown_model"
+
+/// Failure conditions that advance a `FallbackLlm` chain to the next candidate model.
+@derive(Copy, Eq, Hash)
+pub enum FallbackTrigger {
+    Retryable
+    ModelNotFound
+    QuotaExhausted
+    Refusal
+    ContextOverflow
+    AuthFailure
+}
+
+/// Returns the wire/metadata label for `FallbackTrigger`.
+pub fn FallbackTrigger.as_str_view(t: FallbackTrigger) -> view str {
+    match t {
+        .Retryable => "retryable"
+        .ModelNotFound => "model_not_found"
+        .QuotaExhausted => "quota_exhausted"
+        .Refusal => "refusal"
+        .ContextOverflow => "context_overflow"
+        .AuthFailure => "auth_failure"
+    }
+}
+
+/// Returns the default triggers (`Retryable`, `ModelNotFound`, `QuotaExhausted`).
+pub fn default_fallback_triggers() -> Vec<FallbackTrigger> {
+    [.Retryable, .ModelNotFound, .QuotaExhausted]
+}
+
+/// Classifies an `AdkError` into a `FallbackTrigger`.
+/// NEVER triggers on non-`Model` errors (budget/kill-switch) or `POLICY_STOP_CODE`.
+pub fn FallbackTrigger.for_error(err: badk_core.AdkError) -> Option<FallbackTrigger> {
+    if !err.is_model() || err.code == badk_core.POLICY_STOP_CODE {
+        return .None
+    }
+    let msg_lower = err.message.clone()
+    if msg_lower.contains("context length") || msg_lower.contains("context window") || msg_lower.contains("too many tokens") {
+        return .Some(.ContextOverflow)
+    }
+    match err.category {
+        .RateLimited => .Some(.Retryable)
+        .Timeout => .Some(.Retryable)
+        .Unavailable => .Some(.Retryable)
+        .NotFound => .Some(.ModelNotFound)
+        .ResourceExhausted => .Some(.QuotaExhausted)
+        .Unauthorized => .Some(.AuthFailure)
+        .Forbidden => .Some(.AuthFailure)
+        _ => if err.is_retryable() { .Some(.Retryable) } else { .None }
+    }
+}
+
+/// Executes an ordered fallback chain using an inline dispatcher `dispatch(index, req)`.
+/// Returns the first successful response, stamping `provider_metadata["fallback"]` if `index > 0`.
+@inline
+pub fn run_fallback_chain(
+    model_names: [str],
+    triggers: [FallbackTrigger],
+    req: badk_core.LlmRequest,
+    dispatch: |u64, badk_core.LlmRequest| -> Result<badk_core.LlmResponse, badk_core.AdkError>,
+) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    if model_names.len() == 0 {
+        fail badk_core.AdkError.invalid_input(.Model, "model.fallback.empty", "FallbackLlm requires at least one model")
+    }
+    let allow_refusal = false
+    for tr in triggers {
+        if tr == .Refusal { allow_refusal = true }
+    }
+    let skipped: Vec<str> = []
+    let last_err: Option<badk_core.AdkError> = .None
+    let i: u64 = 0
+    while i < model_names.len() {
+        let attempt_req = req.clone()
+        attempt_req.model = model_names[i].clone()
+        match dispatch(i, attempt_req) {
+            .Ok(resp) => {
+                if allow_refusal && resp.finish_reason == .Some(.Refusal) && i + 1 < model_names.len() {
+                    skipped.push("${model_names[i]}:refusal")
+                    i += 1
+                    continue
+                }
+                let out = resp.normalized_turn_complete()
+                if i > 0 {
+                    out.provider_metadata = .Some(badk_core.JsonValue.from_entries(
+                        [FALLBACK_METADATA_KEY],
+                        [badk_core.JsonValue.from_entries(
+                            ["model", "position", "skipped_count"],
+                            [
+                                badk_core.JsonValue.from_str(model_names[i])
+                                badk_core.JsonValue.from_u64(i)
+                                badk_core.JsonValue.from_u64(skipped.len())
+                            ],
+                        )],
+                    ))
+                }
+                return out
+            }
+            .Err(err) => {
+                let trig = FallbackTrigger.for_error(err)
+                let matched = false
+                if trig is .Some(t) {
+                    for allowed in triggers {
+                        if allowed == t { matched = true }
+                    }
+                }
+                if !matched || i + 1 >= model_names.len() {
+                    fail err
+                }
+                skipped.push("${model_names[i]}:${err.code}")
+                last_err = .Some(err)
+                i += 1
+            }
+        }
+    }
+    match last_err {
+        .Some(e) => fail e
+        .None => fail badk_core.AdkError.model("all fallback models failed")
+    }
+}
+
+/// Explains why `RoutedLlm` picked a particular route.
+@derive(Copy, Eq, Hash)
+pub enum RouteReason {
+    Decided
+    Escalated
+    Default
+    Override
+    NoAnswer
+}
+
+/// Lowercase label for `RouteReason`.
+pub fn RouteReason.as_str_view(r: RouteReason) -> view str {
+    match r {
+        .Decided => "decided"
+        .Escalated => "escalated"
+        .Default => "default"
+        .Override => "override"
+        .NoAnswer => "no_answer"
+    }
+}
+
+/// Describes one route candidate ordered from cheapest to most capable.
+@derive(Eq)
+pub struct RouteSpec {
+    pub name: str
+    pub model: str
+    pub description: str
+}
+
+/// Decision returned by a route chooser before dispatch.
+@derive(Copy, Eq)
+pub struct RouteChoice {
+    pub route_index: u64
+    pub reason: RouteReason
+    pub confidence: Option<f64>
+}
+
+/// Resolves which route index handles a request given an optional explicit override or decision `(chosen_name, confidence)`.
+pub fn select_route(
+    routes: [RouteSpec],
+    model_override: Option<str>,
+    decided: Option<(str, f64)>,
+    min_confidence: f64,
+    default_index: u64,
+) -> RouteChoice fails { badk_core.AdkError } {
+    if routes.len() == 0 {
+        fail badk_core.AdkError.invalid_input(.Model, "model.routed.invalid", "RoutedLlm requires at least one route")
+    }
+    if model_override is .Some(ov) {
+        let i: u64 = 0
+        while i < routes.len() {
+            if routes[i].name == ov || routes[i].model == ov {
+                return RouteChoice { route_index: i, reason: .Override, confidence: .None }
+            }
+            i += 1
+        }
+        fail badk_core.AdkError.invalid_input(.Model, UNKNOWN_ROUTE_CODE, "unknown route override: ${ov}")
+    }
+    match decided {
+        .None => {
+            let safe_idx = if default_index < routes.len() { default_index } else { routes.len() - 1 }
+            RouteChoice { route_index: safe_idx, reason: .NoAnswer, confidence: .None }
+        }
+        .Some((chosen, conf)) => {
+            let found: Option<u64> = .None
+            let i: u64 = 0
+            while i < routes.len() {
+                if routes[i].name == chosen {
+                    found = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            match found {
+                .None => RouteChoice { route_index: routes.len() - 1, reason: .NoAnswer, confidence: .Some(conf) }
+                .Some(idx) => {
+                    if conf < min_confidence && idx + 1 < routes.len() {
+                        RouteChoice { route_index: idx + 1, reason: .Escalated, confidence: .Some(conf) }
+                    } else if conf < min_confidence {
+                        RouteChoice { route_index: idx, reason: .Escalated, confidence: .Some(conf) }
+                    } else {
+                        RouteChoice { route_index: idx, reason: .Decided, confidence: .Some(conf) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Stamps `provider_metadata["routed"]` onto a chosen route's response.
+pub fn annotate_routed_response(
+    move resp: badk_core.LlmResponse,
+    route: RouteSpec,
+    choice: RouteChoice,
+) -> badk_core.LlmResponse {
+    let out = resp.normalized_turn_complete()
+    out.provider_metadata = .Some(badk_core.JsonValue.from_entries(
+        [ROUTED_METADATA_KEY],
+        [badk_core.JsonValue.from_entries(
+            ["route", "model", "reason"],
+            [
+                badk_core.JsonValue.from_str(route.name)
+                badk_core.JsonValue.from_str(route.model)
+                badk_core.JsonValue.from_str(choice.reason.as_str_view())
+            ],
+        )],
+    ))
+    out
+}

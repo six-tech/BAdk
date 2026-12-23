@@ -1,0 +1,221 @@
+/// `AnthropicClient` over `http.Client`, `http.SseParser`, and `schedule.Schedule` retry.
+namespace badk_anthropic
+
+/// Reusable Anthropic Messages, Files, and token-counting HTTP client.
+pub struct AnthropicClient {
+    pub config: AnthropicConfig
+}
+
+/// Constructs a new `AnthropicClient`.
+pub fn AnthropicClient.new(move config: AnthropicConfig) -> AnthropicClient {
+    AnthropicClient { config }
+}
+
+priv fn apply_headers(move req: http.ClientRequest, cfg: AnthropicConfig) -> http.ClientRequest fails { badk_core.AdkError } {
+    let r = try { req.with_header("x-api-key", cfg.api_key)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Unauthorized, "model.anthropic.bad_key", "invalid Anthropic API key header").with_provider("anthropic")
+    }
+    let r = try { r.with_header("anthropic-version", cfg.api_version)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.anthropic.bad_header", "invalid anthropic-version header").with_provider("anthropic")
+    }
+    if !cfg.betas.is_empty() {
+        let joined = std.text.join(cfg.betas, ",")
+        r = try { r.with_header("anthropic-beta", joined)? } catch {
+            _ => fail badk_core.AdkError.new(.Model, .Internal, "model.anthropic.bad_header", "invalid anthropic-beta header").with_provider("anthropic")
+        }
+    }
+    r
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504 || status == 529
+}
+
+priv fn parse_retry_after_ms(headers: http.ClientHeaders) -> Option<u64> {
+    match headers.get("retry-after") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            try { .Some(std.num.parse_u64(trimmed)? * 1_000) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn read_all(move opened: http.OpenedResponse) -> (u16, http.ClientHeaders, Vec<u8>) needs { http.Client } fails { badk_core.AdkError } {
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move body) ?? () }
+    let out: Vec<u8> = []
+    loop {
+        let chunk = try { http.Client.read_body(mut body, 16_384)? } catch {
+            err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.anthropic.body_read", std.text.show(err)).with_provider("anthropic")
+        }
+        if !chunk.data.is_empty() { out.push_bytes(chunk.data.view_of()) }
+        if chunk.done { break }
+    }
+    (status, headers, out)
+}
+
+priv fn send_with_retry(
+    cfg: AnthropicConfig,
+    method: http.Method,
+    path: view str,
+    body_json: Option<str>,
+) -> str needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let url = cfg.endpoint_url(path)
+    let base = schedule.exponential(std.u64.saturating_mul(cfg.initial_backoff_ms, 1_000_000))
+    let capped = base.capped(std.u64.saturating_mul(cfg.max_backoff_ms, 1_000_000)) ?? base
+    let sched = capped.intersect(schedule.recurs(cfg.max_retries.to_u64())) ?? schedule.recurs(cfg.max_retries.to_u64())
+    let res: Result<str, badk_core.AdkError> = schedule.retry_with(
+        sched,
+        0,
+        |_attempt| {
+            try {
+                let req = http.ClientRequest.new(method, url.clone())
+                let req = match body_json {
+                    .Some(payload) => req.with_json_body(payload.clone())
+                    .None => req
+                }
+                let req = apply_headers(move req, cfg)?
+                let opened = try { http.Client.open(req)? } catch {
+                    err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.anthropic.request", std.text.show(err)).with_provider("anthropic")
+                }
+                let (status, headers, bytes) = read_all(move opened)?
+                let text = try { std.text.from_utf8(bytes)? } catch {
+                    _ => fail badk_core.AdkError.new(.Model, .Internal, "model.anthropic.utf8", "invalid UTF-8 in Anthropic response").with_provider("anthropic")
+                }
+                if status >= 200 && status < 300 {
+                    return .Ok(text)
+                }
+                let cat: badk_core.ErrorCategory = match status {
+                    401 => .Unauthorized
+                    402 => .ResourceExhausted
+                    403 => .Forbidden
+                    404 => .NotFound
+                    408 => .Timeout
+                    429 => .RateLimited
+                    _ => if is_retryable_status(status) { .Unavailable } else { .InvalidInput }
+                }
+                let err = badk_core.AdkError.new(.Model, cat, "model.anthropic.api_error", text).with_provider("anthropic").with_upstream_status(status)
+                if parse_retry_after_ms(headers) is .Some(ms) {
+                    if err.is_retryable() {
+                        err = err.with_retry(badk_core.RetryHint { should_retry: true, retry_after_ms: .Some(ms), max_attempts: .None })
+                    }
+                }
+                .Err(err)
+            } catch {
+                e => .Err(e)
+            }
+        },
+        |e| e.is_retryable(),
+        |e| match e.retry.retry_after_ms {
+            .Some(ms) => .Some(std.u64.saturating_mul(ms, 1_000_000))
+            .None => .None
+        },
+    )
+    match res {
+        .Ok(text) => text
+        .Err(err) => fail err
+    }
+}
+
+/// Executes a non-streaming Anthropic `POST /v1/messages` request with retry.
+pub fn AnthropicClient.generate(
+    client: AnthropicClient,
+    req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let payload = request_to_anthropic_json(req, client.config, false).encode()
+    let body = send_with_retry(client.config, .Post, "v1/messages", .Some(payload))?
+    parse_anthropic_response(body, client.config.model)?
+}
+
+/// Executes a streaming Anthropic `POST /v1/messages` call using UTF-8-safe byte-buffered `http.SseParser`.
+pub fn AnthropicClient.generate_stream(
+    client: AnthropicClient,
+    req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { http.Client } fails { badk_core.AdkError } {
+    let url = client.config.endpoint_url("v1/messages")
+    let payload = request_to_anthropic_json(req, client.config, true).encode()
+    let http_req = http.ClientRequest.post(url).with_json_body(payload)
+    let http_req = try { http_req.with_header("accept", "text/event-stream")? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.anthropic.header", "invalid accept header").with_provider("anthropic")
+    }
+    let http_req = apply_headers(move http_req, client.config)?
+    let opened = try { http.Client.open(http_req)? } catch {
+        err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.anthropic.stream_open", std.text.show(err)).with_provider("anthropic")
+    }
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move body) ?? () }
+    if status < 200 || status >= 300 {
+        let err_bytes: Vec<u8> = []
+        loop {
+            let ch = try { http.Client.read_body(mut body, 16_384)? } catch { http.ClientError.Request { .. } => break, http.ClientError.Response { .. } => break }
+            if !ch.data.is_empty() { err_bytes.push_bytes(ch.data.view_of()) }
+            if ch.done { break }
+        }
+        let msg = try { std.text.from_utf8(err_bytes)? } catch { std.Malformed { .. } => "HTTP ${status}" }
+        fail badk_core.AdkError.new(.Model, .Unavailable, "model.anthropic.api_error", msg).with_provider("anthropic").with_upstream_status(status)
+    }
+
+    let parser = http.SseParser.new()
+    let acc = AnthropicStreamAccumulator.new(client.config.model)
+    loop {
+        let chunk = try { http.Client.read_body(mut body, 4_096)? } catch {
+            err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.anthropic.stream_read", std.text.show(err)).with_provider("anthropic")
+        }
+        if !chunk.data.is_empty() {
+            let at: u64 = 0
+            loop {
+                let ev_opt = try { parser.step(chunk.data.view_of(), mut at)? } catch {
+                    _ => fail badk_core.AdkError.new(.Model, .Internal, "model.anthropic.sse", "invalid Anthropic SSE frame").with_provider("anthropic")
+                }
+                let .Some(ev) = ev_opt else { break }
+                acc.apply_event(ev.event, ev.data, sink)?
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+    acc.finish()
+}
+
+/// Counts tokens via `POST /v1/messages/count_tokens`.
+pub fn AnthropicClient.count_tokens(
+    client: AnthropicClient,
+    req: badk_core.LlmRequest,
+) -> TokenCountResponse needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let payload = request_to_anthropic_json(req, client.config, false).encode()
+    let body = send_with_retry(client.config, .Post, "v1/messages/count_tokens", .Some(payload))?
+    parse_token_count(body)?
+}
+
+/// Lists uploaded files via `GET /v1/files`.
+pub fn AnthropicClient.list_files(
+    client: AnthropicClient,
+) -> FileListResponse needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let body = send_with_retry(client.config, .Get, "v1/files", .None)?
+    parse_file_list(body)?
+}
+
+/// Deletes an uploaded file via `DELETE /v1/files/{id}`.
+pub fn AnthropicClient.delete_file(
+    client: AnthropicClient,
+    file_id: view str,
+) -> FileDeleteResponse needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let body = send_with_retry(client.config, .Delete, "v1/files/${file_id}", .None)?
+    parse_file_delete(body)?
+}
+
+/// Wires an `AnthropicClient` as a `badk_core.LlmService` layer.
+pub layer AnthropicLlm(client: AnthropicClient): badk_core.LlmService needs { http.Client, std.sys.Clock } {
+    fn model_name() -> str {
+        client.config.model.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate(req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate_stream(req, sink)?
+    }
+}

@@ -1,0 +1,259 @@
+/// Durable run records, leases, client-wait holds, expiry sweeping, and replay sequence checks.
+namespace badk_managed
+
+/// Lifecycle status of a durable managed run.
+@derive(Copy, Eq, Hash)
+pub enum ManagedRunStatus {
+    Queued
+    Running
+    WaitingForClient
+    Completed
+    Expired
+    Failed
+    Cancelled
+}
+
+/// Kind of client action a parked managed run waits on.
+@derive(Copy, Eq, Hash)
+pub enum PendingActionKind {
+    ToolConfirmation
+    CustomToolResult
+}
+
+/// Client-facing action blocking a parked managed run.
+@derive(Eq)
+pub struct PendingAction {
+    pub action_id: str
+    pub kind: PendingActionKind
+    pub tool_name: str
+    pub call_id: str
+    pub args: badk_core.JsonValue
+    pub expires_at_ms: Option<i64>
+    pub answered: bool
+}
+
+/// Client answer waking a parked managed run.
+@derive(Eq)
+pub enum ClientAnswer {
+    Confirm { action_id: str, decision: badk_core.ToolConfirmationDecision }
+    CustomResult { action_id: str, value: badk_core.JsonValue }
+}
+
+/// Configuration for leases, wait expiry, and worker naming.
+@derive(Eq)
+pub struct DurableConfig {
+    pub pending_expiry_ms: Option<i64>
+    pub poll_interval_ms: u64
+    pub lease_ttl_ms: i64
+    pub queue_prefix: str
+    pub worker_id: str
+}
+
+/// Default `DurableConfig` matching upstream (`5 min` expiry, `30s` lease, `1s` poll).
+pub fn DurableConfig.default(worker_id: view str) -> DurableConfig {
+    DurableConfig {
+        pending_expiry_ms: .Some(300000)
+        poll_interval_ms: 1000
+        lease_ttl_ms: 30000
+        queue_prefix: "badk-managed:"
+        worker_id: worker_id.to_owned()
+    }
+}
+
+/// Computes the per-session queue name.
+pub fn DurableConfig.queue_for(config: DurableConfig, session_id: view str) -> str {
+    "${config.queue_prefix}${session_id}"
+}
+
+/// Returns the distinct key used for custom tool results so they can never collide with confirmations.
+pub fn custom_result_key(action_id: view str) -> str {
+    "custom_tool_result:${action_id}"
+}
+
+/// Durable snapshot of one managed turn.
+@derive(Eq)
+pub struct ManagedRunRecord {
+    pub run_id: str
+    pub session_id: str
+    pub queue: str
+    pub worker_id: Option<str>
+    pub lease_until_ms: Option<i64>
+    pub status: ManagedRunStatus
+    pub pending: Vec<PendingAction>
+    pub answers: Map<str, badk_core.JsonValue>
+    pub next_sequence: u64
+    pub failure_reason: Option<str>
+}
+
+/// Persistence seam for durable managed runs.
+pub shareable service ManagedRunStore {
+    fn save(rec: ManagedRunRecord) fails { badk_core.AdkError }
+    fn load(run_id: str) -> Option<ManagedRunRecord> fails { badk_core.AdkError }
+}
+
+/// Pure in-memory durable runtime state machine managing queueing, leases, holds, expiry, and replay.
+@derive(Eq)
+pub struct ManagedRuntime {
+    pub config: DurableConfig
+    priv runs: Map<str, ManagedRunRecord>
+    priv seen_seq: Map<str, u64>
+}
+
+/// Creates a new `ManagedRuntime`.
+pub fn ManagedRuntime.new(move config: DurableConfig) -> ManagedRuntime {
+    ManagedRuntime { config, runs: Map.new(), seen_seq: Map.new() }
+}
+
+/// Enqueues a new durable turn run.
+pub fn ManagedRuntime.enqueue(mut rt: ManagedRuntime, run_id: view str, session_id: view str) -> ManagedRunRecord {
+    let rec = ManagedRunRecord {
+        run_id: run_id.to_owned()
+        session_id: session_id.to_owned()
+        queue: rt.config.queue_for(session_id)
+        worker_id: .None
+        lease_until_ms: .None
+        status: .Queued
+        pending: []
+        answers: Map.new()
+        next_sequence: 1
+        failure_reason: .None
+    }
+    rt.runs.insert(run_id.to_owned(), rec.clone())
+    rec
+}
+
+/// Claims a queued run (or steals an expired lease) for `worker_id` at `now_ms`.
+pub fn ManagedRuntime.claim(mut rt: ManagedRuntime, run_id: view str, worker_id: view str, now_ms: i64) -> ManagedRunRecord fails { badk_core.AdkError } {
+    let key = run_id.to_owned()
+    let rec = match rt.runs.remove(key) {
+        .Some(r) => r
+        .None => fail badk_core.AdkError.new(.Session, .NotFound, "managed.run_not_found", "unknown run '${run_id}'")
+    }
+    let lease_expired = match rec.lease_until_ms {
+        .Some(until) => now_ms >= until
+        .None => true
+    }
+    if rec.status == .Queued || (rec.status == .Running && lease_expired) {
+        rec.status = .Running
+        rec.worker_id = .Some(worker_id.to_owned())
+        rec.lease_until_ms = .Some(now_ms + rt.config.lease_ttl_ms)
+        rt.runs.insert(key, rec.clone())
+        rec
+    } else {
+        rt.runs.insert(key, rec)
+        fail badk_core.AdkError.new(.Session, .Conflict, "managed.not_claimable", "run '${run_id}' cannot be claimed in current state")
+    }
+}
+
+/// Parks a running turn in `WaitingForClient` with pending actions.
+pub fn ManagedRuntime.park_waiting(mut rt: ManagedRuntime, run_id: view str, move pending: Vec<PendingAction>) -> ManagedRunRecord fails { badk_core.AdkError } {
+    let key = run_id.to_owned()
+    let rec = match rt.runs.remove(key) {
+        .Some(r) => r
+        .None => fail badk_core.AdkError.new(.Session, .NotFound, "managed.run_not_found", "unknown run '${run_id}'")
+    }
+    rec.status = .WaitingForClient
+    rec.worker_id = .None
+    rec.lease_until_ms = .None
+    rec.pending = pending
+    rt.runs.insert(key, rec.clone())
+    rec
+}
+
+/// Submits a client answer; once every pending action is answered, wakes the run back to `Queued`.
+pub fn ManagedRuntime.submit_answer(mut rt: ManagedRuntime, run_id: view str, move answer: ClientAnswer) -> ManagedRunRecord fails { badk_core.AdkError } {
+    let key = run_id.to_owned()
+    let rec = match rt.runs.remove(key) {
+        .Some(r) => r
+        .None => fail badk_core.AdkError.new(.Session, .NotFound, "managed.run_not_found", "unknown run '${run_id}'")
+    }
+    if rec.status != .WaitingForClient {
+        rt.runs.insert(key, rec)
+        fail badk_core.AdkError.new(.Session, .Conflict, "managed.not_waiting", "run '${run_id}' is not waiting for client")
+    }
+    let (aid, stored_key, stored_val): (str, str, badk_core.JsonValue) = match answer {
+        .Confirm { action_id, decision } => {
+            let dstr = if decision == .Approve { "approve" } else { "deny" }
+            (action_id.clone(), "confirm:${action_id}", badk_core.JsonValue.from_str(dstr))
+        }
+        .CustomResult { action_id, value } => {
+            (action_id.clone(), custom_result_key(action_id), value)
+        }
+    }
+    let matched = false
+    let i: u64 = 0
+    while i < rec.pending.len() {
+        if rec.pending[i].action_id == aid {
+            rec.pending[i].answered = true
+            matched = true
+        }
+        i += 1
+    }
+    if !matched {
+        rt.runs.insert(key, rec)
+        fail badk_core.AdkError.invalid_input(.Session, "managed.unknown_action", "unknown pending action '${aid}'")
+    }
+    rec.answers.insert(stored_key, move stored_val)
+    let all_done = true
+    for p in rec.pending {
+        if !p.answered { all_done = false }
+    }
+    if all_done {
+        rec.status = .Queued
+    }
+    rt.runs.insert(key, rec.clone())
+    rec
+}
+
+/// Sweeps expired waiting actions at `now_ms`, marking unanswered timed-out runs `Expired`.
+pub fn ManagedRuntime.sweep_expired(mut rt: ManagedRuntime, run_id: view str, now_ms: i64) -> ManagedRunRecord fails { badk_core.AdkError } {
+    let key = run_id.to_owned()
+    let rec = match rt.runs.remove(key) {
+        .Some(r) => r
+        .None => fail badk_core.AdkError.new(.Session, .NotFound, "managed.run_not_found", "unknown run '${run_id}'")
+    }
+    if rec.status == .WaitingForClient {
+        let expired = false
+        for p in rec.pending {
+            if !p.answered {
+                if p.expires_at_ms is .Some(exp) {
+                    if now_ms >= exp { expired = true }
+                }
+            }
+        }
+        if expired {
+            rec.status = .Expired
+            rec.failure_reason = .Some("pending client action expired")
+        }
+    }
+    rt.runs.insert(key, rec.clone())
+    rec
+}
+
+/// Records a monotonically ordered replay event sequence number (rejects gaps or duplicates).
+pub fn ManagedRuntime.record_sequence(mut rt: ManagedRuntime, run_id: view str, seq: u64) -> () fails { badk_core.AdkError } {
+    let key = run_id.to_owned()
+    let expected = (rt.seen_seq.get_cloned(key) ?? 0) + 1
+    if seq != expected {
+        fail badk_core.AdkError.invalid_input(.Session, "managed.sequence_gap", "expected sequence ${expected}, got ${seq}")
+    }
+    rt.seen_seq.insert(key.clone(), seq)
+    if rt.runs.remove(key) is .Some(rec) {
+        rec.next_sequence = seq + 1
+        rt.runs.insert(key, move rec)
+    }
+}
+
+/// Marks a run `Completed`.
+pub fn ManagedRuntime.complete(mut rt: ManagedRuntime, run_id: view str) -> ManagedRunRecord fails { badk_core.AdkError } {
+    let key = run_id.to_owned()
+    let rec = match rt.runs.remove(key) {
+        .Some(r) => r
+        .None => fail badk_core.AdkError.new(.Session, .NotFound, "managed.run_not_found", "unknown run '${run_id}'")
+    }
+    rec.status = .Completed
+    rec.worker_id = .None
+    rec.lease_until_ms = .None
+    rt.runs.insert(key, rec.clone())
+    rec
+}

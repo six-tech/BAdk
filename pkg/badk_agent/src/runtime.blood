@@ -1,0 +1,512 @@
+/// Agent execution runtime: ReAct `LlmAgent` (`#1258`, `#527`, `#1260`), held-call resume,
+/// transfer governance, `Sequential`, `Parallel` (`std.tasks.scope`), `Loop`, `Conditional`, `Decision`, `Custom`, `Ambient`.
+namespace badk_agent
+
+/// Summary returned after executing an agent turn against the single-SSOT `HistoryLog`.
+@derive(Eq)
+pub struct AgentRunResult {
+    pub events_appended: u64
+    pub final_text: str
+    pub transfer_to: Option<str>
+    pub escalate: bool
+    pub held_request: Option<badk_core.ToolConfirmationRequest>
+    pub active_agent: str
+}
+
+priv fn extract_text_from_content(c: badk_core.Content) -> str {
+    let out: str = ""
+    for p in c.parts {
+        if p.text_view() is .Some(t) {
+            if !out.is_empty() { out.push("\n") }
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn apply_transforms_to_events(events: [badk_core.Event], transforms: [HistoryTransform]) -> Vec<badk_core.Event> {
+    let current: Vec<badk_core.Event> = Vec.with_capacity(events.len)
+    let ei: u64 = 0
+    while ei < events.len {
+        current.push(events[ei].clone())
+        ei += 1
+    }
+    let ti: u64 = 0
+    while ti < transforms.len {
+        match transforms[ti] {
+            .DropThinking => {
+                let next: Vec<badk_core.Event> = Vec.with_capacity(current.len())
+                for ev in current {
+                    let updated = ev.clone()
+                    if updated.llm_response.content is .Some(c) {
+                        let kept: Vec<badk_core.Part> = []
+                        for p in c.parts {
+                            if !(p is .Thinking { .. }) { kept.push(p.clone()) }
+                        }
+                        updated.llm_response.content = .Some(badk_core.Content { role: c.role, parts: kept })
+                    }
+                    next.push(move updated)
+                }
+                current = next
+            }
+            .StripServerTools => {
+                let next: Vec<badk_core.Event> = Vec.with_capacity(current.len())
+                for ev in current {
+                    let updated = ev.clone()
+                    if updated.llm_response.content is .Some(c) {
+                        let kept: Vec<badk_core.Part> = []
+                        for p in c.parts {
+                            let is_srv = (p is .ServerToolCall { .. }) || (p is .ServerToolResponse { .. })
+                            if !is_srv { kept.push(p.clone()) }
+                        }
+                        updated.llm_response.content = .Some(badk_core.Content { role: c.role, parts: kept })
+                    }
+                    next.push(move updated)
+                }
+                current = next
+            }
+            .KeepRecentBalanced { keep_last } => {
+                if current.len() > keep_last {
+                    let raw_start = current.len() - keep_last
+                    let safe_start = badk_core.balanced_cut(current.view_of(), raw_start)
+                    current = current.slice(safe_start, current.len())
+                }
+            }
+            .QuoteOtherAgents => ()
+        }
+        ti += 1
+    }
+    current
+}
+
+/// Builds an `LlmRequest` directly from the single-SSOT `HistoryLog` (`#1260`),
+/// retaining all `history_transforms` (`#1258`) and enforcing `#527` prefix order.
+pub fn build_llm_request(
+    config: LlmAgentConfig,
+    history: badk_core.HistoryLog,
+    user_query: view str,
+    state: Map<str, badk_core.JsonValue>,
+    artifacts: Map<str, str>,
+) -> badk_core.LlmRequest fails { badk_core.AdkError } {
+    let quote_others = false
+    for tr in config.history_transforms {
+        if tr is .QuoteOtherAgents { quote_others = true }
+    }
+    let transformed = apply_transforms_to_events(history.events_view(), config.history_transforms.view_of())
+    let contents: Vec<badk_core.Content> = []
+    for ev in transformed {
+        if ev.llm_response.content is .Some(c) {
+            if quote_others && ev.author != config.name && ev.author != "user" && c.role == .Model {
+                if badk_core.other_agent_context(ev.author, c) is .Some(quoted) {
+                    contents.push(move quoted)
+                }
+            } else {
+                contents.push(c.clone())
+            }
+        }
+    }
+    let req = badk_core.LlmRequest.new(config.model, move contents)
+    if config.global_instruction is .Some(gi) {
+        req.global_instruction = .Some(badk_core.render_instruction_template(gi, state, artifacts)?)
+    }
+    if config.instruction is .Some(ai) {
+        req.agent_instruction = .Some(badk_core.render_instruction_template(ai, state, artifacts)?)
+    }
+    req.tools = config.tools.clone()
+    if config.output_schema is .Some(sch) {
+        let gcfg = badk_core.GenerateContentConfig.default()
+        gcfg.response_schema = .Some(sch.clone())
+        req.config = .Some(move gcfg)
+    }
+    if config.skill_index is .Some(sidx) {
+        let _ = badk_skill.inject_dynamic_skills(mut req, sidx, user_query, config.skill_policy)
+    }
+    req
+}
+
+priv fn validate_transfer_allowed(
+    cfg: LlmAgentConfig,
+    arena: AgentArena,
+    parent_name: Option<str>,
+    target_name: view str,
+) -> bool {
+    if cfg.disallow_transfer_to_parent {
+        if parent_name is .Some(pn) {
+            if pn == target_name { return false }
+        }
+    }
+    if cfg.disallow_transfer_to_peers {
+        let is_sub = false
+        for sid in cfg.sub_agents {
+            if arena.get_cloned(sid) is .Some(sn) {
+                if sn.name_view() == target_name { is_sub = true }
+            }
+        }
+        let is_parent = match parent_name {
+            .Some(pn) => pn == target_name
+            .None => false
+        }
+        if !is_sub && !is_parent { return false }
+    }
+    true
+}
+
+priv fn run_llm_agent(
+    cfg: LlmAgentConfig,
+    arena: AgentArena,
+    parent_name: Option<str>,
+    mut history: badk_core.HistoryLog,
+    ctx: badk_core.ExecutionContext,
+    move input: badk_core.Content,
+    mut state: Map<str, badk_core.JsonValue>,
+    timestamp_ms: i64,
+) -> AgentRunResult needs { badk_core.LlmService, badk_core.ToolRegistry } fails { badk_core.AdkError } {
+    let appended: u64 = 0
+    let query = extract_text_from_content(input)
+    let user_resp = badk_core.LlmResponse.empty()
+    user_resp.content = .Some(input)
+    let user_ev = badk_core.Event.new(
+        "${ctx.identity.invocation_id.as_str_view()}-u-${history.len()}"
+        timestamp_ms
+        ctx.identity.invocation_id.as_str_view()
+        ctx.branch
+        "user"
+        move user_resp
+    )
+    user_ev.active_agent = .Some(cfg.name.clone())
+    history.append(move user_ev)
+    appended += 1
+
+    let final_text = ""
+    let transfer_to: Option<str> = .None
+    let iter: u32 = 0
+    while iter < cfg.max_iterations {
+        iter += 1
+        let req = build_llm_request(cfg, history, query, state, Map.new())?
+        let resp = badk_core.LlmService.generate(req)?
+        let calls: Vec<(str, badk_core.JsonValue, Option<str>)> = []
+        if resp.content is .Some(rc) {
+            for part in rc.parts {
+                if part is .FunctionCall { name, args, id, .. } {
+                    calls.push((name.clone(), args.clone(), id.clone()))
+                }
+            }
+            if calls.is_empty() {
+                final_text = extract_text_from_content(rc)
+            }
+        }
+        let model_ev = badk_core.Event.new(
+            "${ctx.identity.invocation_id.as_str_view()}-m-${history.len()}"
+            timestamp_ms + iter.to_i64()
+            ctx.identity.invocation_id.as_str_view()
+            ctx.branch
+            cfg.name
+            resp.clone()
+        )
+        model_ev.active_agent = .Some(cfg.name.clone())
+        if calls.is_empty() {
+            if cfg.output_schema is .Some(sch) {
+                let ok = badk_core.validate_json_schema(sch.encode(), final_text)?
+                if !ok {
+                    fail badk_core.AdkError.invalid_input(.Agent, "agent.output_schema_mismatch", "output from '${cfg.name}' failed output_schema validation")
+                }
+            }
+            if cfg.output_key is .Some(okey) {
+                let val = try { badk_core.JsonValue.parse(final_text)? } catch { std.json.Bad { .. } => badk_core.JsonValue.from_str(final_text) }
+                state.insert(okey.clone(), val.clone())
+                model_ev.actions.state_delta.insert(okey.clone(), move val)
+            }
+            history.append(move model_ev)
+            appended += 1
+            break
+        }
+        history.append(move model_ev)
+        appended += 1
+
+        let resp_parts: Vec<badk_core.Part> = []
+        let held_opt: Option<badk_core.ToolConfirmationRequest> = .None
+        for call in calls {
+            let (raw_tname, raw_targs, raw_tcid) = call
+            let tname = raw_tname.clone()
+            let targs = raw_targs.clone()
+            let tcid = raw_tcid.clone()
+            if tname == "transfer_to_agent" {
+                let target = targs.get_cloned("agent_name").map { move v => v.as_str() ?? "" } ?? ""
+                if !validate_transfer_allowed(cfg, arena, parent_name, target) {
+                    let err = badk_core.AdkError.new(.Agent, .Forbidden, "agent.transfer_denied", "transfer from '${cfg.name}' to '${target}' disallowed")
+                    resp_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(tname, badk_core.JsonValue.from_str(err.message))
+                        id: tcid
+                        annotations: .None
+                    })
+                } else {
+                    transfer_to = .Some(target.clone())
+                    resp_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(tname, badk_core.JsonValue.from_entries(["transferred_to"], [badk_core.JsonValue.from_str(target)]))
+                        id: tcid
+                        annotations: .None
+                    })
+                }
+                continue
+            }
+            let cid = tcid ?? "call-${history.len()}"
+            let tctx = ctx.with_tool_call(tname, cid)
+            let outcome = badk_core.ToolRegistry.execute_tool(tctx, tname, targs)?
+            match outcome {
+                .Ok { value } => {
+                    resp_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(tname, value)
+                        id: .Some(cid)
+                        annotations: .None
+                    })
+                }
+                .Failed { error } => {
+                    resp_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(tname, badk_core.JsonValue.from_str("ERROR: ${error.code}: ${error.message}"))
+                        id: .Some(cid)
+                        annotations: .None
+                    })
+                }
+                .OutcomeUnknown { call_id, reason } => {
+                    resp_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(tname, badk_core.JsonValue.from_entries(["status", "call_id", "reason"], [badk_core.JsonValue.from_str("outcome_unknown"), badk_core.JsonValue.from_str(call_id), badk_core.JsonValue.from_str(reason)]))
+                        id: .Some(cid)
+                        annotations: .None
+                    })
+                }
+                .Held { request } => {
+                    held_opt = .Some(request)
+                }
+            }
+        }
+        if !resp_parts.is_empty() {
+            let tresp = badk_core.LlmResponse.empty()
+            tresp.content = .Some(badk_core.Content { role: .Tool, parts: resp_parts })
+            let tev = badk_core.Event.new(
+                "${ctx.identity.invocation_id.as_str_view()}-t-${history.len()}"
+                timestamp_ms + iter.to_i64()
+                ctx.identity.invocation_id.as_str_view()
+                ctx.branch
+                cfg.name
+                move tresp
+            )
+            tev.active_agent = .Some(cfg.name.clone())
+            if transfer_to is .Some(tt) {
+                tev.actions.transfer_to_agent = .Some(tt.clone())
+            }
+            history.append(move tev)
+            appended += 1
+        }
+        if held_opt is .Some(req) {
+            return AgentRunResult {
+                events_appended: appended
+                final_text: ""
+                transfer_to: .None
+                escalate: false
+                held_request: .Some(req)
+                active_agent: cfg.name.clone()
+            }
+        }
+        if transfer_to is .Some(_) {
+            return AgentRunResult {
+                events_appended: appended
+                final_text
+                transfer_to
+                escalate: false
+                held_request: .None
+                active_agent: cfg.name.clone()
+            }
+        }
+    }
+    AgentRunResult {
+        events_appended: appended
+        final_text
+        transfer_to
+        escalate: false
+        held_request: .None
+        active_agent: cfg.name.clone()
+    }
+}
+
+priv fn run_parallel_branch(
+    branch_name: str,
+    model_name: str,
+    instruction: Option<str>,
+    query: str,
+    parent_ctx: badk_core.ExecutionContext,
+    timestamp_ms: i64,
+) -> badk_core.Event needs { badk_core.LlmService } fails { badk_core.AdkError } {
+    let req = badk_core.LlmRequest.new(model_name, [badk_core.Content.with_text(.User, query)])
+    if instruction is .Some(ins) {
+        req.agent_instruction = .Some(ins.clone())
+    }
+    let resp = badk_core.LlmService.generate(req)?
+    let sub_branch = if parent_ctx.branch.is_empty() { branch_name.clone() } else { "${parent_ctx.branch}/${branch_name}" }
+    let ev = badk_core.Event.new(
+        "${parent_ctx.identity.invocation_id.as_str_view()}-par-${branch_name}"
+        timestamp_ms
+        parent_ctx.identity.invocation_id.as_str_view()
+        sub_branch
+        branch_name
+        move resp
+    )
+    ev.active_agent = .Some(branch_name.clone())
+    ev
+}
+
+/// Executes any agent topology stored in `AgentArena` against the single-SSOT `HistoryLog`.
+pub fn run_agent(
+    arena: AgentArena,
+    id: AgentId,
+    mut history: badk_core.HistoryLog,
+    ctx: badk_core.ExecutionContext,
+    move input: badk_core.Content,
+    mut state: Map<str, badk_core.JsonValue>,
+    timestamp_ms: i64,
+) -> AgentRunResult needs { badk_core.LlmService, badk_core.ToolRegistry, CustomAgentService, std.tasks.Tasks } fails { badk_core.AdkError } {
+    let node = match arena.get_cloned(id) {
+        .Some(n) => n
+        .None => fail badk_core.AdkError.new(.Agent, .NotFound, "agent.not_found", "AgentId not live in AgentArena")
+    }
+    match node {
+        .Llm { config } => {
+            let scoped_ctx = ctx.with_acting_agent(config.name)
+            run_llm_agent(config, arena, .None, mut history, scoped_ctx, move input, mut state, timestamp_ms)?
+        }
+        .Sequential { name, children, .. } => {
+            let total: u64 = 0
+            let last_text = extract_text_from_content(input)
+            let last_active = name.clone()
+            let cur_input = input
+            for cid in children {
+                let res = run_agent(arena, cid, mut history, ctx, cur_input.clone(), mut state, timestamp_ms + total.to_i64())?
+                total += res.events_appended
+                last_text = res.final_text
+                last_active = res.active_agent
+                if res.held_request is .Some(_) || res.transfer_to is .Some(_) || res.escalate {
+                    return AgentRunResult {
+                        events_appended: total
+                        final_text: last_text
+                        transfer_to: res.transfer_to
+                        escalate: res.escalate
+                        held_request: res.held_request
+                        active_agent: last_active
+                    }
+                }
+                if !last_text.is_empty() {
+                    cur_input = badk_core.Content.with_text(.User, last_text)
+                }
+            }
+            AgentRunResult { events_appended: total, final_text: last_text, transfer_to: .None, escalate: false, held_request: .None, active_agent: last_active }
+        }
+        .Parallel { name, children, .. } => {
+            let query = extract_text_from_content(input)
+            let specs: Vec<(str, str, Option<str>)> = []
+            for cid in children {
+                if arena.get_cloned(cid) is .Some(child_node) {
+                    match child_node {
+                        .Llm { config } => specs.push((config.name.clone(), config.model.clone(), config.instruction.clone()))
+                        other => specs.push((other.name_view().to_owned(), "default", .None))
+                    }
+                }
+            }
+            let branch_results: Vec<Result<badk_core.Event, badk_core.AdkError>> = scope {
+                std.tasks.par_map(specs, { spec =>
+                    let (bname, bmodel, bins) = spec
+                    try {
+                        .Ok(run_parallel_branch(bname, bmodel, bins, query.clone(), ctx.clone(), timestamp_ms)?)
+                    } catch {
+                        err => .Err(err)
+                    }
+                })
+            }
+            let appended: u64 = 0
+            let combined: str = ""
+            for bres in branch_results {
+                let bev = bres.clone()?
+                if bev.llm_response.content is .Some(bc) {
+                    let t = extract_text_from_content(bc)
+                    if !combined.is_empty() { combined.push("\n") }
+                    combined.push(t)
+                }
+                history.append(move bev)
+                appended += 1
+            }
+            AgentRunResult { events_appended: appended, final_text: combined, transfer_to: .None, escalate: false, held_request: .None, active_agent: name }
+        }
+        .Loop { name, body, max_iterations, stop_on_escalate, .. } => {
+            let total: u64 = 0
+            let last_text = ""
+            let iter: u32 = 0
+            while iter < max_iterations {
+                iter += 1
+                let res = run_agent(arena, body, mut history, ctx, input.clone(), mut state, timestamp_ms + total.to_i64())?
+                total += res.events_appended
+                last_text = res.final_text
+                if res.held_request is .Some(_) {
+                    return AgentRunResult { events_appended: total, final_text: last_text, transfer_to: .None, escalate: res.escalate, held_request: res.held_request, active_agent: name }
+                }
+                if stop_on_escalate && res.escalate {
+                    return AgentRunResult { events_appended: total, final_text: last_text, transfer_to: .None, escalate: true, held_request: .None, active_agent: name }
+                }
+                if (state.get_cloned("escalate").map { move v => v.as_bool() ?? false }) ?? false {
+                    return AgentRunResult { events_appended: total, final_text: last_text, transfer_to: .None, escalate: true, held_request: .None, active_agent: name }
+                }
+            }
+            AgentRunResult { events_appended: total, final_text: last_text, transfer_to: .None, escalate: false, held_request: .None, active_agent: name }
+        }
+        .Conditional { name, rules, default_target, .. } => {
+            let chosen = default_target
+            for r in rules {
+                if state.get_view(r.state_key) is .Some(v) {
+                    if v == r.equals {
+                        chosen = .Some(r.target)
+                        break
+                    }
+                }
+            }
+            match chosen {
+                .Some(tid) => run_agent(arena, tid, mut history, ctx, move input, mut state, timestamp_ms)?
+                .None => AgentRunResult { events_appended: 0, final_text: "", transfer_to: .None, escalate: false, held_request: .None, active_agent: name }
+            }
+        }
+        .Decision { name, model, instruction, branches, default_target, .. } => {
+            let req = badk_core.LlmRequest.new(model, [input.clone()])
+            req.agent_instruction = .Some(instruction)
+            let resp = badk_core.LlmService.generate(req)?
+            let label = match resp.content {
+                .Some(c) => extract_text_from_content(c).trim()
+                .None => ""
+            }
+            let chosen = default_target
+            for b in branches {
+                if label.contains(b.label) {
+                    chosen = .Some(b.target)
+                    break
+                }
+            }
+            match chosen {
+                .Some(tid) => run_agent(arena, tid, mut history, ctx, move input, mut state, timestamp_ms)?
+                .None => AgentRunResult { events_appended: 0, final_text: label, transfer_to: .None, escalate: false, held_request: .None, active_agent: name }
+            }
+        }
+        .Custom { name, service_key, .. } => {
+            let events = CustomAgentService.run_custom(service_key, ctx.with_acting_agent(name), input)?
+            let appended: u64 = 0
+            let last_text = ""
+            let esc = false
+            for ev in events {
+                if ev.actions.escalate { esc = true }
+                if ev.llm_response.content is .Some(c) {
+                    last_text = extract_text_from_content(c)
+                }
+                history.append(ev.clone())
+                appended += 1
+            }
+            AgentRunResult { events_appended: appended, final_text: last_text, transfer_to: .None, escalate: esc, held_request: .None, active_agent: name }
+        }
+        .Ambient { target, .. } => {
+            run_agent(arena, target, mut history, ctx, move input, mut state, timestamp_ms)?
+        }
+    }
+}

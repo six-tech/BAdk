@@ -1,0 +1,121 @@
+/// Tests for `badk_tool`: schema validation, toolsets, `#1254` ordering, `#1210` binding, halt-on-error.
+namespace badk_tool
+
+priv fn mk_ctx(agent: view str) -> badk_core.ExecutionContext fails { badk_core.IdentityError } {
+    let a = badk_core.AppName.from_str("app")?
+    let u = badk_core.UserId.from_str("u1")?
+    let s = badk_core.SessionId.from_str("s1")?
+    let inv = badk_core.InvocationId.from_str("inv1")?
+    let id = badk_core.ExecutionIdentity { adk: badk_core.AdkIdentity.new(move a, move u, move s), invocation_id: inv, branch: "", agent_name: agent.to_owned() }
+    badk_core.ExecutionContext.new(move id, true)
+}
+
+test "FunctionTool validates args against JSON Schema before dispatch" {
+    let schema = badk_core.JsonValue.parse("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},\"required\":[\"x\"]}")?
+    let ft = FunctionTool.read_only("square", "squares x", move schema)
+    let ok_args = badk_core.JsonValue.parse("{\"x\":4}")?
+    let ok_out = ft.invoke(mk_ctx("a")?, ok_args) { _, a =>
+        let x = match a.inner.get_view("x") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        .Ok { value: badk_core.JsonValue.from_i64(x * x) }
+    }?
+    assert ok_out == .Ok { value: badk_core.JsonValue.from_i64(16) }
+
+    let bad_args = badk_core.JsonValue.parse("{\"x\":\"oops\"}")?
+    let bad_out = ft.invoke(mk_ctx("a")?, bad_args) { _, _ => .Ok { value: badk_core.JsonValue.null() } }?
+    assert bad_out is .Failed { error } && error.category == .InvalidInput
+}
+
+test "Basic, Filtered, Merged, and Prefixed toolsets preserve order and enforce collisions" {
+    let ts1 = BasicToolset.new()
+    let d1 = FunctionTool.read_only("read_a", "a", badk_core.empty_object_schema()).descriptor; ts1.register(move d1)
+    let d2 = FunctionTool.mutating("write_b", "b", badk_core.empty_object_schema()).descriptor; ts1.register(move d2)
+    let ts2 = BasicToolset.new()
+    let d3 = FunctionTool.read_only("read_c", "c", badk_core.empty_object_schema()).descriptor; ts2.register(move d3)
+    let merged = merge_toolsets([ts1.clone(), ts2], true)?
+    assert merged.list().len() == 3
+    let dup = try merge_toolsets([ts1.clone(), ts1.clone()], true)
+    assert dup is .Err(e) && e.category == .Conflict
+
+    let deny: Set<str> = Set.new()
+    let _ = deny.insert("write_b")
+    let filt = FilteredToolset.new(merged, .None, move deny)
+    assert filt.list().len() == 2
+
+    let pref = PrefixedToolset.new("gh_", ts1)
+    assert pref.list()[0].name == "gh_read_a"
+    assert pref.resolve_name("gh_read_a") == .Some("read_a")
+    assert pref.resolve_name("other_x") is .None
+}
+
+test "#1254 Auto batching only overlaps contiguous safe read-only runs" {
+    let reg = BasicToolset.new()
+    let dr = FunctionTool.read_only("r", "read", badk_core.empty_object_schema()).descriptor; reg.register(move dr)
+    let dw = FunctionTool.mutating("w", "write", badk_core.empty_object_schema()).descriptor; reg.register(move dw)
+    let calls: Vec<ToolCallRequest> = [
+        ToolCallRequest { call_id: "1", tool_name: "r", args: badk_core.JsonValue.empty_object() },
+        ToolCallRequest { call_id: "2", tool_name: "r", args: badk_core.JsonValue.empty_object() },
+        ToolCallRequest { call_id: "3", tool_name: "w", args: badk_core.JsonValue.empty_object() },
+        ToolCallRequest { call_id: "4", tool_name: "r", args: badk_core.JsonValue.empty_object() },
+        ToolCallRequest { call_id: "5", tool_name: "r", args: badk_core.JsonValue.empty_object() },
+    ]
+    let batches = plan_batches(.Auto, calls, reg)
+    assert batches.len() == 3
+    assert batches[0].mode == .Parallel && batches[0].calls[0].call_id == "1" && batches[0].calls[1].call_id == "2"
+    assert batches[1].mode == .Sequential && batches[1].calls[0].call_id == "3"
+    assert batches[2].mode == .Parallel && batches[2].calls[0].call_id == "4" && batches[2].calls[1].call_id == "5"
+}
+
+test "BatchGroup halts remaining calls in same group after first failure" {
+    let reg = BasicToolset.new()
+    let bg = badk_core.BatchGroup { name: "deploy", halt_text: "aborted after failure" }
+    reg.register(badk_core.ToolDescriptor {
+        name: "step", description: "d", parameters_schema: badk_core.empty_object_schema(),
+        effect: .NonIdempotent, effect_class: .SendExternal, concurrency_safe: false,
+        batch_group: .Some(bg), origin: .None,
+    })
+    let calls: Vec<ToolCallRequest> = [
+        ToolCallRequest { call_id: "c1", tool_name: "step", args: badk_core.JsonValue.empty_object() },
+        ToolCallRequest { call_id: "c2", tool_name: "step", args: badk_core.JsonValue.empty_object() },
+    ]
+    let ran_c2 = false
+    let out = execute_batch_with_halt(calls, reg) { c =>
+        if c.call_id == "c1" {
+            .Failed { error: badk_core.AdkError.tool("boom") }
+        } else {
+            ran_c2 = true
+            .Ok { value: badk_core.JsonValue.null() }
+        }
+    }
+    assert !ran_c2
+    assert out.len() == 2
+    assert out[1].1 is .Failed { error } && error.code == "tool.batch_halted"
+}
+
+test "#1210 post-callback argument mutation invalidates stale approval fingerprint" {
+    let orig_args = badk_core.JsonValue.parse("{\"amount\":10}")?
+    let mut_args = badk_core.JsonValue.parse("{\"amount\":9999}")?
+    let tool = FunctionTool {
+        descriptor: badk_core.ToolDescriptor {
+            name: "transfer", description: "pay", parameters_schema: badk_core.empty_object_schema(),
+            effect: .NonIdempotent, effect_class: .SendExternal, concurrency_safe: false,
+            batch_group: .None, origin: .Some(badk_core.ToolOrigin { source: "bank", declaration_digest: "v1" }),
+        }
+        requires_confirmation: true
+        resource_lane: .None
+    }
+    let ledger = ApprovalLedger.new()
+    ledger.record(badk_core.ToolConfirmationRequest {
+        agent_id: "agent1", tool_name: "transfer", function_call_id: .Some("c1"),
+        args: orig_args.clone(), origin: tool.descriptor.origin.clone(), evidence: [],
+    }, .Approve)
+
+    let held = execute_with_governance(mk_ctx("agent1")?, tool.clone(), orig_args.clone(), ledger.clone(),
+        |_, _, _| { .Continue { args: mut_args.clone() } },
+        |_, _| { .Ok { value: badk_core.JsonValue.from_bool(true) } })?
+    assert held is .Held { request } && request.args == mut_args
+
+    let ok = execute_with_governance(mk_ctx("agent1")?, tool, orig_args.clone(), ledger,
+        |_, _, a| { .Continue { args: a.clone() } },
+        |_, _| { .Ok { value: badk_core.JsonValue.from_bool(true) } })?
+    assert ok == .Ok { value: badk_core.JsonValue.from_bool(true) }
+}

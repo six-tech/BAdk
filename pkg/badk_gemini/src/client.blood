@@ -1,0 +1,274 @@
+/// `GeminiClient` over `http.Client`, `http.SseParser`, and `schedule.Schedule` retry.
+namespace badk_gemini
+
+/// Reusable Gemini client supporting Studio, Vertex, Decisions, Interactions, and context caching.
+pub struct GeminiClient {
+    pub config: GeminiConfig
+    pub adapter: GeminiSchemaAdapter
+    pub schema_cache: SchemaCache
+}
+
+/// Constructs a `GeminiClient` with its own `SchemaCache`.
+pub fn GeminiClient.new(move config: GeminiConfig) -> GeminiClient {
+    let adapter = GeminiSchemaAdapter { dialect: config.schema_dialect }
+    GeminiClient { config, adapter, schema_cache: SchemaCache.new() }
+}
+
+priv fn apply_auth(move req: http.ClientRequest, cfg: GeminiConfig) -> http.ClientRequest fails { badk_core.AdkError } {
+    match cfg.backend {
+        .Studio => try { req.with_header("x-goog-api-key", cfg.api_key)? } catch {
+            _ => fail badk_core.AdkError.new(.Model, .Unauthorized, "model.gemini.bad_key", "invalid Gemini API key header").with_provider("gemini")
+        }
+        .Vertex => try { req.with_bearer(cfg.api_key)? } catch {
+            _ => fail badk_core.AdkError.new(.Model, .Unauthorized, "model.gemini.bad_token", "invalid Vertex bearer token").with_provider("gemini")
+        }
+    }
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+priv fn read_all_bytes(move opened: http.OpenedResponse) -> (u16, http.ClientHeaders, Vec<u8>) needs { http.Client } fails { badk_core.AdkError } {
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move body) ?? () }
+    let out: Vec<u8> = []
+    loop {
+        let chunk = try { http.Client.read_body(mut body, 16_384)? } catch {
+            err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.gemini.body_read", std.text.show(err)).with_provider("gemini")
+        }
+        if !chunk.data.is_empty() {
+            out.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done {
+            break
+        }
+    }
+    (status, headers, out)
+}
+
+priv fn gemini_post_once(cfg: GeminiConfig, url: view str, payload: view str) -> (u16, str) needs { http.Client } fails { badk_core.AdkError } {
+    let req = http.ClientRequest.post(url.to_owned()).with_json_body(payload.to_owned())
+    let req = apply_auth(move req, cfg)?
+    let opened = try { http.Client.open(req)? } catch {
+        err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.gemini.request", std.text.show(err)).with_provider("gemini")
+    }
+    let (status, _, raw_bytes) = read_all_bytes(move opened)?
+    let text = try { std.text.from_utf8(raw_bytes)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.gemini.utf8", "invalid UTF-8 in Gemini response").with_provider("gemini")
+    }
+    (status, text)
+}
+
+priv fn gemini_post_with_retry(cfg: GeminiConfig, url: view str, payload: view str) -> str needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let base = schedule.exponential(std.u64.saturating_mul(cfg.initial_backoff_ms, 1_000_000))
+    let capped = base.capped(std.u64.saturating_mul(cfg.max_backoff_ms, 1_000_000)) ?? base
+    let sched = capped.intersect(schedule.recurs(cfg.max_retries.to_u64())) ?? schedule.recurs(cfg.max_retries.to_u64())
+    let res: Result<str, badk_core.AdkError> = schedule.retry_with(
+        sched,
+        0,
+        |_attempt| {
+            try {
+                let (status, text) = gemini_post_once(cfg, url, payload)?
+                if status >= 200 && status < 300 {
+                    return .Ok(text)
+                }
+                let cat: badk_core.ErrorCategory = match status {
+                    401 => .Unauthorized
+                    403 => .Forbidden
+                    404 => .NotFound
+                    408 => .Timeout
+                    429 => .RateLimited
+                    _ => if is_retryable_status(status) { .Unavailable } else { .InvalidInput }
+                }
+                let err = badk_core.AdkError.new(.Model, cat, "model.gemini.api_error", text).with_provider("gemini").with_upstream_status(status)
+                .Err(err)
+            } catch {
+                e => .Err(e)
+            }
+        },
+        |e| e.is_retryable(),
+        |e| match e.retry.retry_after_ms {
+            .Some(ms) => .Some(std.u64.saturating_mul(ms, 1_000_000))
+            .None => .None
+        },
+    )
+    match res {
+        .Ok(text) => text
+        .Err(err) => fail err
+    }
+}
+
+/// Executes a non-streaming Gemini `generateContent` call with bounded retry.
+pub fn GeminiClient.generate(
+    client: GeminiClient,
+    req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let url = client.config.model_url("generateContent", false)
+    let payload = request_to_gemini_json_cached(req, client.adapter, client.schema_cache).encode()
+    let body = gemini_post_with_retry(client.config, url, payload)?
+    let resp = parse_gemini_response(body, client.config.model)?
+    if resp.usage_metadata is .Some(u) {
+        if u.cost.is_none() {
+            if estimate_gemini_cost_usd(client.config.model, u) is .Some(c) {
+                let nu = u.clone()
+                nu.cost = .Some(c)
+                resp.usage_metadata = .Some(nu)
+            }
+        }
+    }
+    resp.normalized_turn_complete()
+}
+
+/// Executes a streaming Gemini `streamGenerateContent?alt=sse` call using UTF-8-safe byte-buffered
+/// `http.SseParser` (accepts SSE fields with or without space after colon per `#1571` and split UTF-8 per `#349`).
+pub fn GeminiClient.generate_stream(
+    client: GeminiClient,
+    req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { http.Client } fails { badk_core.AdkError } {
+    let url = client.config.model_url("streamGenerateContent", true)
+    let payload = request_to_gemini_json_cached(req, client.adapter, client.schema_cache).encode()
+    let http_req = http.ClientRequest.post(url).with_json_body(payload)
+    let http_req = try { http_req.with_header("accept", "text/event-stream")? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.gemini.header", "invalid accept header").with_provider("gemini")
+    }
+    let http_req = apply_auth(move http_req, client.config)?
+    let opened = try { http.Client.open(http_req)? } catch {
+        err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.gemini.stream_open", std.text.show(err)).with_provider("gemini")
+    }
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move body) ?? () }
+    if status < 200 || status >= 300 {
+        let err_bytes: Vec<u8> = []
+        loop {
+            let ch = try { http.Client.read_body(mut body, 16_384)? } catch { http.ClientError.Request { .. } => break, http.ClientError.Response { .. } => break }
+            if !ch.data.is_empty() { err_bytes.push_bytes(ch.data.view_of()) }
+            if ch.done { break }
+        }
+        let msg = try { std.text.from_utf8(err_bytes)? } catch { std.Malformed { .. } => "HTTP ${status}" }
+        fail badk_core.AdkError.new(.Model, .Unavailable, "model.gemini.api_error", msg).with_provider("gemini").with_upstream_status(status)
+    }
+
+    let parser = http.SseParser.new()
+    let all_parts: Vec<badk_core.Part> = []
+    let last_usage: Option<badk_core.UsageMetadata> = .None
+    let last_finish: Option<badk_core.FinishReason> = .None
+    let last_id: Option<str> = .None
+    loop {
+        let chunk = try { http.Client.read_body(mut body, 4_096)? } catch {
+            err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.gemini.stream_read", std.text.show(err)).with_provider("gemini")
+        }
+        if !chunk.data.is_empty() {
+            let at: u64 = 0
+            loop {
+                let ev_opt = try { parser.step(chunk.data.view_of(), mut at)? } catch {
+                    _ => fail badk_core.AdkError.new(.Model, .Internal, "model.gemini.sse", "invalid Gemini SSE frame").with_provider("gemini")
+                }
+                let .Some(ev) = ev_opt else { break }
+                if ev.data.trim() == "[DONE]" || ev.event == "message_stop" {
+                    continue
+                }
+                let parsed = parse_gemini_response(ev.data, client.config.model)?
+                if parsed.content is .Some(c) {
+                    for p in c.parts {
+                        match p.clone() {
+                            .Text { text } => {
+                                let _ = sink.try_send(.TextDelta { text: text.clone() })
+                                all_parts.push(.Text { text })
+                            }
+                            .Thinking { thinking, signature } => {
+                                let _ = sink.try_send(.ThinkingDelta { text: thinking.clone() })
+                                all_parts.push(.Thinking { thinking, signature })
+                            }
+                            other => all_parts.push(other)
+                        }
+                    }
+                }
+                if parsed.usage_metadata is .Some(u) {
+                    let _ = sink.try_send(.UsageDelta { usage: u.clone() })
+                    last_usage = .Some(u)
+                }
+                if parsed.finish_reason.is_some() {
+                    last_finish = parsed.finish_reason
+                }
+                if parsed.interaction_id.is_some() {
+                    last_id = parsed.interaction_id
+                }
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+
+    let content: Option<badk_core.Content> = if all_parts.is_empty() {
+        .None
+    } else {
+        .Some(badk_core.Content { role: .Model, parts: all_parts })
+    }
+    let resp = badk_core.LlmResponse {
+        content
+        usage_metadata: last_usage
+        finish_reason: last_finish
+        citation_metadata: .None
+        turn_complete: last_finish.is_some()
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: .None
+        interaction_id: last_id
+        model: .Some(client.config.model.clone())
+        provider: .Some("gemini")
+    }
+    resp.normalized_turn_complete()
+}
+
+/// Calls Gemini Decisions API (`POST /v1beta/decisions` or Vertex equivalent).
+pub fn GeminiClient.decide(
+    client: GeminiClient,
+    request_json: badk_core.JsonValue,
+) -> GeminiDecisionResponse needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let url = client.config.decisions_url()
+    let body = gemini_post_with_retry(client.config, url, request_json.encode())?
+    parse_gemini_decision_response(body)?
+}
+
+/// Creates a Gemini Interactions resource.
+pub fn GeminiClient.create_interaction(
+    client: GeminiClient,
+    request_json: badk_core.JsonValue,
+) -> InteractionResponse needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let url = client.config.interactions_url()
+    let body = gemini_post_with_retry(client.config, url, request_json.encode())?
+    parse_interaction_response(body)?
+}
+
+/// Creates a Gemini context cache entry.
+pub fn GeminiClient.create_cache(
+    client: GeminiClient,
+    req: CreateCacheRequest,
+) -> CachedContentHandle needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    let url = client.config.cached_contents_url()
+    let body = gemini_post_with_retry(client.config, url, req.to_json().encode())?
+    parse_cached_content(body)?
+}
+
+/// Releases the underlying `SchemaCache` handle owned by this client.
+pub fn GeminiClient.close(move client: GeminiClient) {
+    let GeminiClient { schema_cache, .. } = move client
+    schema_cache.close()
+}
+
+/// Wires a `GeminiClient` as a `badk_core.LlmService` layer.
+pub layer GeminiLlm(client: GeminiClient): badk_core.LlmService needs { http.Client, std.sys.Clock } {
+    fn model_name() -> str {
+        client.config.model.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate(req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate_stream(req, sink)?
+    }
+}

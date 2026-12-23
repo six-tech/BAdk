@@ -1,0 +1,150 @@
+/// Retry/reflect decision engine respecting `ToolEffect` and `OutcomeUnknown` safety.
+namespace badk_retry_reflect
+
+/// Action decided after observing a tool execution outcome.
+@derive(Eq)
+pub enum RetryDecision {
+    Succeeded
+    Held
+    Retry { attempt: u32, max_attempts: u32, delay_ms: u64, reflection_prompt: str }
+    DoNotRetryNonIdempotent { call_id: str, reason: str }
+    CircuitOpen { tool_name: str, failures: u32, threshold: u32 }
+    LimitExhausted { attempt: u32, max_attempts: u32 }
+    GlobalLimitExhausted { total: u32, limit: u32 }
+    FilteredOut { tool_name: str }
+}
+
+/// Formats a reflection prompt safely (omitting raw error text when `record_payloads` is false).
+pub fn render_reflection_prompt(
+    template: view str,
+    tool_name: view str,
+    attempt: u32,
+    max_attempts: u32,
+    err: badk_core.AdkError,
+    record_payloads: bool,
+) -> str {
+    let summary = if record_payloads {
+        "${err.category.as_str_view()} [${err.code}]: ${err.message}"
+    } else {
+        "${err.category.as_str_view()} [${err.code}]"
+    }
+    template
+        .to_owned()
+        .replace("{tool}", tool_name.to_owned())
+        .replace("{attempt}", std.text.show(attempt))
+        .replace("{max_attempts}", std.text.show(max_attempts))
+        .replace("{error}", summary)
+}
+
+/// Returns true if an ambiguous outcome is safe to auto-retry under `effect`.
+/// `NonIdempotent` tools with `OutcomeUnknown` or timeout/unavailable/cancelled errors
+/// MUST NEVER be auto-retried.
+pub fn is_safe_to_retry(effect: badk_core.ToolEffect, outcome: badk_core.ToolOutcome) -> bool {
+    match outcome {
+        .Ok { .. } => false
+        .Held { .. } => false
+        .OutcomeUnknown { .. } => effect.is_retry_safe()
+        .Failed { error } => {
+            if effect.is_retry_safe() {
+                true
+            } else {
+                // Only deterministic pre-execution input rejections are safe to reflect on.
+                error.category == .InvalidInput
+            }
+        }
+    }
+}
+
+/// Stateful retry/reflect interceptor managing invocation budgets and circuit breakers.
+@derive(Eq)
+pub struct RetryReflectEngine {
+    pub config: RetryReflectConfig
+    pub tracker: RetryTracker
+    pub global_tracker: GlobalRetryTracker
+}
+
+/// Constructs a `RetryReflectEngine` from configuration.
+pub fn RetryReflectEngine.new(move config: RetryReflectConfig) -> RetryReflectEngine {
+    let cap = config.max_tracked_invocations
+    RetryReflectEngine {
+        config
+        tracker: RetryTracker.with_capacity(cap)
+        global_tracker: GlobalRetryTracker.new()
+    }
+}
+
+/// Evaluates one tool execution outcome and updates retry/circuit state.
+pub fn RetryReflectEngine.evaluate(
+    mut engine: RetryReflectEngine,
+    invocation_id: view str,
+    tool_name: view str,
+    args: badk_core.JsonValue,
+    effect: badk_core.ToolEffect,
+    outcome: badk_core.ToolOutcome,
+) -> RetryDecision {
+    match outcome {
+        .Ok { .. } => {
+            engine.tracker.reset_tool(invocation_id, tool_name)
+            engine.global_tracker.record_success(tool_name)
+            return .Succeeded
+        }
+        .Held { .. } => return .Held
+        .OutcomeUnknown { call_id, reason } => {
+            if !effect.is_retry_safe() {
+                let _ = engine.global_tracker.record_failure(tool_name)
+                return .DoNotRetryNonIdempotent { call_id: call_id.clone(), reason: reason.clone() }
+            }
+            if !engine.config.tool_filter.allows(tool_name) {
+                return .FilteredOut { tool_name: tool_name.to_owned() }
+            }
+            let failures = engine.global_tracker.record_failure(tool_name)
+            if engine.config.global_tracking && failures >= engine.config.global_failure_threshold {
+                return .CircuitOpen { tool_name: tool_name.to_owned(), failures, threshold: engine.config.global_failure_threshold }
+            }
+            let max_attempts = engine.config.limit_for_tool(tool_name)
+            if engine.config.global_limit is .Some(gl) {
+                let total_so_far = engine.tracker.total(invocation_id)
+                if total_so_far >= gl {
+                    return .GlobalLimitExhausted { total: total_so_far, limit: gl }
+                }
+            }
+            let key = badk_core.tool_call_fingerprint(tool_name, args)
+            let attempt = engine.tracker.increment(invocation_id, tool_name, key)
+            if attempt > max_attempts {
+                return .LimitExhausted { attempt, max_attempts }
+            }
+            let delay = engine.config.backoff.delay_ms(attempt, engine.config.max_backoff_ms)
+            let err = badk_core.AdkError.new(.Tool, .Timeout, "tool.outcome_unknown", reason)
+            let prompt = render_reflection_prompt(engine.config.template, tool_name, attempt, max_attempts, err, engine.config.record_payloads)
+            .Retry { attempt, max_attempts, delay_ms: delay, reflection_prompt: prompt }
+        }
+        .Failed { error } => {
+            if !is_safe_to_retry(effect, .Failed { error: error.clone() }) {
+                let _ = engine.global_tracker.record_failure(tool_name)
+                return .DoNotRetryNonIdempotent { call_id: "", reason: "non-idempotent tool failed with ambiguous outcome: ${error.category.as_str_view()}" }
+            }
+            if !engine.config.tool_filter.allows(tool_name) {
+                return .FilteredOut { tool_name: tool_name.to_owned() }
+            }
+            let failures = engine.global_tracker.record_failure(tool_name)
+            if engine.config.global_tracking && failures >= engine.config.global_failure_threshold {
+                return .CircuitOpen { tool_name: tool_name.to_owned(), failures, threshold: engine.config.global_failure_threshold }
+            }
+            let max_attempts = engine.config.limit_for_tool(tool_name)
+            if engine.config.global_limit is .Some(gl) {
+                let total_so_far = engine.tracker.total(invocation_id)
+                if total_so_far >= gl {
+                    return .GlobalLimitExhausted { total: total_so_far, limit: gl }
+                }
+            }
+            let key = badk_core.tool_call_fingerprint(tool_name, args)
+            let attempt = engine.tracker.increment(invocation_id, tool_name, key)
+            if attempt > max_attempts {
+                return .LimitExhausted { attempt, max_attempts }
+            }
+            let delay = engine.config.backoff.delay_ms(attempt, engine.config.max_backoff_ms)
+            let prompt = render_reflection_prompt(engine.config.template, tool_name, attempt, max_attempts, error, engine.config.record_payloads)
+            .Retry { attempt, max_attempts, delay_ms: delay, reflection_prompt: prompt }
+        }
+    }
+}

@@ -1,0 +1,353 @@
+/// Cyclic `StateGraph`, super-step executor, `Checkpointer` seam, and static/dynamic HITL interrupts.
+namespace badk_graph
+
+/// Output returned by a registered graph function node.
+@derive(Eq)
+pub struct NodeOutput {
+    pub updates: Map<str, badk_core.JsonValue>
+    pub goto: Option<str>
+}
+
+/// Service seam backing `GraphNodeKind.Function` nodes.
+pub shareable service GraphNodeService {
+    fn run_node(key: str, state: Map<str, badk_core.JsonValue>) -> NodeOutput fails { badk_core.AdkError }
+}
+
+/// Default no-op `GraphNodeService` layer.
+pub layer NoGraphNodes: GraphNodeService {
+    fn run_node(key: str, _state: Map<str, badk_core.JsonValue>) -> NodeOutput fails { badk_core.AdkError } {
+        fail badk_core.AdkError.new(.Graph, .Unsupported, "graph.node.missing", "no graph node registered for '${key}'")
+    }
+}
+
+/// Closed node kinds executable inside a `StateGraph`.
+@derive(Eq)
+pub enum GraphNodeKind {
+    Function { key: str }
+    SetState { values: Map<str, badk_core.JsonValue> }
+    Interrupt { message_template: str, response_schema: Option<badk_core.JsonValue>, output_key: Option<str> }
+    Action { config: badk_action.ActionNodeConfig }
+    Llm { model: str, instruction: Option<str>, input_template: Option<str>, output_key: Option<str> }
+}
+
+/// Current execution/interrupt phase of a graph run.
+@derive(Eq)
+pub enum InterruptPhase {
+    Running
+    InterruptedBefore { node_id: str }
+    InterruptedAfter { node_id: str }
+    InterruptedAtNode { node_id: str, message: str, response_schema: Option<badk_core.JsonValue> }
+    Completed
+    Failed { message: str }
+}
+
+/// Serializable graph checkpoint snapshot enabling HITL pause/resume and time travel.
+@derive(Eq)
+pub struct GraphCheckpoint {
+    pub thread_id: str
+    pub checkpoint_id: str
+    pub step: u64
+    pub current_node: Option<str>
+    pub phase: InterruptPhase
+    pub state: Map<str, badk_core.JsonValue>
+    pub visited: Vec<str>
+}
+
+/// Persistence seam for graph checkpoints.
+pub shareable service Checkpointer {
+    fn save(cp: GraphCheckpoint) fails { badk_core.AdkError }
+    fn load_latest(thread_id: str) -> Option<GraphCheckpoint> fails { badk_core.AdkError }
+    fn list(thread_id: str) -> Vec<GraphCheckpoint> fails { badk_core.AdkError }
+}
+
+/// No-op `Checkpointer` layer for ephemeral runs.
+pub layer NoCheckpointer: Checkpointer {
+    fn save(_cp: GraphCheckpoint) fails { badk_core.AdkError } {}
+    fn load_latest(_thread_id: str) -> Option<GraphCheckpoint> fails { badk_core.AdkError } { .None }
+    fn list(_thread_id: str) -> Vec<GraphCheckpoint> fails { badk_core.AdkError } { [] }
+}
+
+/// Final or paused result returned by `StateGraph.invoke` / `StateGraph.resume`.
+@derive(Eq)
+pub struct GraphRunResult {
+    pub thread_id: str
+    pub phase: InterruptPhase
+    pub state: Map<str, badk_core.JsonValue>
+    pub steps: u64
+    pub visited: Vec<str>
+    pub checkpoint: GraphCheckpoint
+}
+
+/// Compiled cyclic state graph with channel reducers and HITL interrupt rules.
+@derive(Eq)
+pub struct StateGraph {
+    pub name: str
+    pub schema: StateSchema
+    pub nodes: Map<str, GraphNodeKind>
+    pub static_edges: Map<str, str>
+    pub conditional_edges: Map<str, ConditionalEdge>
+    pub interrupt_before: Set<str>
+    pub interrupt_after: Set<str>
+    pub recursion_limit: u64
+}
+
+/// Creates an empty `StateGraph`.
+pub fn StateGraph.new(name: view str) -> StateGraph {
+    StateGraph {
+        name: name.to_owned()
+        schema: StateSchema.new()
+        nodes: Map.new()
+        static_edges: Map.new()
+        conditional_edges: Map.new()
+        interrupt_before: Set.new()
+        interrupt_after: Set.new()
+        recursion_limit: 100
+    }
+}
+
+/// Adds or replaces a node in the graph.
+pub fn StateGraph.add_node(mut g: StateGraph, id: view str, move kind: GraphNodeKind) {
+    g.nodes.insert(id.to_owned(), move kind)
+}
+
+/// Adds a direct edge `from -> to`.
+pub fn StateGraph.add_edge(mut g: StateGraph, from: view str, to: view str) {
+    g.static_edges.insert(from.to_owned(), to.to_owned())
+}
+
+/// Adds a conditional edge leaving `from`.
+pub fn StateGraph.add_conditional_edge(mut g: StateGraph, move edge: ConditionalEdge) {
+    g.conditional_edges.insert(edge.from.clone(), move edge)
+}
+
+/// Validates entry edge, edge targets, and recursion limit.
+pub fn StateGraph.validate(g: StateGraph) -> () fails { badk_core.AdkError } {
+    if g.recursion_limit == 0 {
+        fail badk_core.AdkError.invalid_input(.Graph, "graph.zero_limit", "recursion_limit must be > 0")
+    }
+    if !g.static_edges.contains(START_NODE) && !g.conditional_edges.contains(START_NODE) {
+        fail badk_core.AdkError.invalid_input(.Graph, "graph.missing_start", "graph '${g.name}' has no edge from START")
+    }
+    g.static_edges.for_each { _from, to =>
+        if to != END_NODE && !g.nodes.contains(to) {
+            fail badk_core.AdkError.invalid_input(.Graph, "graph.unknown_target", "edge references unknown node '${to}'")
+        }
+    }
+    g.conditional_edges.for_each { _from, ce =>
+        for r in ce.routes {
+            if r.target != END_NODE && !g.nodes.contains(r.target) {
+                fail badk_core.AdkError.invalid_input(.Graph, "graph.unknown_target", "conditional route references unknown node '${r.target}'")
+            }
+        }
+        if ce.default_target is .Some(dt) {
+            if dt != END_NODE && !g.nodes.contains(dt) {
+                fail badk_core.AdkError.invalid_input(.Graph, "graph.unknown_target", "default route references unknown node '${dt}'")
+            }
+        }
+    }
+}
+
+priv fn next_target(g: StateGraph, node_id: view str, goto_opt: Option<str>, state: Map<str, badk_core.JsonValue>) -> Option<str> {
+    if goto_opt is .Some(gt) {
+        return .Some(gt.clone())
+    }
+    if g.conditional_edges.get_view(node_id.to_owned()) is .Some(ce) {
+        for r in ce.routes {
+            if r.matches(state) {
+                return .Some(r.target.clone())
+            }
+        }
+        return ce.default_target.clone()
+    }
+    g.static_edges.get_cloned(node_id.to_owned())
+}
+
+priv fn make_checkpoint(
+    thread_id: view str,
+    step: u64,
+    current_node: Option<str>,
+    phase: InterruptPhase,
+    state: Map<str, badk_core.JsonValue>,
+    visited: Vec<str>,
+) -> GraphCheckpoint {
+    GraphCheckpoint {
+        thread_id: thread_id.to_owned()
+        checkpoint_id: "${thread_id}:${step}"
+        step
+        current_node: current_node.clone()
+        phase: phase.clone()
+        state: state.clone()
+        visited: visited.clone()
+    }
+}
+
+priv fn run_loop(
+    g: StateGraph,
+    thread_id: view str,
+    mut state: Map<str, badk_core.JsonValue>,
+    mut current: Option<str>,
+    mut step: u64,
+    mut visited: Vec<str>,
+    skip_before_once: bool,
+) -> GraphRunResult needs { GraphNodeService, badk_core.LlmService, Checkpointer } fails { badk_core.AdkError } {
+    let skip_before = skip_before_once
+    loop {
+        let node_id = match current {
+            .Some(n) => n.clone()
+            .None => {
+                let cp = make_checkpoint(thread_id, step, .None, .Completed, state, visited)
+                Checkpointer.save(cp)?
+                return GraphRunResult { thread_id: thread_id.to_owned(), phase: .Completed, state: state.clone(), steps: step, visited: visited.clone(), checkpoint: cp }
+            }
+        }
+        if node_id == END_NODE {
+            let cp = make_checkpoint(thread_id, step, .None, .Completed, state, visited)
+            Checkpointer.save(cp)?
+            return GraphRunResult { thread_id: thread_id.to_owned(), phase: .Completed, state: state.clone(), steps: step, visited: visited.clone(), checkpoint: cp }
+        }
+        if step >= g.recursion_limit {
+            fail badk_core.AdkError.new(.Graph, .ResourceExhausted, "graph.recursion_limit", "graph '${g.name}' exceeded recursion_limit ${g.recursion_limit}")
+        }
+        if !skip_before && g.interrupt_before.contains(node_id) {
+            let phase: InterruptPhase = .InterruptedBefore { node_id: node_id.clone() }
+            let cp = make_checkpoint(thread_id, step, .Some(node_id), phase, state, visited)
+            Checkpointer.save(cp)?
+            return GraphRunResult { thread_id: thread_id.to_owned(), phase, state: state.clone(), steps: step, visited: visited.clone(), checkpoint: cp }
+        }
+        skip_before = false
+        let node = match g.nodes.get_cloned(node_id.clone()) {
+            .Some(n) => n
+            .None => fail badk_core.AdkError.invalid_input(.Graph, "graph.unknown_node", "unknown node '${node_id}'")
+        }
+        step += 1
+        visited.push(node_id.clone())
+        let dynamic_goto: Option<str> = .None
+        match node {
+            .SetState { values } => {
+                values.for_each { k, v =>
+                    let resolved = match v.as_str_view() {
+                        .Some(tmpl) => badk_core.JsonValue.from_str(badk_action.interpolate_variables(tmpl, state))
+                        .None => v.clone()
+                    }
+                    g.schema.apply_update(mut state, k, move resolved)
+                }
+            }
+            .Function { key } => {
+                let out = GraphNodeService.run_node(key, state)?
+                out.updates.for_each { k, v =>
+                    g.schema.apply_update(mut state, k, v.clone())
+                }
+                dynamic_goto = out.goto
+            }
+            .Interrupt { message_template, response_schema, .. } => {
+                let msg = badk_action.interpolate_variables(message_template, state)
+                let phase: InterruptPhase = .InterruptedAtNode { node_id: node_id.clone(), message: msg, response_schema }
+                let cp = make_checkpoint(thread_id, step, .Some(node_id), phase, state, visited)
+                Checkpointer.save(cp)?
+                return GraphRunResult { thread_id: thread_id.to_owned(), phase, state: state.clone(), steps: step, visited: visited.clone(), checkpoint: cp }
+            }
+            .Llm { model, instruction, input_template, output_key } => {
+                let user_text = match input_template {
+                    .Some(t) => badk_action.interpolate_variables(t, state)
+                    .None => state.get_cloned("input").map { move v => v.as_str() ?? v.encode() } ?? ""
+                }
+                let req = badk_core.LlmRequest.new(model, [badk_core.Content.with_text(.User, user_text)])
+                req.agent_instruction = instruction
+                let resp = badk_core.LlmService.generate(req)?
+                let text = match resp.content {
+                    .Some(c) => {
+                        let buf: str = ""
+                        for p in c.parts {
+                            if p.text_view() is .Some(t) { buf.push(t) }
+                        }
+                        buf.trim()
+                    }
+                    .None => ""
+                }
+                if output_key is .Some(ok) {
+                    g.schema.apply_update(mut state, ok, badk_core.JsonValue.from_str(text))
+                }
+            }
+            .Action { config } => {
+                match config {
+                    .Set { config: sc } => {
+                        sc.values.for_each { k, v =>
+                            let resolved = match v.as_str_view() {
+                                .Some(tmpl) => badk_core.JsonValue.from_str(badk_action.interpolate_variables(tmpl, state))
+                                .None => v.clone()
+                            }
+                            g.schema.apply_update(mut state, k, move resolved)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        let nxt = next_target(g, node_id, dynamic_goto, state)
+        if g.interrupt_after.contains(node_id) {
+            let phase: InterruptPhase = .InterruptedAfter { node_id: node_id.clone() }
+            let cp = make_checkpoint(thread_id, step, nxt, phase, state, visited)
+            Checkpointer.save(cp)?
+            return GraphRunResult { thread_id: thread_id.to_owned(), phase, state: state.clone(), steps: step, visited: visited.clone(), checkpoint: cp }
+        }
+        current = nxt
+    }
+}
+
+/// Starts executing a `StateGraph` from `START`.
+pub fn StateGraph.invoke(
+    g: StateGraph,
+    thread_id: view str,
+    move initial_input: Map<str, badk_core.JsonValue>,
+) -> GraphRunResult needs { GraphNodeService, badk_core.LlmService, Checkpointer } fails { badk_core.AdkError } {
+    g.validate()?
+    let state = g.schema.initialize_state()
+    initial_input.for_each { k, v =>
+        g.schema.apply_update(mut state, k, v.clone())
+    }
+    let first = next_target(g, START_NODE, .None, state)
+    let step0: u64 = 0
+    let visited0: Vec<str> = []
+    run_loop(g, thread_id, mut state, mut first, mut step0, mut visited0, false)?
+}
+
+/// Resumes a paused graph run from a saved `GraphCheckpoint` with optional HITL answer JSON.
+pub fn StateGraph.resume(
+    g: StateGraph,
+    cp: GraphCheckpoint,
+    move answer: Option<badk_core.JsonValue>,
+) -> GraphRunResult needs { GraphNodeService, badk_core.LlmService, Checkpointer } fails { badk_core.AdkError } {
+    let state = cp.state.clone()
+    let visited = cp.visited.clone()
+    let step = cp.step
+    match cp.phase {
+        .InterruptedBefore { node_id } => {
+            let start_opt: Option<str> = .Some(node_id.clone())
+            run_loop(g, cp.thread_id, mut state, mut start_opt, mut step, mut visited, true)?
+        }
+        .InterruptedAfter { .. } => {
+            let cur_opt = cp.current_node.clone()
+            run_loop(g, cp.thread_id, mut state, mut cur_opt, mut step, mut visited, false)?
+        }
+        .InterruptedAtNode { node_id, response_schema, .. } => {
+            let val = answer ?? badk_core.JsonValue.null()
+            if response_schema is .Some(sch) {
+                let ok = badk_core.validate_value_against_schema(sch, val)?
+                if !ok {
+                    fail badk_core.AdkError.invalid_input(.Graph, "graph.interrupt.schema_mismatch", "resume answer for '${node_id}' failed response_schema")
+                }
+            }
+            if g.nodes.get_view(node_id) is .Some(node) {
+                if node is .Interrupt { output_key: .Some(ok), .. } {
+                    g.schema.apply_update(mut state, ok, move val)
+                }
+            }
+            let nxt = next_target(g, node_id, .None, state)
+            run_loop(g, cp.thread_id, mut state, mut nxt, mut step, mut visited, false)?
+        }
+        .Completed => {
+            GraphRunResult { thread_id: cp.thread_id.clone(), phase: .Completed, state, steps: step, visited, checkpoint: cp.clone() }
+        }
+        _ => fail badk_core.AdkError.invalid_input(.Graph, "graph.resume.invalid_phase", "cannot resume graph from current phase")
+    }
+}
