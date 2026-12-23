@@ -1,0 +1,781 @@
+/// Typed decision turns: structured replies from any `LlmService` with schema enforcement,
+/// validation, bounded repair loops, per-call receipts, and exactly-once `TurnJournal` replay.
+namespace badk_core
+
+/// Error code when replies remain rejected after exhausting `repair_budget`.
+pub const DECISION_TURN_REJECTED_CODE: str = "decision_turn.rejected"
+
+/// Error code when a `DecisionTurn` is run with empty input.
+pub const DECISION_TURN_INVALID_INPUT_CODE: str = "decision_turn.invalid_input"
+
+/// Error code when a reply truncated at `FinishReason.MaxTokens` fails deserialization.
+pub const DECISION_TURN_TRUNCATED_CODE: str = "decision_turn.truncated"
+
+/// Error code when a journaled turn was recorded for a different input digest.
+pub const DECISION_TURN_DIGEST_MISMATCH_CODE: str = "decision_turn.digest_mismatch"
+
+/// Error code when another run holds an active or expired in-flight claim for the turn.
+pub const DECISION_TURN_IN_FLIGHT_CODE: str = "decision_turn.in_flight"
+
+/// Error code when a journaled turn's provider call has an unknown outcome.
+pub const DECISION_TURN_UNCERTAIN_CODE: str = "decision_turn.uncertain"
+
+/// Error code when a recorded journal value no longer deserializes into `T`.
+pub const DECISION_TURN_REPLAY_UNREADABLE_CODE: str = "decision_turn.replay_unreadable"
+
+/// Error metadata key holding the list of `Receipt`s paid for before the failure.
+pub const DECISION_TURN_RECEIPTS_KEY: str = "receipts"
+
+/// Default repair budget (`1` repair = at most `2` calls total).
+pub const DEFAULT_REPAIR_BUDGET: u32 = 1
+
+/// A value returned by a `DecisionTurn` together with every call's `Receipt`.
+@derive(Eq)
+pub struct Receipted<T> {
+    pub value: T
+    pub receipts: Vec<Receipt>
+    pub repaired: u32
+    pub replayed: bool
+}
+
+/// Constructs an unrepaired, non-replayed `Receipted<T>`.
+pub fn Receipted.new<T>(move value: T, move receipts: Vec<Receipt>) -> Receipted<T> {
+    Receipted { value, receipts, repaired: 0, replayed: false }
+}
+
+/// Sets the number of repairs performed to produce this value.
+pub fn Receipted.with_repaired<T>(move me: Receipted<T>, repaired: u32) -> Receipted<T> {
+    Receipted { value: me.value, receipts: me.receipts, repaired, replayed: me.replayed }
+}
+
+/// Sets whether this value was replayed from a `TurnJournal` record.
+pub fn Receipted.with_replayed<T>(move me: Receipted<T>, replayed: bool) -> Receipted<T> {
+    Receipted { value: me.value, receipts: me.receipts, repaired: me.repaired, replayed }
+}
+
+/// Encodes `Receipted<JsonValue>` in camelCase wire JSON.
+pub fn Receipted.to_json_value(me: Receipted<JsonValue>) -> JsonValue {
+    let rcpts: Vec<JsonValue> = Vec.with_capacity(me.receipts.len())
+    for r in me.receipts {
+        rcpts.push(r.to_json_value())
+    }
+    JsonValue.from_entries(
+        ["value", "receipts", "repaired", "replayed"],
+        [
+            me.value.clone(),
+            JsonValue.from_list(move rcpts),
+            JsonValue.from_u64(me.repaired.to_u64()),
+            JsonValue.from_bool(me.replayed),
+        ],
+    )
+}
+
+/// Decodes `Receipted<JsonValue>` from camelCase wire JSON.
+pub fn Receipted.from_json_value(v: JsonValue) -> Receipted<JsonValue> fails { AdkError } {
+    if !v.is_object() {
+        fail AdkError.invalid_input(.Model, DECISION_TURN_REPLAY_UNREADABLE_CODE, "receipted must be a JSON object")
+    }
+    let value = v.get_cloned("value") ?? fail AdkError.invalid_input(.Model, DECISION_TURN_REPLAY_UNREADABLE_CODE, "receipted missing value")
+    let receipts: Vec<Receipt> = []
+    match v.get_raw_view("receipts") {
+        .Some(arr) => {
+            if !arr.is_array() {
+                fail AdkError.invalid_input(.Model, DECISION_TURN_REPLAY_UNREADABLE_CODE, "receipted.receipts must be array")
+            }
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(elem) {
+                    receipts.push(Receipt.from_json_value(JsonValue { inner: elem.to_owned() })?)
+                }
+                i += 1
+            }
+        }
+        .None => fail AdkError.invalid_input(.Model, DECISION_TURN_REPLAY_UNREADABLE_CODE, "receipted missing receipts")
+    }
+    let repaired = match v.get_raw_view("repaired") {
+        .Some(f) => (f.as_u64() ?? 0).to_u32()
+        .None => 0
+    }
+    let replayed = match v.get_raw_view("replayed") {
+        .Some(f) => f.as_bool() ?? false
+        .None => false
+    }
+    Receipted { value, receipts, repaired, replayed }
+}
+
+/// Scope and turn name binding a `DecisionTurn` to a `TurnJournal`.
+@derive(Eq)
+pub struct TurnJournalBinding {
+    pub scope: str
+    pub turn: str
+}
+
+/// Monomorphized validator trait for reusable stateful turn validators.
+pub trait TurnValidator<T> {
+    /// Returns `.None` when `value` is valid, or `.Some(message)` describing what is wrong.
+    fn validate(me: Self, value: T) -> Option<str>
+}
+
+/// Configuration for one typed structured decision turn over any `LlmService`.
+@derive(Eq)
+pub struct DecisionTurn {
+    pub instruction: Option<str>
+    pub schema: JsonValue
+    pub repair_budget: u32
+    pub config: GenerateContentConfig
+    pub journal_binding: Option<TurnJournalBinding>
+}
+
+/// Creates a `DecisionTurn` with `schema`, no instruction, and `DEFAULT_REPAIR_BUDGET`.
+pub fn DecisionTurn.new(move schema: JsonValue) -> DecisionTurn {
+    DecisionTurn {
+        instruction: .None
+        schema
+        repair_budget: DEFAULT_REPAIR_BUDGET
+        config: GenerateContentConfig.default()
+        journal_binding: .None
+    }
+}
+
+/// Sets the `system` instruction for this turn.
+pub fn DecisionTurn.with_instruction(move me: DecisionTurn, instruction: view str) -> DecisionTurn {
+    DecisionTurn {
+        instruction: .Some(instruction.to_owned())
+        schema: me.schema
+        repair_budget: me.repair_budget
+        config: me.config
+        journal_binding: me.journal_binding
+    }
+}
+
+/// Sets the maximum number of repair calls (`0` = one call, no repairs).
+pub fn DecisionTurn.with_repair_budget(move me: DecisionTurn, repairs: u32) -> DecisionTurn {
+    DecisionTurn {
+        instruction: me.instruction
+        schema: me.schema
+        repair_budget: repairs
+        config: me.config
+        journal_binding: me.journal_binding
+    }
+}
+
+/// Sets generation settings (except `response_schema`, which the turn always overwrites).
+pub fn DecisionTurn.with_config(move me: DecisionTurn, move config: GenerateContentConfig) -> DecisionTurn {
+    DecisionTurn {
+        instruction: me.instruction
+        schema: me.schema
+        repair_budget: me.repair_budget
+        config
+        journal_binding: me.journal_binding
+    }
+}
+
+/// Binds this turn to `(scope, turn)` for exactly-once `TurnJournal` execution.
+pub fn DecisionTurn.with_journal_key(
+    move me: DecisionTurn,
+    turn_scope: view str,
+    turn: view str,
+) -> DecisionTurn {
+    DecisionTurn {
+        instruction: me.instruction
+        schema: me.schema
+        repair_budget: me.repair_budget
+        config: me.config
+        journal_binding: .Some(TurnJournalBinding { scope: turn_scope.to_owned(), turn: turn.to_owned() })
+    }
+}
+
+/// Borrows the JSON schema sent as `response_schema`.
+pub fn DecisionTurn.schema_view(me: DecisionTurn) -> view JsonValue {
+    me.schema
+}
+
+/// Returns the configured repair budget.
+pub fn DecisionTurn.repair_budget(me: DecisionTurn) -> u32 {
+    me.repair_budget
+}
+
+/// Builds the initial `LlmRequest` sent for `model_name` and `input`.
+pub fn DecisionTurn.first_request(me: DecisionTurn, model_name: view str, move input: Vec<Part>) -> LlmRequest {
+    let contents: Vec<Content> = []
+    if me.instruction is .Some(instr) {
+        contents.push(Content.with_text(.System, instr))
+    }
+    contents.push(Content { role: .User, parts: input })
+    let cfg = me.config.clone()
+    cfg.response_schema = .Some(me.schema.clone())
+    LlmRequest.new(model_name, move contents).with_config(move cfg)
+}
+
+/// Computes the canonical `Receipt.digest_request` input digest for `model_name` and `input`.
+pub fn DecisionTurn.input_digest(me: DecisionTurn, model_name: view str, input: [Part]) -> str {
+    let parts: Vec<Part> = Vec.with_capacity(input.len)
+    let i: u64 = 0
+    while i < input.len {
+        parts.push(input[i].clone())
+        i += 1
+    }
+    Receipt.digest_request(me.first_request(model_name, move parts))
+}
+
+/// Attaches `receipts` under `DECISION_TURN_RECEIPTS_KEY` on `error` when `receipts` is non-empty.
+pub fn dturn_with_receipts(move error: AdkError, receipts: [Receipt]) -> AdkError {
+    if receipts.len == 0 {
+        return error
+    }
+    let items: Vec<JsonValue> = Vec.with_capacity(receipts.len)
+    let i: u64 = 0
+    while i < receipts.len {
+        items.push(receipts[i].to_json_value())
+        i += 1
+    }
+    error.with_metadata(DECISION_TURN_RECEIPTS_KEY, JsonValue.from_list(move items))
+}
+
+priv fn dturn_digested(move receipt: Receipt, request: LlmRequest) -> Receipt {
+    if receipt.input_digest.is_empty() {
+        let mut_r = receipt
+        mut_r.input_digest = Receipt.digest_request(request)
+        return mut_r
+    }
+    receipt
+}
+
+priv fn dturn_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Strips a single outer Markdown code fence (`` ```[lang]\n...\n``` ``) when present.
+pub fn unfence_turn_reply(trimmed: view str) -> str {
+    if !trimmed.starts_with("```") || !trimmed.ends_with("```") || trimmed.len() < 6 {
+        return trimmed.to_owned()
+    }
+    let inner_slice: view str = trimmed[3..trimmed.len() - 3]
+    let inner = inner_slice.to_owned()
+    let i: u64 = 0
+    while i < inner.len() && dturn_is_ascii_alnum(inner.byte(i)) {
+        i += 1
+    }
+    let after_lang: view str = inner[i..inner.len()]
+    let body = after_lang.to_owned().trim()
+    if body.contains("```") {
+        trimmed.to_owned()
+    } else {
+        body
+    }
+}
+
+priv fn dturn_line_col_at(text: view str, byte_offset: u64) -> (u64, u64) {
+    let limit = std.num.min(byte_offset, text.len())
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = 0
+    while i < limit {
+        if text.byte(i) == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    (line, col)
+}
+
+priv fn dturn_format_decode_error(unfenced: view str, bad: std.json.Bad) -> str {
+    // Never quote the reply text (prompt-injection protection): report only kind and position.
+    let (line, col) = dturn_line_col_at(unfenced, bad.at)
+    let is_valid_json = try {
+        let _ = JsonValue.parse(unfenced)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    let kind: view str = if is_valid_json {
+        "does not match the response schema"
+    } else if bad.at >= unfenced.len() {
+        "ends before its JSON does"
+    } else {
+        "is not valid JSON"
+    }
+    "the reply ${kind} (line ${line}, column ${col}); reply with only JSON for the response schema"
+}
+
+/// Decodes a model reply (raw JSON or single Markdown code fence) into `T: std.Json`.
+/// On error returns a safe repair message without quoting the reply text.
+pub fn read_turn_reply<T: std.Json>(reply: view str) -> Result<T, str> {
+    let trimmed = reply.to_owned().trim()
+    if trimmed.is_empty() {
+        return .Err("the reply held no text; reply with JSON only")
+    }
+    let unfenced = unfence_turn_reply(trimmed)
+    let decoded = try std.json.decode<T>(unfenced)
+    match decoded {
+        .Ok(val) => .Ok(val)
+        .Err(bad) => .Err(dturn_format_decode_error(unfenced, bad))
+    }
+}
+
+priv fn dturn_final_code(code: view str) -> Option<str> {
+    if code == "model.refusal" {
+        return .Some("model.refusal")
+    }
+    if code == DECISION_TURN_TRUNCATED_CODE {
+        return .Some(DECISION_TURN_TRUNCATED_CODE)
+    }
+    if code == DECISION_TURN_REJECTED_CODE {
+        return .Some(DECISION_TURN_REJECTED_CODE)
+    }
+    if code == POLICY_STOP_CODE {
+        return .Some(POLICY_STOP_CODE)
+    }
+    .None
+}
+
+priv fn dturn_refused_before_sending(category: ErrorCategory) -> bool {
+    match category {
+        .InvalidInput => true
+        .Unauthorized => true
+        .Forbidden => true
+        .NotFound => true
+        .RateLimited => true
+        .Unsupported => true
+        .ResourceExhausted => true
+        .Timeout => false
+        .Unavailable => false
+        .Cancelled => false
+        .Internal => false
+        .Conflict => false
+    }
+}
+
+priv fn dturn_receipts_of(error: AdkError) -> Vec<Receipt> {
+    let out: Vec<Receipt> = []
+    if error.details.metadata.get_view(DECISION_TURN_RECEIPTS_KEY) is .Some(v) {
+        if v.is_array() {
+            let i: u64 = 0
+            while i < v.len() {
+                if v.at_cloned(i) is .Some(elem) {
+                    let parsed_rcpt: Option<Receipt> = try { .Some(Receipt.from_json_value(elem)?) } catch { AdkError { .. } => .None }
+                    if parsed_rcpt is .Some(r) {
+                        out.push(move r)
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn dturn_journal_refused(
+    key: TurnKey,
+    category: ErrorCategory,
+    code: view str,
+    message: view str,
+    since_ms: Option<i64>,
+) -> AdkError {
+    let err = AdkError.new(.Model, category, code, message)
+        .with_metadata("turn_scope", JsonValue.from_str(key.scope))
+        .with_metadata("turn", JsonValue.from_str(key.turn))
+        .with_metadata("input_digest", JsonValue.from_str(key.input_digest))
+    if since_ms is .Some(ms) {
+        err = err.with_metadata("since", JsonValue.from_str(UtcTimestamp.from_millis(ms).to_rfc3339()))
+    }
+    err
+}
+
+priv fn dturn_replay<T: std.Json>(move record: TurnRecord) -> Receipted<T> fails { AdkError } {
+    let receipts = record.receipts
+    let repaired = record.repaired
+    let err = match record.outcome {
+        .Answered { value } => {
+            let encoded = value.encode()
+            let decoded = try std.json.decode<T>(encoded)
+            match decoded {
+                .Ok(val) => {
+                    return Receipted.new(move val, move receipts)
+                        .with_repaired(repaired)
+                        .with_replayed(true)
+                }
+                .Err(_) => AdkError.new(
+                    .Model,
+                    .Internal,
+                    DECISION_TURN_REPLAY_UNREADABLE_CODE,
+                    "the turn's recorded value no longer deserializes; it is not sent again. Name the new type's turns with new turn names",
+                )
+            }
+        }
+        .Failed { code, category, message } => {
+            let mapped_code = dturn_final_code(code) ?? "decision_turn.replayed_failure"
+            AdkError.new(.Model, category, mapped_code, message)
+                .with_metadata("recorded_code", JsonValue.from_str(code))
+        }
+    }
+    let with_flag = err.with_metadata("replayed", JsonValue.from_bool(true))
+    fail dturn_with_receipts(move with_flag, receipts.view_of())
+}
+
+priv fn dturn_record_journal_ok<T: std.Json>(
+    key: TurnKey,
+    receipted: Receipted<T>,
+    now_ms: i64,
+) -> bool needs { TurnJournal } {
+    let json_str = std.json.encode(receipted.value)
+    let parsed = try JsonValue.parse(json_str)
+    match parsed {
+        .Ok(val) => {
+            let record = TurnRecord.answered(move val, receipted.receipts.clone(), now_ms)
+                .with_repaired(receipted.repaired)
+            match (try TurnJournal.complete(key, move record)) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+        }
+        .Err(_) => {
+            match (try TurnJournal.mark_uncertain(key, now_ms)) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+        }
+    }
+}
+
+priv fn dturn_record_journal_err(
+    key: TurnKey,
+    error: AdkError,
+    now_ms: i64,
+) -> bool needs { TurnJournal } {
+    let receipts = dturn_receipts_of(error)
+    if dturn_final_code(error.code).is_some() {
+        let rep = if receipts.len() > 0 { (receipts.len() - 1).to_u32() } else { 0u32 }
+        let record = TurnRecord.failed(error, move receipts, now_ms).with_repaired(rep)
+        match (try TurnJournal.complete(key, move record)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    } else if receipts.is_empty() && dturn_refused_before_sending(error.category) {
+        match (try TurnJournal.release(key)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    } else {
+        match (try TurnJournal.mark_uncertain(key, now_ms)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+}
+
+priv fn dturn_extract_text(resp: LlmResponse) -> str {
+    let out: str = ""
+    if resp.content is .Some(c) {
+        for p in c.parts {
+            if p.text_view() is .Some(t) {
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+priv fn dturn_attempt<T: std.Json>(
+    me: DecisionTurn,
+    mut scope: Option<ModelCallScope>,
+    move input: Vec<Part>,
+    now_ms: i64,
+    validate: (T) -> Option<str>,
+) -> Receipted<T> needs { LlmService } fails { AdkError } {
+    let init_scope = std.mem.replace(mut scope, .None)
+    if init_scope is .Some(sc) {
+        let updated_sc = sc
+        updated_sc.reads_receipts = true
+        scope = .Some(updated_sc)
+    }
+    let model_name = LlmService.model_name()
+    let request = me.first_request(model_name, move input)
+    let receipts: Vec<Receipt> = Vec.with_capacity(1)
+    let repaired: u32 = 0
+    let call_seed: u64 = 1
+    loop () {
+        let requested_model = request.model.clone()
+        let draft = ReceiptDraft.new(requested_model, "", .None)
+        let taken_scope = std.mem.replace(mut scope, .None)
+        let gen_res = match taken_scope {
+            .Some(sc) => {
+                let r = try sc.generate_via_service(request, .None)
+                scope = .Some(sc)
+                r
+            }
+            .None => try LlmService.generate(request)
+        }
+        let response = match gen_res {
+            .Ok(r) => r
+            .Err(err) => {
+                let _ = draft.observe_error(err)
+                if draft.finish(call_seed, now_ms) is .Some(rcpt) {
+                    receipts.push(dturn_digested(move rcpt, request))
+                }
+                fail dturn_with_receipts(move err, receipts.view_of())
+            }
+        }
+        draft.observe(response)
+        let metered = Receipt.from_response(response.provider_metadata.clone())
+        let finish_reason = response.finish_reason
+        let reply = if response.is_partial() { "" } else { dturn_extract_text(response) }
+        let raw_receipt = match metered {
+            .Some(r) => r
+            .None => match draft.finish(call_seed, now_ms) {
+                .Some(r) => r
+                .None => Receipt.new(requested_model, "", call_seed, now_ms)
+            }
+        }
+        call_seed += 1
+        receipts.push(dturn_digested(move raw_receipt, request))
+
+        if finish_reason is .Some(fr) {
+            if fr == .Refusal || fr == .Safety {
+                let msg: view str = if fr == .Safety {
+                    "a content filter stopped the model's reply; the decision turn is not repaired. Change the input, or ask another model"
+                } else {
+                    "the model declined the decision turn; it is not repaired. Rephrase the instruction or the input, or ask another model"
+                }
+                let err = AdkError.new(.Model, .Forbidden, "model.refusal", msg)
+                    .with_metadata("finish_reason", JsonValue.from_str(fr.to_wire_name()))
+                fail dturn_with_receipts(move err, receipts.view_of())
+            }
+        }
+
+        let rejection: str = match read_turn_reply<T>(reply) {
+            .Ok(val) => match validate(val) {
+                .None => {
+                    return Receipted {
+                        value: val
+                        receipts
+                        repaired
+                        replayed: false
+                    }
+                }
+                .Some(msg) => msg
+            }
+            .Err(msg) => {
+                if finish_reason == .Some(.MaxTokens) {
+                    let err = AdkError.new(
+                        .Model,
+                        .InvalidInput,
+                        DECISION_TURN_TRUNCATED_CODE,
+                        "the model's reply was cut at the output limit before its JSON ended. Raise `max_output_tokens` with `DecisionTurn.with_config`, or ask for a shorter value",
+                    )
+                    fail dturn_with_receipts(move err, receipts.view_of())
+                }
+                msg
+            }
+        }
+
+        if repaired >= me.repair_budget {
+            let err = AdkError.new(
+                .Model,
+                .Internal,
+                DECISION_TURN_REJECTED_CODE,
+                "the model's reply was still rejected after ${repaired} repairs: ${rejection}. Raise the repair budget with `DecisionTurn.with_repair_budget`, or state the rule in the instruction",
+            )
+            fail dturn_with_receipts(move err, receipts.view_of())
+        }
+
+        repaired += 1
+        request.contents.push(Content.with_text(.Model, reply))
+        request.contents.push(Content.with_text(
+            .User,
+            "Your reply was rejected: ${rejection}\n\nReply again with only the corrected JSON, matching the response schema.",
+        ))
+    }
+}
+
+/// Runs the decision turn with an inline validator closure (no journal, unmetered).
+pub fn DecisionTurn.run_validated<T: std.Json>(
+    me: DecisionTurn,
+    move input: Vec<Part>,
+    validate: (T) -> Option<str>,
+) -> Receipted<T> needs { LlmService } fails { AdkError } {
+    if input.is_empty() {
+        fail AdkError.new(
+            .Model,
+            .InvalidInput,
+            DECISION_TURN_INVALID_INPUT_CODE,
+            "a decision turn needs input: pass at least one text, image or document part",
+        )
+    }
+    let none_scope: Option<ModelCallScope> = .None
+    dturn_attempt<T>(me, mut none_scope, move input, 0i64, validate)?
+}
+
+/// Runs the decision turn without a custom validator (no journal, unmetered).
+pub fn DecisionTurn.run<T: std.Json>(
+    me: DecisionTurn,
+    move input: Vec<Part>,
+) -> Receipted<T> needs { LlmService } fails { AdkError } {
+    me.run_validated<T>(move input, { _ => .None })?
+}
+
+/// Runs the decision turn with an inline validator metered through `scope` (no journal).
+pub fn DecisionTurn.run_validated_in_scope<T: std.Json>(
+    me: DecisionTurn,
+    mut scope: ModelCallScope,
+    move input: Vec<Part>,
+    validate: (T) -> Option<str>,
+) -> Receipted<T> needs { LlmService } fails { AdkError } {
+    if input.is_empty() {
+        fail AdkError.new(
+            .Model,
+            .InvalidInput,
+            DECISION_TURN_INVALID_INPUT_CODE,
+            "a decision turn needs input: pass at least one text, image or document part",
+        )
+    }
+    let opt: Option<ModelCallScope> = .Some(std.mem.replace(mut scope, ModelCallScope.new()))
+    let res = try dturn_attempt<T>(me, mut opt, move input, 0i64, validate)
+    if opt is .Some(sc) {
+        scope = sc
+    }
+    match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+/// Runs the decision turn without a validator metered through `scope` (no journal).
+pub fn DecisionTurn.run_in_scope<T: std.Json>(
+    me: DecisionTurn,
+    mut scope: ModelCallScope,
+    move input: Vec<Part>,
+) -> Receipted<T> needs { LlmService } fails { AdkError } {
+    me.run_validated_in_scope<T>(mut scope, move input, { _ => .None })?
+}
+
+priv fn dturn_run_journaled_core<T: std.Json>(
+    me: DecisionTurn,
+    mut scope: Option<ModelCallScope>,
+    move input: Vec<Part>,
+    now_ms: i64,
+    validate: (T) -> Option<str>,
+) -> Receipted<T> needs { LlmService, TurnJournal } fails { AdkError } {
+    if input.is_empty() {
+        fail AdkError.new(
+            .Model,
+            .InvalidInput,
+            DECISION_TURN_INVALID_INPUT_CODE,
+            "a decision turn needs input: pass at least one text, image or document part",
+        )
+    }
+    let binding = match me.journal_binding {
+        .Some(b) => b
+        .None => return dturn_attempt<T>(me, mut scope, move input, now_ms, validate)?
+    }
+    let model_name = LlmService.model_name()
+    let digest = me.input_digest(model_name, input.view_of())
+    let key = TurnKey.new(binding.scope, binding.turn, digest)
+    match TurnJournal.claim(key, now_ms)? {
+        .Fresh => ()
+        .Completed { record } => return dturn_replay<T>(move record)?
+        .DigestMismatch => {
+            fail dturn_journal_refused(
+                key,
+                .Conflict,
+                DECISION_TURN_DIGEST_MISMATCH_CODE,
+                "the turn was recorded for other input and is not sent again; name new input with a new turn",
+                .None,
+            )
+        }
+        .InFlight { since_ms } => {
+            let since_str = UtcTimestamp.from_millis(since_ms).to_rfc3339()
+            let elapsed = now_ms - since_ms
+            if elapsed < DEFAULT_TURN_LEASE_MS.to_i64() {
+                fail dturn_journal_refused(
+                    key,
+                    .Unavailable,
+                    DECISION_TURN_IN_FLIGHT_CODE,
+                    "another run claimed the turn at ${since_str} and has not finished it; retry once it has",
+                    .Some(since_ms),
+                )
+            } else {
+                fail dturn_journal_refused(
+                    key,
+                    .Conflict,
+                    DECISION_TURN_IN_FLIGHT_CODE,
+                    "the turn was claimed at ${since_str} and not finished within its lease, so the run that claimed it may have called the provider before it stopped. Check the provider's records, then record the turn with `TurnJournal.complete` or release it with `TurnJournal.release`",
+                    .Some(since_ms),
+                )
+            }
+        }
+        .Uncertain { since_ms } => {
+            let since_str = UtcTimestamp.from_millis(since_ms).to_rfc3339()
+            fail dturn_journal_refused(
+                key,
+                .Conflict,
+                DECISION_TURN_UNCERTAIN_CODE,
+                "the turn's provider call has had an unknown outcome since ${since_str}, so it is not sent again. Check the provider's records, then record the turn with `TurnJournal.complete` or release it with `TurnJournal.release`",
+                .Some(since_ms),
+            )
+        }
+    }
+    let outcome = try dturn_attempt<T>(me, mut scope, move input, now_ms, validate)
+    match outcome {
+        .Ok(receipted) => {
+            let _ = dturn_record_journal_ok<T>(key, receipted, now_ms)
+            receipted
+        }
+        .Err(err) => {
+            let _ = dturn_record_journal_err(key, err, now_ms)
+            fail err
+        }
+    }
+}
+
+/// Runs the decision turn with an inline validator and `TurnJournal` exactly-once protection.
+pub fn DecisionTurn.run_validated_journaled<T: std.Json>(
+    me: DecisionTurn,
+    move input: Vec<Part>,
+    now_ms: i64,
+    validate: (T) -> Option<str>,
+) -> Receipted<T> needs { LlmService, TurnJournal } fails { AdkError } {
+    let none_scope: Option<ModelCallScope> = .None
+    dturn_run_journaled_core<T>(me, mut none_scope, move input, now_ms, validate)?
+}
+
+/// Runs the decision turn without a custom validator using `TurnJournal` exactly-once protection.
+pub fn DecisionTurn.run_journaled<T: std.Json>(
+    me: DecisionTurn,
+    move input: Vec<Part>,
+    now_ms: i64,
+) -> Receipted<T> needs { LlmService, TurnJournal } fails { AdkError } {
+    me.run_validated_journaled<T>(move input, now_ms, { _ => .None })?
+}
+
+/// Runs the decision turn with an inline validator, `TurnJournal` replay, and `ModelCallScope` metering.
+pub fn DecisionTurn.run_validated_journaled_in_scope<T: std.Json>(
+    me: DecisionTurn,
+    mut scope: ModelCallScope,
+    move input: Vec<Part>,
+    now_ms: i64,
+    validate: (T) -> Option<str>,
+) -> Receipted<T> needs { LlmService, TurnJournal } fails { AdkError } {
+    let opt: Option<ModelCallScope> = .Some(std.mem.replace(mut scope, ModelCallScope.new()))
+    let res = try dturn_run_journaled_core<T>(me, mut opt, move input, now_ms, validate)
+    if opt is .Some(sc) {
+        scope = sc
+    }
+    match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+/// Runs the decision turn without a custom validator with `TurnJournal` replay and `ModelCallScope` metering.
+pub fn DecisionTurn.run_journaled_in_scope<T: std.Json>(
+    me: DecisionTurn,
+    mut scope: ModelCallScope,
+    move input: Vec<Part>,
+    now_ms: i64,
+) -> Receipted<T> needs { LlmService, TurnJournal } fails { AdkError } {
+    me.run_validated_journaled_in_scope<T>(mut scope, move input, now_ms, { _ => .None })?
+}

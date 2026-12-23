@@ -1,0 +1,596 @@
+/// Semaphore-based concurrency enforcement (`ToolConcurrencyManager`, `ConcurrencyPermit`),
+/// `ToolExecutionStrategy` batch partitioning, and `BatchGroup` halt tracking (`caps: []`).
+namespace badk_core
+
+/// Policy for handling excess tool calls when a concurrency limit is reached.
+@derive(Copy, Eq, Hash)
+pub enum BackpressurePolicy {
+    /// Queue excess calls until a semaphore permit becomes available (default).
+    Queue
+    /// Fail immediately with a concurrency limit error when no permit is available.
+    Fail
+}
+
+/// Returns the default `BackpressurePolicy` (`Queue`).
+pub fn BackpressurePolicy.default() -> BackpressurePolicy {
+    .Queue
+}
+
+/// Returns the lowercase wire name of `p`.
+pub fn BackpressurePolicy.as_str_view(p: BackpressurePolicy) -> view str {
+    match p {
+        .Queue => "queue"
+        .Fail => "fail"
+    }
+}
+
+/// Parses a wire name into a `BackpressurePolicy`.
+pub fn BackpressurePolicy.from_str(raw: view str) -> Option<BackpressurePolicy> {
+    match raw {
+        "queue" => .Some(.Queue)
+        "fail" => .Some(.Fail)
+        _ => .None
+    }
+}
+
+/// Configuration for tool execution concurrency limits and backpressure behavior.
+@derive(Eq)
+pub struct ToolConcurrencyConfig {
+    /// Global maximum concurrent tool calls (`None` means unlimited).
+    pub max_concurrency: Option<u64>
+    /// Per-tool concurrency overrides (takes precedence over `max_concurrency`).
+    pub per_tool: Map<str, u64>
+    /// Action taken when the applicable concurrency limit is reached.
+    pub backpressure: BackpressurePolicy
+}
+
+/// Returns an unlimited default `ToolConcurrencyConfig` with `BackpressurePolicy.Queue`.
+pub fn ToolConcurrencyConfig.default() -> ToolConcurrencyConfig {
+    ToolConcurrencyConfig {
+        max_concurrency: .None
+        per_tool: Map.new()
+        backpressure: .Queue
+    }
+}
+
+/// Sets the global maximum concurrent tool calls.
+pub fn ToolConcurrencyConfig.with_max_concurrency(
+    move c: ToolConcurrencyConfig,
+    limit: u64,
+) -> ToolConcurrencyConfig {
+    ToolConcurrencyConfig { max_concurrency: .Some(limit), ..c }
+}
+
+/// Registers a per-tool concurrency override for `tool_name`.
+pub fn ToolConcurrencyConfig.with_per_tool(
+    move c: ToolConcurrencyConfig,
+    tool_name: view str,
+    limit: u64,
+) -> ToolConcurrencyConfig {
+    let m = c.per_tool
+    m.insert(tool_name.to_owned(), limit)
+    ToolConcurrencyConfig { per_tool: m, ..c }
+}
+
+/// Sets the backpressure policy applied when limits are reached.
+pub fn ToolConcurrencyConfig.with_backpressure(
+    move c: ToolConcurrencyConfig,
+    backpressure: BackpressurePolicy,
+) -> ToolConcurrencyConfig {
+    ToolConcurrencyConfig { backpressure, ..c }
+}
+
+/// Linear permit guard that releases its acquired semaphore slot when `release` is called.
+pub linear struct ConcurrencyPermit {
+    priv global: Option<Shared<Atomic<u64>>>
+    priv per_tool: Option<Shared<Atomic<u64>>>
+}
+
+/// Returns true if this permit holds a slot on the global semaphore.
+pub fn ConcurrencyPermit.has_global(p: ConcurrencyPermit) -> bool {
+    p.global.is_some()
+}
+
+/// Returns true if this permit holds a slot on a per-tool semaphore.
+pub fn ConcurrencyPermit.has_per_tool(p: ConcurrencyPermit) -> bool {
+    p.per_tool.is_some()
+}
+
+priv fn tool_conc_sem_try_acquire(sem: Shared<Atomic<u64>>) -> bool {
+    Shared.with(sem) { a =>
+        loop (cur: u64 = Atomic.load(a, .Acquire)) {
+            if cur == 0 {
+                break false
+            }
+            let (actual, ok) = Atomic.compare_exchange(a, cur, cur - 1, .AcqRel, .Acquire)
+            if ok {
+                break true
+            }
+            continue(actual)
+        }
+    }
+}
+
+priv fn tool_conc_sem_acquire(sem: Shared<Atomic<u64>>) {
+    Shared.with(sem) { a =>
+        loop (cur: u64 = Atomic.load(a, .Acquire)) {
+            if cur == 0 {
+                continue(Atomic.load(a, .Acquire))
+            }
+            let (actual, ok) = Atomic.compare_exchange(a, cur, cur - 1, .AcqRel, .Acquire)
+            if ok {
+                break
+            }
+            continue(actual)
+        }
+    }
+}
+
+priv fn tool_conc_sem_release_one(sem: Shared<Atomic<u64>>) {
+    let _ = Shared.with(sem) { a => Atomic.fetch_add(a, 1, .Release) }
+}
+
+priv fn tool_conc_sem_available(sem: Shared<Atomic<u64>>) -> u64 {
+    Shared.with(sem) { a => Atomic.load(a, .Acquire) }
+}
+
+priv fn tool_conc_acquire_sem(
+    sem: Shared<Atomic<u64>>,
+    policy: BackpressurePolicy,
+    tool_name: view str,
+) -> () fails { AdkError } {
+    match policy {
+        .Queue => {
+            tool_conc_sem_acquire(sem)
+        }
+        .Fail => {
+            if !tool_conc_sem_try_acquire(sem) {
+                fail AdkError.tool("concurrency limit reached: ${tool_name}")
+            }
+        }
+    }
+}
+
+/// Releases the held semaphore slot(s) and drops the permit handle.
+pub fn ConcurrencyPermit.release(move p: ConcurrencyPermit) {
+    let ConcurrencyPermit { global, per_tool } = p
+    match move per_tool {
+        .Some(sem) => {
+            tool_conc_sem_release_one(sem)
+            Shared.release_atomic(move sem)
+        }
+        .None => ()
+    }
+    match move global {
+        .Some(sem) => {
+            tool_conc_sem_release_one(sem)
+            Shared.release_atomic(move sem)
+        }
+        .None => ()
+    }
+}
+
+/// Internal per-tool permit table stored inside `Shared<Mutex<...>>` so `ToolConcurrencyManager`
+/// is structurally `Shareable` across `fork` tasks while keeping the global path 100% lock-free.
+priv linear struct ToolConcurrencyPerToolTable {
+    priv names: Vec<str>
+    priv semaphores: Vec<Shared<Atomic<u64>>>
+}
+
+priv fn tool_conc_drop_table(move tbl: ToolConcurrencyPerToolTable) {
+    let ToolConcurrencyPerToolTable { names: _, semaphores } = tbl
+    Vec.drain_with(move semaphores) { move s => Shared.release_atomic(move s) }
+}
+
+priv fn tool_conc_table_lookup(
+    tbl: Shared<Mutex<ToolConcurrencyPerToolTable>>,
+    tool_name: view str,
+) -> Option<Shared<Atomic<u64>>> {
+    let target = tool_name.to_owned()
+    Shared.with_mutex(tbl) { mut inner =>
+        loop (i: u64 = 0) {
+            if i >= inner.names.len() {
+                break .None
+            }
+            if inner.names[i] == target {
+                let sems = Vec.view_linear(inner.semaphores)
+                break .Some(Shared.share(sems[i]))
+            }
+            continue(i + 1)
+        }
+    }
+}
+
+/// Shareable lock-free atomic permit manager enforcing global and per-tool concurrency limits.
+/// Structurally `Shareable` so `fork` tasks can borrow it directly without `Channel` staging.
+pub linear struct ToolConcurrencyManager {
+    priv global_semaphore: Option<Shared<Atomic<u64>>>
+    priv per_tool_table: Option<Shared<Mutex<ToolConcurrencyPerToolTable>>>
+    priv backpressure: BackpressurePolicy
+}
+
+/// Constructs a `ToolConcurrencyManager` pre-allocating global and per-tool permit counters.
+pub fn ToolConcurrencyManager.new(config: ToolConcurrencyConfig) -> ToolConcurrencyManager {
+    let global_semaphore: Option<Shared<Atomic<u64>>> = match config.max_concurrency {
+        .Some(limit) => .Some(Shared.new_atomic(limit))
+        .None => .None
+    }
+    let per_tool_table: Option<Shared<Mutex<ToolConcurrencyPerToolTable>>> = if config.per_tool.len() == 0 {
+        .None
+    } else {
+        let names: Vec<str> = []
+        let sems: Vec<Shared<Atomic<u64>>> = Vec.new_linear()
+        let keys = config.per_tool.keys_view()
+        let i: u64 = 0
+        while i < keys.len() {
+            let name: view str = keys[i]
+            if config.per_tool.get_view(name.to_owned()) is .Some(limit) {
+                names.push(name.to_owned())
+                Vec.push_linear(mut sems, Shared.new_atomic(limit))
+            }
+            i += 1
+        }
+        .Some(Shared.new_mutex(ToolConcurrencyPerToolTable { names, semaphores: sems }))
+    }
+    ToolConcurrencyManager {
+        global_semaphore
+        per_tool_table
+        backpressure: config.backpressure
+    }
+}
+
+/// Clones the shared permit handles so another concurrent owner can hold an independent reference.
+pub fn ToolConcurrencyManager.share(m: ToolConcurrencyManager) -> ToolConcurrencyManager {
+    let global_semaphore: Option<Shared<Atomic<u64>>> = match m.global_semaphore {
+        .Some(g) => .Some(Shared.share(g))
+        .None => .None
+    }
+    let per_tool_table: Option<Shared<Mutex<ToolConcurrencyPerToolTable>>> = match m.per_tool_table {
+        .Some(t) => .Some(Shared.share(t))
+        .None => .None
+    }
+    ToolConcurrencyManager {
+        global_semaphore
+        per_tool_table
+        backpressure: m.backpressure
+    }
+}
+
+/// Returns true if any global or per-tool concurrency limit is configured.
+pub fn ToolConcurrencyManager.has_limits(m: ToolConcurrencyManager) -> bool {
+    m.global_semaphore.is_some() || m.per_tool_table.is_some()
+}
+
+/// Returns the configured backpressure policy.
+pub fn ToolConcurrencyManager.backpressure(m: ToolConcurrencyManager) -> BackpressurePolicy {
+    m.backpressure
+}
+
+/// Returns the current available permits for `tool_name` (`None` if unlimited).
+pub fn ToolConcurrencyManager.available_permits(
+    m: ToolConcurrencyManager,
+    tool_name: view str,
+) -> Option<u64> {
+    if m.per_tool_table is .Some(tbl) {
+        let found = tool_conc_table_lookup(tbl, tool_name)
+        match move found {
+            .Some(sem) => {
+                let avail = tool_conc_sem_available(sem)
+                Shared.release_atomic(move sem)
+                return .Some(avail)
+            }
+            .None => ()
+        }
+    }
+    match m.global_semaphore {
+        .Some(g) => .Some(tool_conc_sem_available(g))
+        .None => .None
+    }
+}
+
+/// Attempts to acquire a `ConcurrencyPermit` for `tool_name` without blocking, regardless of
+/// `backpressure` policy. Returns `None` if no slot is immediately available.
+pub fn ToolConcurrencyManager.try_acquire(
+    m: ToolConcurrencyManager,
+    tool_name: view str,
+) -> Option<ConcurrencyPermit> {
+    if m.per_tool_table is .Some(tbl) {
+        let found = tool_conc_table_lookup(tbl, tool_name)
+        match move found {
+            .Some(sem) => {
+                if tool_conc_sem_try_acquire(sem) {
+                    return .Some(ConcurrencyPermit { global: .None, per_tool: .Some(sem) })
+                } else {
+                    Shared.release_atomic(move sem)
+                    return .None
+                }
+            }
+            .None => ()
+        }
+    }
+    match m.global_semaphore {
+        .Some(g) => {
+            if tool_conc_sem_try_acquire(g) {
+                .Some(ConcurrencyPermit { global: .Some(Shared.share(g)), per_tool: .None })
+            } else {
+                .None
+            }
+        }
+        .None => .Some(ConcurrencyPermit { global: .None, per_tool: .None })
+    }
+}
+
+/// Acquires a `ConcurrencyPermit` for `tool_name`.
+/// Per-tool overrides take precedence over the global limit; when neither is configured,
+/// succeeds immediately with an unconstrained permit.
+pub fn ToolConcurrencyManager.acquire(
+    m: ToolConcurrencyManager,
+    tool_name: view str,
+) -> ConcurrencyPermit fails { AdkError } {
+    if m.per_tool_table is .Some(tbl) {
+        let found = tool_conc_table_lookup(tbl, tool_name)
+        match move found {
+            .Some(sem) => {
+                let res = try tool_conc_acquire_sem(sem, m.backpressure, tool_name)
+                match res {
+                    .Ok(_) => return ConcurrencyPermit { global: .None, per_tool: .Some(sem) }
+                    .Err(e) => {
+                        Shared.release_atomic(move sem)
+                        fail e
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+    match m.global_semaphore {
+        .Some(g) => {
+            tool_conc_acquire_sem(g, m.backpressure, tool_name)?
+            ConcurrencyPermit { global: .Some(Shared.share(g)), per_tool: .None }
+        }
+        .None => ConcurrencyPermit { global: .None, per_tool: .None }
+    }
+}
+
+/// Executes `body` while holding a concurrency permit for `tool_name`, releasing it on exit.
+pub fn ToolConcurrencyManager.with_permit<R: ?Discard>(
+    m: ToolConcurrencyManager,
+    tool_name: view str,
+    body: () -> R fails E,
+) -> R fails { AdkError, E } {
+    let permit = m.acquire(tool_name)?
+    defer ConcurrencyPermit.release(move permit)
+    body()?
+}
+
+/// Releases all shared permit handles held by this manager.
+pub fn ToolConcurrencyManager.release(move m: ToolConcurrencyManager) {
+    let ToolConcurrencyManager { global_semaphore, per_tool_table, backpressure: _ } = m
+    match move global_semaphore {
+        .Some(g) => Shared.release_atomic(move g)
+        .None => ()
+    }
+    match move per_tool_table {
+        .Some(tbl) => Shared.release_mutex_with(move tbl) { move inner => tool_conc_drop_table(move inner) }
+        .None => ()
+    }
+}
+
+/// Lightweight scheduling metadata for one tool call in a model turn.
+@derive(Eq)
+pub struct ScheduledToolCall {
+    pub index: u64
+    pub call_id: Option<str>
+    pub tool_name: str
+    pub effect: ToolEffect
+    pub concurrency_safe: bool
+    pub batch_group: Option<BatchGroup>
+}
+
+/// Constructs a `ScheduledToolCall` from explicit fields.
+pub fn ScheduledToolCall.new(
+    index: u64,
+    move call_id: Option<str>,
+    tool_name: view str,
+    effect: ToolEffect,
+    concurrency_safe: bool,
+    move batch_group: Option<BatchGroup>,
+) -> ScheduledToolCall {
+    ScheduledToolCall {
+        index
+        call_id
+        tool_name: tool_name.to_owned()
+        effect
+        concurrency_safe
+        batch_group
+    }
+}
+
+/// Constructs a `ScheduledToolCall` from a `ToolDescriptor`.
+pub fn ScheduledToolCall.from_descriptor(
+    index: u64,
+    move call_id: Option<str>,
+    d: ToolDescriptor,
+) -> ScheduledToolCall {
+    ScheduledToolCall {
+        index
+        call_id
+        tool_name: d.name.clone()
+        effect: d.effect
+        concurrency_safe: d.concurrency_safe
+        batch_group: d.batch_group.clone()
+    }
+}
+
+/// Returns true if this scheduled call may overlap adjacent safe calls under `Auto` (`#1254`).
+pub fn ScheduledToolCall.may_overlap(c: ScheduledToolCall) -> bool {
+    let safety: ConcurrencySafety = if c.concurrency_safe { .Safe } else { .Exclusive }
+    let membership: BatchMembership = if c.batch_group.is_none() { .Independent } else { .Grouped }
+    can_overlap_auto(c.effect, safety, membership)
+}
+
+/// Ordered execution batch produced by `partition_tool_calls`.
+@derive(Eq)
+pub enum ToolExecutionBatch {
+    /// Execute one call alone, in its exact model-returned position.
+    Single { call_index: u64 }
+    /// Execute a contiguous run of calls concurrently, reassembling results in original order.
+    Concurrent { call_indices: Vec<u64> }
+}
+
+/// Returns the number of tool calls in this execution batch.
+pub fn ToolExecutionBatch.len(b: ToolExecutionBatch) -> u64 {
+    match b {
+        .Single { .. } => 1
+        .Concurrent { call_indices } => call_indices.len()
+    }
+}
+
+/// Returns true if this batch executes multiple calls concurrently.
+pub fn ToolExecutionBatch.is_concurrent(b: ToolExecutionBatch) -> bool {
+    match b {
+        .Concurrent { .. } => true
+        .Single { .. } => false
+    }
+}
+
+priv fn tool_conc_flush_run(mut out: Vec<ToolExecutionBatch>, move run: Vec<u64>) {
+    if run.is_empty() {
+        return
+    }
+    if run.len() == 1 {
+        out.push(.Single { call_index: run[0] })
+    } else {
+        out.push(.Concurrent { call_indices: run })
+    }
+}
+
+/// Partitions a turn's tool calls into ordered execution batches according to `strategy`.
+/// - `Sequential`: every call runs alone in model-returned order.
+/// - `Parallel`: explicit caller override running all calls together without inspecting metadata.
+/// - `Auto`: overlaps contiguous runs where `ReadOnly && concurrency_safe && batch_group.is_none()`,
+///   running every other call alone in its original order.
+pub fn partition_tool_calls(
+    strategy: ToolExecutionStrategy,
+    calls: [ScheduledToolCall],
+) -> Vec<ToolExecutionBatch> {
+    let n = calls.len()
+    if n == 0 {
+        return []
+    }
+    match strategy {
+        .Sequential => {
+            let out: Vec<ToolExecutionBatch> = Vec.with_capacity(n)
+            let i: u64 = 0
+            while i < n {
+                out.push(.Single { call_index: i })
+                i += 1
+            }
+            out
+        }
+        .Parallel => {
+            if n == 1 {
+                return [.Single { call_index: 0 }]
+            }
+            let idxs: Vec<u64> = Vec.with_capacity(n)
+            let i: u64 = 0
+            while i < n {
+                idxs.push(i)
+                i += 1
+            }
+            [.Concurrent { call_indices: idxs }]
+        }
+        .Auto => {
+            let out: Vec<ToolExecutionBatch> = []
+            let run: Vec<u64> = []
+            let i: u64 = 0
+            while i < n {
+                if calls[i].may_overlap() {
+                    run.push(i)
+                } else {
+                    let flushed = std.mem.replace(mut run, [])
+                    tool_conc_flush_run(mut out, move flushed)
+                    out.push(.Single { call_index: i })
+                }
+                i += 1
+            }
+            tool_conc_flush_run(mut out, move run)
+            out
+        }
+    }
+}
+
+/// Returns true if a tool response status should halt remaining calls in the same `BatchGroup`.
+/// Any status other than `None` (tool succeeded normally) or `Some(Succeeded)` halts the group.
+pub fn should_halt_batch_group(status: Option<ToolResultStatus>) -> bool {
+    match status {
+        .None => false
+        .Some(.Succeeded) => false
+        _ => true
+    }
+}
+
+/// Tracks halted sequential `BatchGroup`s within one model turn so later calls in a failed group
+/// are answered immediately with the group's `halt_text` instead of executing.
+@derive(Eq)
+pub struct BatchGroupTracker {
+    priv halted: Map<str, str>
+}
+
+/// Constructs an empty `BatchGroupTracker` for a new model turn.
+pub fn BatchGroupTracker.new() -> BatchGroupTracker {
+    BatchGroupTracker { halted: Map.new() }
+}
+
+/// Returns `Some(halt_text)` if `group` was halted by an earlier call in this turn.
+pub fn BatchGroupTracker.halt_reason(
+    t: BatchGroupTracker,
+    group: Option<BatchGroup>,
+) -> Option<str> {
+    match group {
+        .Some(g) => t.halted.get_cloned(g.name)
+        .None => .None
+    }
+}
+
+/// Returns `Some(halt_text)` if `group_name` was halted by an earlier call in this turn.
+pub fn BatchGroupTracker.halt_reason_by_name(
+    t: BatchGroupTracker,
+    group_name: view str,
+) -> Option<str> {
+    t.halted.get_cloned(group_name.to_owned())
+}
+
+/// Records whether a call belonging to `group` succeeded; the first non-succeeding call halts the group.
+pub fn BatchGroupTracker.record_outcome(
+    mut t: BatchGroupTracker,
+    group: Option<BatchGroup>,
+    succeeded: bool,
+) {
+    if !succeeded {
+        if group is .Some(g) {
+            if !t.halted.contains(g.name) {
+                t.halted.insert(g.name.clone(), g.halt_text.clone())
+            }
+        }
+    }
+}
+
+/// Records a call's optional `ToolResultStatus`, halting `group` whenever `should_halt_batch_group` holds.
+pub fn BatchGroupTracker.record_status(
+    mut t: BatchGroupTracker,
+    group: Option<BatchGroup>,
+    status: Option<ToolResultStatus>,
+) {
+    t.record_outcome(group, !should_halt_batch_group(status))
+}
+
+/// Returns true if `group_name` is currently halted for this turn.
+pub fn BatchGroupTracker.is_halted(t: BatchGroupTracker, group_name: view str) -> bool {
+    t.halted.contains(group_name.to_owned())
+}
+
+/// Returns the number of halted batch groups in this turn.
+pub fn BatchGroupTracker.halted_count(t: BatchGroupTracker) -> u64 {
+    t.halted.len()
+}

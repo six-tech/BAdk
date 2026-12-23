@@ -1,0 +1,563 @@
+/// Auto-compaction configuration, token estimation, native compaction markers,
+/// `HistoryCompactor` service seam, and `render_part_for_summary`.
+namespace badk_core
+
+/// Default threshold in estimated tokens when the model reports no context window.
+pub const DEFAULT_TOKEN_THRESHOLD: u64 = 100_000
+
+/// Default fraction of a model's context window at which compaction triggers.
+pub const DEFAULT_CONTEXT_WINDOW_FRACTION: f64 = 0.8
+
+/// Default fraction of the threshold at which background compaction begins.
+pub const DEFAULT_BACKGROUND_FRACTION: f64 = 0.7
+
+/// First line of every compaction summary produced by `compaction_summary`.
+pub const COMPACTION_SUMMARY_HEADING: str = "The earlier conversation was compacted to fit the model's context window. Summary:"
+
+/// Key a provider sets to `true` in a replay-only copy of a provider-written compaction.
+pub const NATIVE_COMPACTION_KEY: str = "adk_native_compaction"
+
+/// Key of `NativeCompactionRequest` in `GenerateContentConfig.extensions`.
+pub const NATIVE_COMPACTION_EXTENSION_KEY: str = "adk_native_compaction"
+
+/// Controls when an agent's history is compacted during a run.
+@derive(Copy, Eq)
+pub struct IntraCompactionConfig {
+    /// Whether history is compacted during a run.
+    pub enabled: bool
+    /// Fixed threshold in estimated tokens; `.None` derives it from the model's context window.
+    pub token_threshold: Option<u64>
+    /// Share of the model's context window a request may reach (`(0, 1]`; invalid values fall back to `0.8`).
+    pub context_window_fraction: f64
+    /// Most recent history entries kept verbatim (within half the threshold).
+    pub overlap_event_count: u64
+    /// Characters per token for the character-based heuristic (default: `4`).
+    pub chars_per_token: u32
+    /// Whether a provider with native compaction writes the summary instead of the runner's summarizer.
+    pub native: bool
+    /// Whether compaction runs off the critical path starting at `background_fraction`.
+    pub background: bool
+    /// Share of threshold at which background compaction starts (`(0, 1)`; invalid values fall back to `0.7`).
+    pub background_fraction: f64
+}
+
+/// Returns the default `IntraCompactionConfig` (enabled, 80% window, 10 overlap, 4 chars/token, native on).
+pub fn IntraCompactionConfig.default() -> IntraCompactionConfig {
+    IntraCompactionConfig {
+        enabled: true
+        token_threshold: .None
+        context_window_fraction: DEFAULT_CONTEXT_WINDOW_FRACTION
+        overlap_event_count: 10
+        chars_per_token: 4
+        native: true
+        background: false
+        background_fraction: DEFAULT_BACKGROUND_FRACTION
+    }
+}
+
+/// Returns a disabled `IntraCompactionConfig`.
+pub fn IntraCompactionConfig.disabled() -> IntraCompactionConfig {
+    let c = IntraCompactionConfig.default()
+    IntraCompactionConfig { enabled: false, ..c }
+}
+
+/// Returns an `IntraCompactionConfig` with a fixed token `threshold`.
+pub fn IntraCompactionConfig.at_tokens(threshold: u64) -> IntraCompactionConfig {
+    let c = IntraCompactionConfig.default()
+    IntraCompactionConfig { token_threshold: .Some(threshold), ..c }
+}
+
+/// Returns an `IntraCompactionConfig` triggering at `fraction` of the model's context window.
+pub fn IntraCompactionConfig.at_window_fraction(fraction: f64) -> IntraCompactionConfig {
+    let c = IntraCompactionConfig.default()
+    IntraCompactionConfig { context_window_fraction: fraction, ..c }
+}
+
+/// Keeps the `count` most recent history entries verbatim.
+pub fn IntraCompactionConfig.with_overlap_event_count(
+    c: IntraCompactionConfig,
+    count: u64,
+) -> IntraCompactionConfig {
+    IntraCompactionConfig { overlap_event_count: count, ..c }
+}
+
+/// Sets whether provider-native compaction is enabled.
+pub fn IntraCompactionConfig.with_native(
+    c: IntraCompactionConfig,
+    native: bool,
+) -> IntraCompactionConfig {
+    IntraCompactionConfig { native, ..c }
+}
+
+/// Enables background compaction starting once a request passes `fraction` of the threshold.
+pub fn IntraCompactionConfig.in_background(
+    c: IntraCompactionConfig,
+    fraction: f64,
+) -> IntraCompactionConfig {
+    IntraCompactionConfig { background: true, background_fraction: fraction, ..c }
+}
+
+/// Computes the threshold in estimated tokens for a model with `context_window` tokens.
+pub fn IntraCompactionConfig.threshold_for(
+    c: IntraCompactionConfig,
+    context_window: Option<u64>,
+) -> u64 {
+    if c.token_threshold is .Some(threshold) {
+        return threshold
+    }
+    let .Some(window) = context_window else {
+        return DEFAULT_TOKEN_THRESHOLD
+    }
+    let fraction = if c.context_window_fraction > 0.0 && c.context_window_fraction <= 1.0 {
+        c.context_window_fraction
+    } else {
+        DEFAULT_CONTEXT_WINDOW_FRACTION
+    }
+    (window.to_f64() * fraction).to_u64()
+}
+
+/// Computes the estimated tokens at which background compaction starts for `context_window`.
+pub fn IntraCompactionConfig.background_threshold_for(
+    c: IntraCompactionConfig,
+    context_window: Option<u64>,
+) -> u64 {
+    let fraction = if c.background_fraction > 0.0 && c.background_fraction < 1.0 {
+        c.background_fraction
+    } else {
+        DEFAULT_BACKGROUND_FRACTION
+    }
+    let base = c.threshold_for(context_window)
+    (base.to_f64() * fraction).to_u64()
+}
+
+/// Why an agent asks its run's `HistoryCompactor` to compact.
+@derive(Copy, Eq, Hash)
+pub enum CompactionTrigger {
+    /// Before a model call: compacts when the request has passed the threshold.
+    BeforeModelCall
+    /// The model rejected the request as longer than its context window.
+    ContextLimitExceeded
+}
+
+/// Request passed to `HistoryCompactor.compact`.
+@derive(Eq)
+pub struct HistoryCompactionRequest {
+    /// Contents sent ahead of history and never compacted (e.g. instructions); counted in estimates.
+    pub preamble: Vec<Content>
+    /// Conversation history that compaction may shorten.
+    pub history: Vec<Content>
+    /// Prompt tokens reported by the provider for the previous request in this run.
+    pub reported_prompt_tokens: Option<u64>
+    /// Why compaction is requested.
+    pub trigger: CompactionTrigger
+    /// Tools declared on the agent's next request.
+    pub tools: Option<ToolDeclarations>
+    /// Generation config for the agent's next request.
+    pub config: Option<GenerateContentConfig>
+}
+
+/// Constructs a `HistoryCompactionRequest` for `history` and `trigger`.
+pub fn HistoryCompactionRequest.new(
+    move history: Vec<Content>,
+    trigger: CompactionTrigger,
+) -> HistoryCompactionRequest {
+    HistoryCompactionRequest {
+        preamble: []
+        history
+        reported_prompt_tokens: .None
+        trigger
+        tools: .None
+        config: .None
+    }
+}
+
+/// Sets preamble contents (never compacted, counted toward token estimates).
+pub fn HistoryCompactionRequest.with_preamble(
+    move req: HistoryCompactionRequest,
+    move preamble: Vec<Content>,
+) -> HistoryCompactionRequest {
+    HistoryCompactionRequest { preamble, ..req }
+}
+
+/// Sets the provider-reported prompt tokens from the previous request.
+pub fn HistoryCompactionRequest.with_reported_prompt_tokens(
+    move req: HistoryCompactionRequest,
+    tokens: Option<u64>,
+) -> HistoryCompactionRequest {
+    HistoryCompactionRequest { reported_prompt_tokens: tokens, ..req }
+}
+
+/// Sets declared tools for the next model request.
+pub fn HistoryCompactionRequest.with_tools(
+    move req: HistoryCompactionRequest,
+    move tools: ToolDeclarations,
+) -> HistoryCompactionRequest {
+    HistoryCompactionRequest { tools: .Some(tools), ..req }
+}
+
+/// Sets generation configuration for the next model request.
+pub fn HistoryCompactionRequest.with_config(
+    move req: HistoryCompactionRequest,
+    move config: Option<GenerateContentConfig>,
+) -> HistoryCompactionRequest {
+    HistoryCompactionRequest { config, ..req }
+}
+
+/// Result returned when `HistoryCompactor.compact` compacts a history.
+@derive(Eq)
+pub struct CompactedHistory {
+    /// Replacement history (summary followed by kept recent turns).
+    pub history: Vec<Content>
+    /// Optional session event recording `EventActions.compaction`.
+    pub event: Option<Event>
+}
+
+/// Service seam compacting an agent's history before a model call.
+pub shareable service HistoryCompactor {
+    fn compact(
+        ctx: ExecutionContext,
+        model_name: str,
+        req: HistoryCompactionRequest,
+    ) -> Option<CompactedHistory> fails { AdkError }
+}
+
+/// Builds a compaction summary history entry as a user-role `system_notice`.
+pub fn compaction_summary(summary: view str) -> Content {
+    system_notice(compaction_summary_text(summary))
+}
+
+/// Builds the plain text of a compaction summary (`COMPACTION_SUMMARY_HEADING` + newline + `summary`).
+pub fn compaction_summary_text(summary: view str) -> str {
+    "${COMPACTION_SUMMARY_HEADING}\n${summary}"
+}
+
+/// Returns true when `content` is a provider-written native compaction turn.
+pub fn is_native_compaction(content: Content) -> bool {
+    if content.role != .Model {
+        return false
+    }
+    let i: u64 = 0
+    while i < content.parts.len() {
+        let is_flagged = match content.parts[i] {
+            .ServerToolCall { server_tool_call } => match server_tool_call.inner.get_view(NATIVE_COMPACTION_KEY) {
+                .Some(v) => v.as_bool() == .Some(true)
+                .None => false
+            }
+            .ServerToolResponse { server_tool_response } => match server_tool_response.inner.get_view(NATIVE_COMPACTION_KEY) {
+                .Some(v) => v.as_bool() == .Some(true)
+                .None => false
+            }
+            _ => false
+        }
+        if is_flagged {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Request extension asking a provider with native compaction to compact the conversation.
+@derive(Eq)
+pub struct NativeCompactionRequest {
+    /// Optional summarization prompt overriding the provider's default.
+    pub instructions: Option<str>
+}
+
+/// Constructs a `NativeCompactionRequest` using the provider's default prompt.
+pub fn NativeCompactionRequest.new() -> NativeCompactionRequest {
+    NativeCompactionRequest { instructions: .None }
+}
+
+/// Replaces the provider's summarization prompt with `instructions`.
+pub fn NativeCompactionRequest.with_instructions(
+    move req: NativeCompactionRequest,
+    instructions: view str,
+) -> NativeCompactionRequest {
+    NativeCompactionRequest { instructions: .Some(instructions.to_owned()) }
+}
+
+/// Marks `llm_req` as requesting native compaction via `config.extensions`.
+pub fn NativeCompactionRequest.apply(req: NativeCompactionRequest, mut llm_req: LlmRequest) {
+    let keys: Vec<str> = []
+    let vals: Vec<JsonValue> = []
+    if req.instructions is .Some(instr) {
+        keys.push("instructions")
+        vals.push(JsonValue.from_str(instr))
+    }
+    let ask = JsonValue.from_entries(move keys, move vals)
+    let cfg = match std.mem.replace(mut llm_req.config, .None) {
+        .Some(c) => c
+        .None => GenerateContentConfig.default()
+    }
+    cfg.extensions.insert(NATIVE_COMPACTION_EXTENSION_KEY.clone(), move ask)
+    llm_req.config = .Some(move cfg)
+}
+
+/// Reads a `NativeCompactionRequest` from `llm_req.config.extensions`, if present.
+pub fn NativeCompactionRequest.of(llm_req: LlmRequest) -> Option<NativeCompactionRequest> {
+    let .Some(cfg) = llm_req.config else {
+        return .None
+    }
+    let .Some(ask) = cfg.extensions.get_view(NATIVE_COMPACTION_EXTENSION_KEY) else {
+        return .None
+    }
+    if !ask.is_object() {
+        return .None
+    }
+    let instructions: Option<str> = match ask.inner.get_view("instructions") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    .Some(NativeCompactionRequest { instructions })
+}
+
+priv fn ascii_lowercase_str(s: view str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1
+    }
+    b.to_str() catch { std.Malformed { .. } => s.to_owned() }
+}
+
+/// Returns true when `err` is a model's refusal of a request exceeding its context window.
+pub fn is_context_limit_error(err: AdkError) -> bool {
+    if err.component != .Model || err.category != .InvalidInput {
+        return false
+    }
+    if err.code == "runner.context_overflow" {
+        return true
+    }
+    let msg = ascii_lowercase_str(err.message)
+    msg.contains("prompt is too long")
+        || msg.contains("context length")
+        || msg.contains("context_length_exceeded")
+        || msg.contains("context window")
+        || msg.contains("context limit")
+        || msg.contains("maximum context")
+        || msg.contains("too many tokens")
+        || msg.contains("input is too long")
+        || msg.contains("input too long")
+        || msg.contains("input token count")
+        || msg.contains("exceeds the maximum number of tokens")
+        || msg.contains("request payload size exceeds")
+        || msg.contains("reduce the length of the messages")
+}
+
+/// Exact JSON-encoded string length (quotes + UTF-8 bytes + escape overhead) without allocating.
+priv fn json_encoded_str_len(text: view str) -> u64 {
+    let n = text.len()
+    let extra: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' || b == '\\' || b == 8 || b == '\t' || b == '\n' || b == 12 || b == '\r' {
+            extra += 1
+        } else if b < 32 {
+            extra += 5
+        }
+        i += 1
+    }
+    2 + n + extra
+}
+
+priv fn raw_json_value_len(v: std.json.Value) -> u64 {
+    match v {
+        .Null => 4
+        .Bool { value } => if value { 4 } else { 5 }
+        .Str { value } => json_encoded_str_len(value)
+        .List { items } => {
+            let n = std.buf.len(items)
+            let total: u64 = 2 + (if n > 0 { n - 1 } else { 0 })
+            let i: u64 = 0
+            while i < n {
+                total += raw_json_value_len(std.buf.get(items, i))
+                i += 1
+            }
+            total
+        }
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let total: u64 = 2 + (if n > 0 { n - 1 } else { 0 })
+            let i: u64 = 0
+            while i < n {
+                total += json_encoded_str_len(std.buf.get(keys, i)) + 1 + raw_json_value_len(std.buf.get(values, i))
+                i += 1
+            }
+            total
+        }
+        other => {
+            if other.as_u64() is .Some(u) {
+                std.text.decimal_len(u)
+            } else if other.as_i64() is .Some(iv) {
+                std.text.i64_len(iv)
+            } else {
+                other.encode().len()
+            }
+        }
+    }
+}
+
+/// Computes the exact compact JSON byte length of `v` without allocating intermediate strings.
+pub fn estimate_json_value_len(v: JsonValue) -> u64 {
+    raw_json_value_len(v.inner)
+}
+
+priv fn estimate_resource_chars(resource: EmbeddedResource) -> u64 {
+    match resource {
+        .Text { contents } => {
+            // {"uri":...,"text":...} plus optional ,"mime_type":...
+            let total: u64 = 2 + json_encoded_str_len("uri") + 1 + json_encoded_str_len(contents.uri)
+            total += 1 + json_encoded_str_len("text") + 1 + json_encoded_str_len(contents.text)
+            if contents.mime_type is .Some(mt) {
+                total += 1 + json_encoded_str_len("mime_type") + 1 + json_encoded_str_len(mt)
+            }
+            total
+        }
+        .Blob { contents } => {
+            let total: u64 = 2 + json_encoded_str_len("uri") + 1 + json_encoded_str_len(contents.uri)
+            let n = contents.data.len()
+            let data_len: u64 = 2 + (if n > 0 { n - 1 } else { 0 })
+            let i: u64 = 0
+            while i < n {
+                data_len += std.text.decimal_len(contents.data[i].to_u64())
+                i += 1
+            }
+            total += 1 + json_encoded_str_len("data") + 1 + data_len
+            if contents.mime_type is .Some(mt) {
+                total += 1 + json_encoded_str_len("mime_type") + 1 + json_encoded_str_len(mt)
+            }
+            total
+        }
+    }
+}
+
+priv fn estimate_part_chars(part: Part) -> u64 {
+    match part {
+        .Text { text } => text.len()
+        .Thinking { thinking, .. } => thinking.len()
+        .FunctionCall { name, args, .. } => name.len() + raw_json_value_len(args.inner)
+        .FunctionResponse { function_response, .. } => {
+            function_response.name.len() + raw_json_value_len(function_response.response.inner)
+        }
+        .InlineData { .. } => 0
+        .FileData { .. } => 0
+        .ServerToolCall { server_tool_call } => raw_json_value_len(server_tool_call.inner)
+        .ServerToolResponse { server_tool_response } => raw_json_value_len(server_tool_response.inner)
+        .Resource { resource } => estimate_resource_chars(resource)
+    }
+}
+
+priv fn estimate_event_chars(ev: Event) -> u64 {
+    let chars: u64 = 0
+    if ev.llm_response.content is .Some(c) {
+        let i: u64 = 0
+        while i < c.parts.len() {
+            chars += estimate_part_chars(c.parts[i])
+            i += 1
+        }
+    }
+    if ev.actions.compaction is .Some(comp) {
+        let i: u64 = 0
+        while i < comp.compacted_content.parts.len() {
+            chars += estimate_part_chars(comp.compacted_content.parts[i])
+            i += 1
+        }
+    }
+    let delta_len = ev.actions.state_delta.len()
+    if delta_len > 0 {
+        let map_chars: u64 = 2 + (delta_len - 1)
+        ev.actions.state_delta.for_each { k, v =>
+            map_chars += json_encoded_str_len(k) + 1 + raw_json_value_len(v.inner)
+        }
+        chars += map_chars
+    }
+    chars
+}
+
+/// Estimates token count across `events` using a character-per-token heuristic.
+/// Returns `0` when `chars_per_token == 0` or `events` is empty.
+pub fn estimate_tokens(events: [Event], chars_per_token: u32) -> u64 {
+    if chars_per_token == 0 {
+        return 0
+    }
+    let total_chars: u64 = 0
+    let i: u64 = 0
+    while i < events.len {
+        total_chars += estimate_event_chars(events[i])
+        i += 1
+    }
+    total_chars / chars_per_token.to_u64()
+}
+
+/// Estimates token count across `contents` using the same heuristic as `estimate_tokens`.
+pub fn estimate_content_tokens(contents: [Content], chars_per_token: u32) -> u64 {
+    if chars_per_token == 0 {
+        return 0
+    }
+    let total_chars: u64 = 0
+    let i: u64 = 0
+    while i < contents.len {
+        let c = contents[i]
+        let j: u64 = 0
+        while j < c.parts.len() {
+            total_chars += estimate_part_chars(c.parts[j])
+            j += 1
+        }
+        i += 1
+    }
+    total_chars / chars_per_token.to_u64()
+}
+
+/// Renders `part` as a one-line string for a compaction summarizer prompt.
+/// Returns `.None` for thinking and provider-native parts (`ServerToolCall`, `ServerToolResponse`).
+pub fn render_part_for_summary(part: Part) -> Option<str> {
+    match part {
+        .Text { text } => .Some(text.clone())
+        .Thinking { .. } => .None
+        .ServerToolCall { .. } => .None
+        .ServerToolResponse { .. } => .None
+        .FunctionCall { name, args, .. } => {
+            .Some("[function call] ${name}(${args.encode()})")
+        }
+        .FunctionResponse { function_response, .. } => {
+            let rendered = "[function response] ${function_response.name}: ${function_response.response.encode()}"
+            let i: u64 = 0
+            while i < function_response.inline_data.len() {
+                rendered.push(" [inline data: ${function_response.inline_data[i].mime_type}]")
+                i += 1
+            }
+            let j: u64 = 0
+            while j < function_response.file_data.len() {
+                let fp = function_response.file_data[j]
+                rendered.push(" [file: ${fp.file_uri} (${fp.mime_type})]")
+                j += 1
+            }
+            .Some(rendered)
+        }
+        .InlineData { mime_type, data, .. } => {
+            .Some("[inline data: ${mime_type}, ${data.len()} bytes]")
+        }
+        .FileData { mime_type, file_uri, .. } => {
+            .Some("[file: ${file_uri} (${mime_type})]")
+        }
+        .Resource { resource } => match resource {
+            .Text { contents } => .Some("[resource ${contents.uri}] ${contents.text}")
+            .Blob { contents } => {
+                let mt = match contents.mime_type {
+                    .Some(m) => m.clone()
+                    .None => "application/octet-stream"
+                }
+                .Some("[resource ${contents.uri}: ${mt}, ${contents.data.len()} bytes]")
+            }
+        }
+    }
+}

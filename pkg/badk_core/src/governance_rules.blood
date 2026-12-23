@@ -1,0 +1,843 @@
+/// Held-call scanning, compaction bounds, workflow resume positions, pending-response
+/// superseding, and provider-executed built-in tool governance (`BuiltinToolGovernor`).
+namespace badk_core
+
+/// The `status` field value of a function response answering a call held for confirmation.
+pub const CONFIRMATION_PENDING_STATUS: str = "confirmation_pending"
+
+/// The JSON field recording when a held call's approval window closes (epoch milliseconds or RFC 3339).
+pub const HELD_WINDOW_FIELD: str = "expiresAt"
+
+/// The JSON field recording the exact epoch-ms window timestamp on a held response.
+pub const HELD_WINDOW_MS_FIELD: str = "expiresAtMs"
+
+/// Event-level metadata key listing built-in tools withheld from a model request.
+pub const BUILTIN_TOOLS_WITHHELD_KEY: str = "adk.builtin_tools.withheld"
+
+/// Tool origin source for provider-executed built-in tools without a registered client `Tool`.
+pub const GOVERNED_BUILTIN_TOOL_ORIGIN: str = "builtin"
+
+/// Builds the function response standing in for a call held for confirmation.
+pub fn confirmation_pending_response(reason: view str) -> JsonValue {
+    let keys: Vec<str> = ["error", "status"]
+    let vals: Vec<JsonValue> = [
+        JsonValue.from_str(reason),
+        JsonValue.from_str(CONFIRMATION_PENDING_STATUS),
+    ]
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Builds a confirmation-pending response carrying an optional window expiry (`expires_at_ms`).
+pub fn confirmation_pending_response_until(reason: view str, expires_at_ms: Option<i64>) -> JsonValue {
+    let keys: Vec<str> = ["error", "status"]
+    let vals: Vec<JsonValue> = [
+        JsonValue.from_str(reason),
+        JsonValue.from_str(CONFIRMATION_PENDING_STATUS),
+    ]
+    if expires_at_ms is .Some(at_ms) {
+        keys.push(HELD_WINDOW_MS_FIELD.clone())
+        vals.push(JsonValue.from_i64(at_ms))
+        let ts = std.time.Timestamp { ns: at_ms * 1000000 }
+        keys.push(HELD_WINDOW_FIELD.clone())
+        vals.push(JsonValue.from_str(std.time.format_rfc3339(ts)))
+    }
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Returns true when `response` is a `confirmation_pending_response`.
+pub fn is_confirmation_pending(response: JsonValue) -> bool {
+    match response.get_cloned("status") {
+        .Some(sv) => match sv.as_str_view() {
+            .Some(s) => s == CONFIRMATION_PENDING_STATUS
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Extracts the earliest recorded approval window expiry (epoch ms) for `call_id` from `history`.
+pub fn held_call_window_ms(history: [Content], call_id: view str) -> Option<i64> {
+    let earliest: Option<i64> = .None
+    let i: u64 = 0
+    while i < history.len {
+        for part in history[i].parts {
+            if part is .FunctionResponse { function_response, id: .Some(cid), .. } {
+                if cid == call_id && is_confirmation_pending(function_response.response) {
+                    let parsed_ms: Option<i64> = match function_response.response.get_cloned(HELD_WINDOW_MS_FIELD) {
+                        .Some(mv) => mv.as_i64()
+                        .None => match function_response.response.get_cloned(HELD_WINDOW_FIELD) {
+                            .Some(sv) => match sv.as_str() {
+                                .Some(raw) => try {
+                                    let ts = std.time.parse_rfc3339(raw)?
+                                    .Some(ts.ns / 1000000)
+                                } catch {
+                                    std.Malformed { .. } => .None
+                                }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                    }
+                    if parsed_ms is .Some(ms) {
+                        earliest = match earliest {
+                            .Some(cur) => .Some(std.num.min(cur, ms))
+                            .None => .Some(ms)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    earliest
+}
+
+/// A tool call held for confirmation that has not yet been answered.
+@derive(Eq)
+pub struct HeldToolCall {
+    pub request: ToolConfirmationRequest
+    pub id: Option<str>
+    pub name: str
+    pub args: JsonValue
+}
+
+priv struct ScannedHold {
+    priv call: HeldToolCall
+    priv issued_at: u64
+    priv held_at: u64
+}
+
+priv struct IssuedCallRecord {
+    priv name: str
+    priv args: JsonValue
+    priv at: u64
+}
+
+priv struct IdlessCallRecord {
+    priv invocation_id: str
+    priv name: str
+    priv args: JsonValue
+    priv at: u64
+}
+
+priv fn branch_matches(requested_branch: view str, event_branch: view str) -> bool {
+    if requested_branch.is_empty() {
+        return event_branch.is_empty()
+    }
+    if event_branch.is_empty() || event_branch == requested_branch {
+        return true
+    }
+    if requested_branch.starts_with(event_branch) && requested_branch.len() > event_branch.len() {
+        let sep = requested_branch.byte(event_branch.len())
+        return sep == '.' || sep == '/'
+    }
+    false
+}
+
+priv fn scan_held_calls(events: [Event], agent_name: view str, branch: view str) -> Vec<ScannedHold> {
+    let any_confirm = false
+    let ci: u64 = 0
+    while ci < events.len {
+        if events[ci].actions.tool_confirmation.is_some() {
+            any_confirm = true
+            break
+        }
+        ci += 1
+    }
+    if !any_confirm {
+        return []
+    }
+    let boundary: Option<i64> = .None
+    let bi = events.len
+    while bi > 0 {
+        bi -= 1
+        if events[bi].actions.compaction is .Some(comp) {
+            boundary = .Some(comp.end_timestamp_ms)
+            break
+        }
+    }
+
+    let issued: Map<str, IssuedCallRecord> = Map.new()
+    let idless: Vec<IdlessCallRecord> = []
+    let held: Vec<ScannedHold> = []
+
+    let idx: u64 = 0
+    while idx < events.len {
+        let ev = events[idx]
+        let skipped_by_boundary = match boundary {
+            .Some(end_ts) => ev.timestamp_ms <= end_ts
+            .None => false
+        }
+        if ev.is_partial()
+            || ev.actions.compaction.is_some()
+            || skipped_by_boundary
+            || !branch_matches(branch, ev.branch)
+        {
+            idx += 1
+            continue
+        }
+        let own = ev.author == agent_name
+        if !own && ev.author != "user" {
+            idx += 1
+            continue
+        }
+        if ev.llm_response.content is .Some(c) {
+            for part in c.parts {
+                match part {
+                    .FunctionCall { name, args, id, .. } => {
+                        if own {
+                            match id {
+                                .Some(cid) => {
+                                    issued.insert(
+                                        cid.clone(),
+                                        IssuedCallRecord {
+                                            name: name.clone()
+                                            args: args.clone()
+                                            at: idx
+                                        },
+                                    )
+                                }
+                                .None => {
+                                    idless.push(IdlessCallRecord {
+                                        invocation_id: ev.invocation_id.clone()
+                                        name: name.clone()
+                                        args: args.clone()
+                                        at: idx
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    .FunctionResponse { function_response, id, .. } => {
+                        if !held.is_empty() && !is_confirmation_pending(function_response.response) {
+                            let next_held: Vec<ScannedHold> = []
+                            match id {
+                                .Some(cid) => {
+                                    let answered_fp: Option<str> = match issued.get_view(cid.clone()) {
+                                        .Some(rec) => .Some(tool_call_fingerprint(rec.name, rec.args.clone()))
+                                        .None => .None
+                                    }
+                                    for h in held {
+                                        let req_id_matches = match h.call.request.function_call_id {
+                                            .Some(rid) => rid == cid
+                                            .None => false
+                                        }
+                                        let call_id_matches = match h.call.id {
+                                            .Some(hid) => hid == cid
+                                            .None => false
+                                        }
+                                        let fp_matches = match answered_fp {
+                                            .Some(afp) => afp == tool_call_fingerprint(h.call.name, h.call.args)
+                                            .None => false
+                                        }
+                                        if !req_id_matches && !call_id_matches && !fp_matches {
+                                            next_held.push(h.clone())
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    for h in held {
+                                        if h.call.id.is_some() || h.call.name != function_response.name {
+                                            next_held.push(h.clone())
+                                        }
+                                    }
+                                }
+                            }
+                            held = next_held
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        if own {
+            if ev.actions.tool_confirmation is .Some(req) {
+                let res_id: Option<str> = req.function_call_id.clone()
+                let res_name: str = req.tool_name.clone()
+                let res_args: JsonValue = req.args.clone()
+                let issued_at: u64 = idx
+                let matched_issued = false
+                if req.function_call_id is .Some(cid) {
+                    if issued.get_view(cid.clone()) is .Some(rec) {
+                        res_id = .Some(cid.clone())
+                        res_name = rec.name.clone()
+                        res_args = rec.args.clone()
+                        issued_at = rec.at
+                        matched_issued = true
+                    }
+                }
+                if !matched_issued {
+                    let j = idless.len()
+                    while j > 0 {
+                        j -= 1
+                        if idless[j].invocation_id == ev.invocation_id && idless[j].name == req.tool_name {
+                            res_id = .None
+                            res_name = idless[j].name.clone()
+                            res_args = idless[j].args.clone()
+                            issued_at = idless[j].at
+                            break
+                        }
+                    }
+                }
+                let fp = req.fingerprint()
+                let dedup: Vec<ScannedHold> = []
+                for h in held {
+                    if h.call.request.fingerprint() != fp {
+                        dedup.push(h.clone())
+                    }
+                }
+                dedup.push(ScannedHold {
+                    call: HeldToolCall {
+                        request: req.clone()
+                        id: res_id
+                        name: res_name
+                        args: res_args
+                    }
+                    issued_at
+                    held_at: idx
+                })
+                held = dedup
+            }
+        }
+        idx += 1
+    }
+    held
+}
+
+priv struct HolderKey {
+    priv agent: str
+    priv branch: str
+}
+
+priv fn has_holder_key(holders: [HolderKey], agent: view str, branch: view str) -> bool {
+    for h in holders {
+        if h.agent == agent && h.branch == branch {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_scanned_held_at(holds: [ScannedHold], held_at: u64) -> bool {
+    for existing in holds {
+        if existing.held_at == held_at {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_all_held_calls(events: [Event]) -> Vec<ScannedHold> {
+    let holders: Vec<HolderKey> = []
+    let i: u64 = 0
+    while i < events.len {
+        if events[i].actions.tool_confirmation.is_some() {
+            if !has_holder_key(holders.view_of(), events[i].author, events[i].branch) {
+                holders.push(HolderKey {
+                    agent: events[i].author.clone()
+                    branch: events[i].branch.clone()
+                })
+            }
+        }
+        i += 1
+    }
+    let out: Vec<ScannedHold> = []
+    for hk in holders {
+        let scanned = scan_held_calls(events, hk.agent, hk.branch)
+        for s in scanned {
+            if !has_scanned_held_at(out.view_of(), s.held_at) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Finds the tool calls `agent_name` holds for confirmation in `events` on `branch`.
+pub fn held_tool_calls(events: [Event], agent_name: view str, branch: view str) -> Vec<HeldToolCall> {
+    let scanned = scan_held_calls(events, agent_name, branch)
+    let out: Vec<HeldToolCall> = Vec.with_capacity(scanned.len())
+    for s in scanned {
+        out.push(s.call.clone())
+    }
+    out
+}
+
+/// Returns how many leading events of `events`, at most `end`, a compaction may cover
+/// without hiding any still-held confirmation call across any agent or branch.
+pub fn held_call_compaction_limit(events: [Event], end: u64) -> u64 {
+    let limit = std.num.min(end, events.len)
+    let all_holds = scan_all_held_calls(events)
+    let earliest: Option<i64> = .None
+    for hold in all_holds {
+        let ts = std.num.min(events[hold.issued_at].timestamp_ms, events[hold.held_at].timestamp_ms)
+        earliest = match earliest {
+            .Some(cur) => .Some(std.num.min(cur, ts))
+            .None => .Some(ts)
+        }
+    }
+    match earliest {
+        .None => limit
+        .Some(from_ts) => {
+            let i: u64 = 0
+            while i < limit {
+                if events[i].timestamp_ms >= from_ts {
+                    return i
+                }
+                i += 1
+            }
+            limit
+        }
+    }
+}
+
+priv fn branch_within(parent_branch: view str, event_branch: view str) -> bool {
+    if parent_branch.is_empty() || event_branch == parent_branch {
+        return true
+    }
+    if event_branch.starts_with(parent_branch) && event_branch.len() > parent_branch.len() {
+        return event_branch.byte(parent_branch.len()) == '.'
+    }
+    false
+}
+
+priv fn has_workflow_position(positions: [WorkflowPosition], pos: WorkflowPosition) -> bool {
+    for p in positions {
+        if p == pos {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the `WorkflowPosition`s recorded on the holds that stopped `workflow`'s last run.
+pub fn workflow_resume_positions(
+    events: [Event],
+    workflow: view str,
+    branch: view str,
+) -> Vec<WorkflowPosition> {
+    let all_holds = scan_all_held_calls(events)
+    let stopping: Vec<u64> = []
+    let wf_key = workflow.to_owned()
+    for hold in all_holds {
+        let ev = events[hold.held_at]
+        if ev.actions.workflow_positions.contains(wf_key) && branch_within(branch, ev.branch) {
+            let ran_later = false
+            let j = hold.held_at + 1
+            while j < events.len {
+                if events[j].author == ev.author && events[j].invocation_id != ev.invocation_id {
+                    ran_later = true
+                    break
+                }
+                j += 1
+            }
+            if !ran_later {
+                stopping.push(hold.held_at)
+            }
+        }
+    }
+    if stopping.is_empty() {
+        return []
+    }
+    let max_idx: u64 = 0
+    for idx in stopping {
+        if idx > max_idx {
+            max_idx = idx
+        }
+    }
+    let last_inv = events[max_idx].invocation_id.clone()
+    let held_indices: Vec<u64> = []
+    for idx in stopping {
+        if events[idx].invocation_id == last_inv {
+            held_indices.push(idx)
+        }
+    }
+    held_indices.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let positions: Vec<WorkflowPosition> = []
+    for idx in held_indices {
+        if events[idx].actions.workflow_positions.get_view(wf_key) is .Some(pos) {
+            let owned_pos = pos.to_owned()
+            if !has_workflow_position(positions.view_of(), owned_pos) {
+                positions.push(move owned_pos)
+            }
+        }
+    }
+    positions
+}
+
+/// Replaces pending confirmation responses in `history` with matching real responses in `content`.
+/// Returns any parts from `content` that did not supersede a pending slot.
+pub fn supersede_pending_responses(
+    mut history: Vec<Content>,
+    move content: Content,
+) -> Option<Content> {
+    let unplaced: Vec<Part> = []
+    for part in content.parts {
+        let placed = false
+        if part is .FunctionResponse { function_response, id, .. } {
+            let hi = history.len()
+            while hi > 0 && !placed {
+                hi -= 1
+                let pi = history[hi].parts.len()
+                while pi > 0 && !placed {
+                    pi -= 1
+                    let matched = match history[hi].parts[pi] {
+                        .FunctionResponse {
+                            function_response: pending,
+                            id: pending_id,
+                            ..
+                        } => {
+                            is_confirmation_pending(pending.response)
+                                && pending_id == id
+                                && (id.is_some() || pending.name == function_response.name)
+                        }
+                        _ => false
+                    }
+                    if matched {
+                        history[hi].parts[pi] = part.clone()
+                        placed = true
+                    }
+                }
+            }
+        }
+        if !placed {
+            unplaced.push(part.clone())
+        }
+    }
+    if unplaced.is_empty() {
+        .None
+    } else {
+        .Some(Content { role: content.role, parts: unplaced })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provider-executed built-in tools
+// ---------------------------------------------------------------------------
+
+/// Returns the provider-native definition a tool declaration carries (`x-adk-{gemini,openai,anthropic,deepseek}-tool`).
+pub fn builtin_tool_configuration(declaration: JsonValue) -> Option<JsonValue> {
+    if declaration.get_cloned("x-adk-gemini-tool") is .Some(v) {
+        return .Some(v)
+    }
+    if declaration.get_cloned("x-adk-openai-tool") is .Some(v) {
+        return .Some(v)
+    }
+    if declaration.get_cloned("x-adk-anthropic-tool") is .Some(v) {
+        return .Some(v)
+    }
+    if declaration.get_cloned("x-adk-deepseek-tool") is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Why a provider-executed built-in tool was withheld from a model request.
+@derive(Copy, Eq, Hash)
+pub enum BuiltinToolWithholding {
+    PolicyDenied
+    ApprovalRequired
+    ApprovalDenied
+    BudgetExhausted
+}
+
+/// Returns the camelCase wire name of `BuiltinToolWithholding`.
+pub fn BuiltinToolWithholding.as_str_view(me: BuiltinToolWithholding) -> view str {
+    match me {
+        .PolicyDenied => "policyDenied"
+        .ApprovalRequired => "approvalRequired"
+        .ApprovalDenied => "approvalDenied"
+        .BudgetExhausted => "budgetExhausted"
+    }
+}
+
+/// A built-in tool left out of a model request, and why.
+@derive(Eq)
+pub struct WithheldBuiltinTool {
+    pub tool_name: str
+    pub cause: BuiltinToolWithholding
+    pub reason: str
+}
+
+/// Encodes `WithheldBuiltinTool` in camelCase JSON.
+pub fn WithheldBuiltinTool.to_json_value(me: WithheldBuiltinTool) -> JsonValue {
+    let keys: Vec<str> = ["toolName", "cause", "reason"]
+    let vals: Vec<JsonValue> = [
+        JsonValue.from_str(me.tool_name),
+        JsonValue.from_str(me.cause.as_str_view()),
+        JsonValue.from_str(me.reason),
+    ]
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Metadata supplied per registered tool when running `BuiltinToolGovernor.govern`.
+@derive(Eq)
+pub struct BuiltinToolMeta {
+    pub name: str
+    pub is_builtin: bool
+    pub effect: ToolEffect
+    pub origin: Option<ToolOrigin>
+}
+
+/// Governs provider-executed built-in tools across model requests in one invocation.
+@derive(Eq)
+pub struct BuiltinToolGovernor {
+    priv decisions: Map<str, ToolConfirmationDecision>
+    priv reported: Set<str>
+}
+
+/// Creates an empty `BuiltinToolGovernor`.
+pub fn BuiltinToolGovernor.new() -> BuiltinToolGovernor {
+    BuiltinToolGovernor {
+        decisions: Map.new()
+        reported: Set.new()
+    }
+}
+
+priv fn cmp_builtin_name(a: str, b: str) -> Ordering {
+    let an = a.len()
+    let bn = b.len()
+    let m = std.num.min(an, bn)
+    let i: u64 = 0
+    while i < m {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+        i += 1
+    }
+    if an < bn { .Less } else if an > bn { .Greater } else { .Equal }
+}
+
+priv fn sha256_declaration_digest(declaration: JsonValue) -> str {
+    let bytes = std.bytes.of_str(declaration.to_canonical_str())
+    let h = std.crypto.sha256(bytes.view_of())
+    let out: str = "sha256:"
+    let i: u64 = 0
+    while i < 32 {
+        let b = h[i]
+        out.push(builtin_hex_nibble(b >> 4))
+        out.push(builtin_hex_nibble(b & 0x0F))
+        i += 1
+    }
+    out
+}
+
+priv fn builtin_hex_nibble(n: u8) -> view str {
+    match n & 0x0F {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+/// Governs built-in tools in `declarations`: removes denied, unapproved, or budget-exhausted
+/// provider-executed built-in tools and returns the sorted list of withheld tools.
+pub fn BuiltinToolGovernor.govern(
+    mut me: BuiltinToolGovernor,
+    control: GovernanceControl,
+    policy: Option<StrictestPolicy>,
+    approval_scope: ApprovalScope,
+    acting: ActingContext,
+    agent_name: view str,
+    invocation_id: view str,
+    tool_approvals: Map<str, ToolApproval>,
+    mut store: Option<InMemoryApprovalStore>,
+    tool_calls_remaining: Option<u64>,
+    mut declarations: ToolDeclarations,
+    tools: Map<str, BuiltinToolMeta>,
+    now_ms: i64,
+) -> Vec<WithheldBuiltinTool> fails { AdkError } {
+    control.check_at(now_ms)?
+    let builtins: Vec<str> = []
+    let i: u64 = 0
+    while i < declarations.len() {
+        if declarations.at_view(i) is .Some(entry) {
+            if builtin_tool_configuration(entry.schema.clone()).is_some() {
+                let is_builtin = match tools.get_view(entry.name.clone()) {
+                    .Some(meta) => meta.is_builtin
+                    .None => true
+                }
+                if is_builtin {
+                    builtins.push(entry.name.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    if builtins.is_empty() {
+        return []
+    }
+    builtins.sort_by { a, b => cmp_builtin_name(a, b) }
+    let budget_exhausted = match tool_calls_remaining {
+        .Some(rem) => rem == 0
+        .None => false
+    }
+    let withheld_names: Set<str> = Set.new()
+    let withheld: Vec<WithheldBuiltinTool> = []
+    for name in builtins {
+        let decl = match declarations.get_schema_view(name) {
+            .Some(s) => s.to_owned()
+            .None => JsonValue.null()
+        }
+        if budget_exhausted {
+            let _ = withheld_names.insert(name.clone())
+            let _ = me.reported.insert(name.clone())
+            withheld.push(WithheldBuiltinTool {
+                tool_name: name.clone()
+                cause: .BudgetExhausted
+                reason: "the run's tool-call budget has no calls left"
+            })
+            continue
+        }
+        let args = match builtin_tool_configuration(decl) {
+            .Some(cfg) => cfg
+            .None => JsonValue.null()
+        }
+        let effect: ToolEffect = match tools.get_view(name.clone()) {
+            .Some(meta) => meta.effect
+            .None => .NonIdempotent
+        }
+        let origin: ToolOrigin = match tools.get_view(name.clone()) {
+            .Some(meta) => match meta.origin {
+                .Some(o) => o.clone()
+                .None => ToolOrigin {
+                    source: GOVERNED_BUILTIN_TOOL_ORIGIN.clone()
+                    declaration_digest: sha256_declaration_digest(decl)
+                }
+            }
+            .None => ToolOrigin {
+                source: GOVERNED_BUILTIN_TOOL_ORIGIN.clone()
+                declaration_digest: sha256_declaration_digest(decl)
+            }
+        }
+        let verdict: PolicyVerdict = match policy {
+            .Some(pol) => {
+                let req = ToolPolicyRequest.new(name, args.clone())
+                    .with_effect(effect)
+                    .with_agent_name(agent_name)
+                    .with_identity(approval_scope.app_name, approval_scope.user_id, approval_scope.session_id)
+                    .with_invocation_id(invocation_id)
+                    .with_acting_context(acting.clone())
+                let pcall = PolicyCall.new().with_origin(origin.clone())
+                pol.evaluate_verdict(req, pcall)
+            }
+            .None => .Allow
+        }
+        match verdict {
+            .Allow => ()
+            .Deny { reason } => {
+                let _ = withheld_names.insert(name.clone())
+                let _ = me.reported.insert(name.clone())
+                withheld.push(WithheldBuiltinTool { tool_name: name.clone(), cause: .PolicyDenied, reason })
+            }
+            .NotNow { reason, .. } => {
+                let _ = withheld_names.insert(name.clone())
+                let _ = me.reported.insert(name.clone())
+                withheld.push(WithheldBuiltinTool { tool_name: name.clone(), cause: .PolicyDenied, reason })
+            }
+            .ReturnUnmade { note } => {
+                let _ = withheld_names.insert(name.clone())
+                let _ = me.reported.insert(name.clone())
+                withheld.push(WithheldBuiltinTool { tool_name: name.clone(), cause: .PolicyDenied, reason: note })
+            }
+            .RequireApproval { reason, .. } => {
+                let fp = governed_call_fingerprint(
+                    .Some(acting.agent.id.to_str()),
+                    .Some(origin.clone()),
+                    name,
+                    args,
+                    [],
+                )
+                let req_confirm = ToolConfirmationRequest {
+                    agent_id: acting.agent.id.to_str()
+                    tool_name: name.clone()
+                    function_call_id: .None
+                    args: args.clone()
+                    origin: .Some(origin)
+                    evidence: []
+                }
+                let dec: Option<ToolConfirmationDecision> = match me.decisions.get_view(fp.clone()) {
+                    .Some(d) => .Some(d.to_owned())
+                    .None => .None
+                }
+                if dec.is_none() {
+                    if tool_approvals.get_view(fp.clone()) is .Some(ap) {
+                        if ap.to_owned().is_live(now_ms) {
+                            dec = .Some(ap.decision)
+                        }
+                    }
+                }
+                if dec.is_none() {
+                    if std.mem.replace(mut store, .None) is .Some(s_mut) {
+                        dec = s_mut.take_decision(approval_scope, fp, now_ms)
+                        store = .Some(s_mut)
+                    }
+                }
+                match dec {
+                    .Some(d) => {
+                        me.decisions.insert(fp, d)
+                        if d == .Deny {
+                            let _ = withheld_names.insert(name.clone())
+                            let _ = me.reported.insert(name.clone())
+                            withheld.push(WithheldBuiltinTool {
+                                tool_name: name.clone()
+                                cause: .ApprovalDenied
+                                reason: "an approver denied this built-in tool"
+                            })
+                        }
+                    }
+                    .None => {
+                        if std.mem.replace(mut store, .None) is .Some(s_mut) {
+                            s_mut.record_pending_keyed(
+                                approval_scope,
+                                fp,
+                                move req_confirm,
+                                [],
+                                .Some(acting.clone()),
+                                now_ms,
+                            )
+                            store = .Some(s_mut)
+                        }
+                        let _ = withheld_names.insert(name.clone())
+                        let _ = me.reported.insert(name.clone())
+                        withheld.push(WithheldBuiltinTool {
+                            tool_name: name.clone()
+                            cause: .ApprovalRequired
+                            reason
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if withheld_names.len() > 0 {
+        let kept = ToolDeclarations.new()
+        let di: u64 = 0
+        while di < declarations.len() {
+            if declarations.at_view(di) is .Some(entry) {
+                if !withheld_names.contains(entry.name.clone()) {
+                    kept.insert(entry.name, entry.schema.clone())
+                }
+            }
+            di += 1
+        }
+        declarations = kept
+    }
+    withheld
+}

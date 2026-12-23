@@ -1,0 +1,4721 @@
+/// Approval service: policy-governed approval inbox with quorum, slot matching,
+/// delegation, escalation, expiry, optimistic CAS, audit logging, and notifications.
+namespace badk_core
+
+/// Default maximum number of requests returned by one `ApprovalRequestQuery` page.
+pub const DEFAULT_APPROVAL_PAGE: u64 = 100
+
+/// Milliseconds `tick` waits after resolution before reapplying an unapplied outcome
+/// (60 seconds), avoiding races with the decision currently applying it.
+pub const APPROVAL_REAPPLY_GRACE_MS: u64 = 60000
+
+// ---------------------------------------------------------------------------
+// Internal helpers & errors
+// ---------------------------------------------------------------------------
+
+priv fn cmp_approval_str(a: str, b: str) -> Ordering {
+    let an = a.len()
+    let bn = b.len()
+    let m = std.num.min(an, bn)
+    let i: u64 = 0
+    while i < m {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+        i += 1
+    }
+    if an < bn {
+        .Less
+    } else if an > bn {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn approval_err(category: ErrorCategory, code: view str, message: view str) -> AdkError {
+    AdkError.new(.Agent, category, code, message)
+}
+
+priv fn approval_invalid(code: view str, message: view str) -> AdkError {
+    approval_err(.InvalidInput, code, message)
+}
+
+priv fn approval_forbidden(code: view str, message: view str) -> AdkError {
+    approval_err(.Forbidden, code, message)
+}
+
+priv fn approval_conflict(code: view str, message: view str) -> AdkError {
+    approval_err(.Conflict, code, message)
+}
+
+priv fn approval_not_found(id: view str) -> AdkError {
+    approval_err(.NotFound, "approval.not_found", "no approval request '${id}'")
+}
+
+priv fn approval_version_conflict(id: view str, expected: u64, current: u64) -> AdkError {
+    approval_conflict(
+        "approval.version_conflict",
+        "approval request '${id}' is at version ${current}, not ${expected}; another decision landed first, so re-read the request and decide again",
+    )
+    .with_metadata("current_version", JsonValue.from_u64(current))
+}
+
+/// Builds the error reported when an approval store backend does not implement `operation`.
+pub fn approval_store_unsupported(operation: view str) -> AdkError {
+    approval_err(
+        .Unsupported,
+        "approval.store_unsupported",
+        "this approval store does not implement `${operation}`, which the approval service needs; use a store from badk_core or badk_session, or implement the method",
+    )
+}
+
+priv fn approval_same_party(a: SubjectRef, b: SubjectRef) -> bool {
+    a.id == b.id && (a.kind == b.kind || (a.kind != .Agent && b.kind != .Agent))
+}
+
+priv fn approval_parse_str_list_field(v: JsonValue, field: view str, code: view str) -> Vec<str> fails { AdkError } {
+    let out: Vec<str> = []
+    match v.get_cloned(field) {
+        .Some(fv) => {
+            if !fv.is_null() {
+                match fv.inner {
+                    .List { items } => {
+                        let n = std.buf.len(items)
+                        let i: u64 = 0
+                        while i < n {
+                            match std.buf.get(items, i).as_str() {
+                                .Some(s) => out.push(move s)
+                                .None => fail approval_invalid(code, "expected string element in ${field}")
+                            }
+                            i += 1
+                        }
+                    }
+                    _ => fail approval_invalid(code, "expected array for ${field}")
+                }
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+priv fn approval_str_vec_to_json(items: Vec<str>) -> JsonValue {
+    let vals: Vec<JsonValue> = Vec.with_capacity(items.len())
+    for s in items {
+        vals.push(JsonValue.from_str(s))
+    }
+    JsonValue.from_list(move vals)
+}
+
+// ---------------------------------------------------------------------------
+// Policy types
+// ---------------------------------------------------------------------------
+
+/// What an approver may do with an approval request.
+@derive(Copy, Eq, Hash)
+pub enum ApprovalAction {
+    Approve
+    Edit
+    Reject
+    Respond
+}
+
+/// Returns every `ApprovalAction` (the default set a request allows).
+pub fn ApprovalAction.all() -> Vec<ApprovalAction> {
+    [.Approve, .Edit, .Reject, .Respond]
+}
+
+/// Returns the camelCase wire name of an `ApprovalAction`.
+pub fn ApprovalAction.as_str_view(me: ApprovalAction) -> view str {
+    match me {
+        .Approve => "approve"
+        .Edit => "edit"
+        .Reject => "reject"
+        .Respond => "respond"
+    }
+}
+
+/// Parses a camelCase wire name into an `ApprovalAction`.
+pub fn ApprovalAction.from_str(raw: view str) -> Option<ApprovalAction> {
+    match raw {
+        "approve" => .Some(.Approve)
+        "edit" => .Some(.Edit)
+        "reject" => .Some(.Reject)
+        "respond" => .Some(.Respond)
+        _ => .None
+    }
+}
+
+impl std.Show for ApprovalAction {
+    fn show(a: ApprovalAction, mut s: str) {
+        s.push(a.as_str_view())
+    }
+}
+
+/// Encodes an `ApprovalAction` as a JSON string.
+pub fn ApprovalAction.to_json_value(me: ApprovalAction) -> JsonValue {
+    JsonValue.from_str(me.as_str_view())
+}
+
+/// Decodes an `ApprovalAction` from a JSON string.
+pub fn ApprovalAction.from_json_value(v: JsonValue) -> ApprovalAction fails { AdkError } {
+    let .Some(s) = v.as_str_view() else {
+        fail approval_invalid("approval.invalid_action", "expected string for ApprovalAction")
+    }
+    match ApprovalAction.from_str(s) {
+        .Some(a) => a
+        .None => fail approval_invalid("approval.invalid_action", "unknown ApprovalAction: ${s}")
+    }
+}
+
+/// How much harm the held call can do, as shown to approvers.
+@derive(Copy, Eq, Hash)
+pub enum ApprovalRisk {
+    Low
+    Medium
+    High
+    Critical
+}
+
+/// Returns the default risk (`Medium`).
+pub fn ApprovalRisk.default() -> ApprovalRisk {
+    .Medium
+}
+
+/// Returns the numeric severity rank (`0` Low .. `3` Critical).
+pub fn ApprovalRisk.rank(me: ApprovalRisk) -> u8 {
+    match me {
+        .Low => 0
+        .Medium => 1
+        .High => 2
+        .Critical => 3
+    }
+}
+
+impl std.Ord for ApprovalRisk {
+    fn cmp(a: ApprovalRisk, b: ApprovalRisk) -> Ordering {
+        let ra = a.rank()
+        let rb = b.rank()
+        if ra < rb {
+            .Less
+        } else if ra > rb {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    fn unordered(a: ApprovalRisk) -> bool {
+        let _ = a
+        false
+    }
+}
+
+/// Returns the camelCase wire name of an `ApprovalRisk`.
+pub fn ApprovalRisk.as_str_view(me: ApprovalRisk) -> view str {
+    match me {
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .Critical => "critical"
+    }
+}
+
+/// Parses a wire name into an `ApprovalRisk`.
+pub fn ApprovalRisk.from_str(raw: view str) -> Option<ApprovalRisk> {
+    match raw {
+        "low" => .Some(.Low)
+        "medium" => .Some(.Medium)
+        "high" => .Some(.High)
+        "critical" => .Some(.Critical)
+        _ => .None
+    }
+}
+
+impl std.Show for ApprovalRisk {
+    fn show(r: ApprovalRisk, mut s: str) {
+        s.push(r.as_str_view())
+    }
+}
+
+/// Encodes an `ApprovalRisk` as a JSON string.
+pub fn ApprovalRisk.to_json_value(me: ApprovalRisk) -> JsonValue {
+    JsonValue.from_str(me.as_str_view())
+}
+
+/// Decodes an `ApprovalRisk` from a JSON string.
+pub fn ApprovalRisk.from_json_value(v: JsonValue) -> ApprovalRisk fails { AdkError } {
+    let .Some(s) = v.as_str_view() else {
+        fail approval_invalid("approval.invalid_risk", "expected string for ApprovalRisk")
+    }
+    match ApprovalRisk.from_str(s) {
+        .Some(r) => r
+        .None => fail approval_invalid("approval.invalid_risk", "unknown ApprovalRisk: ${s}")
+    }
+}
+
+/// Who may approve: a named human, an arbitrary subject, every member of a group, or any subject.
+@derive(Eq, Hash)
+pub enum ApproverSelector {
+    Human { id: str }
+    Subject { subject: SubjectRef }
+    Group { group: str }
+    Any
+}
+
+/// Selects the human with `id`.
+pub fn ApproverSelector.human(id: view str) -> ApproverSelector {
+    .Human { id: id.to_owned() }
+}
+
+/// Selects an arbitrary `SubjectRef` (normalizing `SubjectKind.Human` to `.Human`).
+pub fn ApproverSelector.subject(move subject: SubjectRef) -> ApproverSelector {
+    if subject.kind == .Human {
+        .Human { id: subject.id }
+    } else {
+        .Subject { subject }
+    }
+}
+
+/// Selects every member of `group`.
+pub fn ApproverSelector.group(group: view str) -> ApproverSelector {
+    .Group { group: group.to_owned() }
+}
+
+/// Returns true if `subject`, a member of `groups`, is selected by `me`.
+pub fn ApproverSelector.matches(me: ApproverSelector, subject: SubjectRef, groups: [str]) -> bool {
+    match me {
+        .Human { id } => subject.kind == .Human && subject.id == id
+        .Subject { subject: selected } => selected == subject
+        .Group { group } => {
+            let i: u64 = 0
+            while i < groups.len {
+                if groups[i] == group {
+                    return true
+                }
+                i += 1
+            }
+            false
+        }
+        .Any => true
+    }
+}
+
+/// Encodes an `ApproverSelector` in camelCase JSON.
+pub fn ApproverSelector.to_json_value(me: ApproverSelector) -> JsonValue {
+    match me {
+        .Human { id } => JsonValue.from_entries(["subject"], [SubjectRef.human(id).to_json_value()])
+        .Subject { subject } => JsonValue.from_entries(["subject"], [subject.to_json_value()])
+        .Group { group } => JsonValue.from_entries(["group"], [JsonValue.from_str(group)])
+        .Any => JsonValue.from_str("any")
+    }
+}
+
+/// Decodes an `ApproverSelector` from camelCase JSON.
+pub fn ApproverSelector.from_json_value(v: JsonValue) -> ApproverSelector fails { AdkError } {
+    if v.as_str_view() is .Some(s) {
+        if s == "any" {
+            return .Any
+        }
+        fail approval_invalid("approval.invalid_selector", "unknown ApproverSelector string: ${s}")
+    }
+    if v.get_cloned("subject") is .Some(sv) {
+        let subj = SubjectRef.from_json_value(sv)?
+        return ApproverSelector.subject(move subj)
+    }
+    if v.get_cloned("human") is .Some(hv) {
+        let .Some(id) = hv.as_str() else {
+            fail approval_invalid("approval.invalid_selector", "expected string for human selector")
+        }
+        return .Human { id }
+    }
+    if v.get_cloned("group") is .Some(gv) {
+        let .Some(group) = gv.as_str() else {
+            fail approval_invalid("approval.invalid_selector", "expected string for group selector")
+        }
+        return .Group { group }
+    }
+    fail approval_invalid("approval.invalid_selector", "invalid ApproverSelector JSON")
+}
+
+/// One escalation step: once `after_ms` has passed since creation, `approvers` become eligible too.
+@derive(Eq)
+pub struct EscalationStep {
+    pub after_ms: u64
+    pub approvers: Vec<ApproverSelector>
+}
+
+/// Creates an `EscalationStep` firing `after_ms` milliseconds after request creation.
+pub fn EscalationStep.new(after_ms: u64, move approvers: Vec<ApproverSelector>) -> EscalationStep {
+    EscalationStep { after_ms, approvers }
+}
+
+/// Encodes an `EscalationStep` in camelCase JSON (`afterMs`, `approvers`).
+pub fn EscalationStep.to_json_value(me: EscalationStep) -> JsonValue {
+    let items: Vec<JsonValue> = Vec.with_capacity(me.approvers.len())
+    for sel in me.approvers {
+        items.push(sel.to_json_value())
+    }
+    JsonValue.from_entries(
+        ["afterMs", "approvers"],
+        [JsonValue.from_u64(me.after_ms), JsonValue.from_list(move items)],
+    )
+}
+
+/// Decodes an `EscalationStep` from camelCase JSON (accepting `afterMs`/`approvers` and upstream `afterSecs`/`to`).
+pub fn EscalationStep.from_json_value(v: JsonValue) -> EscalationStep fails { AdkError } {
+    let after_ms: u64 = match v.get_cloned("afterMs") {
+        .Some(av) => match av.as_u64() {
+            .Some(ms) => ms
+            .None => fail approval_invalid("approval.invalid_policy", "expected u64 for afterMs")
+        }
+        .None => match v.get_cloned("afterSecs") {
+            .Some(sv) => match sv.as_u64() {
+                .Some(secs) => secs * 1000
+                .None => fail approval_invalid("approval.invalid_policy", "expected u64 for afterSecs")
+            }
+            .None => fail approval_invalid("approval.invalid_policy", "missing escalation afterMs")
+        }
+    }
+    let list_val = match v.get_cloned("approvers") {
+        .Some(av) => av
+        .None => match v.get_cloned("to") {
+            .Some(tv) => tv
+            .None => JsonValue.empty_array()
+        }
+    }
+    let approvers: Vec<ApproverSelector> = []
+    match list_val.inner {
+        .List { items } => {
+            let n = std.buf.len(items)
+            let i: u64 = 0
+            while i < n {
+                let item = JsonValue.from_raw(std.buf.get(items, i).clone())
+                approvers.push(ApproverSelector.from_json_value(item)?)
+                i += 1
+            }
+        }
+        _ => fail approval_invalid("approval.invalid_policy", "expected array for escalation approvers")
+    }
+    EscalationStep { after_ms, approvers }
+}
+
+/// What happens to a pending request when its expiry passes without resolution.
+@derive(Copy, Eq, Hash)
+pub enum ExpiryAction {
+    Expire
+    Reject
+    Escalate
+}
+
+/// Returns the default `ExpiryAction` (`Expire`).
+pub fn ExpiryAction.default() -> ExpiryAction {
+    .Expire
+}
+
+/// Returns the camelCase wire name of an `ExpiryAction`.
+pub fn ExpiryAction.as_str_view(me: ExpiryAction) -> view str {
+    match me {
+        .Expire => "expire"
+        .Reject => "reject"
+        .Escalate => "escalate"
+    }
+}
+
+/// Parses a wire name into an `ExpiryAction` (accepting upstream `"deny"` as `.Expire`).
+pub fn ExpiryAction.from_str(raw: view str) -> Option<ExpiryAction> {
+    match raw {
+        "expire" => .Some(.Expire)
+        "deny" => .Some(.Expire)
+        "reject" => .Some(.Reject)
+        "escalate" => .Some(.Escalate)
+        _ => .None
+    }
+}
+
+impl std.Show for ExpiryAction {
+    fn show(e: ExpiryAction, mut s: str) {
+        s.push(e.as_str_view())
+    }
+}
+
+/// Encodes an `ExpiryAction` as a JSON string.
+pub fn ExpiryAction.to_json_value(me: ExpiryAction) -> JsonValue {
+    JsonValue.from_str(me.as_str_view())
+}
+
+/// Decodes an `ExpiryAction` from a JSON string.
+pub fn ExpiryAction.from_json_value(v: JsonValue) -> ExpiryAction fails { AdkError } {
+    let .Some(s) = v.as_str_view() else {
+        fail approval_invalid("approval.invalid_policy", "expected string for ExpiryAction")
+    }
+    match ExpiryAction.from_str(s) {
+        .Some(a) => a
+        .None => fail approval_invalid("approval.invalid_policy", "unknown ExpiryAction: ${s}")
+    }
+}
+
+/// Who must approve a request, how many distinct approvers or slots it requires,
+/// whether self-approval is allowed, and how it escalates and expires.
+@derive(Eq)
+pub struct ApprovalPolicy {
+    pub approvers: Vec<ApproverSelector>
+    pub slots: Vec<ApproverSelector>
+    pub quorum: u32
+    pub allow_self_approval: bool
+    pub escalations: Vec<EscalationStep>
+    pub ttl_ms: Option<u64>
+    pub on_expiry: ExpiryAction
+}
+
+/// Creates a policy needing 1 approval from `approvers`, forbidding self-approval,
+/// with no slots, escalation, or TTL.
+pub fn ApprovalPolicy.new(move approvers: Vec<ApproverSelector>) -> ApprovalPolicy {
+    ApprovalPolicy {
+        approvers
+        slots: []
+        quorum: 1
+        allow_self_approval: false
+        escalations: []
+        ttl_ms: .None
+        on_expiry: .Expire
+    }
+}
+
+/// Creates a policy needing one distinct approver for each of `slots`, forbidding self-approval,
+/// with quorum set to `max(slots.len(), 1)`.
+pub fn ApprovalPolicy.for_slots(move slots: Vec<ApproverSelector>) -> ApprovalPolicy {
+    let n = slots.len()
+    let quorum: u32 = if n == 0 {
+        1
+    } else if n > 4294967295 {
+        4294967295
+    } else {
+        n.to_u32()
+    }
+    ApprovalPolicy {
+        approvers: []
+        slots
+        quorum
+        allow_self_approval: false
+        escalations: []
+        ttl_ms: .None
+        on_expiry: .Expire
+    }
+}
+
+/// Appends required distinct-approver slots to the policy.
+pub fn ApprovalPolicy.with_slots(
+    move me: ApprovalPolicy,
+    move more_slots: Vec<ApproverSelector>,
+) -> ApprovalPolicy {
+    let slots = me.slots
+    slots.append_move(move more_slots)
+    ApprovalPolicy {
+        approvers: me.approvers
+        slots
+        quorum: me.quorum
+        allow_self_approval: me.allow_self_approval
+        escalations: me.escalations
+        ttl_ms: me.ttl_ms
+        on_expiry: me.on_expiry
+    }
+}
+
+/// Requires `quorum` distinct approvals.
+pub fn ApprovalPolicy.with_quorum(move me: ApprovalPolicy, quorum: u32) -> ApprovalPolicy {
+    ApprovalPolicy {
+        approvers: me.approvers
+        slots: me.slots
+        quorum
+        allow_self_approval: me.allow_self_approval
+        escalations: me.escalations
+        ttl_ms: me.ttl_ms
+        on_expiry: me.on_expiry
+    }
+}
+
+/// Allows the requester or acting agent to approve their own call.
+pub fn ApprovalPolicy.allow_self_approval(move me: ApprovalPolicy) -> ApprovalPolicy {
+    ApprovalPolicy {
+        approvers: me.approvers
+        slots: me.slots
+        quorum: me.quorum
+        allow_self_approval: true
+        escalations: me.escalations
+        ttl_ms: me.ttl_ms
+        on_expiry: me.on_expiry
+    }
+}
+
+/// Forbids the requester or acting agent from approving their own call.
+pub fn ApprovalPolicy.forbid_self_approval(move me: ApprovalPolicy) -> ApprovalPolicy {
+    ApprovalPolicy {
+        approvers: me.approvers
+        slots: me.slots
+        quorum: me.quorum
+        allow_self_approval: false
+        escalations: me.escalations
+        ttl_ms: me.ttl_ms
+        on_expiry: me.on_expiry
+    }
+}
+
+/// Appends an escalation step that fires `after_ms` milliseconds after creation.
+pub fn ApprovalPolicy.escalate_after(
+    move me: ApprovalPolicy,
+    after_ms: u64,
+    move approvers: Vec<ApproverSelector>,
+) -> ApprovalPolicy {
+    let escalations = me.escalations
+    escalations.push(EscalationStep { after_ms, approvers })
+    ApprovalPolicy {
+        approvers: me.approvers
+        slots: me.slots
+        quorum: me.quorum
+        allow_self_approval: me.allow_self_approval
+        escalations
+        ttl_ms: me.ttl_ms
+        on_expiry: me.on_expiry
+    }
+}
+
+/// Sets the time-to-live (in milliseconds) for submitted requests carrying no explicit expiry.
+pub fn ApprovalPolicy.expires_after(move me: ApprovalPolicy, ttl_ms: u64) -> ApprovalPolicy {
+    ApprovalPolicy {
+        approvers: me.approvers
+        slots: me.slots
+        quorum: me.quorum
+        allow_self_approval: me.allow_self_approval
+        escalations: me.escalations
+        ttl_ms: .Some(ttl_ms)
+        on_expiry: me.on_expiry
+    }
+}
+
+/// Sets the action taken when a pending request expires.
+pub fn ApprovalPolicy.with_on_expiry(move me: ApprovalPolicy, on_expiry: ExpiryAction) -> ApprovalPolicy {
+    ApprovalPolicy {
+        approvers: me.approvers
+        slots: me.slots
+        quorum: me.quorum
+        allow_self_approval: me.allow_self_approval
+        escalations: me.escalations
+        ttl_ms: me.ttl_ms
+        on_expiry
+    }
+}
+
+/// Validates that the policy can be satisfied (`approval.invalid_policy` on failure).
+pub fn ApprovalPolicy.validate(me: ApprovalPolicy) -> () fails { AdkError } {
+    if me.approvers.is_empty() && me.slots.is_empty() {
+        fail approval_invalid("approval.invalid_policy", "an approval policy needs approvers or slots")
+    }
+    if me.quorum == 0 {
+        fail approval_invalid("approval.invalid_policy", "an approval quorum must be at least 1")
+    }
+    let i: u64 = 1
+    while i < me.escalations.len() {
+        if me.escalations[i - 1].after_ms > me.escalations[i].after_ms {
+            fail approval_invalid(
+                "approval.invalid_policy",
+                "escalation steps must be ordered by their `after` delay",
+            )
+        }
+        i += 1
+    }
+}
+
+/// Encodes an `ApprovalPolicy` in camelCase JSON.
+pub fn ApprovalPolicy.to_json_value(me: ApprovalPolicy) -> JsonValue {
+    let approver_vals: Vec<JsonValue> = Vec.with_capacity(me.approvers.len())
+    for a in me.approvers {
+        approver_vals.push(a.to_json_value())
+    }
+    let keys: Vec<str> = ["approvers"]
+    let vals: Vec<JsonValue> = [JsonValue.from_list(move approver_vals)]
+    if !me.slots.is_empty() {
+        let slot_vals: Vec<JsonValue> = Vec.with_capacity(me.slots.len())
+        for sl in me.slots {
+            slot_vals.push(sl.to_json_value())
+        }
+        keys.push("slots")
+        vals.push(JsonValue.from_list(move slot_vals))
+    }
+    keys.push("quorum")
+    vals.push(JsonValue.from_u64(me.quorum.to_u64()))
+    keys.push("allowSelfApproval")
+    vals.push(JsonValue.from_bool(me.allow_self_approval))
+    if !me.escalations.is_empty() {
+        let esc_vals: Vec<JsonValue> = Vec.with_capacity(me.escalations.len())
+        for step in me.escalations {
+            esc_vals.push(step.to_json_value())
+        }
+        keys.push("escalations")
+        vals.push(JsonValue.from_list(move esc_vals))
+    }
+    keys.push("onExpiry")
+    vals.push(me.on_expiry.to_json_value())
+    if me.ttl_ms is .Some(ttl) {
+        keys.push("ttlMs")
+        vals.push(JsonValue.from_u64(ttl))
+    }
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes an `ApprovalPolicy` from camelCase JSON (accepting both Blood and upstream key names).
+pub fn ApprovalPolicy.from_json_value(v: JsonValue) -> ApprovalPolicy fails { AdkError } {
+    let approvers: Vec<ApproverSelector> = []
+    if v.get_cloned("approvers") is .Some(av) {
+        if !av.is_null() {
+            match av.inner {
+                .List { items } => {
+                    let n = std.buf.len(items)
+                    let i: u64 = 0
+                    while i < n {
+                        let item = JsonValue.from_raw(std.buf.get(items, i).clone())
+                        approvers.push(ApproverSelector.from_json_value(item)?)
+                        i += 1
+                    }
+                }
+                _ => fail approval_invalid("approval.invalid_policy", "expected array for approvers")
+            }
+        }
+    }
+    let slots: Vec<ApproverSelector> = []
+    if v.get_cloned("slots") is .Some(sv) {
+        if !sv.is_null() {
+            match sv.inner {
+                .List { items } => {
+                    let n = std.buf.len(items)
+                    let i: u64 = 0
+                    while i < n {
+                        let item = JsonValue.from_raw(std.buf.get(items, i).clone())
+                        slots.push(ApproverSelector.from_json_value(item)?)
+                        i += 1
+                    }
+                }
+                _ => fail approval_invalid("approval.invalid_policy", "expected array for slots")
+            }
+        }
+    }
+    let quorum: u32 = match v.get_cloned("quorum") {
+        .Some(qv) => match qv.as_u64() {
+            .Some(q) => q.to_u32()
+            .None => fail approval_invalid("approval.invalid_policy", "expected u32 for quorum")
+        }
+        .None => 1
+    }
+    let allow_self: bool = match v.get_cloned("allowSelfApproval") {
+        .Some(bv) => match bv.as_bool() {
+            .Some(b) => b
+            .None => fail approval_invalid("approval.invalid_policy", "expected bool for allowSelfApproval")
+        }
+        .None => match v.get_cloned("forbidSelfApproval") {
+            .Some(fv) => match fv.as_bool() {
+                .Some(forbid) => !forbid
+                .None => fail approval_invalid("approval.invalid_policy", "expected bool for forbidSelfApproval")
+            }
+            .None => false
+        }
+    }
+    let escalations: Vec<EscalationStep> = []
+    let esc_field: Option<JsonValue> = match v.get_cloned("escalations") {
+        .Some(ev) => .Some(ev)
+        .None => v.get_cloned("escalation")
+    }
+    if esc_field is .Some(ev) {
+        if !ev.is_null() {
+            match ev.inner {
+                .List { items } => {
+                    let n = std.buf.len(items)
+                    let i: u64 = 0
+                    while i < n {
+                        let item = JsonValue.from_raw(std.buf.get(items, i).clone())
+                        escalations.push(EscalationStep.from_json_value(item)?)
+                        i += 1
+                    }
+                }
+                _ => fail approval_invalid("approval.invalid_policy", "expected array for escalations")
+            }
+        }
+    }
+    let on_expiry: ExpiryAction = match v.get_cloned("onExpiry") {
+        .Some(ov) => if ov.is_null() { .Expire } else { ExpiryAction.from_json_value(ov)? }
+        .None => .Expire
+    }
+    let ttl_ms: Option<u64> = match v.get_cloned("ttlMs") {
+        .Some(tv) => if tv.is_null() {
+            .None
+        } else {
+            match tv.as_u64() {
+                .Some(ms) => .Some(ms)
+                .None => fail approval_invalid("approval.invalid_policy", "expected u64 for ttlMs")
+            }
+        }
+        .None => match v.get_cloned("expiresAfterSecs") {
+            .Some(sv) => if sv.is_null() {
+                .None
+            } else {
+                match sv.as_u64() {
+                    .Some(secs) => .Some(secs * 1000)
+                    .None => fail approval_invalid("approval.invalid_policy", "expected u64 for expiresAfterSecs")
+                }
+            }
+            .None => .None
+        }
+    }
+    ApprovalPolicy {
+        approvers
+        slots
+        quorum
+        allow_self_approval: allow_self
+        escalations
+        ttl_ms
+        on_expiry
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Requests and decisions
+// ---------------------------------------------------------------------------
+
+/// Lifecycle state of an `ApprovalRequest`.
+@derive(Copy, Eq, Hash)
+pub enum ApprovalState {
+    Pending
+    Approved
+    Edited
+    Rejected
+    Responded
+    Expired
+    Cancelled
+}
+
+/// Returns every `ApprovalState`.
+pub fn ApprovalState.all() -> Vec<ApprovalState> {
+    [.Pending, .Approved, .Edited, .Rejected, .Responded, .Expired, .Cancelled]
+}
+
+/// Returns the camelCase wire name of an `ApprovalState`.
+pub fn ApprovalState.as_str_view(me: ApprovalState) -> view str {
+    match me {
+        .Pending => "pending"
+        .Approved => "approved"
+        .Edited => "edited"
+        .Rejected => "rejected"
+        .Responded => "responded"
+        .Expired => "expired"
+        .Cancelled => "cancelled"
+    }
+}
+
+/// Parses a wire name into an `ApprovalState`.
+pub fn ApprovalState.from_str(raw: view str) -> Option<ApprovalState> {
+    match raw {
+        "pending" => .Some(.Pending)
+        "approved" => .Some(.Approved)
+        "edited" => .Some(.Edited)
+        "rejected" => .Some(.Rejected)
+        "responded" => .Some(.Responded)
+        "expired" => .Some(.Expired)
+        "cancelled" => .Some(.Cancelled)
+        _ => .None
+    }
+}
+
+/// Returns true if no further decision can change the request.
+pub fn ApprovalState.is_terminal(me: ApprovalState) -> bool {
+    me != .Pending
+}
+
+impl std.Show for ApprovalState {
+    fn show(st: ApprovalState, mut s: str) {
+        s.push(st.as_str_view())
+    }
+}
+
+/// Encodes an `ApprovalState` as a JSON string.
+pub fn ApprovalState.to_json_value(me: ApprovalState) -> JsonValue {
+    JsonValue.from_str(me.as_str_view())
+}
+
+/// Decodes an `ApprovalState` from a JSON string.
+pub fn ApprovalState.from_json_value(v: JsonValue) -> ApprovalState fails { AdkError } {
+    let .Some(s) = v.as_str_view() else {
+        fail approval_invalid("approval.invalid_state", "expected string for ApprovalState")
+    }
+    match ApprovalState.from_str(s) {
+        .Some(st) => st
+        .None => fail approval_invalid("approval.invalid_state", "unknown ApprovalState: ${s}")
+    }
+}
+
+/// One approver's decision recorded on an `ApprovalRequest`.
+@derive(Eq)
+pub struct ApprovalDecision {
+    pub approver: SubjectRef
+    pub action: ApprovalAction
+    pub groups: Vec<str>
+    pub via: Option<SubjectRef>
+    pub authority_groups: Vec<str>
+    pub reason: Option<str>
+    pub edited_args: Option<JsonValue>
+    pub response: Option<str>
+    pub decided_at_ms: i64
+}
+
+priv fn approval_make_decision(move approver: SubjectRef, action: ApprovalAction) -> ApprovalDecision {
+    ApprovalDecision {
+        approver
+        action
+        groups: []
+        via: .None
+        authority_groups: []
+        reason: .None
+        edited_args: .None
+        response: .None
+        decided_at_ms: 0
+    }
+}
+
+/// Creates an `Approve` decision by `approver`.
+pub fn ApprovalDecision.approve(move approver: SubjectRef) -> ApprovalDecision {
+    approval_make_decision(move approver, .Approve)
+}
+
+/// Creates an `Edit` decision by `approver` carrying substituted `args`.
+pub fn ApprovalDecision.edit(move approver: SubjectRef, move args: JsonValue) -> ApprovalDecision {
+    let d = approval_make_decision(move approver, .Edit)
+    ApprovalDecision {
+        approver: d.approver
+        action: d.action
+        groups: d.groups
+        via: d.via
+        authority_groups: d.authority_groups
+        reason: d.reason
+        edited_args: .Some(args)
+        response: d.response
+        decided_at_ms: d.decided_at_ms
+    }
+}
+
+/// Creates a `Reject` decision by `approver` with `reason`.
+pub fn ApprovalDecision.reject(move approver: SubjectRef, reason: view str) -> ApprovalDecision {
+    let d = approval_make_decision(move approver, .Reject)
+    let r: Option<str> = if reason.is_empty() { .None } else { .Some(reason.to_owned()) }
+    ApprovalDecision {
+        approver: d.approver
+        action: d.action
+        groups: d.groups
+        via: d.via
+        authority_groups: d.authority_groups
+        reason: r
+        edited_args: d.edited_args
+        response: d.response
+        decided_at_ms: d.decided_at_ms
+    }
+}
+
+/// Creates a `Respond` decision by `approver` reporting `response` to the model instead of running the call.
+pub fn ApprovalDecision.respond(move approver: SubjectRef, response: view str) -> ApprovalDecision {
+    let d = approval_make_decision(move approver, .Respond)
+    ApprovalDecision {
+        approver: d.approver
+        action: d.action
+        groups: d.groups
+        via: d.via
+        authority_groups: d.authority_groups
+        reason: .Some(response.to_owned())
+        edited_args: d.edited_args
+        response: .Some(response.to_owned())
+        decided_at_ms: d.decided_at_ms
+    }
+}
+
+/// Sets the groups asserted for the approver.
+pub fn ApprovalDecision.with_groups(
+    move me: ApprovalDecision,
+    move groups: Vec<str>,
+) -> ApprovalDecision {
+    ApprovalDecision {
+        approver: me.approver
+        action: me.action
+        groups
+        via: me.via
+        authority_groups: me.authority_groups
+        reason: me.reason
+        edited_args: me.edited_args
+        response: me.response
+        decided_at_ms: me.decided_at_ms
+    }
+}
+
+/// Sets the authority groups established for slot matching.
+pub fn ApprovalDecision.with_authority_groups(
+    move me: ApprovalDecision,
+    move authority_groups: Vec<str>,
+) -> ApprovalDecision {
+    ApprovalDecision {
+        approver: me.approver
+        action: me.action
+        groups: me.groups
+        via: me.via
+        authority_groups
+        reason: me.reason
+        edited_args: me.edited_args
+        response: me.response
+        decided_at_ms: me.decided_at_ms
+    }
+}
+
+/// Marks the decision as acting under a delegation from `delegator`.
+pub fn ApprovalDecision.via(
+    move me: ApprovalDecision,
+    move delegator: SubjectRef,
+) -> ApprovalDecision {
+    ApprovalDecision {
+        approver: me.approver
+        action: me.action
+        groups: me.groups
+        via: .Some(delegator)
+        authority_groups: me.authority_groups
+        reason: me.reason
+        edited_args: me.edited_args
+        response: me.response
+        decided_at_ms: me.decided_at_ms
+    }
+}
+
+/// Sets the decision's reason text.
+pub fn ApprovalDecision.with_reason(move me: ApprovalDecision, reason: view str) -> ApprovalDecision {
+    ApprovalDecision {
+        approver: me.approver
+        action: me.action
+        groups: me.groups
+        via: me.via
+        authority_groups: me.authority_groups
+        reason: .Some(reason.to_owned())
+        edited_args: me.edited_args
+        response: me.response
+        decided_at_ms: me.decided_at_ms
+    }
+}
+
+/// Sets the decision timestamp (epoch milliseconds).
+pub fn ApprovalDecision.with_decided_at_ms(
+    move me: ApprovalDecision,
+    decided_at_ms: i64,
+) -> ApprovalDecision {
+    ApprovalDecision {
+        approver: me.approver
+        action: me.action
+        groups: me.groups
+        via: me.via
+        authority_groups: me.authority_groups
+        reason: me.reason
+        edited_args: me.edited_args
+        response: me.response
+        decided_at_ms
+    }
+}
+
+/// Returns the subject whose authority this decision counts for (the delegator when delegated,
+/// otherwise the approver).
+pub fn ApprovalDecision.authority(me: ApprovalDecision) -> SubjectRef {
+    match me.via {
+        .Some(delegator) => delegator.clone()
+        .None => me.approver.clone()
+    }
+}
+
+/// Encodes an `ApprovalDecision` in camelCase JSON.
+pub fn ApprovalDecision.to_json_value(me: ApprovalDecision) -> JsonValue {
+    let keys: Vec<str> = ["approver", "action"]
+    let vals: Vec<JsonValue> = [me.approver.to_json_value(), me.action.to_json_value()]
+    if !me.groups.is_empty() {
+        keys.push("groups")
+        vals.push(approval_str_vec_to_json(me.groups))
+    }
+    if me.via is .Some(v) {
+        keys.push("via")
+        vals.push(v.to_json_value())
+    }
+    if !me.authority_groups.is_empty() {
+        keys.push("authorityGroups")
+        vals.push(approval_str_vec_to_json(me.authority_groups))
+    }
+    if me.reason is .Some(r) {
+        keys.push("reason")
+        vals.push(JsonValue.from_str(r))
+    }
+    if me.edited_args is .Some(ea) {
+        keys.push("editedArgs")
+        vals.push(ea.clone())
+    }
+    if me.response is .Some(resp) {
+        keys.push("response")
+        vals.push(JsonValue.from_str(resp))
+    }
+    keys.push("decidedAtMs")
+    vals.push(JsonValue.from_i64(me.decided_at_ms))
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes an `ApprovalDecision` from camelCase JSON.
+pub fn ApprovalDecision.from_json_value(v: JsonValue) -> ApprovalDecision fails { AdkError } {
+    let .Some(av) = v.get_cloned("approver") else {
+        fail approval_invalid("approval.invalid_decision", "missing approver")
+    }
+    let approver = SubjectRef.from_json_value(av)?
+    let act_v = match v.get_cloned("action") {
+        .Some(a) => a
+        .None => match v.get_cloned("kind") {
+            .Some(k) => k
+            .None => fail approval_invalid("approval.invalid_decision", "missing action")
+        }
+    }
+    let action = ApprovalAction.from_json_value(act_v)?
+    let groups = match v.get_cloned("groups") {
+        .Some(_) => approval_parse_str_list_field(v, "groups", "approval.invalid_decision")?
+        .None => approval_parse_str_list_field(v, "approverGroups", "approval.invalid_decision")?
+    }
+    let via: Option<SubjectRef> = match v.get_cloned("via") {
+        .Some(vv) => if vv.is_null() { .None } else { .Some(SubjectRef.from_json_value(vv)?) }
+        .None => match v.get_cloned("viaDelegation") {
+            .Some(vd) => if vd.is_null() { .None } else { .Some(SubjectRef.from_json_value(vd)?) }
+            .None => .None
+        }
+    }
+    let authority_groups = approval_parse_str_list_field(v, "authorityGroups", "approval.invalid_decision")?
+    let reason: Option<str> = match v.get_cloned("reason") {
+        .Some(rv) => if rv.is_null() { .None } else { rv.as_str() }
+        .None => .None
+    }
+    let edited_args: Option<JsonValue> = match v.get_cloned("editedArgs") {
+        .Some(ev) => if ev.is_null() { .None } else { .Some(ev) }
+        .None => .None
+    }
+    let response: Option<str> = match v.get_cloned("response") {
+        .Some(rv) => if rv.is_null() { .None } else { rv.as_str() }
+        .None => .None
+    }
+    let decided_at_ms: i64 = match v.get_cloned("decidedAtMs") {
+        .Some(tv) => tv.as_i64() ?? 0
+        .None => 0
+    }
+    ApprovalDecision {
+        approver
+        action
+        groups
+        via
+        authority_groups
+        reason
+        edited_args
+        response
+        decided_at_ms
+    }
+}
+
+priv fn approval_next_escalate_at_ms(created_at_ms: i64, policy: ApprovalPolicy, escalation_level: u32) -> Option<i64> {
+    let idx = escalation_level.to_u64()
+    if idx < policy.escalations.len() {
+        .Some(saturating_add_i64_u64(created_at_ms, policy.escalations[idx].after_ms))
+    } else {
+        .None
+    }
+}
+
+/// A held tool call waiting for approval, carrying its policy, evidence, decisions, and CAS version.
+@derive(Eq)
+pub struct ApprovalRequest {
+    pub id: str
+    pub version: u64
+    pub scope: ApprovalScope
+    pub tool_name: str
+    pub args: JsonValue
+    pub redacted_args: JsonValue
+    pub fingerprint: str
+    pub origin: Option<ToolOrigin>
+    pub evidence: Vec<ApprovalEvidence>
+    pub acting: Option<ActingContext>
+    pub requester: Option<SubjectRef>
+    pub run_id: Option<str>
+    pub summary: str
+    pub risk: ApprovalRisk
+    pub policy: ApprovalPolicy
+    pub state: ApprovalState
+    pub decisions: Vec<ApprovalDecision>
+    pub escalation_level: u32
+    pub allowed_actions: Vec<ApprovalAction>
+    pub outcome_applied: bool
+    pub note: Option<str>
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+    pub expires_at_ms: Option<i64>
+    pub escalate_at_ms: Option<i64>
+    pub resolved_at_ms: Option<i64>
+}
+
+/// Creates a pending `ApprovalRequest` for `call` in `req_scope` under `policy` at `now_ms`.
+pub fn ApprovalRequest.new(
+    id: view str,
+    move req_scope: ApprovalScope,
+    call: ToolConfirmationRequest,
+    move policy: ApprovalPolicy,
+    now_ms: i64,
+) -> ApprovalRequest {
+    let aid: Option<str> = if call.agent_id.is_empty() {
+        .None
+    } else {
+        .Some(call.agent_id.clone())
+    }
+    let digests: Vec<str> = Vec.with_capacity(call.evidence.len())
+    for ev in call.evidence {
+        digests.push(ev.digest.clone())
+    }
+    let fp = governed_call_fingerprint(
+        aid,
+        call.origin.clone(),
+        call.tool_name,
+        call.args,
+        digests.view_of(),
+    )
+    let expires_at_ms: Option<i64> = match policy.ttl_ms {
+        .Some(ttl) => .Some(saturating_add_i64_u64(now_ms, ttl))
+        .None => .None
+    }
+    let escalate_at_ms = approval_next_escalate_at_ms(now_ms, policy, 0)
+    ApprovalRequest {
+        id: id.to_owned()
+        version: 1
+        scope: req_scope
+        tool_name: call.tool_name.clone()
+        args: call.args.clone()
+        redacted_args: call.args.clone()
+        fingerprint: fp
+        origin: call.origin.clone()
+        evidence: []
+        acting: .None
+        requester: .None
+        run_id: .None
+        summary: "Approve a call to '${call.tool_name}'"
+        risk: .Medium
+        policy
+        state: .Pending
+        decisions: []
+        escalation_level: 0
+        allowed_actions: ApprovalAction.all()
+        outcome_applied: false
+        note: .None
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+        expires_at_ms
+        escalate_at_ms
+        resolved_at_ms: .None
+    }
+}
+
+/// Computes the deterministic `apr_<hex>` request ID for `(req_scope, fingerprint, held_since_ms)`.
+pub fn ApprovalRequest.id_for_call(
+    req_scope: ApprovalScope,
+    fingerprint: view str,
+    held_since_ms: i64,
+) -> str {
+    let items: Vec<JsonValue> = [
+        JsonValue.from_str(req_scope.app_name),
+        JsonValue.from_str(req_scope.user_id),
+        JsonValue.from_str(req_scope.session_id),
+        JsonValue.from_str(fingerprint),
+        JsonValue.from_i64(held_since_ms),
+    ]
+    let key = JsonValue.from_list(move items)
+    let digest = json_digest(key)
+    let hex: view str = if digest.starts_with("fnv1a128:") {
+        digest[9..digest.len()]
+    } else {
+        digest
+    }
+    "apr_${hex}"
+}
+
+/// Sets the human-readable summary shown to approvers.
+pub fn ApprovalRequest.with_summary(move me: ApprovalRequest, summary: view str) -> ApprovalRequest {
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args: me.redacted_args
+        fingerprint: me.fingerprint
+        origin: me.origin
+        evidence: me.evidence
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        summary: summary.to_owned()
+        risk: me.risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions: me.allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: me.expires_at_ms
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Sets the risk level shown to approvers.
+pub fn ApprovalRequest.with_risk(move me: ApprovalRequest, risk: ApprovalRisk) -> ApprovalRequest {
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args: me.redacted_args
+        fingerprint: me.fingerprint
+        origin: me.origin
+        evidence: me.evidence
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        summary: me.summary
+        risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions: me.allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: me.expires_at_ms
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Sets the tool's publisher origin.
+pub fn ApprovalRequest.with_origin(move me: ApprovalRequest, move origin: ToolOrigin) -> ApprovalRequest {
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args: me.redacted_args
+        fingerprint: me.fingerprint
+        origin: .Some(origin)
+        evidence: me.evidence
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        summary: me.summary
+        risk: me.risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions: me.allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: me.expires_at_ms
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Sets the redacted arguments shown to approvers in place of the call's arguments.
+pub fn ApprovalRequest.with_redacted_args(
+    move me: ApprovalRequest,
+    move redacted_args: JsonValue,
+) -> ApprovalRequest {
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args
+        fingerprint: me.fingerprint
+        origin: me.origin
+        evidence: me.evidence
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        summary: me.summary
+        risk: me.risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions: me.allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: me.expires_at_ms
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Appends evidence items shown to approvers after the call's own evidence (without changing `fingerprint`).
+pub fn ApprovalRequest.with_evidence(
+    move me: ApprovalRequest,
+    move more_evidence: Vec<ApprovalEvidence>,
+) -> ApprovalRequest {
+    let evidence = me.evidence
+    evidence.append_move(move more_evidence)
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args: me.redacted_args
+        fingerprint: me.fingerprint
+        origin: me.origin
+        evidence
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        summary: me.summary
+        risk: me.risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions: me.allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: me.expires_at_ms
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Sets the acting context, defaulting `requester` to `acting.on_behalf_of` if not already set.
+pub fn ApprovalRequest.with_acting(
+    move me: ApprovalRequest,
+    move acting: ActingContext,
+) -> ApprovalRequest {
+    let requester: Option<SubjectRef> = match move me.requester {
+        .Some(r) => .Some(r)
+        .None => acting.on_behalf_of.clone()
+    }
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args: me.redacted_args
+        fingerprint: me.fingerprint
+        origin: me.origin
+        evidence: me.evidence
+        acting: .Some(acting)
+        requester
+        run_id: me.run_id
+        summary: me.summary
+        risk: me.risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions: me.allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: me.expires_at_ms
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Sets the requester subject (subject to self-approval rules).
+pub fn ApprovalRequest.with_requester(
+    move me: ApprovalRequest,
+    move requester: SubjectRef,
+) -> ApprovalRequest {
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args: me.redacted_args
+        fingerprint: me.fingerprint
+        origin: me.origin
+        evidence: me.evidence
+        acting: me.acting
+        requester: .Some(requester)
+        run_id: me.run_id
+        summary: me.summary
+        risk: me.risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions: me.allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: me.expires_at_ms
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Attaches the waiting durable run identifier.
+pub fn ApprovalRequest.with_run_id(move me: ApprovalRequest, run_id: view str) -> ApprovalRequest {
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args: me.redacted_args
+        fingerprint: me.fingerprint
+        origin: me.origin
+        evidence: me.evidence
+        acting: me.acting
+        requester: me.requester
+        run_id: .Some(run_id.to_owned())
+        summary: me.summary
+        risk: me.risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions: me.allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: me.expires_at_ms
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Sets the request expiry timestamp (epoch milliseconds).
+pub fn ApprovalRequest.with_expires_at_ms(move me: ApprovalRequest, at_ms: i64) -> ApprovalRequest {
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args: me.redacted_args
+        fingerprint: me.fingerprint
+        origin: me.origin
+        evidence: me.evidence
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        summary: me.summary
+        risk: me.risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions: me.allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: .Some(at_ms)
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Restricts the actions approvers may take on this request.
+pub fn ApprovalRequest.with_allowed_actions(
+    move me: ApprovalRequest,
+    move allowed_actions: Vec<ApprovalAction>,
+) -> ApprovalRequest {
+    ApprovalRequest {
+        id: me.id
+        version: me.version
+        scope: me.scope
+        tool_name: me.tool_name
+        args: me.args
+        redacted_args: me.redacted_args
+        fingerprint: me.fingerprint
+        origin: me.origin
+        evidence: me.evidence
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        summary: me.summary
+        risk: me.risk
+        policy: me.policy
+        state: me.state
+        decisions: me.decisions
+        escalation_level: me.escalation_level
+        allowed_actions
+        outcome_applied: me.outcome_applied
+        note: me.note
+        created_at_ms: me.created_at_ms
+        updated_at_ms: me.updated_at_ms
+        expires_at_ms: me.expires_at_ms
+        escalate_at_ms: me.escalate_at_ms
+        resolved_at_ms: me.resolved_at_ms
+    }
+}
+
+/// Returns true if `redacted_args` are the call's own unmodified arguments
+/// (verified by checking `fingerprint` ends with `\x1f<tool_call_fingerprint(tool_name, redacted_args)>`).
+pub fn ApprovalRequest.shows_call_args(me: ApprovalRequest) -> bool {
+    let shown = tool_call_fingerprint(me.tool_name, me.redacted_args)
+    if me.fingerprint.len() <= shown.len() {
+        return false
+    }
+    if !me.fingerprint.ends_with(shown) {
+        return false
+    }
+    let prefix_len = me.fingerprint.len() - shown.len()
+    me.fingerprint.byte(prefix_len - 1) == 0x1F
+}
+
+/// Returns true if the request still needs work (pending, or resolved but outcome not yet applied).
+pub fn ApprovalRequest.is_open(me: ApprovalRequest) -> bool {
+    me.state == .Pending || !me.outcome_applied
+}
+
+/// Returns the selectors currently eligible to decide: policy approvers, policy slots,
+/// plus approvers from every fired escalation step (`0..escalation_level`).
+pub fn ApprovalRequest.eligible_approvers(me: ApprovalRequest) -> Vec<ApproverSelector> {
+    let out: Vec<ApproverSelector> = []
+    for a in me.policy.approvers {
+        out.push(a.clone())
+    }
+    for sl in me.policy.slots {
+        out.push(sl.clone())
+    }
+    let fired = std.num.min(me.escalation_level.to_u64(), me.policy.escalations.len())
+    let i: u64 = 0
+    while i < fired {
+        for sel in me.policy.escalations[i].approvers {
+            out.push(sel.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Returns true if `subject` (a member of `groups`) matches any currently eligible approver selector.
+pub fn ApprovalRequest.is_eligible(
+    me: ApprovalRequest,
+    subject: SubjectRef,
+    groups: [str],
+) -> bool {
+    for a in me.policy.approvers {
+        if a.matches(subject, groups) {
+            return true
+        }
+    }
+    for sl in me.policy.slots {
+        if sl.matches(subject, groups) {
+            return true
+        }
+    }
+    let fired = std.num.min(me.escalation_level.to_u64(), me.policy.escalations.len())
+    let i: u64 = 0
+    while i < fired {
+        for sel in me.policy.escalations[i].approvers {
+            if sel.matches(subject, groups) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Returns true if `subject` is the requester, the acting `on_behalf_of` party, or the acting agent.
+/// A human and a service with the same id are treated as the same party.
+pub fn ApprovalRequest.is_self(me: ApprovalRequest, subject: SubjectRef) -> bool {
+    if me.requester is .Some(req) {
+        if approval_same_party(req, subject) {
+            return true
+        }
+    }
+    if me.acting is .Some(act) {
+        if act.on_behalf_of is .Some(obo) {
+            if approval_same_party(obo, subject) {
+                return true
+            }
+        }
+        if SubjectRef.agent(act.agent.id) == subject {
+            return true
+        }
+    }
+    false
+}
+
+priv fn approval_list_has_authority(approvals: [ApprovalDecision], auth: SubjectRef) -> bool {
+    for held in approvals {
+        if held.authority() == auth {
+            return true
+        }
+    }
+    false
+}
+
+priv fn approval_counted_decisions(me: ApprovalRequest) -> (Vec<ApprovalDecision>, Option<JsonValue>) {
+    let approvals: Vec<ApprovalDecision> = []
+    let edited: Option<JsonValue> = .None
+    for decision in me.decisions {
+        match decision.action {
+            .Approve => {
+                let auth = decision.authority()
+                if !approval_list_has_authority(approvals.view_of(), auth) {
+                    approvals.push(decision.clone())
+                }
+            }
+            .Edit => {
+                approvals = []
+                approvals.push(decision.clone())
+                edited = decision.edited_args.clone()
+            }
+            .Reject => ()
+            .Respond => ()
+        }
+    }
+    (approvals, edited)
+}
+
+/// Returns the distinct authorities whose approvals currently count toward quorum,
+/// together with any substituted arguments from the latest `Edit` (which restarts the count).
+pub fn ApprovalRequest.quorum_progress(me: ApprovalRequest) -> (Vec<SubjectRef>, Option<JsonValue>) {
+    let (counted, edited) = approval_counted_decisions(me)
+    let auths: Vec<SubjectRef> = Vec.with_capacity(counted.len())
+    for d in counted {
+        auths.push(d.authority())
+    }
+    (auths, edited)
+}
+
+priv fn approval_assign_slot(
+    approver: u64,
+    approvals: [ApprovalDecision],
+    slots: [ApproverSelector],
+    mut seen: Vec<bool>,
+    mut filled_by: Vec<Option<u64>>,
+) -> bool {
+    let decision = approvals[approver]
+    let auth = decision.authority()
+    let groups_vec = if !decision.authority_groups.is_empty() {
+        decision.authority_groups.clone()
+    } else {
+        decision.groups.clone()
+    }
+    let groups = groups_vec.view_of()
+    let slot: u64 = 0
+    while slot < slots.len {
+        if seen[slot] || !slots[slot].matches(auth, groups) {
+            slot += 1
+            continue
+        }
+        seen[slot] = true
+        let free = match filled_by[slot] {
+            .None => true
+            .Some(holder) => approval_assign_slot(holder, approvals, slots, mut seen, mut filled_by)
+        }
+        if free {
+            filled_by[slot] = .Some(approver)
+            return true
+        }
+        slot += 1
+    }
+    false
+}
+
+/// Matches distinct counted approvals to policy slots via augmenting-path maximum matching,
+/// returning each slot paired with the decision filling it (or `.None` if open).
+pub fn ApprovalRequest.slot_holders(
+    me: ApprovalRequest,
+) -> Vec<(ApproverSelector, Option<ApprovalDecision>)> {
+    let slot_count = me.policy.slots.len()
+    if slot_count == 0 {
+        return []
+    }
+    let (approvals, _) = approval_counted_decisions(me)
+    let filled_by: Vec<Option<u64>> = Vec.with_capacity(slot_count)
+    let init_i: u64 = 0
+    while init_i < slot_count {
+        filled_by.push(.None)
+        init_i += 1
+    }
+    let approvals_slice = approvals.view_of()
+    let slots_slice = me.policy.slots.view_of()
+    let a: u64 = 0
+    while a < approvals.len() {
+        let seen: Vec<bool> = Vec.with_capacity(slot_count)
+        let s: u64 = 0
+        while s < slot_count {
+            seen.push(false)
+            s += 1
+        }
+        let _ = approval_assign_slot(a, approvals_slice, slots_slice, mut seen, mut filled_by)
+        a += 1
+    }
+    let out: Vec<(ApproverSelector, Option<ApprovalDecision>)> = Vec.with_capacity(slot_count)
+    let idx: u64 = 0
+    while idx < slot_count {
+        let holder: Option<ApprovalDecision> = match filled_by[idx] {
+            .Some(ai) => .Some(approvals[ai].clone())
+            .None => .None
+        }
+        out.push((me.policy.slots[idx].clone(), holder))
+        idx += 1
+    }
+    out
+}
+
+/// Returns the policy slots still left unfilled by counted approvals.
+pub fn ApprovalRequest.open_slots(me: ApprovalRequest) -> Vec<ApproverSelector> {
+    let holders = me.slot_holders()
+    let open: Vec<ApproverSelector> = []
+    for pair in holders {
+        if pair.1.is_none() {
+            open.push(pair.0.clone())
+        }
+    }
+    open
+}
+
+priv fn approval_last_decision_reason(me: ApprovalRequest) -> Option<str> {
+    let n = me.decisions.len()
+    if n == 0 {
+        return .None
+    }
+    me.decisions[n - 1].reason.clone()
+}
+
+priv fn approval_last_decision_response(me: ApprovalRequest) -> Option<str> {
+    let n = me.decisions.len()
+    if n == 0 {
+        return .None
+    }
+    match me.decisions[n - 1].response {
+        .Some(resp) => .Some(resp.clone())
+        .None => me.decisions[n - 1].reason.clone()
+    }
+}
+
+/// Computes the `ToolApproval` outcome once the request has resolved, or `.None` while `Pending`.
+pub fn ApprovalRequest.outcome(me: ApprovalRequest) -> Option<ToolApproval> {
+    match me.state {
+        .Pending => .None
+        .Approved => {
+            let (_, edited) = me.quorum_progress()
+            match move edited {
+                .Some(args) => .Some(ToolApproval.approve_with_args(move args))
+                .None => .Some(ToolApproval.approve())
+            }
+        }
+        .Edited => {
+            let (_, edited) = me.quorum_progress()
+            match move edited {
+                .Some(args) => .Some(ToolApproval.approve_with_args(move args))
+                .None => .Some(ToolApproval.approve())
+            }
+        }
+        .Rejected => {
+            let msg = match approval_last_decision_reason(me) {
+                .Some(reason) => "the approver rejected it: ${reason}"
+                .None => match me.note {
+                    .Some(note) => note.clone()
+                    .None => "the approver rejected it"
+                }
+            }
+            .Some(ToolApproval.reject(msg))
+        }
+        .Responded => {
+            let resp = match approval_last_decision_response(me) {
+                .Some(text) => text.clone()
+                .None => ""
+            }
+            .Some(ToolApproval.respond("the approver responded instead: ${resp}"))
+        }
+        .Expired => .Some(ToolApproval.reject(
+            "the approval request expired before enough approvers decided",
+        ))
+        .Cancelled => {
+            let msg = match me.note {
+                .Some(note) => "the approval request was cancelled: ${note}"
+                .None => "the approval request was cancelled"
+            }
+            .Some(ToolApproval.reject(msg))
+        }
+    }
+}
+
+/// Returns the listing cursor for this request `(created_at_ms, id)`.
+pub fn ApprovalRequest.cursor(me: ApprovalRequest) -> ApprovalCursor {
+    ApprovalCursor { created_at_ms: me.created_at_ms, id: me.id.clone() }
+}
+
+/// Encodes an `ApprovalRequest` in camelCase JSON.
+pub fn ApprovalRequest.to_json_value(me: ApprovalRequest) -> JsonValue {
+    let keys: Vec<str> = [
+        "id",
+        "version",
+        "scope",
+        "toolName",
+        "args",
+        "redactedArgs",
+        "fingerprint",
+    ]
+    let vals: Vec<JsonValue> = [
+        JsonValue.from_str(me.id),
+        JsonValue.from_u64(me.version),
+        me.scope.to_json_value(),
+        JsonValue.from_str(me.tool_name),
+        me.args.clone(),
+        me.redacted_args.clone(),
+        JsonValue.from_str(me.fingerprint),
+    ]
+    if me.origin is .Some(orig) {
+        keys.push("origin")
+        vals.push(JsonValue.from_entries(
+            ["source", "declarationDigest"],
+            [JsonValue.from_str(orig.source), JsonValue.from_str(orig.declaration_digest)],
+        ))
+    }
+    if !me.evidence.is_empty() {
+        let evs: Vec<JsonValue> = Vec.with_capacity(me.evidence.len())
+        for item in me.evidence {
+            evs.push(item.to_json_value())
+        }
+        keys.push("evidence")
+        vals.push(JsonValue.from_list(move evs))
+    }
+    if me.acting is .Some(act) {
+        keys.push("acting")
+        vals.push(act.to_json_value())
+    }
+    if me.requester is .Some(req) {
+        keys.push("requester")
+        vals.push(req.to_json_value())
+    }
+    if me.run_id is .Some(rid) {
+        keys.push("runId")
+        vals.push(JsonValue.from_str(rid))
+    }
+    keys.push("summary")
+    vals.push(JsonValue.from_str(me.summary))
+    keys.push("risk")
+    vals.push(me.risk.to_json_value())
+    keys.push("policy")
+    vals.push(me.policy.to_json_value())
+    keys.push("state")
+    vals.push(me.state.to_json_value())
+    if !me.decisions.is_empty() {
+        let decs: Vec<JsonValue> = Vec.with_capacity(me.decisions.len())
+        for d in me.decisions {
+            decs.push(d.to_json_value())
+        }
+        keys.push("decisions")
+        vals.push(JsonValue.from_list(move decs))
+    }
+    keys.push("escalationLevel")
+    vals.push(JsonValue.from_u64(me.escalation_level.to_u64()))
+    let acts: Vec<JsonValue> = Vec.with_capacity(me.allowed_actions.len())
+    for a in me.allowed_actions {
+        acts.push(a.to_json_value())
+    }
+    keys.push("allowedActions")
+    vals.push(JsonValue.from_list(move acts))
+    keys.push("outcomeApplied")
+    vals.push(JsonValue.from_bool(me.outcome_applied))
+    if me.note is .Some(n) {
+        keys.push("note")
+        vals.push(JsonValue.from_str(n))
+    }
+    keys.push("createdAtMs")
+    vals.push(JsonValue.from_i64(me.created_at_ms))
+    keys.push("updatedAtMs")
+    vals.push(JsonValue.from_i64(me.updated_at_ms))
+    if me.expires_at_ms is .Some(exp) {
+        keys.push("expiresAtMs")
+        vals.push(JsonValue.from_i64(exp))
+    }
+    if me.escalate_at_ms is .Some(esc) {
+        keys.push("escalateAtMs")
+        vals.push(JsonValue.from_i64(esc))
+    }
+    if me.resolved_at_ms is .Some(res) {
+        keys.push("resolvedAtMs")
+        vals.push(JsonValue.from_i64(res))
+    }
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes an `ApprovalRequest` from camelCase JSON.
+pub fn ApprovalRequest.from_json_value(v: JsonValue) -> ApprovalRequest fails { AdkError } {
+    let .Some(idv) = v.get_cloned("id") else {
+        fail approval_invalid("approval.invalid_request", "missing ApprovalRequest.id")
+    }
+    let .Some(id) = idv.as_str() else {
+        fail approval_invalid("approval.invalid_request", "expected string ApprovalRequest.id")
+    }
+    let version: u64 = match v.get_cloned("version") {
+        .Some(vv) => vv.as_u64() ?? 1
+        .None => 1
+    }
+    let .Some(sv) = v.get_cloned("scope") else {
+        fail approval_invalid("approval.invalid_request", "missing ApprovalRequest.scope")
+    }
+    let req_scope = ApprovalScope.from_json_value(sv)?
+    let .Some(tnv) = v.get_cloned("toolName") else {
+        fail approval_invalid("approval.invalid_request", "missing ApprovalRequest.toolName")
+    }
+    let .Some(tool_name) = tnv.as_str() else {
+        fail approval_invalid("approval.invalid_request", "expected string ApprovalRequest.toolName")
+    }
+    let redacted_args = match v.get_cloned("redactedArgs") {
+        .Some(rv) => rv
+        .None => match v.get_cloned("argsRedacted") {
+            .Some(rv2) => rv2
+            .None => JsonValue.empty_object()
+        }
+    }
+    let args = match v.get_cloned("args") {
+        .Some(av) => av
+        .None => redacted_args.clone()
+    }
+    let fingerprint = match v.get_cloned("fingerprint") {
+        .Some(fv) => fv.as_str() ?? ""
+        .None => ""
+    }
+    let origin: Option<ToolOrigin> = match v.get_cloned("origin") {
+        .Some(ov) => if ov.is_null() {
+            .None
+        } else {
+            let .Some(src_v) = ov.get_cloned("source") else {
+                fail approval_invalid("approval.invalid_request", "missing origin.source")
+            }
+            let .Some(src) = src_v.as_str() else {
+                fail approval_invalid("approval.invalid_request", "expected string origin.source")
+            }
+            let .Some(dig_v) = ov.get_cloned("declarationDigest") else {
+                fail approval_invalid("approval.invalid_request", "missing origin.declarationDigest")
+            }
+            let .Some(dig) = dig_v.as_str() else {
+                fail approval_invalid("approval.invalid_request", "expected string origin.declarationDigest")
+            }
+            .Some(ToolOrigin { source: src, declaration_digest: dig })
+        }
+        .None => .None
+    }
+    let evidence: Vec<ApprovalEvidence> = []
+    if v.get_cloned("evidence") is .Some(evv) {
+        if !evv.is_null() {
+            match evv.inner {
+                .List { items } => {
+                    let n = std.buf.len(items)
+                    let i: u64 = 0
+                    while i < n {
+                        let item = JsonValue.from_raw(std.buf.get(items, i).clone())
+                        evidence.push(ApprovalEvidence.from_json_value(item)?)
+                        i += 1
+                    }
+                }
+                _ => fail approval_invalid("approval.invalid_request", "expected array for evidence")
+            }
+        }
+    }
+    let acting: Option<ActingContext> = match v.get_cloned("acting") {
+        .Some(av) => if av.is_null() { .None } else { .Some(ActingContext.from_json_value(av)?) }
+        .None => .None
+    }
+    let requester: Option<SubjectRef> = match v.get_cloned("requester") {
+        .Some(rv) => if rv.is_null() { .None } else { .Some(SubjectRef.from_json_value(rv)?) }
+        .None => .None
+    }
+    let run_id: Option<str> = match v.get_cloned("runId") {
+        .Some(rv) => if rv.is_null() { .None } else { rv.as_str() }
+        .None => .None
+    }
+    let summary = match v.get_cloned("summary") {
+        .Some(sv2) => sv2.as_str() ?? ""
+        .None => ""
+    }
+    let risk: ApprovalRisk = match v.get_cloned("risk") {
+        .Some(rv) => if rv.is_null() { .Medium } else { ApprovalRisk.from_json_value(rv)? }
+        .None => .Medium
+    }
+    let .Some(pv) = v.get_cloned("policy") else {
+        fail approval_invalid("approval.invalid_request", "missing ApprovalRequest.policy")
+    }
+    let policy = ApprovalPolicy.from_json_value(pv)?
+    let state: ApprovalState = match v.get_cloned("state") {
+        .Some(stv) => ApprovalState.from_json_value(stv)?
+        .None => .Pending
+    }
+    let decisions: Vec<ApprovalDecision> = []
+    if v.get_cloned("decisions") is .Some(dv) {
+        if !dv.is_null() {
+            match dv.inner {
+                .List { items } => {
+                    let n = std.buf.len(items)
+                    let i: u64 = 0
+                    while i < n {
+                        let item = JsonValue.from_raw(std.buf.get(items, i).clone())
+                        decisions.push(ApprovalDecision.from_json_value(item)?)
+                        i += 1
+                    }
+                }
+                _ => fail approval_invalid("approval.invalid_request", "expected array for decisions")
+            }
+        }
+    }
+    let escalation_level: u32 = match v.get_cloned("escalationLevel") {
+        .Some(ev) => (ev.as_u64() ?? 0).to_u32()
+        .None => match v.get_cloned("escalationsFired") {
+            .Some(ef) => (ef.as_u64() ?? 0).to_u32()
+            .None => 0
+        }
+    }
+    let allowed_actions: Vec<ApprovalAction> = []
+    match v.get_cloned("allowedActions") {
+        .Some(aav) => {
+            match aav.inner {
+                .List { items } => {
+                    let n = std.buf.len(items)
+                    let i: u64 = 0
+                    while i < n {
+                        let item = JsonValue.from_raw(std.buf.get(items, i).clone())
+                        allowed_actions.push(ApprovalAction.from_json_value(item)?)
+                        i += 1
+                    }
+                }
+                _ => fail approval_invalid("approval.invalid_request", "expected array for allowedActions")
+            }
+        }
+        .None => allowed_actions = ApprovalAction.all()
+    }
+    let outcome_applied: bool = match v.get_cloned("outcomeApplied") {
+        .Some(bv) => bv.as_bool() ?? false
+        .None => false
+    }
+    let note: Option<str> = match v.get_cloned("note") {
+        .Some(nv) => if nv.is_null() { .None } else { nv.as_str() }
+        .None => .None
+    }
+    let created_at_ms: i64 = match v.get_cloned("createdAtMs") {
+        .Some(cv) => cv.as_i64() ?? 0
+        .None => 0
+    }
+    let updated_at_ms: i64 = match v.get_cloned("updatedAtMs") {
+        .Some(uv) => uv.as_i64() ?? created_at_ms
+        .None => created_at_ms
+    }
+    let expires_at_ms: Option<i64> = match v.get_cloned("expiresAtMs") {
+        .Some(ev) => if ev.is_null() { .None } else { ev.as_i64() }
+        .None => .None
+    }
+    let escalate_at_ms: Option<i64> = match v.get_cloned("escalateAtMs") {
+        .Some(ev) => if ev.is_null() { .None } else { ev.as_i64() }
+        .None => .None
+    }
+    let resolved_at_ms: Option<i64> = match v.get_cloned("resolvedAtMs") {
+        .Some(rv) => if rv.is_null() { .None } else { rv.as_i64() }
+        .None => .None
+    }
+    ApprovalRequest {
+        id
+        version
+        scope: req_scope
+        tool_name
+        args
+        redacted_args
+        fingerprint
+        origin
+        evidence
+        acting
+        requester
+        run_id
+        summary
+        risk
+        policy
+        state
+        decisions
+        escalation_level
+        allowed_actions
+        outcome_applied
+        note
+        created_at_ms
+        updated_at_ms
+        expires_at_ms
+        escalate_at_ms
+        resolved_at_ms
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delegation
+// ---------------------------------------------------------------------------
+
+/// Half-open validity window `[not_before_ms, not_after_ms)` for an `ApprovalDelegation`.
+@derive(Copy, Eq, Hash)
+pub struct DelegationWindow {
+    pub not_before_ms: i64
+    pub not_after_ms: i64
+}
+
+/// Creates a `DelegationWindow` from `not_before_ms` (inclusive) to `not_after_ms` (exclusive).
+pub fn DelegationWindow.new(not_before_ms: i64, not_after_ms: i64) -> DelegationWindow {
+    DelegationWindow { not_before_ms, not_after_ms }
+}
+
+/// Returns true if `at_ms` falls within `[not_before_ms, not_after_ms)`.
+pub fn DelegationWindow.contains(me: DelegationWindow, at_ms: i64) -> bool {
+    me.not_before_ms <= at_ms && at_ms < me.not_after_ms
+}
+
+/// Encodes a `DelegationWindow` in camelCase JSON.
+pub fn DelegationWindow.to_json_value(me: DelegationWindow) -> JsonValue {
+    JsonValue.from_entries(
+        ["notBeforeMs", "notAfterMs"],
+        [JsonValue.from_i64(me.not_before_ms), JsonValue.from_i64(me.not_after_ms)],
+    )
+}
+
+/// Decodes a `DelegationWindow` from camelCase JSON.
+pub fn DelegationWindow.from_json_value(v: JsonValue) -> DelegationWindow fails { AdkError } {
+    let .Some(nb) = v.get_cloned("notBeforeMs") else {
+        fail approval_invalid("approval.invalid_delegation", "missing notBeforeMs")
+    }
+    let .Some(not_before_ms) = nb.as_i64() else {
+        fail approval_invalid("approval.invalid_delegation", "expected i64 notBeforeMs")
+    }
+    let .Some(na) = v.get_cloned("notAfterMs") else {
+        fail approval_invalid("approval.invalid_delegation", "missing notAfterMs")
+    }
+    let .Some(not_after_ms) = na.as_i64() else {
+        fail approval_invalid("approval.invalid_delegation", "expected i64 notAfterMs")
+    }
+    DelegationWindow { not_before_ms, not_after_ms }
+}
+
+/// Which requests an `ApprovalDelegation` covers (empty vectors match everything).
+@derive(Eq)
+pub struct DelegationScope {
+    pub apps: Vec<str>
+    pub tools: Vec<str>
+    pub risks: Vec<ApprovalRisk>
+}
+
+/// Creates an unrestricted `DelegationScope` covering all apps, tools, and risks.
+pub fn DelegationScope.default() -> DelegationScope {
+    DelegationScope { apps: [], tools: [], risks: [] }
+}
+
+/// Restricts coverage to the listed `apps`.
+pub fn DelegationScope.with_apps(move me: DelegationScope, move apps: Vec<str>) -> DelegationScope {
+    DelegationScope { apps, tools: me.tools, risks: me.risks }
+}
+
+/// Restricts coverage to a single `app_name`.
+pub fn DelegationScope.with_app(move me: DelegationScope, app_name: view str) -> DelegationScope {
+    DelegationScope { apps: [app_name.to_owned()], tools: me.tools, risks: me.risks }
+}
+
+/// Restricts coverage to the listed `tools`.
+pub fn DelegationScope.with_tools(move me: DelegationScope, move tools: Vec<str>) -> DelegationScope {
+    DelegationScope { apps: me.apps, tools, risks: me.risks }
+}
+
+/// Restricts coverage to the listed `risks`.
+pub fn DelegationScope.with_risks(
+    move me: DelegationScope,
+    move risks: Vec<ApprovalRisk>,
+) -> DelegationScope {
+    DelegationScope { apps: me.apps, tools: me.tools, risks }
+}
+
+/// Returns true if this scope covers `request`.
+pub fn DelegationScope.covers(me: DelegationScope, request: ApprovalRequest) -> bool {
+    let app_ok = me.apps.is_empty() || me.apps.contains(request.scope.app_name)
+    let tool_ok = me.tools.is_empty() || me.tools.contains(request.tool_name)
+    let risk_ok = me.risks.is_empty() || me.risks.contains(request.risk)
+    app_ok && tool_ok && risk_ok
+}
+
+/// Encodes a `DelegationScope` in camelCase JSON.
+pub fn DelegationScope.to_json_value(me: DelegationScope) -> JsonValue {
+    let keys: Vec<str> = []
+    let vals: Vec<JsonValue> = []
+    if !me.apps.is_empty() {
+        keys.push("apps")
+        vals.push(approval_str_vec_to_json(me.apps))
+    }
+    if !me.tools.is_empty() {
+        keys.push("tools")
+        vals.push(approval_str_vec_to_json(me.tools))
+    }
+    if !me.risks.is_empty() {
+        let rvs: Vec<JsonValue> = Vec.with_capacity(me.risks.len())
+        for r in me.risks {
+            rvs.push(r.to_json_value())
+        }
+        keys.push("risks")
+        vals.push(JsonValue.from_list(move rvs))
+    }
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes a `DelegationScope` from camelCase JSON (also accepting upstream `appName` and `toolNames`).
+pub fn DelegationScope.from_json_value(v: JsonValue) -> DelegationScope fails { AdkError } {
+    let apps = approval_parse_str_list_field(v, "apps", "approval.invalid_delegation")?
+    if apps.is_empty() {
+        if v.get_cloned("appName") is .Some(av) {
+            if av.as_str() is .Some(a) {
+                apps.push(move a)
+            }
+        }
+    }
+    let tools = approval_parse_str_list_field(v, "tools", "approval.invalid_delegation")?
+    if tools.is_empty() {
+        tools = approval_parse_str_list_field(v, "toolNames", "approval.invalid_delegation")?
+    }
+    let risks: Vec<ApprovalRisk> = []
+    if v.get_cloned("risks") is .Some(rv) {
+        if !rv.is_null() {
+            match rv.inner {
+                .List { items } => {
+                    let n = std.buf.len(items)
+                    let i: u64 = 0
+                    while i < n {
+                        let item = JsonValue.from_raw(std.buf.get(items, i).clone())
+                        risks.push(ApprovalRisk.from_json_value(item)?)
+                        i += 1
+                    }
+                }
+                _ => fail approval_invalid("approval.invalid_delegation", "expected array for risks")
+            }
+        }
+    }
+    DelegationScope { apps, tools, risks }
+}
+
+/// Grants `to` authority to decide in `from`'s place within `window` and `scope`.
+@derive(Eq)
+pub struct ApprovalDelegation {
+    pub id: str
+    pub from: SubjectRef
+    pub from_groups: Vec<str>
+    pub to: SubjectRef
+    pub window: DelegationWindow
+    pub scope: DelegationScope
+    pub created_at_ms: i64
+}
+
+/// Creates a delegation from `from` to `to` over all requests with `id` and `window`.
+pub fn ApprovalDelegation.new(
+    id: view str,
+    move from: SubjectRef,
+    move to: SubjectRef,
+    window: DelegationWindow,
+    created_at_ms: i64,
+) -> ApprovalDelegation {
+    ApprovalDelegation {
+        id: id.to_owned()
+        from
+        from_groups: []
+        to
+        window
+        scope: DelegationScope.default()
+        created_at_ms
+    }
+}
+
+/// Sets the groups asserted for the delegator.
+pub fn ApprovalDelegation.with_from_groups(
+    move me: ApprovalDelegation,
+    move from_groups: Vec<str>,
+) -> ApprovalDelegation {
+    ApprovalDelegation {
+        id: me.id
+        from: me.from
+        from_groups
+        to: me.to
+        window: me.window
+        scope: me.scope
+        created_at_ms: me.created_at_ms
+    }
+}
+
+/// Restricts the requests covered by this delegation.
+pub fn ApprovalDelegation.with_scope(
+    move me: ApprovalDelegation,
+    move del_scope: DelegationScope,
+) -> ApprovalDelegation {
+    ApprovalDelegation {
+        id: me.id
+        from: me.from
+        from_groups: me.from_groups
+        to: me.to
+        window: me.window
+        scope: del_scope
+        created_at_ms: me.created_at_ms
+    }
+}
+
+/// Returns true if this delegation authorizes its delegate to decide `request` at `at_ms`.
+pub fn ApprovalDelegation.applies_to(
+    me: ApprovalDelegation,
+    request: ApprovalRequest,
+    at_ms: i64,
+) -> bool {
+    me.window.contains(at_ms)
+        && me.scope.covers(request)
+        && request.is_eligible(me.from, me.from_groups.view_of())
+}
+
+/// Encodes an `ApprovalDelegation` in camelCase JSON.
+pub fn ApprovalDelegation.to_json_value(me: ApprovalDelegation) -> JsonValue {
+    let keys: Vec<str> = ["id", "from"]
+    let vals: Vec<JsonValue> = [JsonValue.from_str(me.id), me.from.to_json_value()]
+    if !me.from_groups.is_empty() {
+        keys.push("fromGroups")
+        vals.push(approval_str_vec_to_json(me.from_groups))
+    }
+    keys.push("to")
+    vals.push(me.to.to_json_value())
+    keys.push("window")
+    vals.push(me.window.to_json_value())
+    keys.push("scope")
+    vals.push(me.scope.to_json_value())
+    keys.push("createdAtMs")
+    vals.push(JsonValue.from_i64(me.created_at_ms))
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes an `ApprovalDelegation` from camelCase JSON.
+pub fn ApprovalDelegation.from_json_value(v: JsonValue) -> ApprovalDelegation fails { AdkError } {
+    let .Some(idv) = v.get_cloned("id") else {
+        fail approval_invalid("approval.invalid_delegation", "missing delegation id")
+    }
+    let .Some(id) = idv.as_str() else {
+        fail approval_invalid("approval.invalid_delegation", "expected string delegation id")
+    }
+    let .Some(fv) = v.get_cloned("from") else {
+        fail approval_invalid("approval.invalid_delegation", "missing delegation from")
+    }
+    let from = SubjectRef.from_json_value(fv)?
+    let from_groups = approval_parse_str_list_field(v, "fromGroups", "approval.invalid_delegation")?
+    let .Some(tv) = v.get_cloned("to") else {
+        fail approval_invalid("approval.invalid_delegation", "missing delegation to")
+    }
+    let to = SubjectRef.from_json_value(tv)?
+    let .Some(wv) = v.get_cloned("window") else {
+        fail approval_invalid("approval.invalid_delegation", "missing delegation window")
+    }
+    let window = DelegationWindow.from_json_value(wv)?
+    let del_scope = match v.get_cloned("scope") {
+        .Some(sv) => if sv.is_null() { DelegationScope.default() } else { DelegationScope.from_json_value(sv)? }
+        .None => DelegationScope.default()
+    }
+    let created_at_ms: i64 = match v.get_cloned("createdAtMs") {
+        .Some(cv) => cv.as_i64() ?? 0
+        .None => 0
+    }
+    ApprovalDelegation { id, from, from_groups, to, window, scope: del_scope, created_at_ms }
+}
+
+// ---------------------------------------------------------------------------
+// Cursors, queries & inbox
+// ---------------------------------------------------------------------------
+
+/// Listing cursor ordering requests by `(created_at_ms, id)`.
+@derive(Eq, Hash)
+pub struct ApprovalCursor {
+    pub created_at_ms: i64
+    pub id: str
+}
+
+/// Creates an `ApprovalCursor`.
+pub fn ApprovalCursor.new(created_at_ms: i64, id: view str) -> ApprovalCursor {
+    ApprovalCursor { created_at_ms, id: id.to_owned() }
+}
+
+/// Returns true if `request` appears strictly after this cursor in `(created_at_ms, id)` order.
+pub fn ApprovalCursor.precedes(me: ApprovalCursor, request: ApprovalRequest) -> bool {
+    if request.created_at_ms > me.created_at_ms {
+        return true
+    }
+    if request.created_at_ms == me.created_at_ms {
+        return cmp_approval_str(request.id, me.id) == .Greater
+    }
+    false
+}
+
+/// Encodes this cursor as an opaque `<created_at_ms>:<id>` page token.
+pub fn ApprovalCursor.encode(me: ApprovalCursor) -> str {
+    "${me.created_at_ms}:${me.id}"
+}
+
+/// Decodes a page token produced by `ApprovalCursor.encode` (preserving colons inside `id`).
+pub fn ApprovalCursor.decode(token: view str) -> ApprovalCursor fails { AdkError } {
+    let sep = try {
+        token.find(":")?
+    } catch {
+        _ => fail approval_invalid("approval.invalid_cursor", "malformed approval page cursor")
+    }
+    let ts_part: view str = token[0..sep]
+    let id_part: view str = token[(sep + 1)..token.len()]
+    let created_at_ms = try {
+        std.num.parse_i64(ts_part.to_owned())?
+    } catch {
+        _ => fail approval_invalid("approval.invalid_cursor", "malformed approval page cursor")
+    }
+    ApprovalCursor { created_at_ms, id: id_part.to_owned() }
+}
+
+/// Encodes an `ApprovalCursor` in camelCase JSON.
+pub fn ApprovalCursor.to_json_value(me: ApprovalCursor) -> JsonValue {
+    JsonValue.from_entries(
+        ["createdAtMs", "id"],
+        [JsonValue.from_i64(me.created_at_ms), JsonValue.from_str(me.id)],
+    )
+}
+
+/// Decodes an `ApprovalCursor` from camelCase JSON (or an encoded token string).
+pub fn ApprovalCursor.from_json_value(v: JsonValue) -> ApprovalCursor fails { AdkError } {
+    if v.as_str_view() is .Some(tok) {
+        return ApprovalCursor.decode(tok)?
+    }
+    let .Some(cv) = v.get_cloned("createdAtMs") else {
+        fail approval_invalid("approval.invalid_cursor", "missing createdAtMs")
+    }
+    let .Some(created_at_ms) = cv.as_i64() else {
+        fail approval_invalid("approval.invalid_cursor", "expected i64 createdAtMs")
+    }
+    let .Some(iv) = v.get_cloned("id") else {
+        fail approval_invalid("approval.invalid_cursor", "missing cursor id")
+    }
+    let .Some(id) = iv.as_str() else {
+        fail approval_invalid("approval.invalid_cursor", "expected string cursor id")
+    }
+    ApprovalCursor { created_at_ms, id }
+}
+
+/// Filter and pagination specification for listing stored approval requests.
+@derive(Eq)
+pub struct ApprovalRequestQuery {
+    pub states: Vec<ApprovalState>
+    pub open_only: bool
+    pub app_name: Option<str>
+    pub user_id: Option<str>
+    pub session_id: Option<str>
+    pub after: Option<ApprovalCursor>
+    pub limit: u64
+}
+
+/// Returns the default query (all states, limit `DEFAULT_APPROVAL_PAGE`).
+pub fn ApprovalRequestQuery.default() -> ApprovalRequestQuery {
+    ApprovalRequestQuery {
+        states: []
+        open_only: false
+        app_name: .None
+        user_id: .None
+        session_id: .None
+        after: .None
+        limit: DEFAULT_APPROVAL_PAGE
+    }
+}
+
+/// Restricts results to `states`.
+pub fn ApprovalRequestQuery.with_states(
+    move me: ApprovalRequestQuery,
+    move states: Vec<ApprovalState>,
+) -> ApprovalRequestQuery {
+    ApprovalRequestQuery {
+        states
+        open_only: me.open_only
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        after: me.after
+        limit: me.limit
+    }
+}
+
+/// Restricts results to open requests (`is_open()`).
+pub fn ApprovalRequestQuery.open_only(move me: ApprovalRequestQuery) -> ApprovalRequestQuery {
+    ApprovalRequestQuery {
+        states: me.states
+        open_only: true
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        after: me.after
+        limit: me.limit
+    }
+}
+
+/// Restricts results to `app_name`.
+pub fn ApprovalRequestQuery.with_app_name(
+    move me: ApprovalRequestQuery,
+    app_name: view str,
+) -> ApprovalRequestQuery {
+    ApprovalRequestQuery {
+        states: me.states
+        open_only: me.open_only
+        app_name: .Some(app_name.to_owned())
+        user_id: me.user_id
+        session_id: me.session_id
+        after: me.after
+        limit: me.limit
+    }
+}
+
+/// Restricts results to `user_id`.
+pub fn ApprovalRequestQuery.with_user_id(
+    move me: ApprovalRequestQuery,
+    user_id: view str,
+) -> ApprovalRequestQuery {
+    ApprovalRequestQuery {
+        states: me.states
+        open_only: me.open_only
+        app_name: me.app_name
+        user_id: .Some(user_id.to_owned())
+        session_id: me.session_id
+        after: me.after
+        limit: me.limit
+    }
+}
+
+/// Restricts results to `session_id`.
+pub fn ApprovalRequestQuery.with_session_id(
+    move me: ApprovalRequestQuery,
+    session_id: view str,
+) -> ApprovalRequestQuery {
+    ApprovalRequestQuery {
+        states: me.states
+        open_only: me.open_only
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: .Some(session_id.to_owned())
+        after: me.after
+        limit: me.limit
+    }
+}
+
+/// Restricts results to the exact session `(app_name, user_id, session_id)` named by `req_scope`.
+pub fn ApprovalRequestQuery.with_session(
+    move me: ApprovalRequestQuery,
+    req_scope: ApprovalScope,
+) -> ApprovalRequestQuery {
+    me.with_app_name(req_scope.app_name)
+        .with_user_id(req_scope.user_id)
+        .with_session_id(req_scope.session_id)
+}
+
+/// Starts listing after `after`.
+pub fn ApprovalRequestQuery.with_after(
+    move me: ApprovalRequestQuery,
+    move after: Option<ApprovalCursor>,
+) -> ApprovalRequestQuery {
+    ApprovalRequestQuery {
+        states: me.states
+        open_only: me.open_only
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        after
+        limit: me.limit
+    }
+}
+
+/// Caps the number of returned requests to `limit`.
+pub fn ApprovalRequestQuery.with_limit(
+    move me: ApprovalRequestQuery,
+    limit: u64,
+) -> ApprovalRequestQuery {
+    ApprovalRequestQuery {
+        states: me.states
+        open_only: me.open_only
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        after: me.after
+        limit
+    }
+}
+
+/// Returns true if `request` matches every filter on `me` (excluding `limit`).
+pub fn ApprovalRequestQuery.matches(me: ApprovalRequestQuery, request: ApprovalRequest) -> bool {
+    if !me.states.is_empty() && !me.states.contains(request.state) {
+        return false
+    }
+    if me.open_only && !request.is_open() {
+        return false
+    }
+    if me.app_name is .Some(app) {
+        if app != request.scope.app_name {
+            return false
+        }
+    }
+    if me.user_id is .Some(uid) {
+        if uid != request.scope.user_id {
+            return false
+        }
+    }
+    if me.session_id is .Some(sid) {
+        if sid != request.scope.session_id {
+            return false
+        }
+    }
+    if me.after is .Some(cur) {
+        if !cur.precedes(request) {
+            return false
+        }
+    }
+    true
+}
+
+/// Query describing an approver's or group's approval inbox.
+@derive(Eq)
+pub struct InboxQuery {
+    pub approver: Option<SubjectRef>
+    pub groups: Vec<str>
+    pub states: Vec<ApprovalState>
+    pub app_name: Option<str>
+    pub user_id: Option<str>
+    pub session_id: Option<str>
+    pub after: Option<ApprovalCursor>
+    pub limit: u64
+}
+
+/// Returns the default `InboxQuery` (no approver/group filter, pending state, limit 50).
+pub fn InboxQuery.default() -> InboxQuery {
+    InboxQuery {
+        approver: .None
+        groups: []
+        states: []
+        app_name: .None
+        user_id: .None
+        session_id: .None
+        after: .None
+        limit: 50
+    }
+}
+
+/// Lists pending requests that `approver` (a member of `groups`) may decide.
+pub fn InboxQuery.for_approver(move approver: SubjectRef, move groups: Vec<str>) -> InboxQuery {
+    InboxQuery {
+        approver: .Some(approver)
+        groups
+        states: []
+        app_name: .None
+        user_id: .None
+        session_id: .None
+        after: .None
+        limit: 50
+    }
+}
+
+/// Lists pending requests eligible for members of `group`.
+pub fn InboxQuery.for_group(group: view str) -> InboxQuery {
+    InboxQuery {
+        approver: .None
+        groups: [group.to_owned()]
+        states: []
+        app_name: .None
+        user_id: .None
+        session_id: .None
+        after: .None
+        limit: 50
+    }
+}
+
+/// Lists requests in `states` instead of pending only.
+pub fn InboxQuery.with_states(move me: InboxQuery, move states: Vec<ApprovalState>) -> InboxQuery {
+    InboxQuery {
+        approver: me.approver
+        groups: me.groups
+        states
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        after: me.after
+        limit: me.limit
+    }
+}
+
+/// Restricts the inbox to `app_name`.
+pub fn InboxQuery.with_app_name(move me: InboxQuery, app_name: view str) -> InboxQuery {
+    InboxQuery {
+        approver: me.approver
+        groups: me.groups
+        states: me.states
+        app_name: .Some(app_name.to_owned())
+        user_id: me.user_id
+        session_id: me.session_id
+        after: me.after
+        limit: me.limit
+    }
+}
+
+/// Restricts the inbox to `user_id`.
+pub fn InboxQuery.with_user_id(move me: InboxQuery, user_id: view str) -> InboxQuery {
+    InboxQuery {
+        approver: me.approver
+        groups: me.groups
+        states: me.states
+        app_name: me.app_name
+        user_id: .Some(user_id.to_owned())
+        session_id: me.session_id
+        after: me.after
+        limit: me.limit
+    }
+}
+
+/// Restricts the inbox to `session_id`.
+pub fn InboxQuery.with_session_id(move me: InboxQuery, session_id: view str) -> InboxQuery {
+    InboxQuery {
+        approver: me.approver
+        groups: me.groups
+        states: me.states
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: .Some(session_id.to_owned())
+        after: me.after
+        limit: me.limit
+    }
+}
+
+/// Restricts the inbox to the exact session `(app_name, user_id, session_id)` named by `req_scope`.
+pub fn InboxQuery.with_session(move me: InboxQuery, req_scope: ApprovalScope) -> InboxQuery {
+    me.with_app_name(req_scope.app_name)
+        .with_user_id(req_scope.user_id)
+        .with_session_id(req_scope.session_id)
+}
+
+/// Continues listing after `after`.
+pub fn InboxQuery.with_after(move me: InboxQuery, move after: Option<ApprovalCursor>) -> InboxQuery {
+    InboxQuery {
+        approver: me.approver
+        groups: me.groups
+        states: me.states
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        after
+        limit: me.limit
+    }
+}
+
+/// Decodes an encoded page token and sets `after`.
+pub fn InboxQuery.with_cursor_token(
+    move me: InboxQuery,
+    token: view str,
+) -> InboxQuery fails { AdkError } {
+    let cur = ApprovalCursor.decode(token)?
+    me.with_after(.Some(cur))
+}
+
+/// Sets the page size.
+pub fn InboxQuery.with_limit(move me: InboxQuery, limit: u64) -> InboxQuery {
+    InboxQuery {
+        approver: me.approver
+        groups: me.groups
+        states: me.states
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        after: me.after
+        limit
+    }
+}
+
+/// One page of results returned by `inbox`.
+@derive(Eq)
+pub struct InboxPage {
+    pub items: Vec<ApprovalRequest>
+    pub next_cursor: Option<ApprovalCursor>
+}
+
+/// Encodes an `InboxPage` in camelCase JSON.
+pub fn InboxPage.to_json_value(me: InboxPage) -> JsonValue {
+    let items: Vec<JsonValue> = Vec.with_capacity(me.items.len())
+    for req in me.items {
+        items.push(req.to_json_value())
+    }
+    let keys: Vec<str> = ["items"]
+    let vals: Vec<JsonValue> = [JsonValue.from_list(move items)]
+    if me.next_cursor is .Some(cur) {
+        keys.push("nextCursor")
+        vals.push(cur.to_json_value())
+    }
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes an `InboxPage` from camelCase JSON.
+pub fn InboxPage.from_json_value(v: JsonValue) -> InboxPage fails { AdkError } {
+    let items: Vec<ApprovalRequest> = []
+    if v.get_cloned("items") is .Some(iv) {
+        match iv.inner {
+            .List { items: raw_items } => {
+                let n = std.buf.len(raw_items)
+                let i: u64 = 0
+                while i < n {
+                    let item = JsonValue.from_raw(std.buf.get(raw_items, i).clone())
+                    items.push(ApprovalRequest.from_json_value(item)?)
+                    i += 1
+                }
+            }
+            _ => fail approval_invalid("approval.invalid_page", "expected array for items")
+        }
+    }
+    let next_cursor: Option<ApprovalCursor> = match v.get_cloned("nextCursor") {
+        .Some(cv) => if cv.is_null() { .None } else { .Some(ApprovalCursor.from_json_value(cv)?) }
+        .None => .None
+    }
+    InboxPage { items, next_cursor }
+}
+
+// ---------------------------------------------------------------------------
+// Calls, routing, notifications & tick reports
+// ---------------------------------------------------------------------------
+
+/// A held tool call submitted to the approval service.
+@derive(Eq)
+pub struct ApprovalCall {
+    pub scope: ApprovalScope
+    pub request: ToolConfirmationRequest
+    pub fingerprint: str
+    pub reason: str
+    pub acting: Option<ActingContext>
+    pub requester: Option<SubjectRef>
+    pub run_id: Option<str>
+    pub evidence: Vec<ApprovalEvidence>
+    pub expires_at_ms: Option<i64>
+    pub agent_name: str
+    pub invocation_id: str
+}
+
+/// Creates an `ApprovalCall` with empty optional metadata.
+pub fn ApprovalCall.new(
+    move req_scope: ApprovalScope,
+    move request: ToolConfirmationRequest,
+    reason: view str,
+) -> ApprovalCall {
+    ApprovalCall {
+        scope: req_scope
+        request
+        fingerprint: ""
+        reason: reason.to_owned()
+        acting: .None
+        requester: .None
+        run_id: .None
+        evidence: []
+        expires_at_ms: .None
+        agent_name: ""
+        invocation_id: ""
+    }
+}
+
+/// Sets an explicit precomputed fingerprint on the call.
+pub fn ApprovalCall.with_fingerprint(move me: ApprovalCall, fingerprint: view str) -> ApprovalCall {
+    ApprovalCall {
+        scope: me.scope
+        request: me.request
+        fingerprint: fingerprint.to_owned()
+        reason: me.reason
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        evidence: me.evidence
+        expires_at_ms: me.expires_at_ms
+        agent_name: me.agent_name
+        invocation_id: me.invocation_id
+    }
+}
+
+/// Sets the calling agent's acting context.
+pub fn ApprovalCall.with_acting(move me: ApprovalCall, move acting: ActingContext) -> ApprovalCall {
+    ApprovalCall {
+        scope: me.scope
+        request: me.request
+        fingerprint: me.fingerprint
+        reason: me.reason
+        acting: .Some(acting)
+        requester: me.requester
+        run_id: me.run_id
+        evidence: me.evidence
+        expires_at_ms: me.expires_at_ms
+        agent_name: me.agent_name
+        invocation_id: me.invocation_id
+    }
+}
+
+/// Sets the requester subject.
+pub fn ApprovalCall.with_requester(move me: ApprovalCall, move requester: SubjectRef) -> ApprovalCall {
+    ApprovalCall {
+        scope: me.scope
+        request: me.request
+        fingerprint: me.fingerprint
+        reason: me.reason
+        acting: me.acting
+        requester: .Some(requester)
+        run_id: me.run_id
+        evidence: me.evidence
+        expires_at_ms: me.expires_at_ms
+        agent_name: me.agent_name
+        invocation_id: me.invocation_id
+    }
+}
+
+/// Sets the waiting durable run identifier.
+pub fn ApprovalCall.with_run_id(move me: ApprovalCall, run_id: view str) -> ApprovalCall {
+    ApprovalCall {
+        scope: me.scope
+        request: me.request
+        fingerprint: me.fingerprint
+        reason: me.reason
+        acting: me.acting
+        requester: me.requester
+        run_id: .Some(run_id.to_owned())
+        evidence: me.evidence
+        expires_at_ms: me.expires_at_ms
+        agent_name: me.agent_name
+        invocation_id: me.invocation_id
+    }
+}
+
+/// Attaches the call's own evidence (bound into the call's fingerprint).
+pub fn ApprovalCall.with_evidence(
+    move me: ApprovalCall,
+    move more_evidence: Vec<ApprovalEvidence>,
+) -> ApprovalCall {
+    let evidence = me.evidence
+    evidence.append_move(move more_evidence)
+    ApprovalCall {
+        scope: me.scope
+        request: me.request
+        fingerprint: me.fingerprint
+        reason: me.reason
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        evidence
+        expires_at_ms: me.expires_at_ms
+        agent_name: me.agent_name
+        invocation_id: me.invocation_id
+    }
+}
+
+/// Sets an explicit expiry timestamp (epoch milliseconds).
+pub fn ApprovalCall.with_expires_at_ms(move me: ApprovalCall, expires_at_ms: i64) -> ApprovalCall {
+    ApprovalCall {
+        scope: me.scope
+        request: me.request
+        fingerprint: me.fingerprint
+        reason: me.reason
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        evidence: me.evidence
+        expires_at_ms: .Some(expires_at_ms)
+        agent_name: me.agent_name
+        invocation_id: me.invocation_id
+    }
+}
+
+/// Sets the calling agent name and invocation ID.
+pub fn ApprovalCall.with_agent_invocation(
+    move me: ApprovalCall,
+    agent_name: view str,
+    invocation_id: view str,
+) -> ApprovalCall {
+    ApprovalCall {
+        scope: me.scope
+        request: me.request
+        fingerprint: me.fingerprint
+        reason: me.reason
+        acting: me.acting
+        requester: me.requester
+        run_id: me.run_id
+        evidence: me.evidence
+        expires_at_ms: me.expires_at_ms
+        agent_name: agent_name.to_owned()
+        invocation_id: invocation_id.to_owned()
+    }
+}
+
+/// Computes the call's effective fingerprint, binding ONLY the call's own evidence digests.
+pub fn ApprovalCall.effective_fingerprint(me: ApprovalCall) -> str {
+    if !me.fingerprint.is_empty() {
+        return me.fingerprint.clone()
+    }
+    let aid: Option<str> = match me.acting {
+        .Some(act) => .Some(act.agent.id.to_str())
+        .None => if me.request.agent_id.is_empty() {
+            .None
+        } else {
+            .Some(me.request.agent_id.clone())
+        }
+    }
+    let digests: Vec<str> = []
+    if !me.evidence.is_empty() {
+        for ev in me.evidence {
+            digests.push(ev.digest_view().to_owned())
+        }
+    } else {
+        for ev in me.request.evidence {
+            digests.push(ev.digest.clone())
+        }
+    }
+    governed_call_fingerprint(
+        aid,
+        me.request.origin.clone(),
+        me.request.tool_name,
+        me.request.args,
+        digests.view_of(),
+    )
+}
+
+/// How an `ApprovalRouter` wants a held call presented to approvers.
+@derive(Eq)
+pub struct ApprovalRoute {
+    pub policy: ApprovalPolicy
+    pub summary: Option<str>
+    pub risk: ApprovalRisk
+    pub redacted_args: Option<JsonValue>
+    pub evidence: Vec<ApprovalEvidence>
+    pub allowed_actions: Option<Vec<ApprovalAction>>
+}
+
+/// Creates a route under `policy` with default risk (`Medium`).
+pub fn ApprovalRoute.new(move policy: ApprovalPolicy) -> ApprovalRoute {
+    ApprovalRoute {
+        policy
+        summary: .None
+        risk: .Medium
+        redacted_args: .None
+        evidence: []
+        allowed_actions: .None
+    }
+}
+
+/// Sets the route summary.
+pub fn ApprovalRoute.with_summary(move me: ApprovalRoute, summary: view str) -> ApprovalRoute {
+    ApprovalRoute {
+        policy: me.policy
+        summary: .Some(summary.to_owned())
+        risk: me.risk
+        redacted_args: me.redacted_args
+        evidence: me.evidence
+        allowed_actions: me.allowed_actions
+    }
+}
+
+/// Sets the route risk.
+pub fn ApprovalRoute.with_risk(move me: ApprovalRoute, risk: ApprovalRisk) -> ApprovalRoute {
+    ApprovalRoute {
+        policy: me.policy
+        summary: me.summary
+        risk
+        redacted_args: me.redacted_args
+        evidence: me.evidence
+        allowed_actions: me.allowed_actions
+    }
+}
+
+/// Sets redacted arguments shown in place of the call's arguments.
+pub fn ApprovalRoute.with_redacted_args(
+    move me: ApprovalRoute,
+    move redacted_args: JsonValue,
+) -> ApprovalRoute {
+    ApprovalRoute {
+        policy: me.policy
+        summary: me.summary
+        risk: me.risk
+        redacted_args: .Some(redacted_args)
+        evidence: me.evidence
+        allowed_actions: me.allowed_actions
+    }
+}
+
+/// Appends router-supplied evidence shown after the call's own evidence (not bound into fingerprint).
+pub fn ApprovalRoute.with_evidence(
+    move me: ApprovalRoute,
+    move more_evidence: Vec<ApprovalEvidence>,
+) -> ApprovalRoute {
+    let evidence = me.evidence
+    evidence.append_move(move more_evidence)
+    ApprovalRoute {
+        policy: me.policy
+        summary: me.summary
+        risk: me.risk
+        redacted_args: me.redacted_args
+        evidence
+        allowed_actions: me.allowed_actions
+    }
+}
+
+/// Restricts the actions approvers may take.
+pub fn ApprovalRoute.with_allowed_actions(
+    move me: ApprovalRoute,
+    move allowed_actions: Vec<ApprovalAction>,
+) -> ApprovalRoute {
+    ApprovalRoute {
+        policy: me.policy
+        summary: me.summary
+        risk: me.risk
+        redacted_args: me.redacted_args
+        evidence: me.evidence
+        allowed_actions: .Some(allowed_actions)
+    }
+}
+
+/// Event kind carried by an `ApprovalNotification`.
+@derive(Copy, Eq, Hash)
+pub enum ApprovalEventKind {
+    Created
+    Decided
+    Resolved
+    Escalated
+    Expired
+    Cancelled
+    OutcomeApplied
+}
+
+/// Returns the camelCase wire name of an `ApprovalEventKind`.
+pub fn ApprovalEventKind.as_str_view(me: ApprovalEventKind) -> view str {
+    match me {
+        .Created => "created"
+        .Decided => "decided"
+        .Resolved => "resolved"
+        .Escalated => "escalated"
+        .Expired => "expired"
+        .Cancelled => "cancelled"
+        .OutcomeApplied => "outcomeApplied"
+    }
+}
+
+/// Parses a wire name into an `ApprovalEventKind` (accepting upstream `"submitted"` as `.Created`).
+pub fn ApprovalEventKind.from_str(raw: view str) -> Option<ApprovalEventKind> {
+    match raw {
+        "created" => .Some(.Created)
+        "submitted" => .Some(.Created)
+        "decided" => .Some(.Decided)
+        "resolved" => .Some(.Resolved)
+        "escalated" => .Some(.Escalated)
+        "expired" => .Some(.Expired)
+        "cancelled" => .Some(.Cancelled)
+        "outcomeApplied" => .Some(.OutcomeApplied)
+        _ => .None
+    }
+}
+
+impl std.Show for ApprovalEventKind {
+    fn show(k: ApprovalEventKind, mut s: str) {
+        s.push(k.as_str_view())
+    }
+}
+
+/// Encodes an `ApprovalEventKind` as a JSON string.
+pub fn ApprovalEventKind.to_json_value(me: ApprovalEventKind) -> JsonValue {
+    JsonValue.from_str(me.as_str_view())
+}
+
+/// Decodes an `ApprovalEventKind` from a JSON string.
+pub fn ApprovalEventKind.from_json_value(v: JsonValue) -> ApprovalEventKind fails { AdkError } {
+    let .Some(s) = v.as_str_view() else {
+        fail approval_invalid("approval.invalid_event", "expected string for ApprovalEventKind")
+    }
+    match ApprovalEventKind.from_str(s) {
+        .Some(k) => k
+        .None => fail approval_invalid("approval.invalid_event", "unknown ApprovalEventKind: ${s}")
+    }
+}
+
+/// Notification emitted whenever an approval request is created, decided, escalated,
+/// expired, cancelled, or has its outcome applied.
+@derive(Eq)
+pub struct ApprovalNotification {
+    pub id: str
+    pub kind: ApprovalEventKind
+    pub request: ApprovalRequest
+    pub decision: Option<ApprovalDecision>
+    pub escalation_step: Option<u32>
+    pub at_ms: i64
+}
+
+/// Constructs an `ApprovalNotification` keyed deterministically by `<request.id>:<request.version>`.
+pub fn ApprovalNotification.new(
+    kind: ApprovalEventKind,
+    move request: ApprovalRequest,
+    move decision: Option<ApprovalDecision>,
+    escalation_step: Option<u32>,
+    at_ms: i64,
+) -> ApprovalNotification {
+    let notif_id = "${request.id}:${request.version}"
+    ApprovalNotification {
+        id: notif_id
+        kind
+        request
+        decision
+        escalation_step
+        at_ms
+    }
+}
+
+/// Encodes an `ApprovalNotification` in camelCase JSON.
+pub fn ApprovalNotification.to_json_value(me: ApprovalNotification) -> JsonValue {
+    let keys: Vec<str> = ["id", "kind", "request"]
+    let vals: Vec<JsonValue> = [
+        JsonValue.from_str(me.id),
+        me.kind.to_json_value(),
+        me.request.to_json_value(),
+    ]
+    if me.decision is .Some(d) {
+        keys.push("decision")
+        vals.push(d.to_json_value())
+    }
+    if me.escalation_step is .Some(step) {
+        keys.push("escalationStep")
+        vals.push(JsonValue.from_u64(step.to_u64()))
+    }
+    keys.push("atMs")
+    vals.push(JsonValue.from_i64(me.at_ms))
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes an `ApprovalNotification` from camelCase JSON.
+pub fn ApprovalNotification.from_json_value(v: JsonValue) -> ApprovalNotification fails { AdkError } {
+    let .Some(kv) = v.get_cloned("kind") else {
+        fail approval_invalid("approval.invalid_notification", "missing notification kind")
+    }
+    let kind = ApprovalEventKind.from_json_value(kv)?
+    let .Some(rv) = v.get_cloned("request") else {
+        fail approval_invalid("approval.invalid_notification", "missing notification request")
+    }
+    let request = ApprovalRequest.from_json_value(rv)?
+    let id = match v.get_cloned("id") {
+        .Some(iv) => iv.as_str() ?? "${request.id}:${request.version}"
+        .None => "${request.id}:${request.version}"
+    }
+    let decision: Option<ApprovalDecision> = match v.get_cloned("decision") {
+        .Some(dv) => if dv.is_null() { .None } else { .Some(ApprovalDecision.from_json_value(dv)?) }
+        .None => .None
+    }
+    let escalation_step: Option<u32> = match v.get_cloned("escalationStep") {
+        .Some(sv) => if sv.is_null() {
+            .None
+        } else {
+            match sv.as_u64() {
+                .Some(n) => .Some(n.to_u32())
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+    let at_ms: i64 = match v.get_cloned("atMs") {
+        .Some(av) => av.as_i64() ?? 0
+        .None => 0
+    }
+    ApprovalNotification { id, kind, request, decision, escalation_step, at_ms }
+}
+
+/// Pairs a resolved `ApprovalRequest` with its resulting `ToolApproval` outcome.
+@derive(Eq)
+pub struct ApprovalResolution {
+    pub request: ApprovalRequest
+    pub outcome: ToolApproval
+}
+
+/// Constructs an `ApprovalResolution`.
+pub fn ApprovalResolution.new(
+    move request: ApprovalRequest,
+    move outcome: ToolApproval,
+) -> ApprovalResolution {
+    ApprovalResolution { request, outcome }
+}
+
+/// Summary of what one `tick(now_ms)` sweep accomplished.
+@derive(Eq)
+pub struct ApprovalTick {
+    pub escalated: u64
+    pub expired: u64
+    pub notifications: Vec<ApprovalNotification>
+    pub expired_ids: Vec<str>
+    pub escalated_steps: Vec<(str, u32)>
+    pub reapplied_ids: Vec<str>
+}
+
+/// Returns an empty `ApprovalTick`.
+pub fn ApprovalTick.empty() -> ApprovalTick {
+    ApprovalTick {
+        escalated: 0
+        expired: 0
+        notifications: []
+        expired_ids: []
+        escalated_steps: []
+        reapplied_ids: []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service seams
+// ---------------------------------------------------------------------------
+
+/// Service seam deciding how a held call becomes an `ApprovalRoute` (or stays store-only).
+pub shareable service ApprovalRouter {
+    fn route(call: ApprovalCall) -> Option<ApprovalRoute>
+}
+
+/// Service seam resolving authoritative group memberships for subjects.
+pub shareable service ApproverDirectory {
+    fn groups(subject: SubjectRef, request: ApprovalRequest) -> Vec<str> fails { AdkError }
+    fn governs(group: view str) -> bool
+}
+
+/// Service seam delivering `ApprovalNotification` events.
+pub shareable service ApprovalNotifier {
+    fn notify(notification: ApprovalNotification) -> () fails { AdkError }
+}
+
+/// Service seam for the approval inbox lifecycle.
+pub shareable service ApprovalService {
+    fn submit(request: ApprovalRequest, now_ms: i64) -> ApprovalRequest fails { AdkError }
+    fn create_for_call(call: ApprovalCall, route: ApprovalRoute, now_ms: i64) -> ApprovalRequest fails { AdkError }
+    fn record_review(call: ApprovalCall, route: ApprovalRoute, decision: ApprovalDecision, now_ms: i64) -> ApprovalRequest fails { AdkError }
+    fn get(id: view str) -> Option<ApprovalRequest> fails { AdkError }
+    fn inbox(query: InboxQuery, now_ms: i64) -> InboxPage fails { AdkError }
+    fn decide(id: view str, expected_version: u64, decision: ApprovalDecision, now_ms: i64) -> ApprovalRequest fails { AdkError }
+    fn cancel(id: view str, reason: Option<str>, now_ms: i64) -> ApprovalRequest fails { AdkError }
+    fn withdraw(id: view str, reason: Option<str>, now_ms: i64) -> ApprovalRequest fails { AdkError }
+    fn mark_outcome_applied(id: view str, now_ms: i64) -> ApprovalRequest fails { AdkError }
+    fn tick(now_ms: i64) -> ApprovalTick fails { AdkError }
+    fn add_delegation(delegation: ApprovalDelegation, now_ms: i64) -> ApprovalDelegation fails { AdkError }
+    fn revoke_delegation(id: view str) -> bool fails { AdkError }
+    fn list_delegations(to: SubjectRef) -> Vec<ApprovalDelegation> fails { AdkError }
+}
+
+// ---------------------------------------------------------------------------
+// Pure in-memory engine: StoreApprovalService
+// ---------------------------------------------------------------------------
+
+/// Pure `caps: []` in-memory implementation of the full approval workflow engine.
+///
+/// Tracks requests (with CAS versioning), delegations, pending holds & applied outcomes
+/// (in `InMemoryApprovalStore`), optional authoritative directory groups, audit records,
+/// and emitted notifications.
+pub struct StoreApprovalService {
+    pub store: InMemoryApprovalStore
+    priv requests: Map<str, ApprovalRequest>
+    priv delegations: Map<str, ApprovalDelegation>
+    priv directory_groups: Map<str, Vec<str>>
+    priv directory_enabled: bool
+    priv governed_groups: Option<Vec<str>>
+    priv audit_trail: Option<AuditTrail>
+    priv recorded_audits: Vec<AuditRecordDraft>
+    priv notifications_log: Vec<ApprovalNotification>
+}
+
+/// Creates a new empty `StoreApprovalService`.
+pub fn StoreApprovalService.new() -> StoreApprovalService {
+    StoreApprovalService {
+        store: InMemoryApprovalStore.new()
+        requests: Map.new()
+        delegations: Map.new()
+        directory_groups: Map.new()
+        directory_enabled: false
+        governed_groups: .None
+        audit_trail: .None
+        recorded_audits: []
+        notifications_log: []
+    }
+}
+
+/// Creates a `StoreApprovalService` backed by an existing `InMemoryApprovalStore`.
+pub fn StoreApprovalService.with_store(move store: InMemoryApprovalStore) -> StoreApprovalService {
+    StoreApprovalService {
+        store
+        requests: Map.new()
+        delegations: Map.new()
+        directory_groups: Map.new()
+        directory_enabled: false
+        governed_groups: .None
+        audit_trail: .None
+        recorded_audits: []
+        notifications_log: []
+    }
+}
+
+/// Attaches an `AuditTrail` (recording every decision before state mutation; under
+/// `AuditFailureMode.Block`, a failing trail aborts the decision).
+pub fn StoreApprovalService.with_audit(
+    move me: StoreApprovalService,
+    move trail: AuditTrail,
+) -> StoreApprovalService {
+    StoreApprovalService {
+        store: me.store
+        requests: me.requests
+        delegations: me.delegations
+        directory_groups: me.directory_groups
+        directory_enabled: me.directory_enabled
+        governed_groups: me.governed_groups
+        audit_trail: .Some(trail)
+        recorded_audits: me.recorded_audits
+        notifications_log: me.notifications_log
+    }
+}
+
+/// Enables the built-in authoritative directory and assigns `groups` to `subject`.
+pub fn StoreApprovalService.with_directory_groups(
+    move me: StoreApprovalService,
+    subject: SubjectRef,
+    move groups: Vec<str>,
+) -> StoreApprovalService {
+    let dir = me.directory_groups
+    dir.insert(subject.format_label(), move groups)
+    StoreApprovalService {
+        store: me.store
+        requests: me.requests
+        delegations: me.delegations
+        directory_groups: dir
+        directory_enabled: true
+        governed_groups: me.governed_groups
+        audit_trail: me.audit_trail
+        recorded_audits: me.recorded_audits
+        notifications_log: me.notifications_log
+    }
+}
+
+/// Enables the built-in authoritative directory with no members (ignoring governed asserted groups).
+pub fn StoreApprovalService.with_strict_directory(
+    move me: StoreApprovalService,
+) -> StoreApprovalService {
+    StoreApprovalService {
+        store: me.store
+        requests: me.requests
+        delegations: me.delegations
+        directory_groups: me.directory_groups
+        directory_enabled: true
+        governed_groups: me.governed_groups
+        audit_trail: me.audit_trail
+        recorded_audits: me.recorded_audits
+        notifications_log: me.notifications_log
+    }
+}
+
+/// Restricts which groups the built-in directory governs (ungoverned asserted groups are kept).
+pub fn StoreApprovalService.with_governed_groups(
+    move me: StoreApprovalService,
+    move groups: Vec<str>,
+) -> StoreApprovalService {
+    StoreApprovalService {
+        store: me.store
+        requests: me.requests
+        delegations: me.delegations
+        directory_groups: me.directory_groups
+        directory_enabled: true
+        governed_groups: .Some(groups)
+        audit_trail: me.audit_trail
+        recorded_audits: me.recorded_audits
+        notifications_log: me.notifications_log
+    }
+}
+
+priv fn approval_dir_governs_group(me: StoreApprovalService, group: view str) -> bool {
+    match me.governed_groups {
+        .None => true
+        .Some(list) => list.contains(group.to_owned())
+    }
+}
+
+priv fn approval_effective_groups(
+    me: StoreApprovalService,
+    subject: SubjectRef,
+    asserted: [str],
+) -> Vec<str> {
+    if !me.directory_enabled {
+        let out: Vec<str> = Vec.with_capacity(asserted.len)
+        let i: u64 = 0
+        while i < asserted.len {
+            out.push(asserted[i].clone())
+            i += 1
+        }
+        return out
+    }
+    let groups: Vec<str> = []
+    let i: u64 = 0
+    while i < asserted.len {
+        let g = asserted[i]
+        if !approval_dir_governs_group(me, g) && !groups.contains(g) {
+            groups.push(g.clone())
+        }
+        i += 1
+    }
+    if me.directory_groups.get_view(subject.format_label()) is .Some(dir_list) {
+        let owned_dir = dir_list.to_owned()
+        for g in owned_dir {
+            if !groups.contains(g) {
+                groups.push(g.clone())
+            }
+        }
+    }
+    groups
+}
+
+priv fn approval_emit_notification(
+    mut me: StoreApprovalService,
+    kind: ApprovalEventKind,
+    move request: ApprovalRequest,
+    move decision: Option<ApprovalDecision>,
+    escalation_step: Option<u32>,
+    now_ms: i64,
+) -> ApprovalNotification {
+    let notif = ApprovalNotification.new(kind, move request, move decision, escalation_step, now_ms)
+    me.notifications_log.push(notif.clone())
+    notif
+}
+
+priv fn approval_record_audit_draft(
+    mut me: StoreApprovalService,
+    move draft: AuditRecordDraft,
+) -> () fails { AdkError } {
+    let opt = std.mem.replace(mut me.audit_trail, .None)
+    match move opt {
+        .Some(trail) => {
+            let t = trail
+            let err_opt: Option<AdkError> = try {
+                t.record(draft.clone())?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            me.audit_trail = .Some(t)
+            if err_opt is .Some(e) {
+                fail e
+            }
+        }
+        .None => ()
+    }
+    me.recorded_audits.push(move draft)
+}
+
+priv fn approval_evidence_digests_json(items: Vec<ApprovalEvidence>) -> JsonValue {
+    let vals: Vec<JsonValue> = Vec.with_capacity(items.len())
+    for item in items {
+        vals.push(JsonValue.from_str(item.digest_view()))
+    }
+    JsonValue.from_list(move vals)
+}
+
+priv fn approval_resolve_authority(
+    me: StoreApprovalService,
+    request: ApprovalRequest,
+    decision: ApprovalDecision,
+    approver_groups: [str],
+    now_ms: i64,
+) -> (Option<SubjectRef>, Vec<str>) fails { AdkError } {
+    let approver = decision.approver.clone()
+    if approver.kind == .Visitor {
+        fail approval_forbidden(
+            "approval.visitor_not_allowed",
+            "a visitor cannot decide an approval request; approvers are identified subjects",
+        )
+    }
+    let forbid_self = !request.policy.allow_self_approval
+    if forbid_self && request.is_self(approver) {
+        fail approval_forbidden(
+            "approval.self_approval",
+            "'${approver.id}' may not approve their own call; ask another approver",
+        )
+    }
+    let direct = request.is_eligible(approver, approver_groups)
+    if direct && decision.via.is_none() {
+        let direct_groups: Vec<str> = Vec.with_capacity(approver_groups.len)
+        let i: u64 = 0
+        while i < approver_groups.len {
+            direct_groups.push(approver_groups[i].clone())
+            i += 1
+        }
+        return (.None, direct_groups)
+    }
+    let candidates: Vec<(ApprovalDelegation, Vec<str>)> = []
+    let all_dels = me.list_delegations(approver)
+    for del in all_dels {
+        if decision.via is .Some(req_from) {
+            if req_from != del.from {
+                continue
+            }
+        }
+        if !del.scope.covers(request) {
+            continue
+        }
+        let fg = approval_effective_groups(me, del.from, del.from_groups.view_of())
+        if request.is_eligible(del.from, fg.view_of()) {
+            candidates.push((del.clone(), move fg))
+        }
+    }
+    for pair in candidates {
+        if pair.0.window.contains(now_ms) {
+            if forbid_self && request.is_self(pair.0.from) {
+                fail approval_forbidden(
+                    "approval.self_approval",
+                    "'${approver.id}' may not approve on behalf of '${pair.0.from.id}', the requester",
+                )
+            }
+            return (.Some(pair.0.from.clone()), pair.1.clone())
+        }
+    }
+    if !candidates.is_empty() {
+        fail approval_forbidden(
+            "approval.delegation_inactive",
+            "the delegation that lets '${approver.id}' approve this request is outside its window",
+        )
+    }
+    fail approval_forbidden(
+        "approval.not_an_approver",
+        "'${approver.id}' is not an approver of request '${request.id}'",
+    )
+}
+
+priv fn approval_request_in_inbox(
+    me: StoreApprovalService,
+    request: ApprovalRequest,
+    query: InboxQuery,
+    live_dels: [ApprovalDelegation],
+    now_ms: i64,
+) -> bool {
+    let forbid_self = !request.policy.allow_self_approval
+    let .Some(approver) = query.approver.clone() else {
+        if query.groups.is_empty() {
+            return true
+        }
+        let eligible = request.eligible_approvers()
+        for sel in eligible {
+            match sel {
+                .Group { group } => if query.groups.contains(group) {
+                    return true
+                }
+                .Any => return true
+                _ => ()
+            }
+        }
+        return false
+    }
+    if forbid_self && request.is_self(approver) {
+        return false
+    }
+    let groups = approval_effective_groups(me, approver, query.groups.view_of())
+    if request.is_eligible(approver, groups.view_of()) {
+        return true
+    }
+    let i: u64 = 0
+    while i < live_dels.len {
+        let del = live_dels[i]
+        if del.window.contains(now_ms)
+            && del.scope.covers(request)
+            && !(forbid_self && request.is_self(del.from))
+        {
+            let fg = approval_effective_groups(me, del.from, del.from_groups.view_of())
+            if request.is_eligible(del.from, fg.view_of()) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn approval_cmp_requests_order(a: ApprovalRequest, b: ApprovalRequest) -> Ordering {
+    if a.created_at_ms < b.created_at_ms {
+        .Less
+    } else if a.created_at_ms > b.created_at_ms {
+        .Greater
+    } else {
+        cmp_approval_str(a.id, b.id)
+    }
+}
+
+priv fn approval_cmp_delegations_order(a: ApprovalDelegation, b: ApprovalDelegation) -> Ordering {
+    if a.created_at_ms < b.created_at_ms {
+        .Less
+    } else if a.created_at_ms > b.created_at_ms {
+        .Greater
+    } else {
+        cmp_approval_str(a.id, b.id)
+    }
+}
+
+/// Submits a request directly (idempotent by `request.id`: an existing ID returns unchanged).
+pub fn StoreApprovalService.submit(
+    mut me: StoreApprovalService,
+    move request: ApprovalRequest,
+    now_ms: i64,
+) -> ApprovalRequest fails { AdkError } {
+    request.policy.validate()?
+    if request.id.is_empty() {
+        fail approval_invalid("approval.invalid_request", "an approval request needs an id")
+    }
+    if request.allowed_actions.is_empty() {
+        fail approval_invalid(
+            "approval.invalid_request",
+            "an approval request must allow at least one action",
+        )
+    }
+    if me.requests.get_view(request.id) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let expires_at_ms: Option<i64> = match request.expires_at_ms {
+        .Some(exp) => .Some(exp)
+        .None => match request.policy.ttl_ms {
+            .Some(ttl) => .Some(saturating_add_i64_u64(now_ms, ttl))
+            .None => .None
+        }
+    }
+    let escalate_at_ms = approval_next_escalate_at_ms(now_ms, request.policy, 0)
+    let stored = ApprovalRequest {
+        id: request.id
+        version: 1
+        scope: request.scope
+        tool_name: request.tool_name
+        args: request.args
+        redacted_args: request.redacted_args
+        fingerprint: request.fingerprint
+        origin: request.origin
+        evidence: request.evidence
+        acting: request.acting
+        requester: request.requester
+        run_id: request.run_id
+        summary: request.summary
+        risk: request.risk
+        policy: request.policy
+        state: .Pending
+        decisions: []
+        escalation_level: 0
+        allowed_actions: request.allowed_actions
+        outcome_applied: false
+        note: .None
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+        expires_at_ms
+        escalate_at_ms
+        resolved_at_ms: .None
+    }
+    me.requests.insert(stored.id.clone(), stored.clone())
+    let _ = approval_emit_notification(mut me, .Created, stored.clone(), .None, .None, now_ms)
+    stored
+}
+
+/// Creates (or idempotently returns) the approval request for a held `ApprovalCall` under `route`.
+///
+/// Binds the fingerprint to the call's own evidence only, merges call evidence followed by route
+/// evidence, computes `expires_at_ms` & `escalate_at_ms`, and emits a `Created` notification
+/// and audit record.
+pub fn StoreApprovalService.create_for_call(
+    mut me: StoreApprovalService,
+    move call: ApprovalCall,
+    move route: ApprovalRoute,
+    now_ms: i64,
+) -> ApprovalRequest fails { AdkError } {
+    route.policy.validate()?
+    let allowed = match move route.allowed_actions {
+        .Some(a) => a
+        .None => ApprovalAction.all()
+    }
+    if allowed.is_empty() {
+        fail approval_invalid(
+            "approval.invalid_request",
+            "an approval request must allow at least one action",
+        )
+    }
+    let fingerprint = call.effective_fingerprint()
+    // One open pending request per (scope, fingerprint).
+    let existing_open: Option<ApprovalRequest> = .None
+    me.requests.for_each { _, req =>
+        if existing_open.is_none()
+            && req.state == .Pending
+            && req.scope == call.scope
+            && req.fingerprint == fingerprint
+        {
+            existing_open = .Some(req.clone())
+        }
+    }
+    if existing_open is .Some(found) {
+        return found
+    }
+
+    me.store.record_pending_keyed(
+        call.scope,
+        fingerprint,
+        call.request.clone(),
+        call.evidence.clone(),
+        call.acting.clone(),
+        now_ms,
+    )
+    let held_since_ms = now_ms
+    let pending_list = me.store.pending(call.scope)
+    for p in pending_list {
+        if p.fingerprint == fingerprint {
+            held_since_ms = p.requested_at_ms
+            break
+        }
+    }
+    let id = ApprovalRequest.id_for_call(call.scope, fingerprint, held_since_ms)
+    if me.requests.get_view(id) is .Some(existing) {
+        return existing.to_owned()
+    }
+
+    let summary = match move route.summary {
+        .Some(s) => s
+        .None => if !call.reason.is_empty() {
+            call.reason.clone()
+        } else {
+            "Approve a call to '${call.request.tool_name}'"
+        }
+    }
+    let redacted_args = match move route.redacted_args {
+        .Some(ra) => ra
+        .None => call.request.args.clone()
+    }
+    let merged_evidence: Vec<ApprovalEvidence> = Vec.with_capacity(call.evidence.len() + route.evidence.len())
+    for ce in call.evidence {
+        merged_evidence.push(ce.clone())
+    }
+    for re in route.evidence {
+        merged_evidence.push(re.clone())
+    }
+    let requester: Option<SubjectRef> = match move call.requester {
+        .Some(r) => .Some(r)
+        .None => match call.acting {
+            .Some(act) => match act.on_behalf_of {
+                .Some(obo) => .Some(obo.clone())
+                .None => if !call.scope.user_id.is_empty() {
+                    .Some(SubjectRef.human(call.scope.user_id))
+                } else {
+                    .None
+                }
+            }
+            .None => if !call.scope.user_id.is_empty() {
+                .Some(SubjectRef.human(call.scope.user_id))
+            } else {
+                .None
+            }
+        }
+    }
+    let expires_at_ms: Option<i64> = match call.expires_at_ms {
+        .Some(exp) => .Some(exp)
+        .None => match route.policy.ttl_ms {
+            .Some(ttl) => .Some(saturating_add_i64_u64(now_ms, ttl))
+            .None => .None
+        }
+    }
+    let escalate_at_ms = approval_next_escalate_at_ms(now_ms, route.policy, 0)
+    let stored = ApprovalRequest {
+        id: id.clone()
+        version: 1
+        scope: call.scope
+        tool_name: call.request.tool_name
+        args: call.request.args
+        redacted_args
+        fingerprint
+        origin: call.request.origin
+        evidence: merged_evidence
+        acting: call.acting
+        requester
+        run_id: call.run_id
+        summary
+        risk: route.risk
+        policy: route.policy
+        state: .Pending
+        decisions: []
+        escalation_level: 0
+        allowed_actions: allowed
+        outcome_applied: false
+        note: .None
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+        expires_at_ms
+        escalate_at_ms
+        resolved_at_ms: .None
+    }
+
+    let draft = AuditRecordDraft.new(.Approval, stored.tool_name)
+        .args_digest(json_digest(stored.redacted_args))
+        .decision(.ApprovalRequired)
+        .ext("source", JsonValue.from_str("approval_service"))
+        .ext("approvalId", JsonValue.from_str(stored.id))
+        .ext("version", JsonValue.from_u64(stored.version))
+        .ext("sessionId", JsonValue.from_str(stored.scope.session_id))
+    if stored.acting is .Some(act) {
+        draft = draft.ext("actingAgent", JsonValue.from_str(act.agent.id.as_str_view()))
+    }
+    if !stored.evidence.is_empty() {
+        draft = draft.ext("evidenceDigests", approval_evidence_digests_json(stored.evidence))
+    }
+    approval_record_audit_draft(mut me, move draft)?
+
+    me.requests.insert(stored.id.clone(), stored.clone())
+    let _ = approval_emit_notification(mut me, .Created, stored.clone(), .None, .None, now_ms)
+    stored
+}
+
+/// Files a `ToolReviewer`'s Approve/Deny verdict directly as a resolved request
+/// with `outcome_applied: true` (the run applied the verdict itself).
+pub fn StoreApprovalService.record_review(
+    mut me: StoreApprovalService,
+    move call: ApprovalCall,
+    move route: ApprovalRoute,
+    move decision: ApprovalDecision,
+    now_ms: i64,
+) -> ApprovalRequest fails { AdkError } {
+    route.policy.validate()?
+    let allowed = match move route.allowed_actions {
+        .Some(a) => a
+        .None => ApprovalAction.all()
+    }
+    let fingerprint = call.effective_fingerprint()
+    let id = ApprovalRequest.id_for_call(call.scope, fingerprint, now_ms)
+    if me.requests.get_view(id) is .Some(existing) {
+        return existing.to_owned()
+    }
+
+    let summary = match move route.summary {
+        .Some(s) => s
+        .None => if !call.reason.is_empty() {
+            call.reason.clone()
+        } else {
+            "Approve a call to '${call.request.tool_name}'"
+        }
+    }
+    let redacted_args = match move route.redacted_args {
+        .Some(ra) => ra
+        .None => call.request.args.clone()
+    }
+    let merged_evidence: Vec<ApprovalEvidence> = Vec.with_capacity(call.evidence.len() + route.evidence.len())
+    for ce in call.evidence {
+        merged_evidence.push(ce.clone())
+    }
+    for re in route.evidence {
+        merged_evidence.push(re.clone())
+    }
+    let requester: Option<SubjectRef> = match move call.requester {
+        .Some(r) => .Some(r)
+        .None => match call.acting {
+            .Some(act) => match act.on_behalf_of {
+                .Some(obo) => .Some(obo.clone())
+                .None => if !call.scope.user_id.is_empty() {
+                    .Some(SubjectRef.human(call.scope.user_id))
+                } else {
+                    .None
+                }
+            }
+            .None => if !call.scope.user_id.is_empty() {
+                .Some(SubjectRef.human(call.scope.user_id))
+            } else {
+                .None
+            }
+        }
+    }
+    let stamped = decision.with_decided_at_ms(now_ms)
+    let state: ApprovalState = match stamped.action {
+        .Approve => .Approved
+        .Edit => .Edited
+        .Reject => .Rejected
+        .Respond => .Responded
+    }
+    let stored = ApprovalRequest {
+        id: id.clone()
+        version: 1
+        scope: call.scope
+        tool_name: call.request.tool_name
+        args: call.request.args
+        redacted_args
+        fingerprint
+        origin: call.request.origin
+        evidence: merged_evidence
+        acting: call.acting
+        requester
+        run_id: call.run_id
+        summary
+        risk: route.risk
+        policy: route.policy
+        state
+        decisions: [stamped.clone()]
+        escalation_level: 0
+        allowed_actions: allowed
+        outcome_applied: true
+        note: .None
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+        expires_at_ms: call.expires_at_ms
+        escalate_at_ms: .None
+        resolved_at_ms: .Some(now_ms)
+    }
+
+    let audited: AuditDecision = match stamped.action {
+        .Approve => .Approved
+        .Edit => .Approved
+        .Reject => .Rejected
+        .Respond => .Rejected
+    }
+    let draft = AuditRecordDraft.new(.Approval, stored.tool_name)
+        .actor(AuditActor.subject(stamped.approver.clone()))
+        .args_digest(json_digest(stored.redacted_args))
+        .decision(audited)
+        .ext("source", JsonValue.from_str("reviewer"))
+        .ext("approvalId", JsonValue.from_str(stored.id))
+        .ext("approvalAction", stamped.action.to_json_value())
+        .ext("version", JsonValue.from_u64(stored.version))
+        .ext("sessionId", JsonValue.from_str(stored.scope.session_id))
+    if stored.acting is .Some(act) {
+        draft = draft.ext("actingAgent", JsonValue.from_str(act.agent.id.as_str_view()))
+    }
+    if !stored.evidence.is_empty() {
+        draft = draft.ext("evidenceDigests", approval_evidence_digests_json(stored.evidence))
+    }
+    approval_record_audit_draft(mut me, move draft)?
+
+    me.requests.insert(stored.id.clone(), stored.clone())
+    let _ = approval_emit_notification(mut me, .Decided, stored.clone(), .Some(stamped), .None, now_ms)
+    let _ = approval_emit_notification(mut me, .Resolved, stored.clone(), .None, .None, now_ms)
+    stored
+}
+
+/// Fetches a stored request by `id`.
+pub fn StoreApprovalService.get(me: StoreApprovalService, id: view str) -> Option<ApprovalRequest> {
+    match me.requests.get_view(id.to_owned()) {
+        .Some(r) => .Some(r.to_owned())
+        .None => .None
+    }
+}
+
+/// Lists stored requests matching `query`, ordered by `(created_at_ms, id)`.
+pub fn StoreApprovalService.list_requests(
+    me: StoreApprovalService,
+    query: ApprovalRequestQuery,
+) -> Vec<ApprovalRequest> {
+    let matched: Vec<ApprovalRequest> = []
+    me.requests.for_each { _, req =>
+        if query.matches(req) {
+            matched.push(req.clone())
+        }
+    }
+    matched.sort_by { a, b => approval_cmp_requests_order(a, b) }
+    if matched.len() > query.limit {
+        matched.truncate(query.limit)
+    }
+    matched
+}
+
+/// Lists one page of an inbox filtered by approver/group eligibility, live delegations,
+/// self-approval rules, and cursor pagination.
+pub fn StoreApprovalService.inbox(
+    me: StoreApprovalService,
+    query: InboxQuery,
+    now_ms: i64,
+) -> InboxPage {
+    let states: Vec<ApprovalState> = if query.states.is_empty() {
+        [.Pending]
+    } else {
+        query.states.clone()
+    }
+    let live_dels: Vec<ApprovalDelegation> = match query.approver {
+        .Some(approver) => {
+            let dels = me.list_delegations(approver)
+            let active: Vec<ApprovalDelegation> = []
+            for d in dels {
+                if d.window.contains(now_ms) {
+                    active.push(d.clone())
+                }
+            }
+            active
+        }
+        .None => []
+    }
+    let live_slice = live_dels.view_of()
+
+    let base_query = ApprovalRequestQuery {
+        states
+        open_only: false
+        app_name: query.app_name.clone()
+        user_id: query.user_id.clone()
+        session_id: query.session_id.clone()
+        after: query.after.clone()
+        limit: 18446744073709551615u64
+    }
+    let candidates = me.list_requests(base_query)
+    let limit = if query.limit == 0 { 1u64 } else { query.limit }
+    let items: Vec<ApprovalRequest> = []
+    let next_cursor: Option<ApprovalCursor> = .None
+    for req in candidates {
+        if approval_request_in_inbox(me, req, query, live_slice, now_ms) {
+            if items.len() < limit {
+                items.push(req.clone())
+            } else {
+                if !items.is_empty() {
+                    next_cursor = .Some(items[items.len() - 1].cursor())
+                }
+                break
+            }
+        }
+    }
+    InboxPage { items, next_cursor }
+}
+
+/// Records `decision` on request `id` at `expected_version` with full CAS, expiry, action,
+/// self-approval, delegation, duplicate-approver, slot-holder, quorum, and audit checks.
+pub fn StoreApprovalService.decide(
+    mut me: StoreApprovalService,
+    id: view str,
+    expected_version: u64,
+    move decision: ApprovalDecision,
+    now_ms: i64,
+) -> ApprovalRequest fails { AdkError } {
+    let .Some(request) = me.get(id) else {
+        fail approval_not_found(id)
+    }
+    if request.version != expected_version {
+        fail approval_version_conflict(id, expected_version, request.version)
+    }
+    if request.state.is_terminal() {
+        fail approval_conflict(
+            "approval.already_resolved",
+            "approval request '${id}' is already ${request.state.as_str_view()}",
+        )
+    }
+    if request.expires_at_ms is .Some(exp) {
+        if exp <= now_ms {
+            fail approval_conflict(
+                "approval.expired",
+                "approval request '${id}' expired; the call is denied",
+            )
+        }
+    }
+    if !request.allowed_actions.contains(decision.action) {
+        fail approval_invalid(
+            "approval.action_not_allowed",
+            "approval request '${id}' does not allow ${decision.action.as_str_view()}",
+        )
+    }
+    let cleaned_edited = decision.edited_args.clone()
+    let cleaned_response = decision.response.clone()
+    let cleaned_reason = decision.reason.clone()
+    match decision.action {
+        .Edit => {
+            if cleaned_edited.is_none() {
+                fail approval_invalid(
+                    "approval.action_not_allowed",
+                    "an edit must carry the edited arguments",
+                )
+            }
+        }
+        .Respond => {
+            let resp_text = match cleaned_response {
+                .Some(r) => r.clone()
+                .None => match cleaned_reason {
+                    .Some(r2) => r2.clone()
+                    .None => ""
+                }
+            }
+            if resp_text.trim().is_empty() {
+                fail approval_invalid(
+                    "approval.action_not_allowed",
+                    "a response must carry the text to report to the model",
+                )
+            }
+            cleaned_response = .Some(resp_text.clone())
+            if cleaned_reason.is_none() {
+                cleaned_reason = .Some(resp_text)
+            }
+        }
+        .Approve => {
+            cleaned_edited = .None
+        }
+        .Reject => {
+            cleaned_edited = .None
+        }
+    }
+
+    let approver_groups = approval_effective_groups(me, decision.approver, decision.groups.view_of())
+    let (via_del, authority_groups) = approval_resolve_authority(
+        me,
+        request,
+        decision,
+        approver_groups.view_of(),
+        now_ms,
+    )?
+    let stamped = ApprovalDecision {
+        approver: decision.approver
+        action: decision.action
+        groups: approver_groups
+        via: via_del
+        authority_groups
+        reason: cleaned_reason
+        edited_args: cleaned_edited
+        response: cleaned_response
+        decided_at_ms: now_ms
+    }
+
+    if stamped.action == .Approve {
+        let (counted_auths, _) = request.quorum_progress()
+        let my_auth = stamped.authority()
+        if counted_auths.contains(my_auth) {
+            fail approval_conflict(
+                "approval.already_decided",
+                "'${my_auth.id}' already approved request '${id}'; another approver must decide",
+            )
+        }
+    }
+
+    let audited: AuditDecision = match stamped.action {
+        .Approve => .Approved
+        .Edit => .Approved
+        .Reject => .Rejected
+        .Respond => .Rejected
+    }
+    let actor = AuditActor.subject(stamped.approver.clone())
+    if stamped.via is .Some(delegator) {
+        actor.delegation_chain.push(delegator.clone())
+    }
+    let draft = AuditRecordDraft.new(.Approval, request.tool_name)
+        .actor(move actor)
+        .args_digest(json_digest(request.redacted_args))
+        .decision(audited)
+        .ext("source", JsonValue.from_str("approval_service"))
+        .ext("approvalId", JsonValue.from_str(id))
+        .ext("approvalAction", stamped.action.to_json_value())
+        .ext("version", JsonValue.from_u64(expected_version + 1))
+        .ext("sessionId", JsonValue.from_str(request.scope.session_id))
+    if request.acting is .Some(act) {
+        draft = draft.ext("actingAgent", JsonValue.from_str(act.agent.id.as_str_view()))
+    }
+    if !request.evidence.is_empty() {
+        draft = draft.ext("evidenceDigests", approval_evidence_digests_json(request.evidence))
+    }
+    if stamped.edited_args is .Some(ed) {
+        draft = draft.ext("editedArgsDigest", JsonValue.from_str(json_digest(ed)))
+    }
+    approval_record_audit_draft(mut me, move draft)?
+
+    let next = request.clone()
+    next.decisions.push(stamped.clone())
+    next.version = expected_version + 1
+    next.updated_at_ms = now_ms
+    next.state = match stamped.action {
+        .Reject => .Rejected
+        .Respond => .Responded
+        .Approve => {
+            let (counted, edited_opt) = next.quorum_progress()
+            if counted.len() >= next.policy.quorum.to_u64() && next.open_slots().is_empty() {
+                if edited_opt.is_some() { .Edited } else { .Approved }
+            } else {
+                .Pending
+            }
+        }
+        .Edit => {
+            let (counted, _) = next.quorum_progress()
+            if counted.len() >= next.policy.quorum.to_u64() && next.open_slots().is_empty() {
+                .Edited
+            } else {
+                .Pending
+            }
+        }
+    }
+    if next.state.is_terminal() {
+        next.resolved_at_ms = .Some(now_ms)
+        next.escalate_at_ms = .None
+    }
+    me.requests.insert(next.id.clone(), next.clone())
+    let _ = approval_emit_notification(mut me, .Decided, next.clone(), .Some(stamped), .None, now_ms)
+    if next.state.is_terminal() {
+        let _ = approval_emit_notification(mut me, .Resolved, next.clone(), .None, .None, now_ms)
+    }
+    next
+}
+
+/// Cancels a pending request, setting `note` to `reason` and emitting a `Cancelled` notification.
+pub fn StoreApprovalService.cancel(
+    mut me: StoreApprovalService,
+    id: view str,
+    move reason: Option<str>,
+    now_ms: i64,
+) -> ApprovalRequest fails { AdkError } {
+    let .Some(request) = me.get(id) else {
+        fail approval_not_found(id)
+    }
+    if request.state.is_terminal() {
+        fail approval_conflict(
+            "approval.already_resolved",
+            "approval request '${id}' is already ${request.state.as_str_view()}",
+        )
+    }
+    let next = request.clone()
+    next.state = .Cancelled
+    next.version = request.version + 1
+    next.updated_at_ms = now_ms
+    next.resolved_at_ms = .Some(now_ms)
+    next.escalate_at_ms = .None
+    next.note = reason
+    me.requests.insert(next.id.clone(), next.clone())
+    let _ = approval_emit_notification(mut me, .Cancelled, next.clone(), .None, .None, now_ms)
+    next
+}
+
+/// Withdraws a pending request decided by another channel: closes it as `Cancelled`
+/// with `outcome_applied: true` without writing an outcome to `store`.
+pub fn StoreApprovalService.withdraw(
+    mut me: StoreApprovalService,
+    id: view str,
+    move reason: Option<str>,
+    now_ms: i64,
+) -> ApprovalRequest fails { AdkError } {
+    let .Some(request) = me.get(id) else {
+        fail approval_not_found(id)
+    }
+    if request.state.is_terminal() {
+        fail approval_conflict(
+            "approval.already_resolved",
+            "approval request '${id}' is already ${request.state.as_str_view()}",
+        )
+    }
+    let next = request.clone()
+    next.state = .Cancelled
+    next.version = request.version + 1
+    next.updated_at_ms = now_ms
+    next.resolved_at_ms = .Some(now_ms)
+    next.escalate_at_ms = .None
+    next.note = reason
+    next.outcome_applied = true
+    me.requests.insert(next.id.clone(), next.clone())
+    let _ = approval_emit_notification(mut me, .Cancelled, next.clone(), .None, .None, now_ms)
+    next
+}
+
+/// Writes a resolved request's `ToolApproval` outcome to `me.store`, marks `outcome_applied: true`,
+/// increments `version`, and emits `ApprovalEventKind.OutcomeApplied`. Idempotent once applied.
+pub fn StoreApprovalService.mark_outcome_applied(
+    mut me: StoreApprovalService,
+    id: view str,
+    now_ms: i64,
+) -> ApprovalRequest fails { AdkError } {
+    let .Some(request) = me.get(id) else {
+        fail approval_not_found(id)
+    }
+    if request.outcome_applied {
+        return request
+    }
+    let outcome = match move request.outcome() {
+        .Some(out) => out
+        .None => fail approval_conflict(
+            "approval.not_resolved",
+            "approval request '${id}' is still pending and has no outcome to apply",
+        )
+    }
+    me.store.decide(request.scope, request.fingerprint, move outcome)
+    let next = request.clone()
+    next.outcome_applied = true
+    next.version = request.version + 1
+    next.updated_at_ms = now_ms
+    me.requests.insert(next.id.clone(), next.clone())
+    let _ = approval_emit_notification(mut me, .OutcomeApplied, next.clone(), .None, .None, now_ms)
+    next
+}
+
+/// Convenience helper: decides `id`, and if it resolves, immediately applies the outcome
+/// and returns `ApprovalResolution`.
+pub fn StoreApprovalService.decide_and_apply(
+    mut me: StoreApprovalService,
+    id: view str,
+    expected_version: u64,
+    move decision: ApprovalDecision,
+    now_ms: i64,
+) -> Option<ApprovalResolution> fails { AdkError } {
+    let decided = me.decide(id, expected_version, move decision, now_ms)?
+    if !decided.state.is_terminal() {
+        return .None
+    }
+    let applied = me.mark_outcome_applied(decided.id, now_ms)?
+    match move applied.outcome() {
+        .Some(out) => .Some(ApprovalResolution.new(move applied, move out))
+        .None => .None
+    }
+}
+
+/// Sweeps all open requests at `now_ms`:
+/// 1. Reapplies terminal unapplied outcomes past `APPROVAL_REAPPLY_GRACE_MS` (if still pending in `store`).
+/// 2. Handles overdue pending requests per `policy.on_expiry` (`Expire`, `Reject`, or `Escalate`).
+/// 3. Advances due escalation steps on pending requests.
+pub fn StoreApprovalService.tick(
+    mut me: StoreApprovalService,
+    now_ms: i64,
+) -> ApprovalTick {
+    let report = ApprovalTick.empty()
+    let open = me.list_requests(ApprovalRequestQuery.default().open_only().with_limit(18446744073709551615u64))
+    for request in open {
+        if request.state.is_terminal() {
+            let settled = match request.resolved_at_ms {
+                .Some(at) => saturating_add_i64_u64(at, APPROVAL_REAPPLY_GRACE_MS) <= now_ms
+                .None => true
+            }
+            if settled && !request.outcome_applied {
+                let still_pending = false
+                let pending_list = me.store.pending(request.scope)
+                for p in pending_list {
+                    if p.fingerprint == request.fingerprint {
+                        still_pending = true
+                        break
+                    }
+                }
+                if still_pending {
+                    match move request.outcome() {
+                        .Some(out) => me.store.decide(request.scope, request.fingerprint, move out)
+                        .None => ()
+                    }
+                }
+                let next = request.clone()
+                next.outcome_applied = true
+                next.version = request.version + 1
+                next.updated_at_ms = now_ms
+                me.requests.insert(next.id.clone(), next.clone())
+                let notif = approval_emit_notification(mut me, .OutcomeApplied, next.clone(), .None, .None, now_ms)
+                report.notifications.push(move notif)
+                report.reapplied_ids.push(next.id.clone())
+            }
+            continue
+        }
+
+        let is_expired = match request.expires_at_ms {
+            .Some(exp) => exp <= now_ms
+            .None => false
+        }
+        if is_expired {
+            match request.policy.on_expiry {
+                .Escalate => {
+                    let next_level = request.escalation_level.to_u64()
+                    if next_level < request.policy.escalations.len() {
+                        let next = request.clone()
+                        next.escalation_level = request.escalation_level + 1
+                        next.version = request.version + 1
+                        next.updated_at_ms = now_ms
+                        next.escalate_at_ms = approval_next_escalate_at_ms(
+                            request.created_at_ms,
+                            request.policy,
+                            next.escalation_level,
+                        )
+                        next.expires_at_ms = match request.policy.ttl_ms {
+                            .Some(ttl) => .Some(saturating_add_i64_u64(now_ms, ttl))
+                            .None => .None
+                        }
+                        me.requests.insert(next.id.clone(), next.clone())
+                        let step = request.escalation_level
+                        let notif = approval_emit_notification(
+                            mut me,
+                            .Escalated,
+                            next.clone(),
+                            .None,
+                            .Some(step),
+                            now_ms,
+                        )
+                        report.notifications.push(move notif)
+                        report.escalated += 1
+                        report.escalated_steps.push((next.id.clone(), step))
+                    } else {
+                        let next = request.clone()
+                        next.state = .Expired
+                        next.version = request.version + 1
+                        next.updated_at_ms = now_ms
+                        next.resolved_at_ms = .Some(now_ms)
+                        next.escalate_at_ms = .None
+                        me.requests.insert(next.id.clone(), next.clone())
+                        let notif = approval_emit_notification(mut me, .Expired, next.clone(), .None, .None, now_ms)
+                        report.notifications.push(move notif)
+                        report.expired += 1
+                        report.expired_ids.push(next.id.clone())
+                    }
+                }
+                .Reject => {
+                    let next = request.clone()
+                    next.state = .Rejected
+                    next.note = .Some("the approval request expired before enough approvers decided")
+                    next.version = request.version + 1
+                    next.updated_at_ms = now_ms
+                    next.resolved_at_ms = .Some(now_ms)
+                    next.escalate_at_ms = .None
+                    me.requests.insert(next.id.clone(), next.clone())
+                    let notif = approval_emit_notification(mut me, .Expired, next.clone(), .None, .None, now_ms)
+                    report.notifications.push(move notif)
+                    report.expired += 1
+                    report.expired_ids.push(next.id.clone())
+                }
+                .Expire => {
+                    let next = request.clone()
+                    next.state = .Expired
+                    next.version = request.version + 1
+                    next.updated_at_ms = now_ms
+                    next.resolved_at_ms = .Some(now_ms)
+                    next.escalate_at_ms = .None
+                    me.requests.insert(next.id.clone(), next.clone())
+                    let notif = approval_emit_notification(mut me, .Expired, next.clone(), .None, .None, now_ms)
+                    report.notifications.push(move notif)
+                    report.expired += 1
+                    report.expired_ids.push(next.id.clone())
+                }
+            }
+            continue
+        }
+
+        let due_count: u64 = 0
+        while due_count < request.policy.escalations.len() {
+            let at = saturating_add_i64_u64(
+                request.created_at_ms,
+                request.policy.escalations[due_count].after_ms,
+            )
+            if at <= now_ms {
+                due_count += 1
+            } else {
+                break
+            }
+        }
+        let due: u32 = if due_count > 4294967295 { 4294967295 } else { due_count.to_u32() }
+        if due <= request.escalation_level {
+            continue
+        }
+        let next = request.clone()
+        next.escalation_level = due
+        next.version = request.version + 1
+        next.updated_at_ms = now_ms
+        next.escalate_at_ms = approval_next_escalate_at_ms(request.created_at_ms, request.policy, due)
+        me.requests.insert(next.id.clone(), next.clone())
+        let step = request.escalation_level
+        while step < due {
+            let notif = approval_emit_notification(
+                mut me,
+                .Escalated,
+                next.clone(),
+                .None,
+                .Some(step),
+                now_ms,
+            )
+            report.notifications.push(move notif)
+            report.escalated += 1
+            report.escalated_steps.push((next.id.clone(), step))
+            step += 1
+        }
+    }
+    report
+}
+
+/// Validates and registers a delegation, stamping `created_at_ms = now_ms`.
+pub fn StoreApprovalService.add_delegation(
+    mut me: StoreApprovalService,
+    move delegation: ApprovalDelegation,
+    now_ms: i64,
+) -> ApprovalDelegation fails { AdkError } {
+    if delegation.window.not_after_ms <= delegation.window.not_before_ms {
+        fail approval_invalid(
+            "approval.invalid_delegation",
+            "a delegation window must end after it starts",
+        )
+    }
+    if delegation.from == delegation.to {
+        fail approval_invalid(
+            "approval.invalid_delegation",
+            "a subject cannot delegate to itself",
+        )
+    }
+    if delegation.id.is_empty() {
+        fail approval_invalid("approval.invalid_delegation", "a delegation needs an id")
+    }
+    let stored = ApprovalDelegation {
+        id: delegation.id
+        from: delegation.from
+        from_groups: delegation.from_groups
+        to: delegation.to
+        window: delegation.window
+        scope: delegation.scope
+        created_at_ms: now_ms
+    }
+    me.delegations.insert(stored.id.clone(), stored.clone())
+    stored
+}
+
+/// Revokes a delegation by `id`, returning true if one existed.
+pub fn StoreApprovalService.revoke_delegation(
+    mut me: StoreApprovalService,
+    id: view str,
+) -> bool {
+    me.delegations.remove(id.to_owned()).is_some()
+}
+
+/// Lists all delegations granted to `to`, ordered by `(created_at_ms, id)`.
+pub fn StoreApprovalService.list_delegations(
+    me: StoreApprovalService,
+    to: SubjectRef,
+) -> Vec<ApprovalDelegation> {
+    let out: Vec<ApprovalDelegation> = []
+    me.delegations.for_each { _, del =>
+        if del.to == to {
+            out.push(del.clone())
+        }
+    }
+    out.sort_by { a, b => approval_cmp_delegations_order(a, b) }
+    out
+}
+
+/// Returns all audit record drafts recorded by this service.
+pub fn StoreApprovalService.audit_records(me: StoreApprovalService) -> Vec<AuditRecordDraft> {
+    me.recorded_audits.clone()
+}
+
+/// Returns all notifications emitted by this service.
+pub fn StoreApprovalService.notifications(me: StoreApprovalService) -> Vec<ApprovalNotification> {
+    me.notifications_log.clone()
+}
+
+/// Clears the buffered notifications log.
+pub fn StoreApprovalService.clear_notifications(mut me: StoreApprovalService) {
+    me.notifications_log = []
+}
+
+/// Returns true if the underlying `InMemoryApprovalStore` holds a live decision for `(req_scope, fingerprint)`.
+pub fn StoreApprovalService.has_decision(
+    me: StoreApprovalService,
+    req_scope: ApprovalScope,
+    fingerprint: view str,
+    now_ms: i64,
+) -> bool {
+    me.store.has_decision(req_scope, fingerprint, now_ms)
+}
+
+/// Takes and consumes a live decision from the underlying `InMemoryApprovalStore`.
+pub fn StoreApprovalService.take_approval(
+    mut me: StoreApprovalService,
+    req_scope: ApprovalScope,
+    fingerprint: view str,
+    now_ms: i64,
+) -> Option<ToolApproval> {
+    me.store.take_approval(req_scope, fingerprint, now_ms)
+}

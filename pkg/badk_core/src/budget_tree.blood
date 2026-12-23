@@ -1,0 +1,1328 @@
+/// Hierarchical budget tree: programme -> batch -> slot ceilings, create-only claims,
+/// held uncertain charges, reconciliation, and spend-ledger mirroring.
+namespace badk_core
+
+/// Error code returned when a reservation would take a node of its path past its ceiling.
+pub const BUDGET_CEILING_EXCEEDED_CODE: str = "budget.ceiling_exceeded"
+
+/// Error code returned when charging an unknown claim.
+pub const BUDGET_UNKNOWN_CLAIM_CODE: str = "budget.unknown_claim"
+
+/// Error code returned when a claim is held at a different path.
+pub const BUDGET_CLAIM_CONFLICT_CODE: str = "budget.claim_conflict"
+
+/// Error code returned when a charged hold is charged again at a different amount or marked uncertain.
+pub const BUDGET_ALREADY_CHARGED_CODE: str = "budget.already_charged"
+
+/// Error code returned when a budget path is empty or contains invalid segments.
+pub const BUDGET_INVALID_PATH_CODE: str = "budget.invalid_path"
+
+/// Error code returned when a window time zone is unknown or unsupported.
+pub const BUDGET_TIME_ZONE_CODE: str = "budget.time_zone"
+
+/// Error code returned when the backing budget ledger store is unavailable.
+pub const BUDGET_LEDGER_UNAVAILABLE_CODE: str = "budget.ledger_unavailable"
+
+priv const BUDGET_SEGMENT_SEP: str = "\u{001f}"
+
+/// Failures of budget tree ledgers.
+@derive(Eq)
+pub enum BudgetError {
+    CeilingExceeded {
+        node: BudgetPath
+        max_micro_usd: u64
+        used_micro_usd: u64
+        requested_micro_usd: u64
+    }
+    UnknownClaim { claim: str }
+    ClaimConflict { claim: str, held: BudgetPath, requested: BudgetPath }
+    AlreadyCharged { claim: str, micro_usd: u64 }
+    InvalidPath { reason: str }
+    TimeZone { time_zone: str }
+    Unavailable { reason: str }
+}
+
+/// Formats a human-readable diagnostic message for `BudgetError`.
+pub fn BudgetError.message(me: BudgetError) -> str {
+    match me {
+        .CeilingExceeded { node, max_micro_usd, used_micro_usd, requested_micro_usd } => {
+            let ns = node.to_str()
+            "budget ceiling of ${ns} exceeded: ${used_micro_usd} micro-USD charged and held plus ${requested_micro_usd} requested exceeds ${max_micro_usd}. Raise the ceiling, or wait for the window to reset or for holds to settle"
+        }
+        .UnknownClaim { claim } => "no budget hold has claim '${claim}'; reserve before charging"
+        .ClaimConflict { claim, held, requested } => {
+            let hs = held.to_str()
+            let rs = requested.to_str()
+            "claim '${claim}' is held at ${hs}, not ${rs}; a claim names one hold"
+        }
+        .AlreadyCharged { claim, micro_usd } => {
+            "claim '${claim}' is already charged ${micro_usd} micro-USD; a hold is charged once. Reconcile to correct it"
+        }
+        .InvalidPath { reason } => "invalid budget path: ${reason}"
+        .TimeZone { time_zone } => {
+            "unknown or unsupported time zone ${time_zone}; use an IANA name such as Africa/Nairobi"
+        }
+        .Unavailable { reason } => {
+            "budget ledger unavailable: ${reason}. Nothing is reserved while the ledger is unreachable"
+        }
+    }
+}
+
+/// Converts a `BudgetError` into a structured `AdkError`.
+pub fn BudgetError.to_adk_error(me: BudgetError) -> AdkError {
+    let msg = me.message()
+    match me {
+        .CeilingExceeded { node, max_micro_usd, used_micro_usd, requested_micro_usd } => {
+            let err = AdkError.new(.Guardrail, .ResourceExhausted, BUDGET_CEILING_EXCEEDED_CODE, msg)
+            let err = err.with_metadata("node", JsonValue.from_str(node.to_str()))
+            let err = err.with_metadata("max_micro_usd", JsonValue.from_u64(max_micro_usd))
+            let err = err.with_metadata("used_micro_usd", JsonValue.from_u64(used_micro_usd))
+            err.with_metadata("requested_micro_usd", JsonValue.from_u64(requested_micro_usd))
+        }
+        .UnknownClaim { .. } => AdkError.new(.Guardrail, .NotFound, BUDGET_UNKNOWN_CLAIM_CODE, msg)
+        .ClaimConflict { .. } => AdkError.new(.Guardrail, .Conflict, BUDGET_CLAIM_CONFLICT_CODE, msg)
+        .AlreadyCharged { .. } => AdkError.new(.Guardrail, .Conflict, BUDGET_ALREADY_CHARGED_CODE, msg)
+        .InvalidPath { .. } => AdkError.new(.Guardrail, .InvalidInput, BUDGET_INVALID_PATH_CODE, msg)
+        .TimeZone { .. } => AdkError.new(.Guardrail, .InvalidInput, BUDGET_TIME_ZONE_CODE, msg)
+        .Unavailable { .. } => AdkError.new(.Guardrail, .Unavailable, BUDGET_LEDGER_UNAVAILABLE_CODE, msg)
+    }
+}
+
+priv fn has_control_byte(s: view str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// A node of the budget tree, outermost first: programme -> batch -> slot.
+@derive(Eq, Hash)
+pub struct BudgetPath {
+    priv segments: Vec<str>
+}
+
+/// Constructs a validated `BudgetPath` from `segments`.
+pub fn BudgetPath.new(move segments: Vec<str>) -> BudgetPath fails { AdkError } {
+    if segments.is_empty() {
+        fail (BudgetError.InvalidPath { reason: "a budget path needs a segment" }).to_adk_error()
+    }
+    let i: u64 = 0
+    while i < segments.len() {
+        let seg = segments[i]
+        if seg.is_empty() || has_control_byte(seg) {
+            fail (BudgetError.InvalidPath {
+                reason: "segment '${seg}' is empty or holds a control character"
+            }).to_adk_error()
+        }
+        i += 1
+    }
+    BudgetPath { segments }
+}
+
+/// Constructs a validated `BudgetPath` from a borrowed string slice.
+pub fn BudgetPath.from_slice(segments: [str]) -> BudgetPath fails { AdkError } {
+    let out: Vec<str> = Vec.with_capacity(segments.len)
+    let i: u64 = 0
+    while i < segments.len {
+        out.push(segments[i].clone())
+        i += 1
+    }
+    BudgetPath.new(move out)?
+}
+
+/// Returns the child path one level below `me`.
+pub fn BudgetPath.child(me: BudgetPath, segment: view str) -> BudgetPath fails { AdkError } {
+    let segs: Vec<str> = Vec.with_capacity(me.segments.len() + 1)
+    let i: u64 = 0
+    while i < me.segments.len() {
+        segs.push(me.segments[i].clone())
+        i += 1
+    }
+    segs.push(segment.to_owned())
+    BudgetPath.new(move segs)?
+}
+
+/// Borrows the path segments outermost first.
+pub fn BudgetPath.segments_view(me: BudgetPath) -> [str] {
+    me.segments.view_of()
+}
+
+/// Returns the parent path one level up, or `.None` for a root path.
+pub fn BudgetPath.parent(me: BudgetPath) -> Option<BudgetPath> {
+    if me.segments.len() <= 1 {
+        return .None
+    }
+    let n = me.segments.len() - 1
+    let segs: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        segs.push(me.segments[i].clone())
+        i += 1
+    }
+    .Some(BudgetPath { segments: segs })
+}
+
+/// Returns true if `other` is `me` or a descendant of `me`.
+pub fn BudgetPath.contains(me: BudgetPath, other: BudgetPath) -> bool {
+    if other.segments.len() < me.segments.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < me.segments.len() {
+        if me.segments[i] != other.segments[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Returns every ancestor node from the root down to `me`.
+pub fn BudgetPath.nodes(me: BudgetPath) -> Vec<BudgetPath> {
+    let out: Vec<BudgetPath> = Vec.with_capacity(me.segments.len())
+    let depth: u64 = 1
+    while depth <= me.segments.len() {
+        let segs: Vec<str> = Vec.with_capacity(depth)
+        let i: u64 = 0
+        while i < depth {
+            segs.push(me.segments[i].clone())
+            i += 1
+        }
+        out.push(BudgetPath { segments: segs })
+        depth += 1
+    }
+    out
+}
+
+/// Returns a prefix-safe storage key (each segment terminated by ASCII unit separator `\x1f`).
+pub fn BudgetPath.storage_key(me: BudgetPath) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < me.segments.len() {
+        out.push(me.segments[i])
+        out.push(BUDGET_SEGMENT_SEP)
+        i += 1
+    }
+    out
+}
+
+/// Returns the slash-separated display form of `me`.
+pub fn BudgetPath.to_str(me: BudgetPath) -> str {
+    std.text.join(me.segments, "/")
+}
+
+/// Encodes `BudgetPath` as a JSON array of segment strings.
+pub fn BudgetPath.to_json_value(me: BudgetPath) -> JsonValue {
+    let items: Vec<JsonValue> = Vec.with_capacity(me.segments.len())
+    let i: u64 = 0
+    while i < me.segments.len() {
+        items.push(JsonValue.from_str(me.segments[i]))
+        i += 1
+    }
+    JsonValue.from_list(move items)
+}
+
+/// Decodes `BudgetPath` from a JSON array of segment strings.
+pub fn BudgetPath.from_json_value(v: JsonValue) -> BudgetPath fails { AdkError } {
+    if !v.is_array() {
+        fail (BudgetError.InvalidPath { reason: "expected JSON array of segments" }).to_adk_error()
+    }
+    let n = v.len()
+    let segs: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let elem = v.at_cloned(i) ?? fail (BudgetError.InvalidPath { reason: "missing segment" }).to_adk_error()
+        let s = elem.as_str() ?? fail (BudgetError.InvalidPath { reason: "segment must be string" }).to_adk_error()
+        segs.push(s)
+        i += 1
+    }
+    BudgetPath.new(move segs)?
+}
+
+impl std.Show for BudgetPath {
+    fn show(p: BudgetPath, mut s: str) {
+        s.push(p.to_str())
+    }
+}
+
+/// The calendar or lifetime window a node's ceiling sums charges over.
+@derive(Eq, Hash)
+pub enum BudgetWindow {
+    Lifetime
+    Day { time_zone: str }
+    Month { time_zone: str }
+}
+
+/// Constructs a calendar-day window in `time_zone`.
+pub fn BudgetWindow.day_in(time_zone: view str) -> BudgetWindow {
+    .Day { time_zone: time_zone.to_owned() }
+}
+
+/// Constructs a calendar-month window in `time_zone`.
+pub fn BudgetWindow.month_in(time_zone: view str) -> BudgetWindow {
+    .Month { time_zone: time_zone.to_owned() }
+}
+
+/// Resolves fixed-offset IANA time zone offsets in minutes east of UTC.
+/// Supports UTC/Etc/UTC, common IANA zones (including Africa/Nairobi +03:00), and `UTC+HH:MM` / `UTC-HH:MM`.
+priv fn parse_iana_offset_minutes(tz: view str) -> Option<i64> {
+    match tz {
+        "UTC" => .Some(0)
+        "Etc/UTC" => .Some(0)
+        "Etc/GMT" => .Some(0)
+        "GMT" => .Some(0)
+        "Africa/Nairobi" => .Some(180)
+        "Africa/Lagos" => .Some(60)
+        "Africa/Johannesburg" => .Some(120)
+        "Africa/Cairo" => .Some(120)
+        "Asia/Tokyo" => .Some(540)
+        "Asia/Seoul" => .Some(540)
+        "Asia/Singapore" => .Some(480)
+        "Asia/Shanghai" => .Some(480)
+        "Asia/Dubai" => .Some(240)
+        "Asia/Kolkata" => .Some(330)
+        "Asia/Calcutta" => .Some(330)
+        "Asia/Riyadh" => .Some(180)
+        "Pacific/Honolulu" => .Some(-600)
+        "America/Phoenix" => .Some(-420)
+        "America/Sao_Paulo" => .Some(-180)
+        "America/Argentina/Buenos_Aires" => .Some(-180)
+        "Europe/London" => .Some(0)
+        "Europe/Paris" => .Some(60)
+        "Europe/Berlin" => .Some(60)
+        "Europe/Zurich" => .Some(60)
+        "America/New_York" => .Some(-300)
+        "America/Chicago" => .Some(-360)
+        "America/Denver" => .Some(-420)
+        "America/Los_Angeles" => .Some(-480)
+        "Australia/Sydney" => .Some(600)
+        "Pacific/Auckland" => .Some(720)
+        _ => {
+            if tz.starts_with("UTC+") || tz.starts_with("UTC-") {
+                if tz.len() == 9 && tz.byte(6) == ':' {
+                    let sign: i64 = if tz.byte(3) == '+' { 1 } else { -1 }
+                    let h = try { std.num.parse_i64(tz[4..6].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+                    let m = try { std.num.parse_i64(tz[7..9].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+                    if h >= 0 && h <= 14 && m >= 0 && m < 60 {
+                        return .Some(sign * (h * 60 + m))
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Computes the inclusive UTC start of the window containing `at`, or `.None` for `Lifetime`.
+pub fn BudgetWindow.start(me: BudgetWindow, at: UtcTimestamp) -> Option<UtcTimestamp> fails { AdkError } {
+    let tz: str = ""
+    let is_month = false
+    match me {
+        .Lifetime => return .None
+        .Day { time_zone } => {
+            tz = time_zone.clone()
+            is_month = false
+        }
+        .Month { time_zone } => {
+            tz = time_zone.clone()
+            is_month = true
+        }
+    }
+    let offset_min = parse_iana_offset_minutes(tz) ?? fail (BudgetError.TimeZone { time_zone: tz.clone() }).to_adk_error()
+    let offset_ms = offset_min * 60000
+    let local = UtcTimestamp.from_millis(at.millis + offset_ms)
+    let local_start = if is_month {
+        local.utc_month_start() ?? fail (BudgetError.TimeZone { time_zone: tz.clone() }).to_adk_error()
+    } else {
+        local.utc_day_start()
+    }
+    .Some(UtcTimestamp.from_millis(local_start.millis - offset_ms))
+}
+
+/// One ceiling bounding charges and live holds at or below `path` within `window`.
+@derive(Eq)
+pub struct BudgetCeiling {
+    pub path: BudgetPath
+    pub max_micro_usd: u64
+    pub window: BudgetWindow
+}
+
+/// Collection of hierarchical budget ceilings.
+@derive(Eq)
+pub struct BudgetCeilings {
+    priv ceilings: Vec<BudgetCeiling>
+}
+
+/// Creates an empty `BudgetCeilings`.
+pub fn BudgetCeilings.new() -> BudgetCeilings {
+    BudgetCeilings { ceilings: [] }
+}
+
+/// Adds a lifetime ceiling of `max_micro_usd` on `path`.
+pub fn BudgetCeilings.ceiling(move me: BudgetCeilings, move path: BudgetPath, max_micro_usd: u64) -> BudgetCeilings {
+    me.ceiling_per(move path, max_micro_usd, .Lifetime)
+}
+
+/// Adds a ceiling of `max_micro_usd` on `path` within `window`.
+pub fn BudgetCeilings.ceiling_per(
+    move me: BudgetCeilings,
+    move path: BudgetPath,
+    max_micro_usd: u64,
+    move window: BudgetWindow,
+) -> BudgetCeilings {
+    let cs = me.ceilings
+    cs.push(BudgetCeiling { path, max_micro_usd, window })
+    BudgetCeilings { ceilings: cs }
+}
+
+/// Borrows all ceilings.
+pub fn BudgetCeilings.all_view(me: BudgetCeilings) -> [BudgetCeiling] {
+    me.ceilings.view_of()
+}
+
+/// Returns every ceiling whose path contains `target`.
+pub fn BudgetCeilings.applicable(me: BudgetCeilings, target: BudgetPath) -> Vec<BudgetCeiling> {
+    let out: Vec<BudgetCeiling> = []
+    let i: u64 = 0
+    while i < me.ceilings.len() {
+        if me.ceilings[i].path.contains(target) {
+            out.push(me.ceilings[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Lifecycle state of a `BudgetHold`.
+@derive(Copy, Eq)
+pub enum BudgetHoldState {
+    Held { expires_at: UtcTimestamp }
+    Uncertain
+    Charged { micro_usd: u64, charged_at: UtcTimestamp }
+}
+
+/// One reservation in a `BudgetLedger`, keyed by its create-only `claim`.
+@derive(Eq)
+pub struct BudgetHold {
+    pub path: BudgetPath
+    pub claim: str
+    pub amount_micro_usd: u64
+    pub state: BudgetHoldState
+    pub request_ids: Vec<str>
+    pub reserved_at: UtcTimestamp
+}
+
+/// Creates a new `BudgetHold` in `Held` state.
+pub fn BudgetHold.held(
+    move path: BudgetPath,
+    claim: view str,
+    amount_micro_usd: u64,
+    now: UtcTimestamp,
+    expires_at: UtcTimestamp,
+) -> BudgetHold {
+    BudgetHold {
+        path
+        claim: claim.to_owned()
+        amount_micro_usd
+        state: .Held { expires_at }
+        request_ids: []
+        reserved_at: now
+    }
+}
+
+/// Attaches a provider request ID for later billing reconciliation (deduplicated).
+pub fn BudgetHold.with_request_id(move me: BudgetHold, request_id: view str) -> BudgetHold {
+    let ids = me.request_ids
+    let rid = request_id.to_owned()
+    if !ids.contains(rid) {
+        ids.push(rid)
+    }
+    BudgetHold {
+        path: me.path
+        claim: me.claim
+        amount_micro_usd: me.amount_micro_usd
+        state: me.state
+        request_ids: ids
+        reserved_at: me.reserved_at
+    }
+}
+
+/// Attaches multiple provider request IDs for reconciliation.
+pub fn BudgetHold.with_request_ids(move me: BudgetHold, request_ids: [str]) -> BudgetHold {
+    let acc = me
+    let i: u64 = 0
+    while i < request_ids.len {
+        acc = acc.with_request_id(request_ids[i])
+        i += 1
+    }
+    acc
+}
+
+/// Attaches the request ID of every `Receipt` that carries one.
+pub fn BudgetHold.with_receipts(move me: BudgetHold, receipts: [Receipt]) -> BudgetHold {
+    let acc = me
+    let i: u64 = 0
+    while i < receipts.len {
+        if receipts[i].request_id is .Some(rid) {
+            acc = acc.with_request_id(rid)
+        }
+        i += 1
+    }
+    acc
+}
+
+/// Returns true if the hold is in `Charged` state.
+pub fn BudgetHold.is_charged(me: BudgetHold) -> bool {
+    match me.state {
+        .Charged { .. } => true
+        _ => false
+    }
+}
+
+/// Returns what this hold counts toward a ceiling whose window starts at `window_start`, at `now`.
+pub fn BudgetHold.counted(me: BudgetHold, window_start: Option<UtcTimestamp>, now: UtcTimestamp) -> u64 {
+    match me.state {
+        .Held { expires_at } => if expires_at.millis > now.millis { me.amount_micro_usd } else { 0 }
+        .Uncertain => me.amount_micro_usd
+        .Charged { micro_usd, charged_at } => {
+            match window_start {
+                .None => micro_usd
+                .Some(start) => if charged_at.millis >= start.millis { micro_usd } else { 0 }
+            }
+        }
+    }
+}
+
+/// How a hold is settled.
+@derive(Copy, Eq)
+pub enum Charge {
+    Known { micro_usd: u64 }
+    Uncertain
+}
+
+/// One line of a provider's billing statement.
+@derive(Eq)
+pub struct StatementLine {
+    pub request_id: Option<str>
+    pub claim: Option<str>
+    pub micro_usd: u64
+}
+
+/// Creates a statement line matched by `request_id`.
+pub fn StatementLine.request(request_id: view str, micro_usd: u64) -> StatementLine {
+    StatementLine { request_id: .Some(request_id.to_owned()), claim: .None, micro_usd }
+}
+
+/// Creates a statement line matched by `claim`.
+pub fn StatementLine.for_claim(claim: view str, micro_usd: u64) -> StatementLine {
+    StatementLine { request_id: .None, claim: .Some(claim.to_owned()), micro_usd }
+}
+
+/// Attaches a claim to an existing statement line.
+pub fn StatementLine.with_claim(move me: StatementLine, claim: view str) -> StatementLine {
+    StatementLine {
+        request_id: me.request_id
+        claim: .Some(claim.to_owned())
+        micro_usd: me.micro_usd
+    }
+}
+
+/// A provider's billing statement.
+@derive(Eq)
+pub struct Statement {
+    pub lines: Vec<StatementLine>
+}
+
+/// Creates a `Statement` from `lines`.
+pub fn Statement.new(move lines: Vec<StatementLine>) -> Statement {
+    Statement { lines }
+}
+
+/// A hold settled by reconciliation.
+@derive(Eq)
+pub struct SettledHold {
+    pub claim: str
+    pub micro_usd: u64
+}
+
+/// Billing discrepancy not explained by charged holds.
+@derive(Eq)
+pub struct UnexplainedLine {
+    pub request_id: Option<str>
+    pub claim: Option<str>
+    pub statement_micro_usd: u64
+    pub recorded_micro_usd: Option<u64>
+}
+
+/// Reconciliation report matching provider billing lines against ledger holds.
+@derive(Eq)
+pub struct ReconcileReport {
+    pub matched: Vec<str>
+    pub settled: Vec<SettledHold>
+    pub unexplained: Vec<UnexplainedLine>
+    pub unsettled: Vec<str>
+}
+
+/// Creates an empty `ReconcileReport`.
+pub fn ReconcileReport.empty() -> ReconcileReport {
+    ReconcileReport { matched: [], settled: [], unexplained: [], unsettled: [] }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Returns total unexplained micro-USD discrepancy across all `unexplained` lines.
+pub fn ReconcileReport.unexplained_micro_usd(me: ReconcileReport) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < me.unexplained.len() {
+        let line = me.unexplained[i]
+        let rec = line.recorded_micro_usd ?? 0u64
+        total = spend_sat_add_u64(total, abs_diff_u64(line.statement_micro_usd, rec))
+        i += 1
+    }
+    total
+}
+
+priv fn find_hold_by_request_id(holds: [BudgetHold], req_id: view str) -> Option<u64> {
+    let i: u64 = 0
+    while i < holds.len {
+        let j: u64 = 0
+        while j < holds[i].request_ids.len() {
+            if holds[i].request_ids[j] == req_id {
+                return .Some(i)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_hold_by_claim(holds: [BudgetHold], claim: view str) -> Option<u64> {
+    let i: u64 = 0
+    while i < holds.len {
+        if holds[i].claim == claim {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Matches `holds` to `statement` at `now` (by request ID first, then by claim).
+pub fn reconcile_holds(holds: [BudgetHold], statement: Statement, now: UtcTimestamp) -> ReconcileReport {
+    let report = ReconcileReport.empty()
+    let billed: Map<str, u64> = Map.new()
+    let billed_order: Vec<str> = []
+    let li: u64 = 0
+    while li < statement.lines.len() {
+        let line = statement.lines[li]
+        let found: Option<u64> = match line.request_id {
+            .Some(rid) => find_hold_by_request_id(holds, rid)
+            .None => .None
+        }
+        let found2: Option<u64> = match found {
+            .Some(idx) => .Some(idx)
+            .None => match line.claim {
+                .Some(cl) => find_hold_by_claim(holds, cl)
+                .None => .None
+            }
+        }
+        match found2 {
+            .Some(idx) => {
+                let claim = holds[idx].claim.clone()
+                if !billed.contains(claim) {
+                    billed_order.push(claim.clone())
+                }
+                let prev = billed.get_cloned(claim) ?? 0u64
+                billed.insert(claim, spend_sat_add_u64(prev, line.micro_usd))
+            }
+            .None => {
+                report.unexplained.push(UnexplainedLine {
+                    request_id: line.request_id.clone()
+                    claim: line.claim.clone()
+                    statement_micro_usd: line.micro_usd
+                    recorded_micro_usd: .None
+                })
+            }
+        }
+        li += 1
+    }
+    let bi: u64 = 0
+    while bi < billed_order.len() {
+        let claim = billed_order[bi]
+        let total = billed.get_cloned(claim) ?? 0u64
+        match find_hold_by_claim(holds, claim) {
+            .Some(idx) => {
+                let hold = holds[idx]
+                match hold.state {
+                    .Charged { micro_usd, .. } => {
+                        if micro_usd == total {
+                            report.matched.push(claim.clone())
+                        } else {
+                            report.unexplained.push(UnexplainedLine {
+                                request_id: .None
+                                claim: .Some(claim.clone())
+                                statement_micro_usd: total
+                                recorded_micro_usd: .Some(micro_usd)
+                            })
+                        }
+                    }
+                    .Uncertain => {
+                        report.settled.push(SettledHold { claim: claim.clone(), micro_usd: total })
+                    }
+                    .Held { expires_at } => {
+                        if expires_at.millis <= now.millis {
+                            report.settled.push(SettledHold { claim: claim.clone(), micro_usd: total })
+                        } else {
+                            report.unexplained.push(UnexplainedLine {
+                                request_id: .None
+                                claim: .Some(claim.clone())
+                                statement_micro_usd: total
+                                recorded_micro_usd: .None
+                            })
+                        }
+                    }
+                }
+            }
+            .None => ()
+        }
+        bi += 1
+    }
+    let hi: u64 = 0
+    while hi < holds.len {
+        if holds[hi].state == .Uncertain && !billed.contains(holds[hi].claim) {
+            report.unsettled.push(holds[hi].claim.clone())
+        }
+        hi += 1
+    }
+    report
+}
+
+/// Exact overflow-safe `(a * b)` broken into `(q, r)` where `a * b = q * 1_000_000 + r`.
+priv fn mul_divmod_million(a: u64, b: u64) -> (u64, u64, bool) {
+    let m: u64 = 1000000
+    let a_q = a / m
+    let a_r = a % m
+    let b_q = b / m
+    let b_r = b % m
+    // a * b = (a_q*m + a_r)*(b_q*m + b_r)
+    //       = (a_q*b_q*m + a_q*b_r + a_r*b_q)*m + a_r*b_r
+    let rr = a_r * b_r
+    let rr_q = rr / m
+    let rr_r = rr % m
+    let max_u64 = std.u64.MAX
+    // Compute q = a_q*b_q*m + a_q*b_r + a_r*b_q + rr_q with overflow detection.
+    let q: u64 = rr_q
+    if a_q > 0 && b_q > 0 {
+        if a_q > max_u64 / b_q {
+            return (max_u64, 0, true)
+        }
+        let ab = a_q * b_q
+        if ab > max_u64 / m {
+            return (max_u64, 0, true)
+        }
+        let t0 = ab * m
+        if t0 > max_u64 - q {
+            return (max_u64, 0, true)
+        }
+        q += t0
+    }
+    if a_q > 0 && b_r > 0 {
+        if a_q > max_u64 / b_r {
+            return (max_u64, 0, true)
+        }
+        let t1 = a_q * b_r
+        if t1 > max_u64 - q {
+            return (max_u64, 0, true)
+        }
+        q += t1
+    }
+    if a_r > 0 && b_q > 0 {
+        if a_r > max_u64 / b_q {
+            return (max_u64, 0, true)
+        }
+        let t2 = a_r * b_q
+        if t2 > max_u64 - q {
+            return (max_u64, 0, true)
+        }
+        q += t2
+    }
+    (q, rr_r, false)
+}
+
+/// Computes the worst-case cost of a model call: `(prompt*in_rate + max_out*out_rate) / 1e6`
+/// rounded up, multiplied by `1 + retries`, saturating at `u64.MAX`.
+pub fn worst_case_micro_usd(
+    prompt_tokens: u64,
+    max_output_tokens: u64,
+    input_micro_usd_per_million: u64,
+    output_micro_usd_per_million: u64,
+    retries: u32,
+) -> u64 {
+    let m: u64 = 1000000
+    let (q1, r1, ov1) = mul_divmod_million(prompt_tokens, input_micro_usd_per_million)
+    if ov1 {
+        return std.u64.MAX
+    }
+    let (q2, r2, ov2) = mul_divmod_million(max_output_tokens, output_micro_usd_per_million)
+    if ov2 {
+        return std.u64.MAX
+    }
+    let r_sum = r1 + r2
+    let carry = r_sum / m
+    let rem = r_sum % m
+    let q_sum = spend_sat_add_u64(spend_sat_add_u64(q1, q2), carry)
+    let attempt = if rem > 0 { spend_sat_add_u64(q_sum, 1) } else { q_sum }
+    let attempts = retries.to_u64() + 1u64
+    if attempt == 0 {
+        return 0
+    }
+    if attempt > std.u64.MAX / attempts {
+        std.u64.MAX
+    } else {
+        attempt * attempts
+    }
+}
+
+/// What a budget tree node has consumed (charged + live/uncertain held).
+@derive(Copy, Eq)
+pub struct NodeUsage {
+    pub charged_micro_usd: u64
+    pub held_micro_usd: u64
+}
+
+/// Creates a `NodeUsage`.
+pub fn NodeUsage.new(charged_micro_usd: u64, held_micro_usd: u64) -> NodeUsage {
+    NodeUsage { charged_micro_usd, held_micro_usd }
+}
+
+/// Returns zero `NodeUsage`.
+pub fn NodeUsage.zero() -> NodeUsage {
+    NodeUsage { charged_micro_usd: 0, held_micro_usd: 0 }
+}
+
+/// Returns `charged_micro_usd + held_micro_usd` (saturating).
+pub fn NodeUsage.total(me: NodeUsage) -> u64 {
+    spend_sat_add_u64(me.charged_micro_usd, me.held_micro_usd)
+}
+
+/// Computes the next state transition for `stored` charged with `charge` at `now`,
+/// returning `.None` when idempotent (no change).
+pub fn next_hold_state(
+    stored: BudgetHold,
+    charged: BudgetHold,
+    charge: Charge,
+    now: UtcTimestamp,
+) -> Option<BudgetHoldState> fails { AdkError } {
+    if stored.path != charged.path {
+        fail (BudgetError.ClaimConflict {
+            claim: stored.claim.clone()
+            held: stored.path.clone()
+            requested: charged.path.clone()
+        }).to_adk_error()
+    }
+    match (stored.state, charge) {
+        (.Charged { micro_usd, .. }, .Known { micro_usd: amount }) => {
+            if micro_usd == amount {
+                .None
+            } else {
+                fail (BudgetError.AlreadyCharged { claim: stored.claim.clone(), micro_usd }).to_adk_error()
+            }
+        }
+        (.Charged { micro_usd, .. }, .Uncertain) => {
+            fail (BudgetError.AlreadyCharged { claim: stored.claim.clone(), micro_usd }).to_adk_error()
+        }
+        (.Uncertain, .Uncertain) => .None
+        (.Held { .. }, .Uncertain) => .Some(.Uncertain)
+        (.Held { .. }, .Known { micro_usd }) => .Some(.Charged { micro_usd, charged_at: now })
+        (.Uncertain, .Known { micro_usd }) => .Some(.Charged { micro_usd, charged_at: now })
+    }
+}
+
+/// Service seam for durable hierarchical budget tree ledgers.
+pub shareable service BudgetLedger {
+    fn reserve(path: BudgetPath, claim: str, worst_case_micro_usd: u64) -> BudgetHold fails { AdkError }
+    fn charge(hold: BudgetHold, charge: Charge) fails { AdkError }
+    fn reconcile(statement: Statement) -> ReconcileReport fails { AdkError }
+    fn hold(claim: str) -> Option<BudgetHold> fails { AdkError }
+    fn usage(node: BudgetPath, window: BudgetWindow) -> NodeUsage fails { AdkError }
+}
+
+/// Core state of an in-memory budget tree ledger.
+pub struct BudgetLedgerState {
+    priv ceilings: BudgetCeilings
+    priv ttl_ms: u64
+    priv holds: Map<str, BudgetHold>
+}
+
+/// Creates a blank `BudgetLedgerState`.
+pub fn BudgetLedgerState.new(move ceilings: BudgetCeilings, ttl_ms: u64) -> BudgetLedgerState {
+    BudgetLedgerState { ceilings, ttl_ms, holds: Map.new() }
+}
+
+priv fn compute_node_usage(
+    holds: Map<str, BudgetHold>,
+    node: BudgetPath,
+    window_start: Option<UtcTimestamp>,
+    now: UtcTimestamp,
+) -> NodeUsage {
+    let charged: u64 = 0
+    let held: u64 = 0
+    holds.for_each { _, h =>
+        if node.contains(h.path) {
+            let c = h.counted(window_start, now)
+            if h.is_charged() {
+                charged = spend_sat_add_u64(charged, c)
+            } else {
+                held = spend_sat_add_u64(held, c)
+            }
+        }
+    }
+    NodeUsage { charged_micro_usd: charged, held_micro_usd: held }
+}
+
+/// Reserves `worst_case_micro_usd` at `path` under create-only `claim` at `now`.
+pub fn BudgetLedgerState.reserve_at(
+    mut st: BudgetLedgerState,
+    path: BudgetPath,
+    claim: view str,
+    worst_case_micro_usd: u64,
+    now: UtcTimestamp,
+) -> BudgetHold fails { AdkError } {
+    let claim_s = claim.to_owned()
+    if st.holds.get_cloned(claim_s) is .Some(existing) {
+        if existing.path != path {
+            fail (BudgetError.ClaimConflict {
+                claim: claim_s
+                held: existing.path
+                requested: path.clone()
+            }).to_adk_error()
+        }
+        return existing
+    }
+    let cs = st.ceilings.all_view()
+    let i: u64 = 0
+    while i < cs.len {
+        let c = cs[i]
+        if c.path.contains(path) {
+            let ws = c.window.start(now)?
+            let used = compute_node_usage(st.holds, c.path, ws, now).total()
+            if spend_sat_add_u64(used, worst_case_micro_usd) > c.max_micro_usd {
+                fail (BudgetError.CeilingExceeded {
+                    node: c.path.clone()
+                    max_micro_usd: c.max_micro_usd
+                    used_micro_usd: used
+                    requested_micro_usd: worst_case_micro_usd
+                }).to_adk_error()
+            }
+        }
+        i += 1
+    }
+    let hold = BudgetHold.held(
+        path.clone(),
+        claim_s,
+        worst_case_micro_usd,
+        now,
+        now.add_millis_saturating(st.ttl_ms),
+    )
+    st.holds.insert(claim_s, hold.clone())
+    hold
+}
+
+/// Settles `hold` with `charge` at `now`, recording any newly attached request IDs.
+pub fn BudgetLedgerState.charge_at(
+    mut st: BudgetLedgerState,
+    hold: BudgetHold,
+    charge: Charge,
+    now: UtcTimestamp,
+) -> () fails { AdkError } {
+    let stored = match st.holds.get_cloned(hold.claim) {
+        .Some(h) => h
+        .None => fail (BudgetError.UnknownClaim { claim: hold.claim.clone() }).to_adk_error()
+    }
+    let next = next_hold_state(stored, hold, charge, now)?
+    let ids = stored.request_ids
+    let i: u64 = 0
+    while i < hold.request_ids.len() {
+        let rid = hold.request_ids[i]
+        if !ids.contains(rid) {
+            ids.push(rid.clone())
+        }
+        i += 1
+    }
+    let final_state = match next {
+        .Some(s) => s
+        .None => stored.state
+    }
+    st.holds.insert(
+        stored.claim.clone(),
+        BudgetHold {
+            path: stored.path
+            claim: stored.claim
+            amount_micro_usd: stored.amount_micro_usd
+            state: final_state
+            request_ids: ids
+            reserved_at: stored.reserved_at
+        },
+    )
+}
+
+/// Reconciles `statement` against all stored holds at `now` and settles matched uncertain/expired holds.
+pub fn BudgetLedgerState.reconcile_at(
+    mut st: BudgetLedgerState,
+    statement: Statement,
+    now: UtcTimestamp,
+) -> ReconcileReport {
+    let snap: Vec<BudgetHold> = []
+    st.holds.for_each { _, h => snap.push(h.clone()) }
+    let report = reconcile_holds(snap.view_of(), statement, now)
+    let i: u64 = 0
+    while i < report.settled.len() {
+        let s = report.settled[i]
+        if st.holds.get_cloned(s.claim) is .Some(h) {
+            st.holds.insert(
+                h.claim.clone(),
+                BudgetHold {
+                    path: h.path
+                    claim: h.claim
+                    amount_micro_usd: h.amount_micro_usd
+                    state: .Charged { micro_usd: s.micro_usd, charged_at: now }
+                    request_ids: h.request_ids
+                    reserved_at: h.reserved_at
+                },
+            )
+        }
+        i += 1
+    }
+    report
+}
+
+/// Returns the hold stored under `claim`, if any.
+pub fn BudgetLedgerState.hold(st: BudgetLedgerState, claim: view str) -> Option<BudgetHold> {
+    st.holds.get_cloned(claim.to_owned())
+}
+
+/// Returns all stored holds as a snapshot vector.
+pub fn BudgetLedgerState.all_holds(st: BudgetLedgerState) -> Vec<BudgetHold> {
+    let out: Vec<BudgetHold> = []
+    st.holds.for_each { _, h => out.push(h.clone()) }
+    out
+}
+
+/// Returns usage at or below `node` within `window` at `now`.
+pub fn BudgetLedgerState.usage_at(
+    st: BudgetLedgerState,
+    node: BudgetPath,
+    window: BudgetWindow,
+    now: UtcTimestamp,
+) -> NodeUsage fails { AdkError } {
+    let ws = window.start(now)?
+    compute_node_usage(st.holds, node, ws, now)
+}
+
+/// Process-local in-memory `BudgetLedger` with deterministic timestamp clock.
+pub struct InMemoryBudgetLedger {
+    priv state: BudgetLedgerState
+    priv now: UtcTimestamp
+}
+
+/// Creates a ledger enforcing `ceilings` with `DEFAULT_RESERVATION_TTL_MS`.
+pub fn InMemoryBudgetLedger.new(move ceilings: BudgetCeilings) -> InMemoryBudgetLedger {
+    InMemoryBudgetLedger {
+        state: BudgetLedgerState.new(move ceilings, DEFAULT_RESERVATION_TTL_MS)
+        now: UtcTimestamp.epoch()
+    }
+}
+
+/// Creates an unlimited `InMemoryBudgetLedger`.
+pub fn InMemoryBudgetLedger.default() -> InMemoryBudgetLedger {
+    InMemoryBudgetLedger.new(BudgetCeilings.new())
+}
+
+/// Sets the reservation TTL in milliseconds.
+pub fn InMemoryBudgetLedger.with_reservation_ttl_ms(move me: InMemoryBudgetLedger, ttl_ms: u64) -> InMemoryBudgetLedger {
+    let st = me.state
+    InMemoryBudgetLedger {
+        state: BudgetLedgerState { ceilings: st.ceilings, ttl_ms, holds: st.holds }
+        now: me.now
+    }
+}
+
+/// Sets the initial clock timestamp.
+pub fn InMemoryBudgetLedger.at(move me: InMemoryBudgetLedger, initial: UtcTimestamp) -> InMemoryBudgetLedger {
+    InMemoryBudgetLedger {
+        state: me.state
+        now: initial
+    }
+}
+
+/// Updates the ledger's clock timestamp.
+pub fn InMemoryBudgetLedger.set_clock(mut me: InMemoryBudgetLedger, at: UtcTimestamp) {
+    me.now = at
+}
+
+/// Advances the ledger's clock by `by_secs` seconds.
+pub fn InMemoryBudgetLedger.advance_secs(mut me: InMemoryBudgetLedger, by_secs: u64) {
+    me.now = me.now.add_secs_saturating(by_secs)
+}
+
+/// Borrows the configured ceilings.
+pub fn InMemoryBudgetLedger.ceilings_view(me: InMemoryBudgetLedger) -> view BudgetCeilings {
+    me.state.ceilings
+}
+
+/// Reserves `worst_case_micro_usd` at `path` under `claim`.
+pub fn InMemoryBudgetLedger.reserve(
+    mut me: InMemoryBudgetLedger,
+    path: BudgetPath,
+    claim: view str,
+    worst_case_micro_usd: u64,
+) -> BudgetHold fails { AdkError } {
+    me.state.reserve_at(path, claim, worst_case_micro_usd, me.now)?
+}
+
+/// Settles `hold` with `charge`.
+pub fn InMemoryBudgetLedger.charge(
+    mut me: InMemoryBudgetLedger,
+    hold: BudgetHold,
+    charge: Charge,
+) -> () fails { AdkError } {
+    me.state.charge_at(hold, charge, me.now)?
+}
+
+/// Reconciles `statement` against all holds.
+pub fn InMemoryBudgetLedger.reconcile(mut me: InMemoryBudgetLedger, statement: Statement) -> ReconcileReport {
+    me.state.reconcile_at(statement, me.now)
+}
+
+/// Returns the hold for `claim`, if any.
+pub fn InMemoryBudgetLedger.hold(me: InMemoryBudgetLedger, claim: view str) -> Option<BudgetHold> {
+    me.state.hold(claim)
+}
+
+/// Returns usage at or below `node` within `window`.
+pub fn InMemoryBudgetLedger.usage(
+    me: InMemoryBudgetLedger,
+    node: BudgetPath,
+    window: BudgetWindow,
+) -> NodeUsage fails { AdkError } {
+    me.state.usage_at(node, window, me.now)?
+}
+
+/// Thread-safe shared hierarchical budget tree ledger for concurrent multi-task tests.
+pub linear struct SharedBudgetLedger {
+    priv state: std.sync.Shared<std.sync.Mutex<BudgetLedgerState>>
+    priv clock: SharedManualClock
+}
+
+/// Creates a thread-safe `SharedBudgetLedger`.
+pub fn SharedBudgetLedger.new(move ceilings: BudgetCeilings, ttl_ms: u64, initial: UtcTimestamp) -> SharedBudgetLedger {
+    SharedBudgetLedger {
+        state: std.sync.Shared.new_mutex(BudgetLedgerState.new(move ceilings, ttl_ms))
+        clock: SharedManualClock.new(initial)
+    }
+}
+
+/// Clones a shared handle to this budget ledger.
+pub fn SharedBudgetLedger.share(me: SharedBudgetLedger) -> SharedBudgetLedger {
+    SharedBudgetLedger { state: me.state.share(), clock: me.clock.share() }
+}
+
+/// Atomically reserves `worst_case_micro_usd` at `path` under `claim`.
+pub fn SharedBudgetLedger.reserve(
+    me: SharedBudgetLedger,
+    path: BudgetPath,
+    claim: view str,
+    worst_case_micro_usd: u64,
+) -> BudgetHold fails { AdkError } {
+    let now = me.clock.now()
+    let p = path.clone()
+    let c = claim.to_owned()
+    let res: Result<BudgetHold, AdkError> = me.state.with_mutex { mut st =>
+        try st.reserve_at(p, c, worst_case_micro_usd, now)
+    }
+    match res {
+        .Ok(h) => h
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically settles `hold` with `charge`.
+pub fn SharedBudgetLedger.charge(
+    me: SharedBudgetLedger,
+    hold: BudgetHold,
+    charge: Charge,
+) -> () fails { AdkError } {
+    let now = me.clock.now()
+    let h = hold.clone()
+    let res: Result<(), AdkError> = me.state.with_mutex { mut st =>
+        try st.charge_at(h, charge, now)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically queries usage for `node` within `window`.
+pub fn SharedBudgetLedger.usage(
+    me: SharedBudgetLedger,
+    node: BudgetPath,
+    window: BudgetWindow,
+) -> NodeUsage fails { AdkError } {
+    let now = me.clock.now()
+    let n = node.clone()
+    let w = window.clone()
+    let res: Result<NodeUsage, AdkError> = me.state.with_mutex { mut st =>
+        try st.usage_at(n, w, now)
+    }
+    match res {
+        .Ok(u) => u
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically returns all stored holds.
+pub fn SharedBudgetLedger.all_holds(me: SharedBudgetLedger) -> Vec<BudgetHold> {
+    me.state.with_mutex { mut st =>
+        st.all_holds()
+    }
+}
+
+/// Releases this shared budget ledger handle.
+pub fn SharedBudgetLedger.release(move me: SharedBudgetLedger) {
+    let SharedBudgetLedger { state, clock } = me
+    std.sync.Shared.release_mutex(move state)
+    clock.release()
+}
+
+/// Mirrors every budget-tree reservation and charge into an `InMemorySpendLedger` under `key`.
+pub struct SpendMirroredBudgetLedger {
+    pub budget: InMemoryBudgetLedger
+    pub spend: InMemorySpendLedger
+    pub key: SpendKey
+    priv reservations: Map<str, ReservationId>
+}
+
+/// Creates a `SpendMirroredBudgetLedger` wrapping `budget` and `spend` under `key`.
+pub fn SpendMirroredBudgetLedger.new(
+    move budget: InMemoryBudgetLedger,
+    move spend: InMemorySpendLedger,
+    move key: SpendKey,
+) -> SpendMirroredBudgetLedger {
+    SpendMirroredBudgetLedger {
+        budget
+        spend
+        key
+        reservations: Map.new()
+    }
+}
+
+priv fn mirror_commit_spend(mut me: SpendMirroredBudgetLedger, claim: view str, micro_usd: u64) -> bool {
+    let rid: Option<ReservationId> = me.reservations.remove(claim.to_owned())
+    match rid {
+        .Some(res_id) => {
+            try {
+                me.spend.commit(res_id, micro_usd)?
+                true
+            } catch {
+                AdkError { .. } => false
+            }
+        }
+        .None => {
+            try {
+                let zero_res = me.spend.reserve(me.key, 0)?
+                me.spend.commit(zero_res, micro_usd)?
+                true
+            } catch {
+                AdkError { .. } => false
+            }
+        }
+    }
+}
+
+/// Holds in `spend` first, then in `budget`; a refusal by either leaves no hold behind.
+pub fn SpendMirroredBudgetLedger.reserve(
+    mut me: SpendMirroredBudgetLedger,
+    path: BudgetPath,
+    claim: view str,
+    worst_case_micro_usd: u64,
+) -> BudgetHold fails { AdkError } {
+    let claim_s = claim.to_owned()
+    if me.reservations.contains(claim_s) || me.budget.hold(claim_s).is_some() {
+        return me.budget.reserve(path, claim_s, worst_case_micro_usd)?
+    }
+    let res_id = me.spend.reserve(me.key, worst_case_micro_usd)?
+    let res = try me.budget.reserve(path, claim_s, worst_case_micro_usd)
+    match res {
+        .Ok(hold) => {
+            me.reservations.insert(claim_s, res_id)
+            hold
+        }
+        .Err(e) => {
+            let _released: bool = try {
+                me.spend.release(res_id)?
+                true
+            } catch {
+                AdkError { .. } => false
+            }
+            fail e
+        }
+    }
+}
+
+/// Settles `hold` in `budget`, committing `spend` once for `Charge.Known`.
+pub fn SpendMirroredBudgetLedger.charge(
+    mut me: SpendMirroredBudgetLedger,
+    hold: BudgetHold,
+    charge: Charge,
+) -> () fails { AdkError } {
+    let claim = hold.claim.clone()
+    let was_charged = match me.budget.hold(claim) {
+        .Some(stored) => stored.is_charged()
+        .None => false
+    }
+    me.budget.charge(hold, charge)?
+    if !was_charged {
+        if charge is .Known { micro_usd } {
+            let _ = mirror_commit_spend(mut me, claim, micro_usd)
+        }
+    }
+}
+
+/// Reconciles `statement` in `budget` and commits every settled hold into `spend`.
+pub fn SpendMirroredBudgetLedger.reconcile(
+    mut me: SpendMirroredBudgetLedger,
+    statement: Statement,
+) -> ReconcileReport {
+    let report = me.budget.reconcile(statement)
+    let i: u64 = 0
+    while i < report.settled.len() {
+        let s = report.settled[i]
+        let _ = mirror_commit_spend(mut me, s.claim, s.micro_usd)
+        i += 1
+    }
+    report
+}
+
+/// Returns the hold for `claim`, if any.
+pub fn SpendMirroredBudgetLedger.hold(me: SpendMirroredBudgetLedger, claim: view str) -> Option<BudgetHold> {
+    me.budget.hold(claim)
+}
+
+/// Returns usage at or below `node` within `window`.
+pub fn SpendMirroredBudgetLedger.usage(
+    me: SpendMirroredBudgetLedger,
+    node: BudgetPath,
+    window: BudgetWindow,
+) -> NodeUsage fails { AdkError } {
+    me.budget.usage(node, window)?
+}

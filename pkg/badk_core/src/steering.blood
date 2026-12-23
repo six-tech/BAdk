@@ -1,0 +1,508 @@
+/// Mid-run user steering (`SteeringMessage`, `SteerOutcome`, `SteerReceipt`, `SteeringInbox`,
+/// `SavingSteer`, and `validate_steering_message`).
+///
+/// Reuses `SteeringMarker` defined in `event.blood` (`steer_id`, `sequence`, `sender`, `reason`).
+namespace badk_core
+
+/// Error code for a message that cannot be a steering message.
+pub const STEER_INVALID_MESSAGE_CODE: str = "agent.steer.invalid_message"
+
+/// Error code for a steering message sent when no active run exists (inbox closed).
+pub const STEER_NO_ACTIVE_RUN_CODE: str = "agent.steer.no_active_run"
+
+/// Error code when a run's inbox is released without resolving a queued/taken steering message.
+pub const STEER_OUTCOME_LOST_CODE: str = "agent.steer.outcome_lost"
+
+/// A steering message an agent drains from its run's `SteeringInbox`.
+@derive(Eq)
+pub struct SteeringMessage {
+    /// Screened message with `Role.User`.
+    pub content: Content
+    /// Marker attached to the session event (`EventActions.steering`).
+    pub marker: SteeringMarker
+    /// Whether an input guardrail screened this message.
+    pub input_screened: bool
+}
+
+/// Builds the user-authored session `Event` recording this steering message.
+pub fn SteeringMessage.to_event(
+    m: SteeringMessage,
+    invocation_id: view str,
+    branch: view str,
+) -> Event {
+    let ev = Event.with_id("steer-${std.sync.next_unique_id()}", invocation_id)
+    ev.author = "user"
+    ev.branch = branch.to_owned()
+    ev.llm_response.content = .Some(m.content.clone())
+    ev.actions.input_screened = m.input_screened
+    ev.actions.steering = .Some(m.marker.clone())
+    ev
+}
+
+/// Resolution outcome of a queued steering message.
+@derive(Eq)
+pub enum SteerOutcome {
+    /// Runner saved the steering event (`event_id`) to the session.
+    Delivered { event_id: str }
+    /// Run ended before a safe point delivered the message; returns original sender content.
+    Returned { content: Content }
+}
+
+/// Receipt handed back when `SteeringInbox.push` accepts a steering message.
+pub linear struct SteerReceipt {
+    priv id: str
+    priv seq: u64
+    priv outcome_ch: std.sync.Channel<SteerOutcome>
+}
+
+/// Borrows the message's steer ID without allocating.
+pub fn SteerReceipt.steer_id_view(r: SteerReceipt) -> view str {
+    r.id
+}
+
+/// Returns an owned copy of the message's steer ID.
+pub fn SteerReceipt.steer_id(r: SteerReceipt) -> str {
+    r.id.clone()
+}
+
+/// Returns the 1-based position of this message among the run's steering messages.
+pub fn SteerReceipt.sequence(r: SteerReceipt) -> u64 {
+    r.seq
+}
+
+/// Waits until the message is delivered or returned, consuming the receipt.
+/// Fails with `ErrorCategory.Cancelled` / `STEER_OUTCOME_LOST_CODE` if the inbox was
+/// released without reporting an outcome.
+pub fn SteerReceipt.outcome(move r: SteerReceipt) -> SteerOutcome fails { AdkError } {
+    let SteerReceipt { id, outcome_ch, .. } = r
+    let res = try {
+        outcome_ch.recv()?
+    } catch {
+        std.sync.ChannelClosed => {
+            outcome_ch.release()
+            fail AdkError.new(
+                .Agent,
+                .Cancelled,
+                STEER_OUTCOME_LOST_CODE,
+                "the run that queued steering message '${id}' was dropped without reporting whether the message was delivered; check the session for an event carrying this steer id before sending the message again",
+            )
+        }
+    }
+    outcome_ch.release()
+    res
+}
+
+/// Discards this receipt without waiting for its outcome.
+pub fn SteerReceipt.release(move r: SteerReceipt) {
+    let SteerReceipt { outcome_ch, .. } = r
+    outcome_ch.release()
+}
+
+priv linear struct PendingSteer {
+    priv message: SteeringMessage
+    priv sent: Content
+    priv outcome_sink: std.sync.Sink<SteerOutcome>
+}
+
+priv fn pending_steer_abandon(move p: PendingSteer) {
+    let PendingSteer { outcome_sink, .. } = p
+    outcome_sink.close()
+    outcome_sink.release()
+}
+
+priv fn pending_steer_resolve(move p: PendingSteer, move out: SteerOutcome) {
+    let PendingSteer { outcome_sink, .. } = p
+    let _ = outcome_sink.send(move out)
+    outcome_sink.close()
+    outcome_sink.release()
+}
+
+priv fn pending_steer_return(move p: PendingSteer) {
+    let PendingSteer { sent, outcome_sink, .. } = p
+    let _ = outcome_sink.send(.Returned { content: move sent })
+    outcome_sink.close()
+    outcome_sink.release()
+}
+
+/// A steering message whose event is currently being saved by the runner.
+/// Releasing it via `abandon` reports the outcome as lost (`STEER_OUTCOME_LOST_CODE`).
+pub linear struct SavingSteer {
+    priv pending: PendingSteer
+}
+
+/// Resolves the message's receipt: `.Delivered { event_id }` if `saved`, else `.Returned`.
+pub fn SavingSteer.resolve(move s: SavingSteer, saved: bool, event_id: view str) {
+    let SavingSteer { pending } = s
+    if saved {
+        pending_steer_resolve(move pending, .Delivered { event_id: event_id.to_owned() })
+    } else {
+        pending_steer_return(move pending)
+    }
+}
+
+/// Abandons the save without reporting an outcome (resolves receipt to `STEER_OUTCOME_LOST_CODE`).
+pub fn SavingSteer.abandon(move s: SavingSteer) {
+    let SavingSteer { pending } = s
+    pending_steer_abandon(move pending)
+}
+
+priv linear struct SteeringInboxState {
+    priv sequence: u64
+    priv queued: Vec<PendingSteer>
+    priv taken: Vec<PendingSteer>
+    priv closed: bool
+}
+
+priv fn drain_linear_vec_abandon(move v: Vec<PendingSteer>) {
+    Vec.drain_with(move v) { move p =>
+        pending_steer_abandon(move p)
+    }
+}
+
+priv fn drain_linear_vec_return(move v: Vec<PendingSteer>) {
+    Vec.drain_with(move v) { move p =>
+        pending_steer_return(move p)
+    }
+}
+
+priv fn inbox_state_drop(move st: SteeringInboxState) {
+    let SteeringInboxState { queued, taken, .. } = st
+    drain_linear_vec_abandon(move queued)
+    drain_linear_vec_abandon(move taken)
+}
+
+/// Reverses a linear `Vec<PendingSteer>` into FIFO order.
+priv fn reverse_linear_pending(move v: Vec<PendingSteer>) -> Vec<PendingSteer> {
+    let src = v
+    let out: Vec<PendingSteer> = Vec.new_linear()
+    while src.len_linear() > 0 {
+        let item = src.pop_linear() catch { std.NotFound => break }
+        out.push_linear(move item)
+    }
+    drain_linear_vec_abandon(move src)
+    out
+}
+
+/// Extracts the first `PendingSteer` matching `steer_id` from `taken` while preserving order.
+priv fn remove_matching_pending(
+    move taken: Vec<PendingSteer>,
+    steer_id: view str,
+) -> (Vec<PendingSteer>, Option<PendingSteer>) {
+    let fifo = reverse_linear_pending(move taken)
+    let kept: Vec<PendingSteer> = Vec.new_linear()
+    let matched: Vec<PendingSteer> = Vec.new_linear()
+    while fifo.len_linear() > 0 {
+        let item = fifo.pop_linear() catch { std.NotFound => break }
+        if matched.len_linear() == 0 && item.message.marker.steer_id == steer_id {
+            matched.push_linear(move item)
+        } else {
+            kept.push_linear(move item)
+        }
+    }
+    drain_linear_vec_abandon(move fifo)
+    let found: Option<PendingSteer> = if matched.len_linear() > 0 {
+        let popped = try matched.pop_linear()
+        match popped {
+            .Ok(p) => .Some(move p)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    drain_linear_vec_abandon(move matched)
+    (move kept, move found)
+}
+
+priv linear struct PushPayload {
+    priv sent: Content
+    priv screened: Content
+    priv sender: str
+    priv input_screened: bool
+    priv outcome_sink: std.sync.Sink<SteerOutcome>
+}
+
+priv fn push_payload_drop(move p: PushPayload) {
+    let PushPayload { outcome_sink, .. } = p
+    outcome_sink.close()
+    outcome_sink.release()
+}
+
+/// Thread-safe steering message queue for one run (`linear` handle; share via `.share()`,
+/// release via `.release()`).
+pub linear struct SteeringInbox {
+    priv inner: Shared<Mutex<SteeringInboxState>>
+}
+
+/// Creates an empty, open `SteeringInbox`.
+pub fn SteeringInbox.new() -> SteeringInbox {
+    let st = SteeringInboxState {
+        sequence: 0
+        queued: Vec.new_linear()
+        taken: Vec.new_linear()
+        closed: false
+    }
+    SteeringInbox { inner: Shared.new_mutex(move st) }
+}
+
+/// Shares this inbox handle so another task can push, drain, deliver, or close on the same queue.
+pub fn SteeringInbox.share(inbox: SteeringInbox) -> SteeringInbox {
+    SteeringInbox { inner: inbox.inner.share() }
+}
+
+/// Releases this handle. If this is the last handle and `close()` was not called,
+/// any unresolved receipts fail with `STEER_OUTCOME_LOST_CODE`.
+pub fn SteeringInbox.release(move inbox: SteeringInbox) {
+    let SteeringInbox { inner } = inbox
+    Shared.release_mutex_with(move inner) { move st =>
+        inbox_state_drop(move st)
+    }
+}
+
+/// Queues a steering message from `sender` and returns its `SteerReceipt`.
+///
+/// Fails with `STEER_INVALID_MESSAGE_CODE` if `screened` fails `validate_steering_message`,
+/// or `STEER_NO_ACTIVE_RUN_CODE` if the inbox has been closed.
+pub fn SteeringInbox.push(
+    inbox: SteeringInbox,
+    move sent: Content,
+    move screened: Content,
+    sender: view str,
+    input_screened: bool,
+) -> SteerReceipt fails { AdkError } {
+    validate_steering_message(screened)?
+    let ch: std.sync.Channel<SteerOutcome> = std.sync.Channel.new(1)
+    let sink = ch.sink()
+    let req_ch: std.sync.Channel<PushPayload> = std.sync.Channel.new(1)
+    let res_ch: std.sync.Channel<(str, u64)> = std.sync.Channel.new(1)
+    let payload = PushPayload {
+        sent: move sent
+        screened: move screened
+        sender: sender.to_owned()
+        input_screened
+        outcome_sink: move sink
+    }
+    match req_ch.send(move payload) {
+        .Ok(_) => ()
+        .Err(e) => match e {
+            .Full { item } => push_payload_drop(move item)
+            .Closed { item } => push_payload_drop(move item)
+        }
+    }
+
+    let closed_err = false
+    Shared.with_mutex(inbox.inner) { mut st =>
+        match req_ch.try_recv() {
+            .Ok(item) => {
+                let PushPayload { sent: s_content, screened: scr_content, sender: sdr, input_screened: scr_flag, outcome_sink: out_sink } = item
+                if st.closed {
+                    out_sink.close()
+                    out_sink.release()
+                    closed_err = true
+                } else {
+                    st.sequence += 1
+                    let seq = st.sequence
+                    let sid = "steer-${std.sync.next_unique_id()}"
+                    let marker = SteeringMarker.new(sid, seq, sdr)
+                    let msg = SteeringMessage {
+                        content: move scr_content
+                        marker
+                        input_screened: scr_flag
+                    }
+                    st.queued.push_linear(PendingSteer {
+                        message: move msg
+                        sent: move s_content
+                        outcome_sink: move out_sink
+                    })
+                    let _ = res_ch.send((sid, seq))
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    req_ch.close_drain { move item => push_payload_drop(move item) }
+    if closed_err {
+        res_ch.release()
+        ch.release()
+        fail AdkError.new(
+            .Agent,
+            .NotFound,
+            STEER_NO_ACTIVE_RUN_CODE,
+            "the run ended before the steering message was queued; send it as the session's next message",
+        )
+    }
+    let pair = (try res_ch.recv()).ok()
+    res_ch.release()
+    match pair {
+        .Some(p) => {
+            let (sid, seq) = p
+            SteerReceipt { id: sid, seq, outcome_ch: move ch }
+        }
+        .None => {
+            ch.release()
+            fail AdkError.agent("internal steering inbox push error")
+        }
+    }
+}
+
+/// Drains all queued messages in FIFO order, moving them to `taken` until `delivered`, `saving`,
+/// or `close` resolves them.
+pub fn SteeringInbox.drain(inbox: SteeringInbox) -> Vec<SteeringMessage> {
+    let out_ch: std.sync.Channel<Vec<SteeringMessage>> = std.sync.Channel.new(1)
+    Shared.with_mutex(inbox.inner) { mut st =>
+        let old_q = std.mem.replace(mut st.queued, Vec.new_linear())
+        let fifo = reverse_linear_pending(move old_q)
+        let msgs: Vec<SteeringMessage> = []
+        while fifo.len_linear() > 0 {
+            let p = fifo.pop_linear() catch { std.NotFound => break }
+            msgs.push(p.message.clone())
+            st.taken.push_linear(move p)
+        }
+        drain_linear_vec_abandon(move fifo)
+        let _ = out_ch.send(move msgs)
+    }
+    let out = (try out_ch.recv()).ok() ?? []
+    out_ch.release()
+    out
+}
+
+/// Marks the taken message matching `steer_id` as delivered under `event_id`.
+/// Unknown IDs are ignored.
+pub fn SteeringInbox.delivered(inbox: SteeringInbox, steer_id: view str, event_id: view str) {
+    let req_ch: std.sync.Channel<str> = std.sync.Channel.new(1)
+    let found_ch: std.sync.Channel<PendingSteer> = std.sync.Channel.new(1)
+    let _ = req_ch.send(steer_id.to_owned())
+    let ev_id_out = event_id.to_owned()
+    Shared.with_mutex(inbox.inner) { mut st =>
+        if req_ch.try_recv().ok() is .Some(sid) {
+            let old_taken = std.mem.replace(mut st.taken, Vec.new_linear())
+            let (remaining, found) = remove_matching_pending(move old_taken, sid)
+            let empty_taken = std.mem.replace(mut st.taken, move remaining)
+            drain_linear_vec_abandon(move empty_taken)
+            match move found {
+                .Some(p) => match found_ch.send(move p) {
+                    .Ok(_) => ()
+                    .Err(e) => match e {
+                        .Full { item } => pending_steer_abandon(move item)
+                        .Closed { item } => pending_steer_abandon(move item)
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    req_ch.release()
+    match found_ch.try_recv() {
+        .Ok(p) => pending_steer_resolve(move p, .Delivered { event_id: ev_id_out })
+        .Err(_) => ()
+    }
+    found_ch.close_drain { move p => pending_steer_abandon(move p) }
+}
+
+/// Hands the taken message matching `steer_id` to the caller saving its event (`SavingSteer`).
+/// Returns `.None` if no taken message matches `steer_id`.
+pub fn SteeringInbox.saving(inbox: SteeringInbox, steer_id: view str) -> Option<SavingSteer> {
+    let req_ch: std.sync.Channel<str> = std.sync.Channel.new(1)
+    let found_ch: std.sync.Channel<PendingSteer> = std.sync.Channel.new(1)
+    let _ = req_ch.send(steer_id.to_owned())
+    Shared.with_mutex(inbox.inner) { mut st =>
+        if req_ch.try_recv().ok() is .Some(sid) {
+            let old_taken = std.mem.replace(mut st.taken, Vec.new_linear())
+            let (remaining, found) = remove_matching_pending(move old_taken, sid)
+            let empty_taken = std.mem.replace(mut st.taken, move remaining)
+            drain_linear_vec_abandon(move empty_taken)
+            match move found {
+                .Some(p) => match found_ch.send(move p) {
+                    .Ok(_) => ()
+                    .Err(e) => match e {
+                        .Full { item } => pending_steer_abandon(move item)
+                        .Closed { item } => pending_steer_abandon(move item)
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    req_ch.release()
+    let out: Option<SavingSteer> = match found_ch.try_recv() {
+        .Ok(p) => .Some(SavingSteer { pending: move p })
+        .Err(_) => .None
+    }
+    found_ch.close_drain { move p => pending_steer_abandon(move p) }
+    out
+}
+
+/// Closes the inbox: future `push` calls fail with `STEER_NO_ACTIVE_RUN_CODE`, and every
+/// remaining queued or taken message resolves to `SteerOutcome.Returned`.
+pub fn SteeringInbox.close(inbox: SteeringInbox) {
+    let taken_ch: std.sync.Channel<Vec<PendingSteer>> = std.sync.Channel.new(1)
+    let queued_ch: std.sync.Channel<Vec<PendingSteer>> = std.sync.Channel.new(1)
+    Shared.with_mutex(inbox.inner) { mut st =>
+        st.closed = true
+        let old_taken = std.mem.replace(mut st.taken, Vec.new_linear())
+        let old_queued = std.mem.replace(mut st.queued, Vec.new_linear())
+        match taken_ch.send(move old_taken) {
+            .Ok(_) => ()
+            .Err(e) => match e {
+                .Full { item } => drain_linear_vec_abandon(move item)
+                .Closed { item } => drain_linear_vec_abandon(move item)
+            }
+        }
+        match queued_ch.send(move old_queued) {
+            .Ok(_) => ()
+            .Err(e) => match e {
+                .Full { item } => drain_linear_vec_abandon(move item)
+                .Closed { item } => drain_linear_vec_abandon(move item)
+            }
+        }
+    }
+    match taken_ch.try_recv() {
+        .Ok(t) => drain_linear_vec_return(move t)
+        .Err(_) => ()
+    }
+    taken_ch.close_drain { move t => drain_linear_vec_abandon(move t) }
+    match queued_ch.try_recv() {
+        .Ok(q) => drain_linear_vec_return(move q)
+        .Err(_) => ()
+    }
+    queued_ch.close_drain { move q => drain_linear_vec_abandon(move q) }
+}
+
+priv fn invalid_steer_error(reason: view str) -> AdkError {
+    AdkError.new(
+        .Agent,
+        .InvalidInput,
+        STEER_INVALID_MESSAGE_CODE,
+        "${reason}; send a user message with text or attachments",
+    )
+}
+
+/// Validates that `content` is a valid steering message:
+/// - `content.role == .User`
+/// - only `.Text`, `.InlineData`, `.FileData`, or `.Resource` parts
+/// - `content.carries_user_input()` is true (non-blank text or attachment)
+pub fn validate_steering_message(content: Content) -> () fails { AdkError } {
+    if content.role != .User {
+        fail invalid_steer_error("a steering message has role 'user', not '${content.role.as_str_view()}'")
+    }
+    let i: u64 = 0
+    while i < content.parts.len() {
+        let bad_kind: Option<str> = match content.parts[i] {
+            .Text { .. } => .None
+            .InlineData { .. } => .None
+            .FileData { .. } => .None
+            .Resource { .. } => .None
+            .Thinking { .. } => .Some("thinking")
+            .FunctionCall { .. } => .Some("a function call")
+            .FunctionResponse { .. } => .Some("a function response")
+            .ServerToolCall { .. } => .Some("a server tool call")
+            .ServerToolResponse { .. } => .Some("a server tool response")
+        }
+        if bad_kind is .Some(kind) {
+            fail invalid_steer_error("a steering message cannot carry ${kind}")
+        }
+        i += 1
+    }
+    if !content.carries_user_input() {
+        fail invalid_steer_error("a steering message has no text and no attachment")
+    }
+}

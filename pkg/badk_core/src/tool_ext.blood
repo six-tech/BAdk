@@ -1,0 +1,930 @@
+/// Extended tool contracts, metadata, call intent, retry budgets, invocation context,
+/// declaration builders, scope/uniqueness validation, and toolset service seams.
+namespace badk_core
+
+/// Origin source for a tool attached to an agent directly rather than published by a toolset.
+pub const STATIC_TOOL_ORIGIN: str = "static"
+
+/// Origin source for a provider-executed built-in tool declared without a local `Tool`.
+pub const BUILTIN_TOOL_ORIGIN: str = "builtin"
+
+/// Canonical error code when an agent is built with two static tools of the same name.
+pub const DUPLICATE_TOOL_NAME_CODE: str = "agent.duplicate_tool_name"
+
+/// Default maximum retry backoff delay in milliseconds (30 seconds).
+pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 30_000
+
+/// Default maximum retry backoff delay in nanoseconds (30 seconds).
+pub const DEFAULT_RETRY_MAX_DELAY_NS: u64 = 30_000_000_000
+
+/// Constructs a `BatchGroup` naming `name` that answers skipped calls with `halt_text`.
+pub fn BatchGroup.new(name: view str, halt_text: view str) -> BatchGroup {
+    BatchGroup { name: name.to_owned(), halt_text: halt_text.to_owned() }
+}
+
+/// Computes a canonical `ToolOrigin` digest (`sha256:<hex>`) over `declaration` and `annotations`.
+/// Note: Blood 0.0.19 `std.crypto.sha256` is pre-alpha/unaudited; used here strictly as a
+/// deterministic structural change-detection digest matching upstream `ToolOrigin::new`.
+pub fn ToolOrigin.from_declaration(
+    source: view str,
+    declaration: JsonValue,
+    annotations: Option<JsonValue>,
+) -> ToolOrigin {
+    let ann_val = match annotations {
+        .Some(a) => a.clone()
+        .None => JsonValue.null()
+    }
+    let declared = JsonValue.from_entries(["declaration", "annotations"], [declaration.clone(), ann_val])
+    let canonical = declared.to_canonical_str()
+    let hash = std.crypto.sha256(canonical)
+    let hex = std.enc.hex_32(hash)
+    ToolOrigin { source: source.to_owned(), declaration_digest: "sha256:${hex}" }
+}
+
+/// Computes the `ToolOrigin` for a `ToolDescriptor` with the given publisher `source` and `annotations`.
+pub fn ToolOrigin.from_descriptor(
+    d: ToolDescriptor,
+    source: view str,
+    annotations: Option<JsonValue>,
+) -> ToolOrigin {
+    let decl = d.declaration()
+    ToolOrigin.from_declaration(source, decl, annotations)
+}
+
+/// What one call's arguments declare to the governed path beside the arguments.
+@derive(Eq)
+pub struct CallIntent {
+    /// The effect class the model declared for the call; it only raises the tool's class.
+    pub declared_effect: Option<EffectClass>
+    /// Why the call is returned unmade before authorization; the tool does not run.
+    pub unmade: Option<str>
+    /// Post-condition expectation checked after the call runs.
+    pub expectation: Option<str>
+}
+
+/// Returns an empty default `CallIntent`.
+pub fn CallIntent.default() -> CallIntent {
+    CallIntent { declared_effect: .None, unmade: .None, expectation: .None }
+}
+
+/// Sets the effect class the model declared for the call.
+pub fn CallIntent.with_declared_effect(
+    move me: CallIntent,
+    declared_effect: Option<EffectClass>,
+) -> CallIntent {
+    CallIntent { declared_effect, unmade: me.unmade, expectation: me.expectation }
+}
+
+/// Marks the call as returned unmade with `note`.
+pub fn CallIntent.unmade(move me: CallIntent, note: view str) -> CallIntent {
+    CallIntent {
+        declared_effect: me.declared_effect
+        unmade: .Some(note.to_owned())
+        expectation: me.expectation
+    }
+}
+
+/// Attaches a post-condition expectation describing the state the call should leave.
+pub fn CallIntent.expecting(move me: CallIntent, expectation: view str) -> CallIntent {
+    CallIntent {
+        declared_effect: me.declared_effect
+        unmade: me.unmade
+        expectation: .Some(expectation.to_owned())
+    }
+}
+
+/// Returns true when the call intent carries an unmade note.
+pub fn CallIntent.is_unmade(me: CallIntent) -> bool {
+    me.unmade.is_some()
+}
+
+/// Per-call timeout override applied to a tool (3-state equivalent of `Option<Option<Duration>>`).
+@derive(Copy, Eq, Hash)
+pub enum ToolTimeoutOverride {
+    /// Inherit the agent's configured default tool timeout.
+    Default
+    /// Disable any per-call timeout; run until completion or cancellation.
+    Unlimited
+    /// Apply a tool-specific timeout in milliseconds.
+    Custom { duration_ms: u64 }
+}
+
+/// Resolves the effective timeout in milliseconds given the agent's optional default timeout.
+pub fn ToolTimeoutOverride.resolve_ms(
+    me: ToolTimeoutOverride,
+    agent_default_ms: Option<u64>,
+) -> Option<u64> {
+    match me {
+        .Default => agent_default_ms
+        .Unlimited => .None
+        .Custom { duration_ms } => .Some(duration_ms)
+    }
+}
+
+/// Converts a nested `Option<Option<u64>>` (milliseconds) into a `ToolTimeoutOverride`.
+pub fn ToolTimeoutOverride.from_opt_ms(override_ms: Option<Option<u64>>) -> ToolTimeoutOverride {
+    match override_ms {
+        .None => .Default
+        .Some(.None) => .Unlimited
+        .Some(.Some(ms)) => .Custom { duration_ms: ms }
+    }
+}
+
+/// Configuration for automatic tool retry with exponential backoff and half-ceiling jitter.
+/// A failed call is retried only when its `ToolEffect` is retry-safe (`ReadOnly` or `Idempotent`)
+/// and the error is retryable.
+@derive(Copy, Eq, Hash)
+pub struct RetryBudget {
+    /// Maximum retry attempts (not counting the initial attempt).
+    pub max_retries: u32
+    /// Base delay before the first retry, in nanoseconds.
+    pub delay_ns: u64
+    /// Upper bound on the delay before any single retry, in nanoseconds.
+    pub max_delay_ns: u64
+}
+
+priv fn tool_ext_saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+/// Constructs a `RetryBudget` from millisecond base delay.
+/// Sets `max_delay_ns` to `max(delay, DEFAULT_RETRY_MAX_DELAY_NS)`.
+pub fn RetryBudget.new(max_retries: u32, delay_ms: u64) -> RetryBudget {
+    let delay_ns = tool_ext_saturating_mul_u64(delay_ms, 1_000_000)
+    let max_delay_ns = if delay_ns > DEFAULT_RETRY_MAX_DELAY_NS {
+        delay_ns
+    } else {
+        DEFAULT_RETRY_MAX_DELAY_NS
+    }
+    RetryBudget { max_retries, delay_ns, max_delay_ns }
+}
+
+/// Constructs a `RetryBudget` from nanosecond base delay.
+/// Sets `max_delay_ns` to `max(delay_ns, DEFAULT_RETRY_MAX_DELAY_NS)`.
+pub fn RetryBudget.from_nanos(max_retries: u32, delay_ns: u64) -> RetryBudget {
+    let max_delay_ns = if delay_ns > DEFAULT_RETRY_MAX_DELAY_NS {
+        delay_ns
+    } else {
+        DEFAULT_RETRY_MAX_DELAY_NS
+    }
+    RetryBudget { max_retries, delay_ns, max_delay_ns }
+}
+
+/// Sets the upper bound on backoff delay in milliseconds.
+pub fn RetryBudget.with_max_delay_ms(me: RetryBudget, max_delay_ms: u64) -> RetryBudget {
+    RetryBudget {
+        max_retries: me.max_retries
+        delay_ns: me.delay_ns
+        max_delay_ns: tool_ext_saturating_mul_u64(max_delay_ms, 1_000_000)
+    }
+}
+
+/// Sets the upper bound on backoff delay in nanoseconds.
+pub fn RetryBudget.with_max_delay_ns(me: RetryBudget, max_delay_ns: u64) -> RetryBudget {
+    RetryBudget { max_retries: me.max_retries, delay_ns: me.delay_ns, max_delay_ns }
+}
+
+/// Returns the base delay in whole milliseconds.
+pub fn RetryBudget.delay_ms(me: RetryBudget) -> u64 {
+    me.delay_ns / 1_000_000
+}
+
+/// Returns the maximum delay ceiling in whole milliseconds.
+pub fn RetryBudget.max_delay_ms(me: RetryBudget) -> u64 {
+    me.max_delay_ns / 1_000_000
+}
+
+/// Computes the deterministic backoff ceiling `min(delay * 2^(retry - 1), max_delay)` in nanoseconds.
+pub fn RetryBudget.ceiling_ns(me: RetryBudget, retry: u32) -> u64 {
+    let sub: u32 = if retry > 0 { retry - 1 } else { 0 }
+    let exp: u32 = if sub > 31 { 31 } else { sub }
+    let factor: u64 = 1u64 << exp
+    let scaled = tool_ext_saturating_mul_u64(me.delay_ns, factor)
+    if scaled > me.max_delay_ns { me.max_delay_ns } else { scaled }
+}
+
+/// Computes the jittered backoff delay in nanoseconds for retry `retry` (`1` = first retry)
+/// using a caller-supplied `seed`, drawn uniformly from `[ceiling / 2, ceiling]`.
+pub fn RetryBudget.backoff_delay_ns_seeded(me: RetryBudget, retry: u32, seed: u64) -> u64 {
+    let ceiling = me.ceiling_ns(retry)
+    if ceiling == 0 {
+        return 0
+    }
+    let half = ceiling / 2
+    let rem = ceiling - half
+    let mixed = std.rand.splitmix_mix(seed ^ retry.to_u64())
+    let jitter = if rem == std.u64.MAX { mixed } else { mixed % (rem + 1) }
+    half + jitter
+}
+
+/// Computes the jittered backoff delay in nanoseconds for retry `retry` (`1` = first retry).
+pub fn RetryBudget.backoff_delay_ns(me: RetryBudget, retry: u32) -> u64 {
+    let uid = std.sync.next_unique_id()
+    me.backoff_delay_ns_seeded(retry, uid)
+}
+
+/// Computes the jittered backoff delay in milliseconds for retry `retry` (`1` = first retry).
+pub fn RetryBudget.backoff_delay_ms(me: RetryBudget, retry: u32) -> u64 {
+    me.backoff_delay_ns(retry) / 1_000_000
+}
+
+/// Returns true if a failed call on `attempt` (0-indexed initial attempt) may be retried.
+pub fn RetryBudget.should_retry_call(
+    me: RetryBudget,
+    effect: ToolEffect,
+    error: AdkError,
+    attempt: u32,
+) -> bool {
+    attempt < me.max_retries && effect.is_retry_safe() && error.is_retryable()
+}
+
+/// Agent-level confirmation policy mode controlling which tool calls require confirmation.
+@derive(Eq)
+pub enum ToolConfirmationMode {
+    Never
+    Always
+    PerTool { tools: Set<str> }
+}
+
+/// Returns true if `tool_name` requires confirmation under `me`.
+pub fn ToolConfirmationMode.requires_confirmation(
+    me: ToolConfirmationMode,
+    tool_name: view str,
+) -> bool {
+    match me {
+        .Never => false
+        .Always => true
+        .PerTool { tools } => tools.contains(tool_name.to_owned())
+    }
+}
+
+/// Adds `tool_name` to a `ToolConfirmationMode` (upgrading `Never` to `PerTool`).
+pub fn ToolConfirmationMode.with_tool(
+    move me: ToolConfirmationMode,
+    tool_name: view str,
+) -> ToolConfirmationMode {
+    match me {
+        .Never => {
+            let s: Set<str> = Set.new()
+            let _ = s.insert(tool_name.to_owned())
+            .PerTool { tools: s }
+        }
+        .Always => .Always
+        .PerTool { tools } => {
+            let s = tools
+            let _ = s.insert(tool_name.to_owned())
+            .PerTool { tools: s }
+        }
+    }
+}
+
+/// Scope requirement identifier for tool authorization guards.
+@derive(Eq, Hash)
+pub struct ToolScope {
+    pub name: str
+}
+
+/// Constructs a `ToolScope`.
+pub fn ToolScope.new(name: view str) -> ToolScope {
+    ToolScope { name: name.to_owned() }
+}
+
+priv fn tool_ext_format_scope_list(scopes: [str]) -> str {
+    let out: str = "["
+    let i: u64 = 0
+    while i < scopes.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(scopes[i])
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+/// Enforces that `granted` contains every scope listed in `required`.
+/// Fails with `TOOL_PERMISSION_DENIED_CODE` (`ErrorCategory.Forbidden`) naming missing scopes.
+pub fn check_required_scopes(required: [str], granted: [str]) -> () fails { AdkError } {
+    if required.len() == 0 {
+        return
+    }
+    let missing: Vec<str> = []
+    let i: u64 = 0
+    while i < required.len() {
+        let req = required[i]
+        let found = false
+        let j: u64 = 0
+        while j < granted.len() {
+            if granted[j] == req {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            missing.push(req.clone())
+        }
+        i += 1
+    }
+    if !missing.is_empty() {
+        let miss_s = tool_ext_format_scope_list(missing.view_of())
+        let req_s = tool_ext_format_scope_list(required)
+        fail AdkError.new(
+            .Tool,
+            .Forbidden,
+            TOOL_PERMISSION_DENIED_CODE,
+            "missing required scopes: ${miss_s} (tool requires: ${req_s})",
+        )
+    }
+}
+
+/// Builds the standard ADK provider function-tool declaration JSON object.
+pub fn build_tool_declaration(
+    name: view str,
+    description: view str,
+    parameters_schema: Option<JsonValue>,
+    response_schema: Option<JsonValue>,
+) -> JsonValue {
+    let keys: Vec<str> = ["name", "description"]
+    let vals: Vec<JsonValue> = [JsonValue.from_str(name), JsonValue.from_str(description)]
+    if parameters_schema is .Some(params) {
+        keys.push("parameters")
+        vals.push(params.clone())
+    }
+    if response_schema is .Some(resp) {
+        keys.push("response")
+        vals.push(resp.clone())
+    }
+    JsonValue.from_entries(move keys, move vals)
+}
+
+/// Builds the provider function-tool declaration for a `ToolDescriptor`.
+pub fn ToolDescriptor.declaration(d: ToolDescriptor) -> JsonValue {
+    let params: Option<JsonValue> = if d.parameters_schema.is_null() {
+        .None
+    } else {
+        .Some(d.parameters_schema.clone())
+    }
+    build_tool_declaration(d.name, d.description, params, .None)
+}
+
+/// Full metadata describing an invocable tool, covering all upstream `Tool` trait signals.
+@derive(Eq)
+pub struct ToolMetadata {
+    pub descriptor: ToolDescriptor
+    pub enhanced_description: Option<str>
+    pub is_long_running: bool
+    pub is_builtin: bool
+    pub response_schema: Option<JsonValue>
+    pub annotations: Option<JsonValue>
+    pub origin_source: str
+    pub required_scopes: Vec<str>
+    pub resource_lane: Option<str>
+    pub timeout_override: ToolTimeoutOverride
+    pub is_agent_delegation: bool
+}
+
+/// Constructs default `ToolMetadata` for a tool with `name` and `description`.
+/// Defaults match upstream `Tool`: non-idempotent (`EffectClass.Other`), not concurrency-safe,
+/// not long-running, not builtin, `STATIC_TOOL_ORIGIN`.
+pub fn ToolMetadata.new(name: view str, description: view str) -> ToolMetadata {
+    let desc = ToolDescriptor {
+        name: name.to_owned()
+        description: description.to_owned()
+        parameters_schema: JsonValue.null()
+        effect: .NonIdempotent
+        effect_class: .Other
+        concurrency_safe: false
+        batch_group: .None
+        origin: .None
+    }
+    ToolMetadata.from_descriptor(move desc)
+}
+
+/// Wraps an existing `ToolDescriptor` in `ToolMetadata` with default extended fields.
+pub fn ToolMetadata.from_descriptor(move d: ToolDescriptor) -> ToolMetadata {
+    let src = match d.origin {
+        .Some(orig) => orig.source.clone()
+        .None => STATIC_TOOL_ORIGIN.clone()
+    }
+    ToolMetadata {
+        descriptor: d
+        enhanced_description: .None
+        is_long_running: false
+        is_builtin: false
+        response_schema: .None
+        annotations: .None
+        origin_source: src
+        required_scopes: []
+        resource_lane: .None
+        timeout_override: .Default
+        is_agent_delegation: false
+    }
+}
+
+/// Promotes a `ToolDescriptor` to `ToolMetadata`.
+pub fn ToolDescriptor.to_metadata(d: ToolDescriptor) -> ToolMetadata {
+    ToolMetadata.from_descriptor(d.clone())
+}
+
+/// Sets an enhanced description (used in provider tool declarations).
+pub fn ToolMetadata.with_enhanced_description(
+    move m: ToolMetadata,
+    desc: view str,
+) -> ToolMetadata {
+    ToolMetadata { enhanced_description: .Some(desc.to_owned()), ..m }
+}
+
+/// Marks whether this tool is a long-running asynchronous operation.
+pub fn ToolMetadata.with_long_running(move m: ToolMetadata, flag: bool) -> ToolMetadata {
+    ToolMetadata { is_long_running: flag, ..m }
+}
+
+/// Marks whether this tool is a provider-executed built-in tool.
+pub fn ToolMetadata.with_builtin(move m: ToolMetadata, flag: bool) -> ToolMetadata {
+    let src = if flag && m.origin_source == STATIC_TOOL_ORIGIN {
+        BUILTIN_TOOL_ORIGIN.clone()
+    } else {
+        m.origin_source
+    }
+    ToolMetadata { is_builtin: flag, origin_source: src, ..m }
+}
+
+/// Sets the JSON Schema for this tool's parameters.
+pub fn ToolMetadata.with_parameters_schema(
+    move m: ToolMetadata,
+    move schema: JsonValue,
+) -> ToolMetadata {
+    let d = ToolDescriptor { parameters_schema: schema, ..m.descriptor }
+    ToolMetadata { descriptor: d, ..m }
+}
+
+/// Sets the JSON Schema for this tool's response.
+pub fn ToolMetadata.with_response_schema(
+    move m: ToolMetadata,
+    move schema: JsonValue,
+) -> ToolMetadata {
+    ToolMetadata { response_schema: .Some(schema), ..m }
+}
+
+/// Attaches publisher behavior annotations (e.g. MCP `readOnlyHint`, `destructiveHint`).
+pub fn ToolMetadata.with_annotations(
+    move m: ToolMetadata,
+    move annotations: JsonValue,
+) -> ToolMetadata {
+    ToolMetadata { annotations: .Some(annotations), ..m }
+}
+
+/// Sets the publisher origin source string (e.g. `"static"`, `"mcp:github"`).
+pub fn ToolMetadata.with_origin_source(move m: ToolMetadata, source: view str) -> ToolMetadata {
+    ToolMetadata { origin_source: source.to_owned(), ..m }
+}
+
+/// Sets the scopes required to execute this tool.
+pub fn ToolMetadata.with_required_scopes(
+    move m: ToolMetadata,
+    move scopes: Vec<str>,
+) -> ToolMetadata {
+    ToolMetadata { required_scopes: scopes, ..m }
+}
+
+/// Sets the side-effect class (`ToolEffect`) and updates the default conservative `EffectClass`.
+pub fn ToolMetadata.with_effect(move m: ToolMetadata, effect: ToolEffect) -> ToolMetadata {
+    let d = ToolDescriptor {
+        effect
+        effect_class: EffectClass.from_tool_effect(effect)
+        ..m.descriptor
+    }
+    ToolMetadata { descriptor: d, ..m }
+}
+
+/// Sets the fine-grained governance `EffectClass` (also keeping `ToolEffect` consistent for `Read`).
+pub fn ToolMetadata.with_effect_class(
+    move m: ToolMetadata,
+    effect_class: EffectClass,
+) -> ToolMetadata {
+    let d = ToolDescriptor { effect_class, ..m.descriptor }
+    ToolMetadata { descriptor: d, ..m }
+}
+
+/// Marks whether this tool is safe for concurrent execution alongside other safe read-only calls.
+pub fn ToolMetadata.with_concurrency_safe(move m: ToolMetadata, safe: bool) -> ToolMetadata {
+    let d = ToolDescriptor { concurrency_safe: safe, ..m.descriptor }
+    ToolMetadata { descriptor: d, ..m }
+}
+
+/// Assigns this tool to a sequential halt-on-failure `BatchGroup`.
+pub fn ToolMetadata.with_batch_group(
+    move m: ToolMetadata,
+    move group: BatchGroup,
+) -> ToolMetadata {
+    let d = ToolDescriptor { batch_group: .Some(group), ..m.descriptor }
+    ToolMetadata { descriptor: d, ..m }
+}
+
+/// Assigns an exclusive resource lane name (e.g. `"desktop"`).
+pub fn ToolMetadata.with_resource_lane(move m: ToolMetadata, lane: view str) -> ToolMetadata {
+    ToolMetadata { resource_lane: .Some(lane.to_owned()), ..m }
+}
+
+/// Overrides the per-call timeout applied by the agent runtime.
+pub fn ToolMetadata.with_timeout_override(
+    move m: ToolMetadata,
+    timeout_override: ToolTimeoutOverride,
+) -> ToolMetadata {
+    ToolMetadata { timeout_override, ..m }
+}
+
+/// Marks whether this tool delegates work to another agent.
+pub fn ToolMetadata.with_agent_delegation(move m: ToolMetadata, flag: bool) -> ToolMetadata {
+    ToolMetadata { is_agent_delegation: flag, ..m }
+}
+
+/// Borrows the tool name.
+pub fn ToolMetadata.name_view(m: ToolMetadata) -> view str {
+    m.descriptor.name
+}
+
+/// Borrows the base description.
+pub fn ToolMetadata.description_view(m: ToolMetadata) -> view str {
+    m.descriptor.description
+}
+
+/// Returns the effective description (enhanced if present, otherwise base description).
+pub fn ToolMetadata.effective_description(m: ToolMetadata) -> str {
+    match m.enhanced_description {
+        .Some(ed) => ed.clone()
+        .None => m.descriptor.description.clone()
+    }
+}
+
+/// Returns true if the tool performs no side effects (`ToolEffect.ReadOnly`).
+pub fn ToolMetadata.is_read_only(m: ToolMetadata) -> bool {
+    m.descriptor.effect.is_read_only()
+}
+
+/// Returns true if calls of this tool may overlap adjacent safe calls under `Auto`.
+pub fn ToolMetadata.may_overlap(m: ToolMetadata) -> bool {
+    m.descriptor.can_overlap_auto()
+}
+
+/// Computes the effective governance `EffectClass`, allowing `declared` only to raise it.
+pub fn ToolMetadata.effective_effect_class(
+    m: ToolMetadata,
+    declared: Option<EffectClass>,
+) -> EffectClass {
+    m.descriptor.effect_class.raised_by(declared)
+}
+
+/// Produces the standard provider function-tool declaration for `m`.
+pub fn ToolMetadata.declaration(m: ToolMetadata) -> JsonValue {
+    let params: Option<JsonValue> = if m.descriptor.parameters_schema.is_null() {
+        .None
+    } else {
+        .Some(m.descriptor.parameters_schema.clone())
+    }
+    build_tool_declaration(
+        m.descriptor.name,
+        m.effective_description(),
+        params,
+        m.response_schema,
+    )
+}
+
+/// Computes the `ToolOrigin` binding `m.origin_source` to a canonical digest of
+/// `m.declaration()` and `m.annotations`.
+pub fn ToolMetadata.tool_origin(m: ToolMetadata) -> ToolOrigin {
+    ToolOrigin.from_declaration(m.origin_source, m.declaration(), m.annotations)
+}
+
+/// Enforces `m.required_scopes` against `granted_scopes`.
+pub fn ToolMetadata.check_scopes(m: ToolMetadata, granted_scopes: [str]) -> () fails { AdkError } {
+    check_required_scopes(m.required_scopes.view_of(), granted_scopes)?
+}
+
+/// Returns the deterministic idempotency key for an `ExecutionContext`:
+/// `"{app}/{user}/{session}/{invocation}/{call_id}"`.
+pub fn ExecutionContext.idempotency_key(ctx: ExecutionContext) -> str {
+    let app = ctx.identity.adk.app_name.as_str_view()
+    let user = ctx.identity.adk.user_id.as_str_view()
+    let sess = ctx.identity.adk.session_id.as_str_view()
+    let inv = ctx.identity.invocation_id.as_str_view()
+    let cid = match ctx.call_id {
+        .Some(c) => c.clone()
+        .None => ""
+    }
+    "${app}/${user}/${sess}/${inv}/${cid}"
+}
+
+/// Concrete per-call tool invocation context carrying upstream `ToolContext` metadata.
+@derive(Eq)
+pub struct ToolInvocation {
+    pub ctx: ExecutionContext
+    pub function_call_id: str
+    pub tool_name: str
+    pub args: JsonValue
+    pub actions: EventActions
+    pub user_scopes: Vec<str>
+    pub request_metadata: Map<str, JsonValue>
+    pub delegation_depth: u32
+    pub max_delegation_depth: Option<u32>
+    pub orchestration_root_invocation_id: str
+    pub orchestration_edge_id: Option<str>
+    pub agent_tool_names: Option<Vec<str>>
+    pub is_cancelled: bool
+}
+
+/// Constructs a `ToolInvocation` scoped to `tool_name` and `function_call_id`.
+pub fn ToolInvocation.new(
+    ctx: ExecutionContext,
+    function_call_id: view str,
+    tool_name: view str,
+    move args: JsonValue,
+) -> ToolInvocation {
+    let root_inv = ctx.identity.invocation_id.to_str()
+    let scoped = ctx.with_tool_call(tool_name, function_call_id)
+    ToolInvocation {
+        ctx: scoped
+        function_call_id: function_call_id.to_owned()
+        tool_name: tool_name.to_owned()
+        args
+        actions: EventActions.empty()
+        user_scopes: []
+        request_metadata: Map.new()
+        delegation_depth: 0
+        max_delegation_depth: .None
+        orchestration_root_invocation_id: root_inv
+        orchestration_edge_id: .None
+        agent_tool_names: .None
+        is_cancelled: false
+    }
+}
+
+/// Returns the canonical idempotency key `"{app}/{user}/{session}/{invocation}/{function_call_id}"`.
+pub fn ToolInvocation.idempotency_key(inv: ToolInvocation) -> str {
+    let app = inv.ctx.identity.adk.app_name.as_str_view()
+    let user = inv.ctx.identity.adk.user_id.as_str_view()
+    let sess = inv.ctx.identity.adk.session_id.as_str_view()
+    let iid = inv.ctx.identity.invocation_id.as_str_view()
+    let cid: view str = inv.function_call_id
+    "${app}/${user}/${sess}/${iid}/${cid}"
+}
+
+/// Replaces the mutable event actions on this invocation.
+pub fn ToolInvocation.set_actions(mut inv: ToolInvocation, move actions: EventActions) {
+    inv.actions = actions
+}
+
+/// Sets the granted user scopes on this invocation.
+pub fn ToolInvocation.with_user_scopes(
+    move inv: ToolInvocation,
+    move scopes: Vec<str>,
+) -> ToolInvocation {
+    ToolInvocation { user_scopes: scopes, ..inv }
+}
+
+/// Sets nested agent-as-tool delegation depth and optional limit.
+pub fn ToolInvocation.with_delegation_depth(
+    move inv: ToolInvocation,
+    depth: u32,
+    max_depth: Option<u32>,
+) -> ToolInvocation {
+    ToolInvocation { delegation_depth: depth, max_delegation_depth: max_depth, ..inv }
+}
+
+/// Verifies that `delegation_depth` has not exceeded `max_delegation_depth`.
+pub fn ToolInvocation.check_delegation_depth(inv: ToolInvocation) -> () fails { AdkError } {
+    if inv.max_delegation_depth is .Some(limit) {
+        if inv.delegation_depth >= limit {
+            fail AdkError.new(
+                .Tool,
+                .ResourceExhausted,
+                "tool.delegation.max_depth",
+                "agent delegation depth ${inv.delegation_depth} reached limit ${limit}",
+            )
+        }
+    }
+}
+
+/// Sets orchestration lineage identifiers on this invocation.
+pub fn ToolInvocation.with_orchestration(
+    move inv: ToolInvocation,
+    root_invocation_id: view str,
+    move edge_id: Option<str>,
+) -> ToolInvocation {
+    ToolInvocation {
+        orchestration_root_invocation_id: root_invocation_id.to_owned()
+        orchestration_edge_id: edge_id
+        ..inv
+    }
+}
+
+/// Sets inherited request metadata on this invocation.
+pub fn ToolInvocation.with_request_metadata(
+    move inv: ToolInvocation,
+    move metadata: Map<str, JsonValue>,
+) -> ToolInvocation {
+    ToolInvocation { request_metadata: metadata, ..inv }
+}
+
+/// Sets the list of tool names exposed by the calling agent.
+pub fn ToolInvocation.with_agent_tool_names(
+    move inv: ToolInvocation,
+    move names: Vec<str>,
+) -> ToolInvocation {
+    ToolInvocation { agent_tool_names: .Some(names), ..inv }
+}
+
+/// Returns true if `name` is listed in the calling agent's exposed tool names.
+pub fn ToolInvocation.has_agent_tool(inv: ToolInvocation, name: view str) -> bool {
+    match inv.agent_tool_names {
+        .None => false
+        .Some(names) => {
+            let i: u64 = 0
+            while i < names.len() {
+                if names[i] == name {
+                    return true
+                }
+                i += 1
+            }
+            false
+        }
+    }
+}
+
+/// Sets whether the parent invocation has been cancelled.
+pub fn ToolInvocation.with_cancelled(move inv: ToolInvocation, cancelled: bool) -> ToolInvocation {
+    ToolInvocation { is_cancelled: cancelled, ..inv }
+}
+
+/// Monomorphic Blood trait for concrete invocable tools.
+pub trait Tool {
+    fn metadata(me: Self) -> ToolMetadata
+    fn call_intent(me: Self, args: JsonValue) -> CallIntent
+    fn requires_confirmation(me: Self, args: JsonValue) -> bool
+    fn execute(me: Self, inv: ToolInvocation) -> JsonValue fails { AdkError }
+}
+
+/// Monomorphic Blood trait for dynamic collections of tools resolved from context.
+pub trait Toolset {
+    fn name(me: Self) -> str
+    fn tools(me: Self, ctx: ExecutionContext) -> Vec<ToolMetadata> fails { AdkError }
+    fn process_llm_request(
+        me: Self,
+        ctx: ExecutionContext,
+        move req: LlmRequest,
+    ) -> LlmRequest fails { AdkError }
+    fn close(mut me: Self)
+}
+
+/// Shareable service seam for dynamic toolsets resolved from an `ExecutionContext`.
+pub shareable service ToolsetService {
+    fn name() -> str
+    fn tools(ctx: ExecutionContext) -> Vec<ToolMetadata> fails { AdkError }
+    fn process_llm_request(
+        ctx: ExecutionContext,
+        move req: LlmRequest,
+    ) -> LlmRequest fails { AdkError }
+    fn close()
+}
+
+/// Returns true if calls of `d` may overlap adjacent safe calls under `ToolExecutionStrategy.Auto`.
+/// Matches upstream `tool_may_overlap`: read-only, concurrency-safe, and no `BatchGroup`.
+pub fn tool_may_overlap(d: ToolDescriptor) -> bool {
+    d.can_overlap_auto()
+}
+
+/// Checks that no two descriptors in `descriptors` share a tool name.
+/// Fails with `DUPLICATE_TOOL_NAME_CODE` (`ErrorCategory.InvalidInput`) naming the first duplicate.
+pub fn ensure_unique_tool_names(
+    agent_name: view str,
+    descriptors: [ToolDescriptor],
+) -> () fails { AdkError } {
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < descriptors.len() {
+        let name: view str = descriptors[i].name
+        if !seen.insert(name.to_owned()) {
+            fail AdkError.new(
+                .Agent,
+                .InvalidInput,
+                DUPLICATE_TOOL_NAME_CODE,
+                "agent '${agent_name}' has two tools named '${name}'; the model calls tools by name, so only one could ever run. Rename one of them or register it once.",
+            )
+        }
+        i += 1
+    }
+}
+
+/// Checks that no two tool names in `names` are duplicated.
+/// Fails with `DUPLICATE_TOOL_NAME_CODE` (`ErrorCategory.InvalidInput`) naming the first duplicate.
+pub fn ensure_unique_tool_name_list(
+    agent_name: view str,
+    names: [str],
+) -> () fails { AdkError } {
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < names.len() {
+        let name: view str = names[i]
+        if !seen.insert(name.to_owned()) {
+            fail AdkError.new(
+                .Agent,
+                .InvalidInput,
+                DUPLICATE_TOOL_NAME_CODE,
+                "agent '${agent_name}' has two tools named '${name}'; the model calls tools by name, so only one could ever run. Rename one of them or register it once.",
+            )
+        }
+        i += 1
+    }
+}
+
+/// Resolves `requested` tool names against `available` descriptors according to `mode`.
+/// Under `ValidationMode.Strict`, fails with `ErrorCategory.NotFound` if any requested tool is missing.
+/// Under `ValidationMode.Permissive`, returns only the matching descriptors in request order.
+pub fn resolve_tools_with_mode(
+    requested: [str],
+    available: [ToolDescriptor],
+    mode: ValidationMode,
+) -> Vec<ToolDescriptor> fails { AdkError } {
+    let out: Vec<ToolDescriptor> = []
+    let i: u64 = 0
+    while i < requested.len() {
+        let req_name: view str = requested[i]
+        let found = false
+        let j: u64 = 0
+        while j < available.len() {
+            if available[j].name == req_name {
+                out.push(available[j].clone())
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found && mode == .Strict {
+            fail AdkError.new(
+                .Tool,
+                .NotFound,
+                "tool.not_found",
+                "requested tool '${req_name}' is not available in registry",
+            )
+        }
+        i += 1
+    }
+    out
+}
+
+/// Filters `descriptors` using a second-class predicate closure (replacing upstream `ToolPredicate`).
+pub fn filter_tool_descriptors(
+    descriptors: [ToolDescriptor],
+    pred: ToolDescriptor -> bool,
+) -> Vec<ToolDescriptor> {
+    let out: Vec<ToolDescriptor> = []
+    let i: u64 = 0
+    while i < descriptors.len() {
+        if pred(descriptors[i]) {
+            out.push(descriptors[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Validates tool call `args` against `descriptor.parameters_schema` when a non-null schema is set.
+/// Fails with `TOOL_INVALID_ARGUMENTS_CODE` when arguments do not satisfy the schema.
+pub fn validate_tool_arguments(
+    descriptor: ToolDescriptor,
+    args: JsonValue,
+) -> () fails { AdkError } {
+    if descriptor.parameters_schema.is_null() {
+        return
+    }
+    let ok = validate_value_against_schema(descriptor.parameters_schema, args)?
+    if !ok {
+        fail AdkError.invalid_input(
+            .Tool,
+            TOOL_INVALID_ARGUMENTS_CODE,
+            "arguments for tool '${descriptor.name}' do not match its parameters schema",
+        )
+    }
+}
+
+/// Collects declarations for `descriptors` into insertion-ordered `ToolDeclarations`.
+pub fn collect_tool_declarations(descriptors: [ToolDescriptor]) -> ToolDeclarations {
+    let decls = ToolDeclarations.new()
+    let i: u64 = 0
+    while i < descriptors.len() {
+        let d = descriptors[i]
+        let schema = d.declaration()
+        decls.insert(d.name, move schema)
+        i += 1
+    }
+    decls
+}
