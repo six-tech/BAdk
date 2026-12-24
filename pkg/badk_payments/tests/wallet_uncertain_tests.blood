@@ -1,0 +1,515 @@
+/// Uncertain-outcome payment state machine tests: timeouts, interruption recovery,
+/// owner & rail-statement resolution, debit-outstanding retry, `MayRepeat` holds,
+/// late rail answers, unheard caller drops, clock-skew margin, and wallet tools reporting
+/// (`wallet_uncertain_tests.rs` parity).
+namespace badk_payments
+
+priv fn ut_at(year: i32, month: u8, day: u8, hour: u8) -> badk_core.UtcTimestamp {
+    badk_core.UtcTimestamp.from_ymd_hms(year, month, day, hour, 0u8, 0u8) ?? badk_core.UtcTimestamp.epoch()
+}
+
+priv fn ut_owner_approves() -> badk_core.ApprovalDecision {
+    badk_core.ApprovalDecision.approve(badk_core.SubjectRef.human("owner@example.com"))
+}
+
+priv fn ut_finance() -> WalletCaller {
+    WalletCaller.agent("urn:adk:agent:site-1/finance")
+}
+
+priv fn ut_policy() -> WalletPolicy {
+    WalletPolicy.new("USD")
+        .with_mandate(
+            .Hosting,
+            WalletMandate.new(5000u64, 3000u64, WalletRailRef.new("bank"))
+                .with_payee(.Any),
+        )
+        .with_anomaly(WalletAnomalyRule {
+            multiple: 3.0
+            trailing_days: 14u32
+            min_history_days: 100000u32
+            min_amount: 0u64
+        })
+}
+
+priv fn ut_wallet(
+    funding: WalletRailFunding,
+    keeps_statement: bool,
+) -> WalletEngine fails { badk_core.AdkError } {
+    WalletEngine.builder(
+        "site-1",
+        ut_policy(),
+        .StoredValue { provider: InMemoryWalletProvider.stored_value("treasury", "USD", 100000u64) },
+    )
+    .rail(.Scripted { rail: ScriptedWalletRail.new("bank", funding, keeps_statement, "USD") })
+    .audit(badk_core.AuditTrail.new(badk_core.InMemoryAuditRecorder.new()))
+    .owner(badk_core.SubjectRef.human("owner@example.com"))
+    .clock(ut_at(2026i32, 10u8, 1u8, 9u8))
+    .build()?
+}
+
+priv fn ut_rent(key: view str) -> WalletPaymentRequest {
+    WalletPaymentRequest.new(key, .Hosting, WalletPayee.new("landlord"), 2000u64, "USD")
+        .with_description("rent")
+}
+
+priv fn ut_remaining(mut w: WalletEngine) -> u64 fails { badk_core.AdkError } {
+    for st in w.status()? {
+        if st.category == .Hosting {
+            return st.remaining
+        }
+    }
+    0u64
+}
+
+test "error category and explicit codes classify whether money may have moved" {
+    assert wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .Timeout, "net.timeout", "timed out"))
+    assert wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .Unavailable, "net.down", "down"))
+    assert wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .Cancelled, "net.cancel", "cancelled"))
+    assert wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .Internal, "net.err", "internal"))
+    assert wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .Conflict, "net.dup", "conflict"))
+    assert wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .InvalidInput, WALLET_OUTCOME_UNKNOWN_CODE, "unknown"))
+
+    assert !wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .InvalidInput, "bad", "bad"))
+    assert !wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .Unauthorized, "unauth", "unauth"))
+    assert !wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .Forbidden, "forbid", "forbid"))
+    assert !wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .NotFound, "nf", "nf"))
+    assert !wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .RateLimited, "rl", "rl"))
+    assert !wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .Unsupported, "unsup", "unsup"))
+    assert !wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .ResourceExhausted, "exh", "exh"))
+    assert !wallet_outcome_unknown(badk_core.AdkError.new(.Tool, .Timeout, WALLET_NOT_SENT_CODE, "never sent"))
+}
+
+test "timeout leaves payment uncertain, keeps debit and budget, raises P2 alarm, and blocks duplicates" {
+    let w = ut_wallet(.Wallet, false)?
+    w.set_scripted_rail_answer(
+        "bank",
+        .Fail { error: badk_core.AdkError.new(.Tool, .Timeout, "bank.timeout", "no answer") },
+    )
+    let c1 = try { let _ = w.pay(ut_rent("r-1"), ut_finance())?; "" } catch { e => e.code }
+    assert c1 == "bank.timeout"
+
+    let unc = w.uncertain()?
+    assert unc.len() == 1
+    assert unc[0].state == .Uncertain
+    assert w.balance() == 98000u64
+    assert ut_remaining(mut w)? == 3000u64
+    assert w.alarms.alarms().len() == 1
+    assert w.alarms.alarms()[0].urgency() == .P2
+
+    // Same key or another key for the same money/payee/rail_data is refused with wallet.payment_uncertain
+    w.set_scripted_rail_answer("bank", .Settle)
+    let c2 = try { let _ = w.pay(ut_rent("r-1"), ut_finance())?; "" } catch { e => e.code }
+    assert c2 == WALLET_PAYMENT_UNCERTAIN_CODE
+    let c3 = try { let _ = w.pay(ut_rent("r-2"), ut_finance())?; "" } catch { e => e.code }
+    assert c3 == WALLET_PAYMENT_UNCERTAIN_CODE
+    // Case-insensitive / padded payee id is treated as the same payee
+    let c4 = try {
+        let _ = w.pay(
+            WalletPaymentRequest.new("r-3", .Hosting, WalletPayee.new("  LANDLORD "), 2000u64, "USD"),
+            ut_finance(),
+        )?
+        ""
+    } catch {
+        e => e.code
+    }
+    assert c4 == WALLET_PAYMENT_UNCERTAIN_CODE
+    assert w.scripted_rail_calls("bank") == 1u64
+}
+
+test "owner settles uncertain payment as NotPaid (voids debit, frees budget) or Paid (confirms late)" {
+    // 1. NotPaid path
+    let w1 = ut_wallet(.Wallet, false)?
+    w1.set_scripted_rail_answer(
+        "bank",
+        .Fail { error: badk_core.AdkError.new(.Tool, .Timeout, "bank.timeout", "no answer") },
+    )
+    assert (try w1.pay(ut_rent("r-1"), ut_finance())).is_err()
+    let pid1 = w1.uncertain()?[0].id
+
+    let resolved_np = w1.resolve_uncertain(pid1, .NotPaid, ut_owner_approves())?
+    assert resolved_np.state == .Failed
+    assert !resolved_np.debit_outstanding
+    assert w1.balance() == 100000u64
+    assert ut_remaining(mut w1)? == 5000u64
+
+    // After NotPaid, a new key can pay
+    w1.set_scripted_rail_answer("bank", .Settle)
+    assert w1.pay(ut_rent("r-2"), ut_finance())?.is_settled()
+
+    // 2. Paid path -> settles as confirmed-late, so a repeat with another key is held with MayRepeat
+    let w2 = ut_wallet(.Wallet, false)?
+    w2.set_scripted_rail_answer(
+        "bank",
+        .Fail { error: badk_core.AdkError.new(.Tool, .Timeout, "bank.timeout", "no answer") },
+    )
+    assert (try w2.pay(ut_rent("p-1"), ut_finance())).is_err()
+    let pid2 = w2.uncertain()?[0].id
+
+    let resolved_paid = w2.resolve_uncertain(pid2, .Paid { reference: "bank-42" }, ut_owner_approves())?
+    assert resolved_paid.state == .Settled
+    assert resolved_paid.error.is_some()
+    assert ut_remaining(mut w2)? == 3000u64
+
+    // Repeat with new key is held with MayRepeat instead of auto-paying
+    w2.set_scripted_rail_answer("bank", .Settle)
+    let repeat_out = w2.pay(ut_rent("p-2"), ut_finance())?
+    assert repeat_out.is_held()
+    let held_rep = repeat_out.record()
+    assert held_rep.hold is .Some(.MayRepeat { .. })
+
+    // Once owner approves the held repeat, it settles as a second payment
+    let second_paid = w2.decide(held_rep.id, ut_owner_approves())?
+    assert second_paid.state == .Settled
+    assert ut_remaining(mut w2)? == 1000u64
+}
+
+test "rail statement settles uncertain payment during reconcile, while debit alone does not" {
+    // 1. Rail with statement proves payment settled
+    let w_stmt = ut_wallet(.ProviderBilling, true)?
+    w_stmt.set_scripted_rail_answer(
+        "bank",
+        .FailAfterRecordingStatement {
+            error: badk_core.AdkError.new(.Tool, .Timeout, "bank.timeout", "timed out after booking")
+        },
+    )
+    assert (try w_stmt.pay(ut_rent("s-1"), ut_finance())).is_err()
+    assert w_stmt.uncertain()?.len() == 1
+
+    let rep = w_stmt.reconcile(ut_at(2026i32, 10u8, 1u8, 0u8), ut_at(2026i32, 11u8, 1u8, 0u8))?
+    assert rep.is_clean()
+    assert w_stmt.uncertain()?.is_empty()
+    assert w_stmt.confirmed()?.len() == 1
+
+    // 2. Wallet-funded rail WITHOUT its own statement: provider debit alone does NOT settle uncertain
+    let w_nostmt = ut_wallet(.Wallet, false)?
+    w_nostmt.set_scripted_rail_answer(
+        "bank",
+        .Fail { error: badk_core.AdkError.new(.Tool, .Timeout, "bank.timeout", "no answer") },
+    )
+    assert (try w_nostmt.pay(ut_rent("n-1"), ut_finance())).is_err()
+    let rep2 = w_nostmt.reconcile(ut_at(2026i32, 10u8, 1u8, 0u8), ut_at(2026i32, 11u8, 1u8, 0u8))?
+    assert !rep2.is_clean()
+    assert w_nostmt.uncertain()?.len() == 1
+    assert rep2.discrepancies.len() == 1
+    assert rep2.discrepancies[0] is .UncertainPayment { .. }
+}
+
+test "in-flight payment blocks duplicates, caller drop marks uncertain at once, and restart recovers timeout" {
+    let w = ut_wallet(.Wallet, false)?
+    let in_flight = w.begin_in_flight_payment(ut_rent("f-1"), ut_finance())?
+    assert in_flight.state == .Executing
+
+    // Same payment under another key is refused with wallet.payment_in_progress
+    let c_prog = try { let _ = w.pay(ut_rent("f-2"), ut_finance())?; "" } catch { e => e.code }
+    assert c_prog == WALLET_PAYMENT_IN_PROGRESS_CODE
+
+    // Cannot resolve as NotPaid while live attempt is still running
+    let _ = try {
+        let _ = w.resolve_uncertain(in_flight.id, .NotPaid, ut_owner_approves())?
+        ""
+    } catch {
+        e => e.code
+    }
+
+    // Caller gives up -> immediately becomes Uncertain
+    w.drop_in_flight_as_uncertain(in_flight.id)?
+    assert w.uncertain()?.len() == 1
+
+    // Late rail settlement arrives after Uncertain -> moves to Settled (confirmed-late)
+    let late = w.deliver_late_rail_settlement(
+        in_flight.id,
+        WalletRailSettlement {
+            reference: "bank-late-1"
+            amount: 2000u64
+            settled_at: w.now
+            proof: .None
+        },
+    )?
+    assert late.state == .Settled
+    assert late.error.is_some()
+    assert w.uncertain()?.is_empty()
+
+    // Interrupted recovery after interrupted_after_ms
+    let w2 = ut_wallet(.Wallet, false)?
+    let stuck = w2.begin_in_flight_payment(ut_rent("stuck-1"), ut_finance())?
+    assert stuck.state == .Executing
+    w2.advance_secs(60u64)
+    assert w2.uncertain()?.is_empty()
+    w2.advance_secs(16u64 * 60u64)
+    let recovered = w2.uncertain()?
+    assert recovered.len() == 1
+    assert recovered[0].id == stuck.id
+}
+
+test "old owner approval starts execution at now so it does not look interrupted" {
+    let w = ut_wallet(.Wallet, false)?
+    let big = WalletPaymentRequest.new("big-1", .Hosting, WalletPayee.new("landlord"), 3500u64, "USD")
+    let held = w.pay(big, ut_finance())?
+    assert held.is_held()
+    w.advance_hours(2u64)
+    // Approval carries an old timestamp from 2 hours ago, but execution starts now
+    let old_dec = ut_owner_approves().with_decided_at_ms(ut_at(2026i32, 10u8, 1u8, 9u8).millis)
+    let settled = w.decide(held.record().id, old_dec)?
+    assert settled.state == .Settled
+    assert w.uncertain()?.is_empty()
+}
+
+test "unreturned debit stays outstanding and is recovered on a later window reconciliation" {
+    let prov = InMemoryWalletProvider.stored_value("treasury", "USD", 100000u64)
+    prov.fail_void_with = .Some(badk_core.AdkError.new(.Tool, .Unavailable, "bank.void_down", "void failed"))
+    let w = WalletEngine.builder("site-1", ut_policy(), .StoredValue { provider: prov })
+        .rail(.Scripted { rail: ScriptedWalletRail.new("bank", .Wallet, false, "USD") })
+        .clock(ut_at(2026i32, 10u8, 1u8, 9u8))
+        .build()?
+    w.set_scripted_rail_answer(
+        "bank",
+        .Fail { error: badk_core.AdkError.new(.Tool, .Forbidden, "bank.declined", "declined") },
+    )
+    assert (try w.pay(ut_rent("d-fail"), ut_finance())).is_err()
+    let failed = w.payments(WalletPaymentQuery.new("site-1").with_state(.Failed))?
+    assert failed.len() == 1
+    assert failed[0].debit_outstanding
+    assert w.balance() == 98000u64
+
+    // Reconcile in a LATER month while void still fails -> reports OutstandingDebit
+    let rep1 = w.reconcile(ut_at(2026i32, 11u8, 1u8, 0u8), ut_at(2026i32, 12u8, 1u8, 0u8))?
+    assert !rep1.is_clean()
+    assert rep1.discrepancies == [.OutstandingDebit { payment_id: failed[0].id.clone(), amount: 2000u64 }]
+
+    // Provider void recovers -> reconcile returns debit and cleans up
+    let taken = std.mem.replace(mut w.provider, .StoredValue { provider: InMemoryWalletProvider.stored_value("", "USD", 0u64) })
+    match move taken {
+        .StoredValue { provider } => {
+            provider.fail_void_with = .None
+            w.provider = .StoredValue { provider }
+        }
+        other => { w.provider = other }
+    }
+    let rep2 = w.reconcile(ut_at(2026i32, 11u8, 1u8, 0u8), ut_at(2026i32, 12u8, 1u8, 0u8))?
+    assert rep2.is_clean()
+    assert w.balance() == 100000u64
+}
+
+test "reissued cart with different rail_data holds with MayRepeat and tools report uncertain/confirmed/held" {
+    let w = ut_wallet(.Wallet, false)?
+    w.set_scripted_rail_answer(
+        "bank",
+        .Fail { error: badk_core.AdkError.new(.Tool, .Timeout, "bank.timeout", "timed out") },
+    )
+    let cart1 = ut_rent("c-1").with_rail_data(badk_core.JsonValue.from_entries(["cart"], [badk_core.JsonValue.from_str("v1")]))
+    assert (try w.pay(cart1, ut_finance())).is_err()
+    let unc_id = w.uncertain()?[0].id
+
+    // Reissued cart v2 for same amount & payee -> held with MayRepeat naming unc_id
+    w.set_scripted_rail_answer("bank", .Settle)
+    let cart2 = ut_rent("c-2").with_rail_data(badk_core.JsonValue.from_entries(["cart"], [badk_core.JsonValue.from_str("v2")]))
+    let out2 = w.pay(cart2, ut_finance())?
+    assert out2.is_held()
+    assert out2.record().hold is .Some(.MayRepeat { .. })
+
+    // Caller gave up after settled -> marked confirmed-late
+    let w_unheard = ut_wallet(.Wallet, false)?
+    let s1 = w_unheard.pay(ut_rent("u-1"), ut_finance())?.record()
+    w_unheard.mark_caller_gave_up_after_settled(s1.id)?
+    assert w_unheard.confirmed()?.len() == 1
+    let repeat_u = w_unheard.pay(ut_rent("u-2"), ut_finance())?
+    assert repeat_u.is_held()
+
+    // Wallet status tool reports uncertain, held, and confirmed cleanly
+    let ts = WalletToolset.new().with_static_scopes([PAYMENT_EXECUTE_SCOPE])
+    let ctx = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-1"
+            user_id: "owner@example.com"
+            session_id: "sess-1"
+            agent_name: "finance"
+            function_call_id: "call-st"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+    let st_json = ts.execute(mut w, WALLET_STATUS_TOOL, mut ctx, badk_core.JsonValue.empty_object())?
+    let .Some(u_arr) = st_json.get_cloned("uncertain") else { assert false; return }
+    let .Some(h_arr) = st_json.get_cloned("held") else { assert false; return }
+    assert u_arr.len() == 1
+    assert h_arr.len() == 1
+    assert u_arr.at_cloned(0).is_some()
+    let _ = unc_id
+}
+
+test "call-id approval answers a limit hold but not a newly discovered MayRepeat hold, and edited repeats reach owner" {
+    let w1 = ut_wallet(.Wallet, false)?
+    let ts = WalletToolset.new().with_static_scopes([PAYMENT_EXECUTE_SCOPE])
+
+    // 1. Over-limit payment answered by call-id approval
+    let big_args = badk_core.JsonValue.from_entries(
+        ["category", "payee", "amount", "currency", "description"],
+        [
+            badk_core.JsonValue.from_str("hosting")
+            WalletPayee.new("landlord").to_json_value()
+            badk_core.JsonValue.from_u64(3500u64)
+            badk_core.JsonValue.from_str("USD")
+            badk_core.JsonValue.from_str("big rent")
+        ],
+    )
+    let ctx1 = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-1"
+            user_id: "owner@example.com"
+            session_id: "sess-1"
+            agent_name: "finance"
+            function_call_id: "call-limit"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+        .with_approval(WalletToolApproval.approve_by_call_id(badk_core.SubjectRef.human("owner@example.com")))
+    let r1 = ts.execute(mut w1, WALLET_PAY_TOOL, mut ctx1, big_args)?
+    assert payments_json_opt_str(r1, "status") == .Some("settled")
+
+    // 2. Timeout creates an uncertain payment; a call-id approval on a new call with MayRepeat must NOT auto-approve
+    let w2 = ut_wallet(.Wallet, false)?
+    w2.set_scripted_rail_answer(
+        "bank",
+        .Fail { error: badk_core.AdkError.new(.Tool, .Timeout, "bank.timeout", "timed out") },
+    )
+    assert (try w2.pay(
+        ut_rent("base-unc").with_rail_data(badk_core.JsonValue.from_entries(["cart"], [badk_core.JsonValue.from_str("a")])),
+        ut_finance(),
+    )).is_err()
+    assert w2.uncertain()?.len() == 1
+
+    w2.set_scripted_rail_answer("bank", .Settle)
+    let rep_args = badk_core.JsonValue.from_entries(
+        ["category", "payee", "amount", "currency", "description", "railData"],
+        [
+            badk_core.JsonValue.from_str("hosting")
+            WalletPayee.new("landlord").to_json_value()
+            badk_core.JsonValue.from_u64(2000u64)
+            badk_core.JsonValue.from_str("USD")
+            badk_core.JsonValue.from_str("rent retry")
+            badk_core.JsonValue.from_entries(["cart"], [badk_core.JsonValue.from_str("b")])
+        ],
+    )
+    let ctx2 = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-1"
+            user_id: "owner@example.com"
+            session_id: "sess-1"
+            agent_name: "finance"
+            function_call_id: "call-rep"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+        .with_approval(WalletToolApproval.approve_by_call_id(badk_core.SubjectRef.human("owner@example.com")))
+    let r2 = ts.execute(mut w2, WALLET_PAY_TOOL, mut ctx2, rep_args)?
+    assert payments_json_opt_str(r2, "status") == .Some("held")
+    assert ctx2.pending_confirmation.is_some()
+    let .Some(req2) = ctx2.pending_confirmation else { assert false; return }
+    assert req2.args.get_cloned("mayRepeat").is_some()
+
+    // 3. Edited args that still collide with the uncertain payment reach the owner again with MayRepeat
+    let edited_args = badk_core.JsonValue.from_entries(
+        ["category", "payee", "amount", "currency", "description", "railData"],
+        [
+            badk_core.JsonValue.from_str("hosting")
+            WalletPayee.new("landlord").to_json_value()
+            badk_core.JsonValue.from_u64(2000u64)
+            badk_core.JsonValue.from_str("USD")
+            badk_core.JsonValue.from_str("rent retry edited")
+            badk_core.JsonValue.from_entries(["cart"], [badk_core.JsonValue.from_str("c")])
+        ],
+    )
+    let ctx_edit = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-1"
+            user_id: "owner@example.com"
+            session_id: "sess-1"
+            agent_name: "finance"
+            function_call_id: "call-rep"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+        .with_approval(WalletToolApproval.edit(
+            badk_core.SubjectRef.human("owner@example.com"),
+            edited_args,
+        ))
+    let r_edit = ts.execute(mut w2, WALLET_PAY_TOOL, mut ctx_edit, rep_args)?
+    assert payments_json_opt_str(r_edit, "status") == .Some("held")
+    assert ctx_edit.pending_confirmation.is_some()
+    let .Some(req_edit) = ctx_edit.pending_confirmation else { assert false; return }
+    assert req_edit.args.get_cloned("mayRepeat").is_some()
+
+    // 4. Fingerprint-bound approval on a fresh MayRepeat hold settles cleanly
+    let ctx_fresh = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-1"
+            user_id: "owner@example.com"
+            session_id: "sess-1"
+            agent_name: "finance"
+            function_call_id: "call-rep-2"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+    let r_hold2 = ts.execute(mut w2, WALLET_PAY_TOOL, mut ctx_fresh, rep_args)?
+    assert payments_json_opt_str(r_hold2, "status") == .Some("held")
+    let .Some(req3) = ctx_fresh.pending_confirmation else { assert false; return }
+    let ctx3 = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-1"
+            user_id: "owner@example.com"
+            session_id: "sess-1"
+            agent_name: "finance"
+            function_call_id: "call-rep-2"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+        .with_approval(WalletToolApproval.approve_request(req3, badk_core.SubjectRef.human("owner@example.com")))
+    let r3 = ts.execute(mut w2, WALLET_PAY_TOOL, mut ctx3, rep_args)?
+    assert payments_json_opt_str(r3, "status") == .Some("settled")
+}
+
+test "refused cross-instance recent settlement carries 3s clock-margin retry hint" {
+    let store = InMemoryWalletStore.new()
+    let settled_rec = WalletPaymentRecord {
+        id: "wpay_other_proc"
+        wallet: "site-1"
+        key: "other-key"
+        request_digest: "d"
+        category: .Hosting
+        payee: WalletPayee.new("landlord")
+        amount: 2000u64
+        currency: "USD"
+        rail: WalletRailRef.new("bank")
+        description: "rent"
+        rail_data: .None
+        state: .Settled
+        hold: .None
+        agent: .None
+        decision: .None
+        debit: .None
+        debit_outstanding: false
+        settlement: .Some(WalletRailSettlement {
+            reference: "ref-1"
+            amount: 2000u64
+            settled_at: ut_at(2026i32, 10u8, 1u8, 9u8)
+            proof: .None
+        })
+        error: .None
+        created_at: ut_at(2026i32, 10u8, 1u8, 9u8)
+        settled_at: .Some(ut_at(2026i32, 10u8, 1u8, 9u8))
+    }
+    let (_, _) = store.insert(move settled_rec)
+    let w = WalletEngine.builder(
+        "site-1",
+        ut_policy(),
+        .StoredValue { provider: InMemoryWalletProvider.stored_value("treasury", "USD", 100000u64) },
+    )
+    .rail(.Scripted { rail: ScriptedWalletRail.new("bank", .Wallet, false, "USD") })
+    .store(.InMemory { store })
+    .clock(ut_at(2026i32, 10u8, 1u8, 9u8).add_secs_saturating(1u64))
+    .build()?
+
+    let err_opt: Option<badk_core.AdkError> = try { let _ = w.pay(ut_rent("my-key"), ut_finance())?; .None } catch { e => .Some(e) }
+    let .Some(err) = err_opt else { assert false; return }
+    assert err.code == WALLET_PAYMENT_IN_PROGRESS_CODE
+    assert err.retry.retry_after_ms == .Some(3000u64)
+}

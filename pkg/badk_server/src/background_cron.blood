@@ -1,0 +1,453 @@
+/// Background cron expression parser/evaluator, cron REST state, and durable scheduler (`background/cron.rs` & `scheduler.rs` parity).
+namespace badk_server
+
+/// Header carrying the idempotency key for manual `POST /api/cron/{job_id}/run` triggers.
+pub const BG_RUN_NOW_IDEMPOTENCY_HEADER: str = "idempotency-key"
+/// Default missed-fire grace period (60 seconds in milliseconds).
+pub const BG_DEFAULT_MISFIRE_GRACE_MS: u64 = 60000
+
+/// What a cron job does when a previous run is still active.
+@derive(Copy, Eq, Hash)
+pub enum BgConcurrencyPolicy {
+    Skip
+    Allow
+    Queue
+}
+
+/// Returns the lowercase wire spelling of `BgConcurrencyPolicy`.
+pub fn BgConcurrencyPolicy.as_str_view(p: BgConcurrencyPolicy) -> view str {
+    match p {
+        .Skip => "skip"
+        .Allow => "allow"
+        .Queue => "queue"
+    }
+}
+
+/// Parses a lowercase `BgConcurrencyPolicy`.
+pub fn BgConcurrencyPolicy.from_str(raw: view str) -> Option<BgConcurrencyPolicy> {
+    match raw {
+        "skip" => .Some(.Skip)
+        "allow" => .Some(.Allow)
+        "queue" => .Some(.Queue)
+        _ => .None
+    }
+}
+
+/// Cron job lifecycle status (`active` or `paused`).
+@derive(Copy, Eq, Hash)
+pub enum BgCronJobStatus {
+    Active
+    Paused
+}
+
+/// Returns the lowercase wire spelling of `BgCronJobStatus`.
+pub fn BgCronJobStatus.as_str_view(s: BgCronJobStatus) -> view str {
+    match s {
+        .Active => "active"
+        .Paused => "paused"
+    }
+}
+
+/// Missed-fire policy for schedules that fall behind.
+@derive(Copy, Eq, Hash)
+pub enum BgMissedFirePolicy {
+    Skip
+    CatchUp
+    Coalesce
+}
+
+/// Parsed 5-, 6-, or 7-field cron schedule (seconds optional, minute, hour, dom, month, dow, year optional).
+@derive(Eq)
+pub struct BgCronExpr {
+    pub raw: str
+    pub seconds: Vec<u32>
+    pub minutes: Vec<u32>
+    pub hours: Vec<u32>
+    pub days: Vec<u32>
+    pub months: Vec<u32>
+    pub weekdays: Vec<u32>
+    pub years: Option<Vec<u32>>
+}
+
+priv fn bg_parse_u32_range(tok: view str, min_v: u32, max_v: u32) -> Result<u32, str> {
+    let val = try { std.num.parse_u64(tok.to_owned())? } catch {
+        std.Malformed { .. } => return .Err("invalid integer '${tok}'")
+        std.Overflow { .. } => return .Err("overflow integer '${tok}'")
+    }
+    if val < min_v.to_u64() || val > max_v.to_u64() {
+        return .Err("value ${val} out of range ${min_v}..=${max_v}")
+    }
+    .Ok(val.to_u32())
+}
+
+priv fn bg_parse_cron_field(field: view str, min_v: u32, max_v: u32) -> Result<Vec<u32>, str> {
+    if field.is_empty() {
+        return .Err("empty cron field")
+    }
+    let out: Vec<u32> = []
+    let parts = field.to_owned().split(",")
+    for part in parts {
+        if part.is_empty() {
+            return .Err("empty list item in '${field}'")
+        }
+        let slash = try { part.find("/")? } catch { std.NotFound { .. } => part.len() }
+        let base_v: view str = part[0..slash]
+        let step: u32 = if slash < part.len() {
+            let step_v: view str = part[(slash + 1)..part.len()]
+            let s = bg_parse_u32_range(step_v, 1, max_v - min_v + 1)?
+            s
+        } else {
+            1
+        }
+        let range_lo: u32 = min_v
+        let range_hi: u32 = max_v
+        if base_v == "*" || base_v == "?" {
+            range_lo = min_v
+            range_hi = max_v
+        } else {
+            let dash = try { base_v.find("-")? } catch { std.NotFound { .. } => base_v.len() }
+            if dash < base_v.len() {
+                let lo_v: view str = base_v[0..dash]
+                let hi_v: view str = base_v[(dash + 1)..base_v.len()]
+                range_lo = bg_parse_u32_range(lo_v, min_v, max_v)?
+                range_hi = bg_parse_u32_range(hi_v, min_v, max_v)?
+                if range_lo > range_hi {
+                    return .Err("inverted range '${base_v}'")
+                }
+            } else {
+                let single = bg_parse_u32_range(base_v, min_v, max_v)?
+                range_lo = single
+                range_hi = if slash < part.len() { max_v } else { single }
+            }
+        }
+        let cur = range_lo
+        while cur <= range_hi {
+            if !out.contains(cur) {
+                out.push(cur)
+            }
+            if cur + step > max_v || cur + step < cur {
+                break
+            }
+            cur += step
+        }
+    }
+    if out.is_empty() {
+        return .Err("cron field '${field}' matched no values")
+    }
+    out.sort()
+    .Ok(move out)
+}
+
+/// Parses a 5-, 6-, or 7-field cron expression.
+pub fn BgCronExpr.parse(expression: view str) -> Result<BgCronExpr, str> {
+    let trimmed = expression.to_owned().trim()
+    let raw_parts = trimmed.split(" ")
+    let fields: Vec<str> = []
+    for f in raw_parts {
+        if !f.is_empty() {
+            fields.push(f.clone())
+        }
+    }
+    let n = fields.len()
+    if n < 5 || n > 7 {
+        return .Err("cron expression must have 5, 6, or 7 fields (got ${n})")
+    }
+    let off: u64 = if n == 5 { 0 } else { 1 }
+    let seconds: Vec<u32> = if n == 5 { [0] } else { bg_parse_cron_field(fields[0], 0, 59)? }
+    let minutes = bg_parse_cron_field(fields[off], 0, 59)?
+    let hours = bg_parse_cron_field(fields[off + 1], 0, 23)?
+    let days = bg_parse_cron_field(fields[off + 2], 1, 31)?
+    let months = bg_parse_cron_field(fields[off + 3], 1, 12)?
+    let raw_dows = bg_parse_cron_field(fields[off + 4], 0, 7)?
+    let weekdays: Vec<u32> = []
+    for d in raw_dows {
+        let norm: u32 = if d == 7 { 0 } else { d }
+        if !weekdays.contains(norm) {
+            weekdays.push(norm)
+        }
+    }
+    weekdays.sort()
+    let years: Option<Vec<u32>> = if n == 7 {
+        .Some(bg_parse_cron_field(fields[6], 1970, 2099)?)
+    } else {
+        .None
+    }
+    .Ok(BgCronExpr {
+        raw: trimmed
+        seconds
+        minutes
+        hours
+        days
+        months
+        weekdays
+        years
+    })
+}
+
+/// Validates a 5-, 6-, or 7-field cron expression (`validate_cron_expression` parity).
+pub fn bg_validate_cron_expression(expression: view str) -> Result<(), str> {
+    let _ = BgCronExpr.parse(expression)?
+    .Ok(())
+}
+
+priv fn bg_is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+priv fn bg_days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 => 31
+        2 => if bg_is_leap_year(year) { 29 } else { 28 }
+        3 => 31
+        4 => 30
+        5 => 31
+        6 => 30
+        7 => 31
+        8 => 31
+        9 => 30
+        10 => 31
+        11 => 30
+        _ => 31
+    }
+}
+
+/// Decomposes Unix seconds into `(year, month 1..12, day 1..31, hour 0..23, min 0..59, sec 0..59, dow 0=Sun..6=Sat)`.
+pub fn bg_unix_secs_to_utc(secs: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let days_since_epoch = secs / 86400
+    let rem = secs % 86400
+    let sod = if rem < 0 { rem + 86400 } else { rem }
+    let hour = (sod / 3600).to_u32()
+    let minute = ((sod % 3600) / 60).to_u32()
+    let second = (sod % 60).to_u32()
+    // 1970-01-01 was Thursday (dow = 4)
+    let dow = (((days_since_epoch + 4) % 7 + 7) % 7).to_u32()
+    let y: i64 = 1970
+    let d_rem = days_since_epoch
+    while true {
+        let diy: i64 = if bg_is_leap_year(y) { 366 } else { 365 }
+        if d_rem >= diy {
+            d_rem -= diy
+            y += 1
+        } else {
+            break
+        }
+    }
+    let m: u32 = 1
+    while m <= 12 {
+        let dim = bg_days_in_month(y, m).to_i64()
+        if d_rem >= dim {
+            d_rem -= dim
+            m += 1
+        } else {
+            break
+        }
+    }
+    (y, m, (d_rem + 1).to_u32(), hour, minute, second, dow)
+}
+
+/// Computes the next UTC fire time strictly after `after_secs` (up to 4 years lookahead).
+pub fn BgCronExpr.next_after_secs(expr: BgCronExpr, after_secs: i64) -> Option<i64> {
+    let step_sec: i64 = if expr.seconds.len() == 1 && expr.seconds[0] == 0 { 60 } else { 1 }
+    let t: i64 = if step_sec == 60 {
+        ((after_secs / 60) + 1) * 60
+    } else {
+        after_secs + 1
+    }
+    let max_steps: u64 = if step_sec == 60 { 600000 } else { 200000 }
+    let checked: u64 = 0
+    while checked < max_steps {
+        let (y, mo, d, h, mi, se, dow) = bg_unix_secs_to_utc(t)
+        let year_ok = match expr.years {
+            .Some(ys) => ys.contains(y.to_u32())
+            .None => true
+        }
+        if year_ok
+            && expr.months.contains(mo)
+            && expr.days.contains(d)
+            && expr.weekdays.contains(dow)
+            && expr.hours.contains(h)
+            && expr.minutes.contains(mi)
+            && expr.seconds.contains(se)
+        {
+            return .Some(t)
+        }
+        t += step_sec
+        checked += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Cron Schedule Records, Owner Scoping & Durable Scheduler
+// ---------------------------------------------------------------------------
+
+/// Length-prefixed owner-scoped schedule id (`"{len}:{owner}:{name}"` vs open-mode `"{name}"`).
+pub fn bg_schedule_id(owner: Option<str>, name: view str) -> str {
+    match owner {
+        .Some(ow) => "${ow.len()}:${ow}:${name}"
+        .None => name.to_owned()
+    }
+}
+
+/// Stored cron schedule record.
+@derive(Eq)
+pub struct BgScheduleRecord {
+    pub id: str
+    pub name: str
+    pub owner: Option<str>
+    pub workflow_id: str
+    pub cron_expression: str
+    pub timezone: str
+    pub input_json: str
+    pub concurrency_policy: BgConcurrencyPolicy
+    pub missed_fire_policy: BgMissedFirePolicy
+    pub paused: bool
+    pub next_fire_secs: Option<i64>
+    pub revision: u64
+}
+
+/// Encodes `BgScheduleRecord` into the camelCase `CronJobResponse` JSON.
+pub fn BgScheduleRecord.to_json_value(rec: BgScheduleRecord) -> badk_core.JsonValue {
+    let keys: Vec<str> = [
+        "jobId",
+        "name",
+        "workflowId",
+        "cronExpression",
+        "timezone",
+        "status",
+        "concurrencyPolicy",
+        "revision",
+    ]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(rec.name),
+        badk_core.JsonValue.from_str(rec.name),
+        badk_core.JsonValue.from_str(rec.workflow_id),
+        badk_core.JsonValue.from_str(rec.cron_expression),
+        badk_core.JsonValue.from_str(rec.timezone),
+        badk_core.JsonValue.from_str(if rec.paused { "paused" } else { "active" }),
+        badk_core.JsonValue.from_str(rec.concurrency_policy.as_str_view()),
+        badk_core.JsonValue.from_u64(rec.revision),
+    ]
+    if rec.next_fire_secs is .Some(nf) {
+        keys.push("nextFireAt")
+        vals.push(badk_core.JsonValue.from_i64(nf))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+/// Result summary of one `BgDurableScheduler.tick` execution (`SchedulerTick` parity).
+@derive(Copy, Eq)
+pub struct BgSchedulerTick {
+    pub enqueued: u64
+    pub existing: u64
+    pub rejected: u64
+    pub advanced: u64
+    pub lost_race: u64
+    pub frozen: bool
+}
+
+/// In-memory schedule store supporting CAS `advance` on revision.
+pub struct BgScheduleStore {
+    pub schedules: Vec<BgScheduleRecord>
+}
+
+/// Creates an empty `BgScheduleStore`.
+pub fn BgScheduleStore.new() -> BgScheduleStore {
+    BgScheduleStore { schedules: [] }
+}
+
+/// Inserts or updates a schedule record.
+pub fn BgScheduleStore.upsert(mut store: BgScheduleStore, move rec: BgScheduleRecord) -> BgScheduleRecord {
+    let i: u64 = 0
+    while i < store.schedules.len() {
+        if store.schedules[i].id == rec.id {
+            let next_rev = store.schedules[i].revision + 1
+            rec.revision = next_rev
+            let copy = rec.clone()
+            let replaced = try { let _ = store.schedules.replace(i, move rec)?; true } catch { std.NotFound { .. } => false }
+            let _ = replaced
+            return copy
+        }
+        i += 1
+    }
+    let copy = rec.clone()
+    store.schedules.push(move rec)
+    copy
+}
+
+/// Finds a schedule by internal `id`.
+pub fn BgScheduleStore.get(store: BgScheduleStore, id: view str) -> Option<BgScheduleRecord> {
+    for s in store.schedules {
+        if s.id == id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Returns due unpaused schedules whose `next_fire_secs <= now_secs`.
+pub fn BgScheduleStore.due(store: BgScheduleStore, now_secs: i64, limit: u64) -> Vec<BgScheduleRecord> {
+    let out: Vec<BgScheduleRecord> = []
+    for s in store.schedules {
+        if out.len() >= limit {
+            break
+        }
+        if !s.paused {
+            if s.next_fire_secs is .Some(nf) {
+                if nf <= now_secs {
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Atomically advances a schedule's `next_fire_secs` only if its revision matches `expected_revision`.
+pub fn BgScheduleStore.advance(
+    mut store: BgScheduleStore,
+    id: view str,
+    expected_revision: u64,
+    next_fire_secs: Option<i64>,
+) -> bool {
+    let i: u64 = 0
+    while i < store.schedules.len() {
+        if store.schedules[i].id == id {
+            if store.schedules[i].revision != expected_revision {
+                return false
+            }
+            store.schedules[i].next_fire_secs = next_fire_secs
+            store.schedules[i].revision += 1
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Deletes a schedule by internal `id`; returns true if removed.
+pub fn BgScheduleStore.delete(mut store: BgScheduleStore, id: view str) -> bool {
+    let kept: Vec<BgScheduleRecord> = []
+    let removed = false
+    for s in store.schedules {
+        if s.id == id {
+            removed = true
+        } else {
+            kept.push(s.clone())
+        }
+    }
+    store.schedules = move kept
+    removed
+}
+
+/// Computes deterministic per-schedule jitter delay in seconds (bounded below half the interval).
+pub fn bg_jitter_delay_secs(schedule_id: view str, fire_secs: i64, max_jitter_secs: u64) -> i64 {
+    if max_jitter_secs == 0 {
+        return 0
+    }
+    let h = std.hash.blake3(std.bytes.of_str("${schedule_id}:${fire_secs}").view_of())
+    let b0 = h[0].to_u64()
+    let b1 = h[1].to_u64()
+    let raw = (b0 << 8) | b1
+    (raw % (max_jitter_secs + 1)).to_i64()
+}

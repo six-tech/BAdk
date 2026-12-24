@@ -1,0 +1,846 @@
+/// Wallet journal store: payment states, hold reasons, owner decisions, payment records,
+/// queries, category pauses, atomic CAS transitions (`update_if`), `InMemoryWalletStore`,
+/// and multi-threaded `SharedWalletStore` (spec 3.5 §7.14, §9.3, A-I16, A-I22).
+namespace badk_payments
+
+/// Lifecycle state of one payment in the wallet journal.
+@derive(Copy, Eq, Hash)
+pub enum WalletPaymentState {
+    Held
+    Executing
+    Settled
+    Rejected
+    Failed
+    Uncertain
+}
+
+/// Returns the snake_case wire label of `WalletPaymentState`.
+pub fn WalletPaymentState.as_str_view(s: WalletPaymentState) -> view str {
+    match s {
+        .Held => "held"
+        .Executing => "executing"
+        .Settled => "settled"
+        .Rejected => "rejected"
+        .Failed => "failed"
+        .Uncertain => "uncertain"
+    }
+}
+
+/// Parses `WalletPaymentState` from snake_case wire text.
+pub fn WalletPaymentState.from_str(raw: view str) -> Option<WalletPaymentState> {
+    match raw {
+        "held" => .Some(.Held)
+        "executing" => .Some(.Executing)
+        "settled" => .Some(.Settled)
+        "rejected" => .Some(.Rejected)
+        "failed" => .Some(.Failed)
+        "uncertain" => .Some(.Uncertain)
+        _ => .None
+    }
+}
+
+/// Returns true when the payment's money is spent (`Settled`).
+pub fn WalletPaymentState.is_spent(s: WalletPaymentState) -> bool {
+    s == .Settled
+}
+
+/// Returns true when the payment is in a terminal state (`Settled`, `Rejected`, `Failed`).
+pub fn WalletPaymentState.is_final(s: WalletPaymentState) -> bool {
+    match s {
+        .Settled | .Rejected | .Failed => true
+        _ => false
+    }
+}
+
+/// Why a payment was held for the owner's decision (spec 3.5 §7.14).
+@derive(Eq)
+pub enum WalletHoldReason {
+    OverPaymentLimit {
+        max_per_payment: u64
+        requested: u64
+    }
+    OverCategoryCap {
+        cap: u64
+        spent: u64
+        requested: u64
+    }
+    MayRepeat {
+        payment_ids: Vec<str>
+        since: badk_core.UtcTimestamp
+    }
+}
+
+/// Returns true when `reason` is `MayRepeat` and lists every payment id in `open`.
+pub fn WalletHoldReason.names(reason: WalletHoldReason, open: [WalletPaymentRecord]) -> bool {
+    match reason {
+        .MayRepeat { payment_ids, .. } => {
+            let i: u64 = 0
+            while i < open.len {
+                let want = open[i].id
+                let found = for pid in payment_ids {
+                    if pid == want {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Formats `WalletHoldReason` as a human-readable explanation matching upstream `Display`.
+pub fn WalletHoldReason.to_display_str(reason: WalletHoldReason) -> str {
+    match reason {
+        .OverPaymentLimit { max_per_payment, requested } =>
+            "${requested} is over the mandate's limit of ${max_per_payment} per payment"
+        .OverCategoryCap { cap, spent, requested } =>
+            "${requested} on top of ${spent} spent this period is over the category cap of ${cap}"
+        .MayRepeat { payment_ids, .. } => {
+            let joined = std.text.join(payment_ids, ", ")
+            "it may repeat ${joined}: the same amount to the same payee, already paid or possibly paid"
+        }
+    }
+}
+
+impl std.Show for WalletHoldReason {
+    fn show(r: WalletHoldReason, mut s: str) {
+        s.push(r.to_display_str())
+    }
+}
+
+/// Encodes `WalletHoldReason` to tagged snake_case JSON.
+pub fn WalletHoldReason.to_json_value(r: WalletHoldReason) -> badk_core.JsonValue {
+    match r {
+        .OverPaymentLimit { max_per_payment, requested } => badk_core.JsonValue.from_entries(
+            ["reason", "max_per_payment", "requested"],
+            [
+                badk_core.JsonValue.from_str("over_payment_limit")
+                badk_core.JsonValue.from_u64(max_per_payment)
+                badk_core.JsonValue.from_u64(requested)
+            ],
+        )
+        .OverCategoryCap { cap, spent, requested } => badk_core.JsonValue.from_entries(
+            ["reason", "cap", "spent", "requested"],
+            [
+                badk_core.JsonValue.from_str("over_category_cap")
+                badk_core.JsonValue.from_u64(cap)
+                badk_core.JsonValue.from_u64(spent)
+                badk_core.JsonValue.from_u64(requested)
+            ],
+        )
+        .MayRepeat { payment_ids, since } => {
+            let ids: Vec<badk_core.JsonValue> = Vec.with_capacity(payment_ids.len())
+            for pid in payment_ids {
+                ids.push(badk_core.JsonValue.from_str(pid))
+            }
+            badk_core.JsonValue.from_entries(
+                ["reason", "payment_ids", "since"],
+                [
+                    badk_core.JsonValue.from_str("may_repeat")
+                    badk_core.JsonValue.from_list(move ids)
+                    badk_core.JsonValue.from_str(since.to_rfc3339())
+                ],
+            )
+        }
+    }
+}
+
+/// Decodes `WalletHoldReason` from tagged JSON.
+pub fn WalletHoldReason.from_json_value(
+    v: badk_core.JsonValue,
+) -> WalletHoldReason fails { badk_core.AdkError } {
+    let tag = payments_json_req_str(v, "reason", "wallet.hold.missing_reason")?
+    match tag {
+        "over_payment_limit" => {
+            let .Some(max_per_payment) = payments_json_opt_u64(v, "max_per_payment") else {
+                fail wallet_invalid("wallet.hold.invalid", "missing max_per_payment")
+            }
+            let .Some(requested) = payments_json_opt_u64(v, "requested") else {
+                fail wallet_invalid("wallet.hold.invalid", "missing requested")
+            }
+            .OverPaymentLimit { max_per_payment, requested }
+        }
+        "over_category_cap" => {
+            let .Some(cap) = payments_json_opt_u64(v, "cap") else {
+                fail wallet_invalid("wallet.hold.invalid", "missing cap")
+            }
+            let .Some(spent) = payments_json_opt_u64(v, "spent") else {
+                fail wallet_invalid("wallet.hold.invalid", "missing spent")
+            }
+            let .Some(requested) = payments_json_opt_u64(v, "requested") else {
+                fail wallet_invalid("wallet.hold.invalid", "missing requested")
+            }
+            .OverCategoryCap { cap, spent, requested }
+        }
+        "may_repeat" => {
+            let payment_ids: Vec<str> = []
+            if v.get_cloned("payment_ids") is .Some(arr) {
+                let i: u64 = 0
+                while i < arr.len() {
+                    if arr.at_cloned(i) is .Some(item) {
+                        if item.as_str() is .Some(s) {
+                            payment_ids.push(move s)
+                        }
+                    }
+                    i += 1
+                }
+            }
+            let since_raw = payments_json_req_str(v, "since", "wallet.hold.missing_since")?
+            let since = badk_core.UtcTimestamp.parse_rfc3339(since_raw) ?? badk_core.UtcTimestamp.epoch()
+            .MayRepeat { payment_ids, since }
+        }
+        _ => fail wallet_invalid("wallet.hold.invalid", "unknown hold reason `${tag}`")
+    }
+}
+
+/// Who decided a held payment, and how (spec 3.5 §7.14, A-I16).
+@derive(Eq)
+pub struct WalletOwnerDecisionRecord {
+    pub decided_by: badk_core.SubjectRef
+    pub approved: bool
+    pub source: str
+    pub message: Option<str>
+    pub decided_at: badk_core.UtcTimestamp
+}
+
+/// Encodes `WalletOwnerDecisionRecord` to camelCase JSON.
+pub fn WalletOwnerDecisionRecord.to_json_value(d: WalletOwnerDecisionRecord) -> badk_core.JsonValue {
+    let ks: Vec<str> = ["decidedBy", "approved", "source", "decidedAt"]
+    let vs: Vec<badk_core.JsonValue> = [
+        d.decided_by.to_json_value()
+        badk_core.JsonValue.from_bool(d.approved)
+        badk_core.JsonValue.from_str(d.source)
+        badk_core.JsonValue.from_str(d.decided_at.to_rfc3339())
+    ]
+    if d.message is .Some(m) {
+        ks.push("message")
+        vs.push(badk_core.JsonValue.from_str(m))
+    }
+    badk_core.JsonValue.from_entries(move ks, move vs)
+}
+
+/// Decodes `WalletOwnerDecisionRecord` from camelCase JSON.
+pub fn WalletOwnerDecisionRecord.from_json_value(
+    v: badk_core.JsonValue,
+) -> WalletOwnerDecisionRecord fails { badk_core.AdkError } {
+    let .Some(dbv) = v.get_cloned("decidedBy") else {
+        fail wallet_invalid("wallet.decision.missing_by", "missing decidedBy")
+    }
+    let decided_by = badk_core.SubjectRef.from_json_value(dbv)?
+    let .Some(approved) = payments_json_opt_bool(v, "approved") else {
+        fail wallet_invalid("wallet.decision.missing_approved", "missing approved")
+    }
+    let source = payments_json_req_str(v, "source", "wallet.decision.missing_source")?
+    let message = payments_json_opt_str(v, "message")
+    let at_raw = payments_json_req_str(v, "decidedAt", "wallet.decision.missing_at")?
+    let decided_at = badk_core.UtcTimestamp.parse_rfc3339(at_raw) ?? badk_core.UtcTimestamp.epoch()
+    WalletOwnerDecisionRecord { decided_by, approved, source, message, decided_at }
+}
+
+/// One payment record persisted in the wallet journal (21 canonical fields).
+@derive(Eq)
+pub struct WalletPaymentRecord {
+    pub id: str
+    pub wallet: str
+    pub key: str
+    pub request_digest: str
+    pub category: badk_awp_types.SpendCategory
+    pub payee: WalletPayee
+    pub amount: u64
+    pub currency: str
+    pub rail: WalletRailRef
+    pub description: str
+    pub rail_data: Option<badk_core.JsonValue>
+    pub state: WalletPaymentState
+    pub hold: Option<WalletHoldReason>
+    pub agent: Option<str>
+    pub decision: Option<WalletOwnerDecisionRecord>
+    pub debit: Option<WalletDebit>
+    pub debit_outstanding: bool
+    pub settlement: Option<WalletRailSettlement>
+    pub error: Option<str>
+    pub created_at: badk_core.UtcTimestamp
+    pub settled_at: Option<badk_core.UtcTimestamp>
+}
+
+/// Returns true when an owner explicitly approved this payment beyond the mandate.
+pub fn WalletPaymentRecord.owner_approved(r: WalletPaymentRecord) -> bool {
+    match r.decision {
+        .Some(d) => d.approved
+        .None => false
+    }
+}
+
+/// Extracts a `WalletPaymentProof` from a settled use-based payment's settlement proof.
+pub fn WalletPaymentRecord.use_based_proof(r: WalletPaymentRecord) -> Option<WalletPaymentProof> {
+    let .Some(s) = r.settlement else { return .None }
+    let .Some(p) = s.proof else { return .None }
+    (try WalletPaymentProof.from_json_value(p)).ok()
+}
+
+/// Encodes `WalletPaymentRecord` to lossless camelCase JSON.
+pub fn WalletPaymentRecord.to_json_value(r: WalletPaymentRecord) -> badk_core.JsonValue {
+    let ks: Vec<str> = [
+        "id"
+        "wallet"
+        "key"
+        "requestDigest"
+        "category"
+        "payee"
+        "amount"
+        "currency"
+        "rail"
+        "description"
+        "state"
+        "debitOutstanding"
+        "createdAt"
+        "createdAtMs"
+    ]
+    let vs: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(r.id)
+        badk_core.JsonValue.from_str(r.wallet)
+        badk_core.JsonValue.from_str(r.key)
+        badk_core.JsonValue.from_str(r.request_digest)
+        badk_core.JsonValue.from_str(r.category.as_str_view())
+        r.payee.to_json_value()
+        badk_core.JsonValue.from_u64(r.amount)
+        badk_core.JsonValue.from_str(r.currency)
+        r.rail.to_json_value()
+        badk_core.JsonValue.from_str(r.description)
+        badk_core.JsonValue.from_str(r.state.as_str_view())
+        badk_core.JsonValue.from_bool(r.debit_outstanding)
+        badk_core.JsonValue.from_str(r.created_at.to_rfc3339())
+        badk_core.JsonValue.from_i64(r.created_at.millis)
+    ]
+    if r.rail_data is .Some(rd) {
+        ks.push("railData")
+        vs.push(rd.clone())
+    }
+    if r.hold is .Some(h) {
+        ks.push("hold")
+        vs.push(h.to_json_value())
+    }
+    if r.agent is .Some(a) {
+        ks.push("agent")
+        vs.push(badk_core.JsonValue.from_str(a))
+    }
+    if r.decision is .Some(d) {
+        ks.push("decision")
+        vs.push(d.to_json_value())
+    }
+    if r.debit is .Some(db) {
+        ks.push("debit")
+        vs.push(db.to_json_value())
+    }
+    if r.settlement is .Some(st) {
+        ks.push("settlement")
+        vs.push(st.to_json_value())
+    }
+    if r.error is .Some(e) {
+        ks.push("error")
+        vs.push(badk_core.JsonValue.from_str(e))
+    }
+    if r.settled_at is .Some(sa) {
+        ks.push("settledAt")
+        vs.push(badk_core.JsonValue.from_str(sa.to_rfc3339()))
+        ks.push("settledAtMs")
+        vs.push(badk_core.JsonValue.from_i64(sa.millis))
+    }
+    badk_core.JsonValue.from_entries(move ks, move vs)
+}
+
+/// Decodes `WalletPaymentRecord` from camelCase JSON.
+pub fn WalletPaymentRecord.from_json_value(
+    v: badk_core.JsonValue,
+) -> WalletPaymentRecord fails { badk_core.AdkError } {
+    let id = payments_json_req_str(v, "id", "wallet.record.missing_id")?
+    let wallet = payments_json_req_str(v, "wallet", "wallet.record.missing_wallet")?
+    let key = payments_json_req_str(v, "key", "wallet.record.missing_key")?
+    let request_digest = payments_json_req_str(v, "requestDigest", "wallet.record.missing_digest")?
+    let cat_raw = payments_json_req_str(v, "category", "wallet.record.missing_category")?
+    let .Some(category) = wallet_category_from_str(cat_raw) else {
+        fail wallet_invalid("wallet.record.invalid_category", "unknown category `${cat_raw}`")
+    }
+    let .Some(pv) = v.get_cloned("payee") else {
+        fail wallet_invalid("wallet.record.missing_payee", "missing payee")
+    }
+    let payee = WalletPayee.from_json_value(pv)?
+    let .Some(amount) = payments_json_opt_u64(v, "amount") else {
+        fail wallet_invalid("wallet.record.missing_amount", "missing amount")
+    }
+    let currency = payments_json_req_str(v, "currency", "wallet.record.missing_currency")?
+    let .Some(rv) = v.get_cloned("rail") else {
+        fail wallet_invalid("wallet.record.missing_rail", "missing rail")
+    }
+    let rail = WalletRailRef.from_json_value(rv)?
+    let description = payments_json_opt_str(v, "description") ?? ""
+    let rail_data = v.get_cloned("railData")
+    let state_raw = payments_json_req_str(v, "state", "wallet.record.missing_state")?
+    let .Some(state) = WalletPaymentState.from_str(state_raw) else {
+        fail wallet_invalid("wallet.record.invalid_state", "unknown payment state `${state_raw}`")
+    }
+    let hold: Option<WalletHoldReason> = match v.get_cloned("hold") {
+        .Some(hv) => .Some(WalletHoldReason.from_json_value(hv)?)
+        .None => .None
+    }
+    let agent = payments_json_opt_str(v, "agent")
+    let decision: Option<WalletOwnerDecisionRecord> = match v.get_cloned("decision") {
+        .Some(dv) => .Some(WalletOwnerDecisionRecord.from_json_value(dv)?)
+        .None => .None
+    }
+    let debit: Option<WalletDebit> = match v.get_cloned("debit") {
+        .Some(dbv) => .Some(WalletDebit.from_json_value(dbv)?)
+        .None => .None
+    }
+    let debit_outstanding = payments_json_opt_bool(v, "debitOutstanding") ?? false
+    let settlement: Option<WalletRailSettlement> = match v.get_cloned("settlement") {
+        .Some(sv) => .Some(WalletRailSettlement.from_json_value(sv)?)
+        .None => .None
+    }
+    let error = payments_json_opt_str(v, "error")
+    let created_at = match payments_json_opt_i64(v, "createdAtMs") {
+        .Some(ms) => badk_core.UtcTimestamp.from_millis(ms)
+        .None => {
+            let raw = payments_json_req_str(v, "createdAt", "wallet.record.missing_created")?
+            badk_core.UtcTimestamp.parse_rfc3339(raw) ?? badk_core.UtcTimestamp.epoch()
+        }
+    }
+    let settled_at: Option<badk_core.UtcTimestamp> = match payments_json_opt_i64(v, "settledAtMs") {
+        .Some(ms) => .Some(badk_core.UtcTimestamp.from_millis(ms))
+        .None => match payments_json_opt_str(v, "settledAt") {
+            .Some(raw) => .Some(badk_core.UtcTimestamp.parse_rfc3339(raw) ?? badk_core.UtcTimestamp.epoch())
+            .None => .None
+        }
+    }
+    WalletPaymentRecord {
+        id
+        wallet
+        key
+        request_digest
+        category
+        payee
+        amount
+        currency
+        rail
+        description
+        rail_data
+        state
+        hold
+        agent
+        decision
+        debit
+        debit_outstanding
+        settlement
+        error
+        created_at
+        settled_at
+    }
+}
+
+/// Filter for listing payments in a wallet journal.
+@derive(Eq)
+pub struct WalletPaymentQuery {
+    pub wallet: str
+    pub category: Option<badk_awp_types.SpendCategory>
+    pub state: Option<WalletPaymentState>
+    pub from: Option<badk_core.UtcTimestamp>
+    pub to: Option<badk_core.UtcTimestamp>
+}
+
+/// Creates a query matching every payment of `wallet`.
+pub fn WalletPaymentQuery.new(wallet: view str) -> WalletPaymentQuery {
+    WalletPaymentQuery {
+        wallet: wallet.to_owned()
+        category: .None
+        state: .None
+        from: .None
+        to: .None
+    }
+}
+
+/// Filters the query to one `category`.
+pub fn WalletPaymentQuery.with_category(
+    move me: WalletPaymentQuery,
+    category: badk_awp_types.SpendCategory,
+) -> WalletPaymentQuery {
+    WalletPaymentQuery {
+        wallet: me.wallet
+        category: .Some(category)
+        state: me.state
+        from: me.from
+        to: me.to
+    }
+}
+
+/// Filters the query to one `state`.
+pub fn WalletPaymentQuery.with_state(
+    move me: WalletPaymentQuery,
+    state: WalletPaymentState,
+) -> WalletPaymentQuery {
+    WalletPaymentQuery {
+        wallet: me.wallet
+        category: me.category
+        state: .Some(state)
+        from: me.from
+        to: me.to
+    }
+}
+
+/// Filters the query to payments whose settlement (or creation) time is in `[from, to)`.
+pub fn WalletPaymentQuery.between(
+    move me: WalletPaymentQuery,
+    from: badk_core.UtcTimestamp,
+    to: badk_core.UtcTimestamp,
+) -> WalletPaymentQuery {
+    WalletPaymentQuery {
+        wallet: me.wallet
+        category: me.category
+        state: me.state
+        from: .Some(from)
+        to: .Some(to)
+    }
+}
+
+/// Filters the query to payments at or after `from`.
+pub fn WalletPaymentQuery.since(
+    move me: WalletPaymentQuery,
+    from: badk_core.UtcTimestamp,
+) -> WalletPaymentQuery {
+    WalletPaymentQuery {
+        wallet: me.wallet
+        category: me.category
+        state: me.state
+        from: .Some(from)
+        to: me.to
+    }
+}
+
+/// Returns true when `record` satisfies every predicate on `query`.
+pub fn WalletPaymentQuery.matches(query: WalletPaymentQuery, record: WalletPaymentRecord) -> bool {
+    if record.wallet != query.wallet {
+        return false
+    }
+    if query.category is .Some(cat) {
+        if record.category != cat {
+            return false
+        }
+    }
+    if query.state is .Some(st) {
+        if record.state != st {
+            return false
+        }
+    }
+    let at = record.settled_at ?? record.created_at
+    if query.from is .Some(f) {
+        if at.millis < f.millis {
+            return false
+        }
+    }
+    if query.to is .Some(t) {
+        if at.millis >= t.millis {
+            return false
+        }
+    }
+    true
+}
+
+/// A category paused by an anomaly alarm until an owner resumes it.
+@derive(Eq)
+pub struct WalletCategoryPause {
+    pub wallet: str
+    pub category: badk_awp_types.SpendCategory
+    pub reason: str
+    pub paused_at: badk_core.UtcTimestamp
+}
+
+/// Encodes `WalletCategoryPause` to camelCase JSON.
+pub fn WalletCategoryPause.to_json_value(p: WalletCategoryPause) -> badk_core.JsonValue {
+    badk_core.JsonValue.from_entries(
+        ["wallet", "category", "reason", "pausedAt", "pausedAtMs"],
+        [
+            badk_core.JsonValue.from_str(p.wallet)
+            badk_core.JsonValue.from_str(p.category.as_str_view())
+            badk_core.JsonValue.from_str(p.reason)
+            badk_core.JsonValue.from_str(p.paused_at.to_rfc3339())
+            badk_core.JsonValue.from_i64(p.paused_at.millis)
+        ],
+    )
+}
+
+/// Decodes `WalletCategoryPause` from camelCase JSON.
+pub fn WalletCategoryPause.from_json_value(
+    v: badk_core.JsonValue,
+) -> WalletCategoryPause fails { badk_core.AdkError } {
+    let wallet = payments_json_req_str(v, "wallet", "wallet.pause.missing_wallet")?
+    let cat_raw = payments_json_req_str(v, "category", "wallet.pause.missing_category")?
+    let .Some(category) = wallet_category_from_str(cat_raw) else {
+        fail wallet_invalid("wallet.pause.invalid_category", "unknown category `${cat_raw}`")
+    }
+    let reason = payments_json_req_str(v, "reason", "wallet.pause.missing_reason")?
+    let paused_at = match payments_json_opt_i64(v, "pausedAtMs") {
+        .Some(ms) => badk_core.UtcTimestamp.from_millis(ms)
+        .None => {
+            let raw = payments_json_req_str(v, "pausedAt", "wallet.pause.missing_at")?
+            badk_core.UtcTimestamp.parse_rfc3339(raw) ?? badk_core.UtcTimestamp.epoch()
+        }
+    }
+    WalletCategoryPause { wallet, category, reason, paused_at }
+}
+
+/// Swappable Blood service seam for durable wallet journal storage.
+pub shareable service WalletStoreService {
+    fn insert(record: WalletPaymentRecord) -> (WalletPaymentRecord, bool) fails { badk_core.AdkError }
+    fn update(record: WalletPaymentRecord) -> () fails { badk_core.AdkError }
+    fn update_if(record: WalletPaymentRecord, expected: WalletPaymentState) -> bool fails { badk_core.AdkError }
+    fn get(wallet: str, id: str) -> Option<WalletPaymentRecord> fails { badk_core.AdkError }
+    fn by_key(wallet: str, key: str) -> Option<WalletPaymentRecord> fails { badk_core.AdkError }
+    fn list(query: WalletPaymentQuery) -> Vec<WalletPaymentRecord> fails { badk_core.AdkError }
+    fn pause(pause: WalletCategoryPause) -> () fails { badk_core.AdkError }
+    fn resume(wallet: str, category: badk_awp_types.SpendCategory) -> Option<WalletCategoryPause> fails { badk_core.AdkError }
+    fn pauses(wallet: str) -> Vec<WalletCategoryPause> fails { badk_core.AdkError }
+}
+
+priv fn composite_store_key(wallet: view str, item: view str) -> str {
+    "${wallet.len()}:${wallet}:${item}"
+}
+
+priv fn pause_store_key(wallet: view str, category: badk_awp_types.SpendCategory) -> str {
+    "${wallet.len()}:${wallet}:${category.as_str_view()}"
+}
+
+/// Process-local in-memory wallet journal enforcing wallet isolation (A-I22),
+/// idempotency uniqueness, insertion-ordered listing, and atomic CAS `update_if`.
+pub struct InMemoryWalletStore {
+    priv payments: Vec<WalletPaymentRecord>
+    priv by_id: Map<str, u64>
+    priv by_key: Map<str, u64>
+    priv pauses_map: Map<str, WalletCategoryPause>
+    pub fail_next_updates: u64
+}
+
+/// Creates a new empty `InMemoryWalletStore`.
+pub fn InMemoryWalletStore.new() -> InMemoryWalletStore {
+    InMemoryWalletStore {
+        payments: []
+        by_id: Map.new()
+        by_key: Map.new()
+        pauses_map: Map.new()
+        fail_next_updates: 0u64
+    }
+}
+
+/// Inserts `record` if `(wallet, key)` is absent; returns `(stored_record, inserted)`.
+pub fn InMemoryWalletStore.insert(
+    mut store: InMemoryWalletStore,
+    move record: WalletPaymentRecord,
+) -> (WalletPaymentRecord, bool) {
+    let k = composite_store_key(record.wallet, record.key)
+    if store.by_key.get_cloned(k) is .Some(idx) {
+        return (store.payments[idx].clone(), false)
+    }
+    let idx = store.payments.len()
+    let id_k = composite_store_key(record.wallet, record.id)
+    store.by_id.insert(move id_k, idx)
+    store.by_key.insert(move k, idx)
+    let out = record.clone()
+    store.payments.push(move record)
+    (out, true)
+}
+
+/// Replaces the stored payment matching `(record.wallet, record.id)`.
+pub fn InMemoryWalletStore.update(
+    mut store: InMemoryWalletStore,
+    record: WalletPaymentRecord,
+) -> () fails { badk_core.AdkError } {
+    if store.fail_next_updates > 0 {
+        store.fail_next_updates -= 1
+        fail badk_core.AdkError.new(
+            .Guardrail,
+            .Unavailable,
+            "wallet.store_unavailable",
+            "simulated store update failure",
+        )
+    }
+    let id_k = composite_store_key(record.wallet, record.id)
+    let .Some(idx) = store.by_id.get_cloned(id_k) else {
+        fail wallet_not_found(
+            WALLET_PAYMENT_NOT_FOUND_CODE,
+            "wallet ${record.wallet} has no payment ${record.id}",
+        )
+    }
+    store.payments[idx] = record.clone()
+}
+
+/// Compare-and-set: replaces the stored payment only if its current state equals `expected`.
+pub fn InMemoryWalletStore.update_if(
+    mut store: InMemoryWalletStore,
+    record: WalletPaymentRecord,
+    expected: WalletPaymentState,
+) -> bool fails { badk_core.AdkError } {
+    if store.fail_next_updates > 0 {
+        store.fail_next_updates -= 1
+        fail badk_core.AdkError.new(
+            .Guardrail,
+            .Unavailable,
+            "wallet.store_unavailable",
+            "simulated store update_if failure",
+        )
+    }
+    let id_k = composite_store_key(record.wallet, record.id)
+    let .Some(idx) = store.by_id.get_cloned(id_k) else {
+        fail wallet_not_found(
+            WALLET_PAYMENT_NOT_FOUND_CODE,
+            "wallet ${record.wallet} has no payment ${record.id}",
+        )
+    }
+    if store.payments[idx].state != expected {
+        return false
+    }
+    store.payments[idx] = record.clone()
+    true
+}
+
+/// Reads payment `id` scoped to `wallet`.
+pub fn InMemoryWalletStore.get(
+    store: InMemoryWalletStore,
+    wallet: view str,
+    id: view str,
+) -> Option<WalletPaymentRecord> {
+    let id_k = composite_store_key(wallet, id)
+    match store.by_id.get_cloned(id_k) {
+        .Some(idx) => .Some(store.payments[idx].clone())
+        .None => .None
+    }
+}
+
+/// Reads the payment with idempotency `key` scoped to `wallet`.
+pub fn InMemoryWalletStore.by_key(
+    store: InMemoryWalletStore,
+    wallet: view str,
+    key: view str,
+) -> Option<WalletPaymentRecord> {
+    let k = composite_store_key(wallet, key)
+    match store.by_key.get_cloned(k) {
+        .Some(idx) => .Some(store.payments[idx].clone())
+        .None => .None
+    }
+}
+
+/// Lists all payments matching `query` in insertion (oldest-first) order.
+pub fn InMemoryWalletStore.list(
+    store: InMemoryWalletStore,
+    query: WalletPaymentQuery,
+) -> Vec<WalletPaymentRecord> {
+    let out: Vec<WalletPaymentRecord> = []
+    for rec in store.payments {
+        if query.matches(rec) {
+            out.push(rec.clone())
+        }
+    }
+    out
+}
+
+/// Pauses `pause.category` on `pause.wallet`; keeps the first pause if already paused.
+pub fn InMemoryWalletStore.pause(
+    mut store: InMemoryWalletStore,
+    move pause: WalletCategoryPause,
+) {
+    let pk = pause_store_key(pause.wallet, pause.category)
+    if !store.pauses_map.contains(pk) {
+        store.pauses_map.insert(move pk, move pause)
+    }
+}
+
+/// Lifts the pause on `(wallet, category)`, returning it if present.
+pub fn InMemoryWalletStore.resume(
+    mut store: InMemoryWalletStore,
+    wallet: view str,
+    category: badk_awp_types.SpendCategory,
+) -> Option<WalletCategoryPause> {
+    let pk = pause_store_key(wallet, category)
+    store.pauses_map.remove(pk)
+}
+
+/// Returns all paused categories of `wallet` in canonical `SpendCategory` order.
+pub fn InMemoryWalletStore.pauses(
+    store: InMemoryWalletStore,
+    wallet: view str,
+) -> Vec<WalletCategoryPause> {
+    let out: Vec<WalletCategoryPause> = []
+    for cat in wallet_all_categories() {
+        let pk = pause_store_key(wallet, cat)
+        if store.pauses_map.get_cloned(pk) is .Some(p) {
+            out.push(move p)
+        }
+    }
+    out
+}
+
+/// Thread-safe shared wallet store backed by `Shared<Mutex<InMemoryWalletStore>>` for
+/// multi-threaded concurrent CAS decision race verification under `std.tasks.PoolTasks`.
+pub linear struct SharedWalletStore {
+    priv state: std.sync.Shared<std.sync.Mutex<InMemoryWalletStore>>
+}
+
+/// Creates a new empty `SharedWalletStore`.
+pub fn SharedWalletStore.new() -> SharedWalletStore {
+    SharedWalletStore { state: std.sync.Shared.new_mutex(InMemoryWalletStore.new()) }
+}
+
+/// Clones a shared handle referencing the same underlying wallet store.
+pub fn SharedWalletStore.share(me: SharedWalletStore) -> SharedWalletStore {
+    SharedWalletStore { state: me.state.share() }
+}
+
+/// Atomically inserts `record` if absent.
+pub fn SharedWalletStore.insert(
+    me: SharedWalletStore,
+    move record: WalletPaymentRecord,
+) -> (WalletPaymentRecord, bool) {
+    let rec = record
+    me.state.with_mutex { mut st =>
+        st.insert(move rec)
+    }
+}
+
+/// Atomically executes compare-and-set on `record` from `expected`.
+pub fn SharedWalletStore.update_if(
+    me: SharedWalletStore,
+    record: WalletPaymentRecord,
+    expected: WalletPaymentState,
+) -> bool fails { badk_core.AdkError } {
+    let rec = record.clone()
+    let res: Result<bool, badk_core.AdkError> = me.state.with_mutex { mut st =>
+        try st.update_if(rec, expected)
+    }
+    match res {
+        .Ok(b) => b
+        .Err(e) => fail e
+    }
+}
+
+/// Atomically reads payment `id` of `wallet`.
+pub fn SharedWalletStore.get(
+    me: SharedWalletStore,
+    wallet: view str,
+    id: view str,
+) -> Option<WalletPaymentRecord> {
+    let w = wallet.to_owned()
+    let pid = id.to_owned()
+    me.state.with_mutex { mut st =>
+        st.get(w, pid)
+    }
+}
+
+/// Releases this shared wallet store handle.
+pub fn SharedWalletStore.release(move me: SharedWalletStore) {
+    let SharedWalletStore { state } = me
+    std.sync.Shared.release_mutex(move state)
+}

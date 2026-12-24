@@ -1,0 +1,843 @@
+/// Governed checkout & payment execution engine: policy evaluation, spend-limit holds,
+/// escalation approval with edited-arguments support, fail-closed audit recording,
+/// and deterministic in-memory merchant checkout backend.
+namespace badk_payments
+
+/// Error code returned when a payment policy denies a checkout or payment.
+pub const PAYMENT_POLICY_DENIED_CODE: str = "payments.policy.denied"
+
+/// Error code returned when a payment policy escalated and no approval arrived yet.
+pub const PAYMENT_APPROVAL_REQUIRED_CODE: str = "payments.policy.approval_required"
+
+/// Error code returned when an escalated payment was explicitly refused by an approver.
+pub const PAYMENT_APPROVAL_DENIED_CODE: str = "payments.policy.approval_denied"
+
+/// Error code returned when an approver approved an escalated operation with edited arguments.
+pub const PAYMENT_APPROVAL_EDITED_CODE: str = "payments.policy.approval_edited"
+
+/// Outcome of asking for approval of an escalated payment.
+@derive(Copy, Eq, Hash)
+pub enum PaymentApproval {
+    Approved
+    Denied
+    Pending
+}
+
+/// What an approver decided about an escalated payment, including optional edited arguments and note.
+@derive(Eq)
+pub struct PaymentDecision {
+    pub approval: PaymentApproval
+    pub edited_args: Option<badk_core.JsonValue>
+    pub message: Option<str>
+}
+
+/// Creates a `PaymentDecision` with no edited arguments and no message.
+pub fn PaymentDecision.new(approval: PaymentApproval) -> PaymentDecision {
+    PaymentDecision { approval, edited_args: .None, message: .None }
+}
+
+/// Attaches substituted arguments to a `PaymentDecision`.
+pub fn PaymentDecision.with_edited_args(
+    move me: PaymentDecision,
+    move args: badk_core.JsonValue,
+) -> PaymentDecision {
+    PaymentDecision {
+        approval: me.approval
+        edited_args: .Some(args)
+        message: me.message
+    }
+}
+
+/// Attaches an approver message to a `PaymentDecision`.
+pub fn PaymentDecision.with_message(move me: PaymentDecision, message: view str) -> PaymentDecision {
+    PaymentDecision {
+        approval: me.approval
+        edited_args: me.edited_args
+        message: .Some(message.to_owned())
+    }
+}
+
+/// Swappable service seam for deciding escalated payments.
+pub service PaymentApproverService {
+    fn decide(
+        record: TransactionRecord,
+        findings: [PaymentPolicyFinding],
+    ) -> PaymentDecision fails { badk_core.AdkError }
+}
+
+/// Built-in decision provider for `PaymentCaller` (avoids needing a dynamic trait object).
+@derive(Eq)
+pub enum CallerApprover {
+    None
+    Static { decision: PaymentDecision }
+}
+
+/// Who is paying, and how escalations are decided, for one governed payment operation.
+@derive(Eq)
+pub struct PaymentCaller {
+    pub org: Option<str>
+    pub agent: Option<str>
+    pub approver: CallerApprover
+    pub timestamp: badk_core.UtcTimestamp
+}
+
+/// Creates a caller with no attribution and no approver.
+pub fn PaymentCaller.new() -> PaymentCaller {
+    PaymentCaller {
+        org: .None
+        agent: .None
+        approver: .None
+        timestamp: badk_core.UtcTimestamp.from_secs(1774173600)
+    }
+}
+
+/// Attributes spend to `org`.
+pub fn PaymentCaller.with_org(move me: PaymentCaller, org: view str) -> PaymentCaller {
+    PaymentCaller {
+        org: .Some(org.to_owned())
+        agent: me.agent
+        approver: me.approver
+        timestamp: me.timestamp
+    }
+}
+
+/// Attributes spend to `agent`.
+pub fn PaymentCaller.with_agent(move me: PaymentCaller, agent: view str) -> PaymentCaller {
+    PaymentCaller {
+        org: me.org
+        agent: .Some(agent.to_owned())
+        approver: me.approver
+        timestamp: me.timestamp
+    }
+}
+
+/// Configures a static approval decision for escalations.
+pub fn PaymentCaller.with_static_decision(
+    move me: PaymentCaller,
+    move decision: PaymentDecision,
+) -> PaymentCaller {
+    PaymentCaller {
+        org: me.org
+        agent: me.agent
+        approver: .Static { decision }
+        timestamp: me.timestamp
+    }
+}
+
+/// Configures a simple static `PaymentApproval` for escalations.
+pub fn PaymentCaller.with_approval(move me: PaymentCaller, approval: PaymentApproval) -> PaymentCaller {
+    me.with_static_decision(PaymentDecision.new(approval))
+}
+
+/// Sets the deterministic timestamp used for governed records and audits.
+pub fn PaymentCaller.with_timestamp(
+    move me: PaymentCaller,
+    timestamp: badk_core.UtcTimestamp,
+) -> PaymentCaller {
+    PaymentCaller {
+        org: me.org
+        agent: me.agent
+        approver: me.approver
+        timestamp
+    }
+}
+
+/// Derives a default `PaymentCaller` from a `CommerceContext`.
+pub fn payment_caller_from_context(context: CommerceContext) -> PaymentCaller {
+    let caller = PaymentCaller.new().with_agent(context.actor.actor_id)
+    match context.session_identity {
+        .Some(id) => caller.with_org(id.app_name.as_str_view())
+        .None => caller
+    }
+}
+
+/// Ensures `policies` contains a `SpendLimitGuardrail` (adding `when_configured` if absent).
+pub fn with_default_spend_limit(move policies: PaymentPolicySet) -> PaymentPolicySet {
+    if policies.contains(SPEND_LIMIT_GUARDRAIL_NAME) {
+        policies
+    } else {
+        policies.with(.SpendLimit { guardrail: SpendLimitGuardrail.when_configured() })
+    }
+}
+
+priv fn policy_error(
+    code: view str,
+    summary: view str,
+    findings: [PaymentPolicyFinding],
+    extra_keys: [str],
+    extra_vals: [badk_core.JsonValue],
+) -> badk_core.AdkError {
+    let reasons: Vec<str> = Vec.with_capacity(findings.len)
+    let reasons_json: Vec<badk_core.JsonValue> = Vec.with_capacity(findings.len)
+    let i: u64 = 0
+    while i < findings.len {
+        let r = "${findings[i].guardrail}: ${findings[i].reason}"
+        reasons_json.push(badk_core.JsonValue.from_str(r))
+        reasons.push(move r)
+        i += 1
+    }
+    let joined = std.text.join(reasons, "; ")
+    let err = badk_core.AdkError.new(.Guardrail, .Forbidden, code, "${summary}: ${joined}")
+        .with_metadata("findings", badk_core.JsonValue.from_list(move reasons_json))
+    let m = std.num.min(extra_keys.len, extra_vals.len)
+    let k: u64 = 0
+    while k < m {
+        err = err.with_metadata(extra_keys[k], extra_vals[k].clone())
+        k += 1
+    }
+    err
+}
+
+priv fn auth_op_for_policy_op(op: PaymentPolicyOperation) -> PaymentAuthOperation {
+    match op {
+        .CreateCheckout => .CreateCheckout
+        .CompleteCheckout => .CompleteCheckout
+        .ExecutePayment => .ExecutePayment
+    }
+}
+
+priv fn build_governed_audit_request(
+    record: TransactionRecord,
+    caller: PaymentCaller,
+) -> AuthenticatedPaymentRequest {
+    let user: str = match record.session_identity {
+        .Some(sid) => sid.user_id.to_str()
+        .None => match caller.agent {
+            .Some(a) => a.clone()
+            .None => record.initiated_by.actor_id.clone()
+        }
+    }
+    let req = AuthenticatedPaymentRequest.new(user)
+    if record.session_identity is .Some(sid) {
+        req = req.with_session_id(sid.session_id.as_str_view())
+    }
+    if caller.org is .Some(o) {
+        req = req.with_metadata("org", badk_core.JsonValue.from_str(o))
+    }
+    if caller.agent is .Some(a) {
+        req = req.with_metadata("agent", badk_core.JsonValue.from_str(a))
+    }
+    req
+}
+
+/// Deterministic in-memory merchant checkout, payment execution, and intervention backend.
+pub struct InMemoryMerchantCheckout {
+    pub store: InMemoryTransactionStore
+    pub delegated_counter: u64
+    pub now: badk_core.UtcTimestamp
+    pub force_fail_complete: bool
+    pub create_calls: u64
+    pub complete_calls: u64
+}
+
+/// Creates a new `InMemoryMerchantCheckout` backend.
+pub fn InMemoryMerchantCheckout.new() -> InMemoryMerchantCheckout {
+    InMemoryMerchantCheckout {
+        store: InMemoryTransactionStore.new()
+        delegated_counter: 0
+        now: badk_core.UtcTimestamp.from_secs(1774173600)
+        force_fail_complete: false
+        create_calls: 0
+        complete_calls: 0
+    }
+}
+
+/// Creates a checkout session in the in-memory backend (transitions `Draft -> Negotiating`).
+pub fn InMemoryMerchantCheckout.create_checkout(
+    mut backend: InMemoryMerchantCheckout,
+    move command: CreateCheckoutCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    backend.create_calls += 1
+    backend.now = backend.now.add_secs_saturating(1)
+    let ctx = command.context
+    let rec = TransactionRecord.new(
+        ctx.transaction_id.clone(),
+        ctx.actor.clone(),
+        ctx.merchant_of_record.clone(),
+        ctx.mode,
+        command.cart,
+        backend.now,
+    )
+    rec.session_identity = ctx.session_identity.clone()
+    rec.payment_processor = ctx.payment_processor.clone()
+    rec.fulfillment = command.fulfillment
+    for env in ctx.extensions.envelopes {
+        rec.attach_extension(env.clone())
+    }
+    try { rec.transition_to(.Negotiating, backend.now)? } catch { err => fail err.to_adk_error() }
+    backend.store.upsert(rec.clone())
+    rec
+}
+
+/// Updates cart and/or fulfillment on an existing checkout session.
+pub fn InMemoryMerchantCheckout.update_checkout(
+    mut backend: InMemoryMerchantCheckout,
+    move command: UpdateCheckoutCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    backend.now = backend.now.add_secs_saturating(1)
+    let lookup = TransactionLookup {
+        transaction_id: command.context.transaction_id.clone()
+        session_identity: command.context.session_identity.clone()
+    }
+    let .Some(rec) = backend.store.get(lookup) else {
+        fail badk_core.AdkError.not_found(
+            .Server,
+            "payments.checkout.not_found",
+            "checkout `${command.context.transaction_id.value}` not found",
+        )
+    }
+    if command.cart is .Some(c) {
+        rec.cart = c
+    }
+    if command.fulfillment is .Some(f) {
+        rec.fulfillment = .Some(f)
+    }
+    rec.last_updated_at = backend.now
+    rec.recompute_safe_summary()
+    backend.store.upsert(rec.clone())
+    rec
+}
+
+/// Retrieves a checkout session by lookup.
+pub fn InMemoryMerchantCheckout.get_checkout(
+    backend: InMemoryMerchantCheckout,
+    lookup: TransactionLookup,
+) -> Option<TransactionRecord> {
+    backend.store.get(lookup)
+}
+
+/// Completes a checkout session (`-> AwaitingPaymentMethod -> Authorized -> Completed`) and attaches an `OrderSnapshot`.
+pub fn InMemoryMerchantCheckout.complete_checkout(
+    mut backend: InMemoryMerchantCheckout,
+    move command: CompleteCheckoutCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    backend.complete_calls += 1
+    if backend.force_fail_complete {
+        fail badk_core.AdkError.new(.Server, .Internal, "payments.checkout.backend_failed", "simulated checkout failure")
+    }
+    backend.now = backend.now.add_secs_saturating(1)
+    let lookup = TransactionLookup {
+        transaction_id: command.context.transaction_id.clone()
+        session_identity: command.context.session_identity.clone()
+    }
+    let .Some(rec) = backend.store.get(lookup) else {
+        fail badk_core.AdkError.not_found(
+            .Server,
+            "payments.checkout.not_found",
+            "checkout `${command.context.transaction_id.value}` not found",
+        )
+    }
+    if command.selected_payment_method is .Some(pm) {
+        let env = ProtocolExtensionEnvelope.new(command.context.protocol.clone())
+            .with_field("selection_kind", badk_core.JsonValue.from_str(pm.selection_kind))
+        if pm.reference is .Some(r) {
+            env = env.with_field("reference", badk_core.JsonValue.from_str(r))
+        }
+        if pm.display_hint is .Some(dh) {
+            env = env.with_field("display_hint", badk_core.JsonValue.from_str(dh))
+        }
+        rec.attach_extension(move env)
+    }
+    if rec.state == .Draft {
+        try { rec.transition_to(.Negotiating, backend.now)? } catch { err => fail err.to_adk_error() }
+    }
+    if rec.state == .Negotiating || rec.state == .AwaitingUserAuthorization {
+        try { rec.transition_to(.AwaitingPaymentMethod, backend.now)? } catch { err => fail err.to_adk_error() }
+    }
+    if rec.state == .AwaitingPaymentMethod {
+        try { rec.transition_to(.Authorized, backend.now)? } catch { err => fail err.to_adk_error() }
+    }
+    if rec.state == .Authorized {
+        try { rec.transition_to(.Completed, backend.now)? } catch { err => fail err.to_adk_error() }
+    }
+    rec.order = .Some(OrderSnapshot {
+        order_id: .Some("ord_${rec.transaction_id.value}")
+        receipt_id: .Some("rcpt_${rec.transaction_id.value}")
+        state: .Completed
+        receipt_state: .Settled
+        extensions: ProtocolExtensions.empty()
+    })
+    rec.recompute_safe_summary()
+    backend.store.upsert(rec.clone())
+    rec
+}
+
+/// Cancels an active checkout session.
+pub fn InMemoryMerchantCheckout.cancel_checkout(
+    mut backend: InMemoryMerchantCheckout,
+    move command: CancelCheckoutCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    backend.now = backend.now.add_secs_saturating(1)
+    let lookup = TransactionLookup {
+        transaction_id: command.context.transaction_id.clone()
+        session_identity: command.context.session_identity.clone()
+    }
+    let .Some(rec) = backend.store.get(lookup) else {
+        fail badk_core.AdkError.not_found(
+            .Server,
+            "payments.checkout.not_found",
+            "checkout `${command.context.transaction_id.value}` not found",
+        )
+    }
+    try { rec.transition_to(.Canceled, backend.now)? } catch { err => fail err.to_adk_error() }
+    if command.reason is .Some(reason) {
+        let env = ProtocolExtensionEnvelope.new(command.context.protocol.clone())
+            .with_field("cancel_reason", badk_core.JsonValue.from_str(reason))
+        rec.attach_extension(move env)
+    }
+    backend.store.upsert(rec.clone())
+    rec
+}
+
+/// Applies an order snapshot update to an existing transaction.
+pub fn InMemoryMerchantCheckout.apply_order_update(
+    mut backend: InMemoryMerchantCheckout,
+    move command: OrderUpdateCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    backend.now = backend.now.add_secs_saturating(1)
+    let lookup = TransactionLookup {
+        transaction_id: command.context.transaction_id.clone()
+        session_identity: command.context.session_identity.clone()
+    }
+    let .Some(rec) = backend.store.get(lookup) else {
+        fail badk_core.AdkError.not_found(
+            .Server,
+            "payments.checkout.not_found",
+            "checkout `${command.context.transaction_id.value}` not found",
+        )
+    }
+    rec.order = .Some(command.order)
+    rec.last_updated_at = backend.now
+    rec.recompute_safe_summary()
+    backend.store.upsert(rec.clone())
+    rec
+}
+
+/// Starts an intervention on an existing transaction.
+pub fn InMemoryMerchantCheckout.begin_intervention(
+    mut backend: InMemoryMerchantCheckout,
+    move command: BeginInterventionCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    backend.now = backend.now.add_secs_saturating(1)
+    let lookup = TransactionLookup {
+        transaction_id: command.context.transaction_id.clone()
+        session_identity: command.context.session_identity.clone()
+    }
+    let .Some(rec) = backend.store.get(lookup) else {
+        fail badk_core.AdkError.not_found(
+            .Server,
+            "payments.checkout.not_found",
+            "checkout `${command.context.transaction_id.value}` not found",
+        )
+    }
+    try {
+        rec.transition_to(.InterventionRequired { intervention: command.intervention }, backend.now)?
+    } catch {
+        err => fail err.to_adk_error()
+    }
+    backend.store.upsert(rec.clone())
+    rec
+}
+
+/// Continues/satisfies an active intervention on an existing transaction.
+pub fn InMemoryMerchantCheckout.continue_intervention(
+    mut backend: InMemoryMerchantCheckout,
+    move command: ContinueInterventionCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    backend.now = backend.now.add_secs_saturating(1)
+    let lookup = TransactionLookup {
+        transaction_id: command.context.transaction_id.clone()
+        session_identity: command.context.session_identity.clone()
+    }
+    let .Some(rec) = backend.store.get(lookup) else {
+        fail badk_core.AdkError.not_found(
+            .Server,
+            "payments.checkout.not_found",
+            "checkout `${command.context.transaction_id.value}` not found",
+        )
+    }
+    let .InterventionRequired { intervention } = rec.state else {
+        fail badk_core.AdkError.invalid_input(
+            .Server,
+            "payments.intervention.not_active",
+            "transaction `${rec.transaction_id.value}` is not awaiting an intervention",
+        )
+    }
+    if intervention.intervention_id != command.intervention_id {
+        fail badk_core.AdkError.invalid_input(
+            .Server,
+            "payments.intervention.id_mismatch",
+            "intervention ID mismatch: expected `${intervention.intervention_id}`, got `${command.intervention_id}`",
+        )
+    }
+    if intervention.continuation_token is .Some(expected_tok) {
+        let got_tok = command.continuation_token ?? ""
+        if got_tok != expected_tok {
+            fail badk_core.AdkError.new(
+                .Auth,
+                .Forbidden,
+                "payments.intervention.invalid_token",
+                "invalid continuation token for intervention `${intervention.intervention_id}`",
+            )
+        }
+    }
+    try { rec.transition_to(.Authorized, backend.now)? } catch { err => fail err.to_adk_error() }
+    if command.result_summary is .Some(summary) {
+        let env = ProtocolExtensionEnvelope.new(command.context.protocol.clone())
+            .with_field("intervention_result", badk_core.JsonValue.from_str(summary))
+        rec.attach_extension(move env)
+    }
+    backend.store.upsert(rec.clone())
+    rec
+}
+
+/// Governed checkout service enforcing `PaymentPolicySet`, spend-limit holds, escalation approval,
+/// and fail-closed audit logging ahead of `InMemoryMerchantCheckout`.
+pub struct GovernedCheckoutService {
+    pub inner: InMemoryMerchantCheckout
+    pub policies: PaymentPolicySet
+    pub spend_ledger: Option<badk_core.InMemorySpendLedger>
+    pub auditor: Option<InMemoryPaymentAuditor>
+}
+
+/// Creates a new `GovernedCheckoutService` wrapping `inner` with `policies`.
+pub fn GovernedCheckoutService.new(
+    move inner: InMemoryMerchantCheckout,
+    move policies: PaymentPolicySet,
+) -> GovernedCheckoutService {
+    GovernedCheckoutService {
+        inner
+        policies
+        spend_ledger: .None
+        auditor: .None
+    }
+}
+
+/// Attaches a spend ledger enforced on every money-moving governed operation.
+pub fn GovernedCheckoutService.with_spend_ledger(
+    move me: GovernedCheckoutService,
+    move ledger: badk_core.InMemorySpendLedger,
+) -> GovernedCheckoutService {
+    GovernedCheckoutService {
+        inner: me.inner
+        policies: me.policies
+        spend_ledger: .Some(ledger)
+        auditor: me.auditor
+    }
+}
+
+/// Attaches a fail-closed payment auditor recorded before any backend call executes.
+pub fn GovernedCheckoutService.with_auditor(
+    move me: GovernedCheckoutService,
+    move auditor: InMemoryPaymentAuditor,
+) -> GovernedCheckoutService {
+    GovernedCheckoutService {
+        inner: me.inner
+        policies: me.policies
+        spend_ledger: me.spend_ledger
+        auditor: .Some(auditor)
+    }
+}
+
+priv fn audit_refusal_opt(
+    mut auditor_opt: Option<InMemoryPaymentAuditor>,
+    operation: PaymentPolicyOperation,
+    record: TransactionRecord,
+    protocol: ProtocolDescriptor,
+    caller: PaymentCaller,
+) {
+    let taken = std.mem.take(mut auditor_opt)
+    if taken is .Some(aud) {
+        let req = build_governed_audit_request(record, caller)
+        let res: Result<(), PaymentsAuthError> = try {
+            aud.record_operation(
+                req,
+                record,
+                protocol,
+                auth_op_for_policy_op(operation),
+                .Denied,
+                false,
+                caller.timestamp,
+            )?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        let _ = res.is_ok()
+        auditor_opt = .Some(aud)
+    }
+}
+
+priv fn release_holds_opt(
+    mut ctx: PaymentPolicyContext,
+    mut ledger_opt: Option<badk_core.InMemorySpendLedger>,
+) {
+    let taken = std.mem.take(mut ledger_opt)
+    if taken is .Some(l) {
+        ctx.release_holds(mut l)
+        ledger_opt = .Some(l)
+    }
+}
+
+priv fn commit_holds_opt(
+    mut ctx: PaymentPolicyContext,
+    mut ledger_opt: Option<badk_core.InMemorySpendLedger>,
+    actual_micro_usd: Option<u64>,
+) {
+    let taken = std.mem.take(mut ledger_opt)
+    if taken is .Some(l) {
+        ctx.commit_holds(mut l, actual_micro_usd)
+        ledger_opt = .Some(l)
+    }
+}
+
+/// Evaluates governance policies, escalation approval, and pre-execution audit for one operation.
+/// Returns the populated `PaymentPolicyContext` (carrying any spend holds) on allow/approval.
+pub fn GovernedCheckoutService.authorize_operation(
+    mut svc: GovernedCheckoutService,
+    operation: PaymentPolicyOperation,
+    record: TransactionRecord,
+    protocol: ProtocolDescriptor,
+    caller: PaymentCaller,
+) -> PaymentPolicyContext fails { badk_core.AdkError } {
+    let ctx = PaymentPolicyContext.new(operation)
+    if caller.org is .Some(o) {
+        ctx = ctx.with_org(o)
+    }
+    if caller.agent is .Some(a) {
+        ctx = ctx.with_agent(a)
+    }
+
+    let decision = svc.policies.evaluate_with_ledger(
+        record,
+        protocol,
+        mut ctx,
+        mut svc.spend_ledger,
+    )
+
+    let escalated = false
+    match decision {
+        .Allow => {}
+        .Deny { findings } => {
+            audit_refusal_opt(mut svc.auditor, operation, record, protocol, caller)
+            fail policy_error(PAYMENT_POLICY_DENIED_CODE, "payment refused by policy", findings.view_of(), [], [])
+        }
+        .Escalate { findings } => {
+            let decided: PaymentDecision = match caller.approver {
+                .Static { decision: d } => d.clone()
+                .None => PaymentDecision.new(.Pending)
+            }
+            match decided.approval {
+                .Approved => {
+                    if decided.edited_args is .Some(edited) {
+                        release_holds_opt(mut ctx, mut svc.spend_ledger)
+                        let ks: Vec<str> = ["editedArgs"]
+                        let vs: Vec<badk_core.JsonValue> = [edited]
+                        if decided.message is .Some(msg) {
+                            ks.push("approverMessage")
+                            vs.push(badk_core.JsonValue.from_str(msg))
+                        }
+                        fail policy_error(
+                            PAYMENT_APPROVAL_EDITED_CODE,
+                            "payment approved with edited arguments; re-issue it with them",
+                            findings.view_of(),
+                            ks.view_of(),
+                            vs.view_of(),
+                        )
+                    }
+                    escalated = true
+                }
+                .Denied => {
+                    release_holds_opt(mut ctx, mut svc.spend_ledger)
+                    audit_refusal_opt(mut svc.auditor, operation, record, protocol, caller)
+                    let summary = match decided.message {
+                        .Some(msg) => "payment approval was denied (${msg})"
+                        .None => "payment approval was denied"
+                    }
+                    let ks: Vec<str> = []
+                    let vs: Vec<badk_core.JsonValue> = []
+                    if decided.message is .Some(msg) {
+                        ks.push("approverMessage")
+                        vs.push(badk_core.JsonValue.from_str(msg))
+                    }
+                    fail policy_error(
+                        PAYMENT_APPROVAL_DENIED_CODE,
+                        summary,
+                        findings.view_of(),
+                        ks.view_of(),
+                        vs.view_of(),
+                    )
+                }
+                .Pending => {
+                    release_holds_opt(mut ctx, mut svc.spend_ledger)
+                    audit_refusal_opt(mut svc.auditor, operation, record, protocol, caller)
+                    fail policy_error(
+                        PAYMENT_APPROVAL_REQUIRED_CODE,
+                        "payment requires approval",
+                        findings.view_of(),
+                        [],
+                        [],
+                    )
+                }
+            }
+        }
+    }
+
+    // Fail-closed pre-execution audit write: an unrecorded decision must not move money.
+    let taken_aud = std.mem.take(mut svc.auditor)
+    if taken_aud is .Some(aud) {
+        let req = build_governed_audit_request(record, caller)
+        let audit_res: Result<(), PaymentsAuthError> = try {
+            aud.record_operation(
+                req,
+                record,
+                protocol,
+                auth_op_for_policy_op(operation),
+                .Allowed,
+                escalated,
+                caller.timestamp,
+            )?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        svc.auditor = .Some(aud)
+        if audit_res is .Err(err) {
+            release_holds_opt(mut ctx, mut svc.spend_ledger)
+            fail err.to_adk_error()
+        }
+    }
+
+    ctx
+}
+
+/// Creates a checkout after policies and audit allow it for `caller`.
+pub fn GovernedCheckoutService.create_checkout_as(
+    mut svc: GovernedCheckoutService,
+    move command: CreateCheckoutCommand,
+    caller: PaymentCaller,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    let ctx_cmd = command.context
+    let preview = TransactionRecord.new(
+        ctx_cmd.transaction_id.clone(),
+        ctx_cmd.actor.clone(),
+        ctx_cmd.merchant_of_record.clone(),
+        ctx_cmd.mode,
+        command.cart.clone(),
+        caller.timestamp,
+    )
+    preview.session_identity = ctx_cmd.session_identity.clone()
+    preview.payment_processor = ctx_cmd.payment_processor.clone()
+    let protocol = ctx_cmd.protocol.clone()
+
+    let policy_ctx = svc.authorize_operation(.CreateCheckout, preview, protocol, caller)?
+    let res: Result<TransactionRecord, badk_core.AdkError> = try {
+        .Ok(svc.inner.create_checkout(move command)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(rec) => {
+            let actual: Option<u64> = match usd_micro_amount(rec.cart.total) {
+                .Ok(a) => .Some(a)
+                .Err(_) => .None
+            }
+            commit_holds_opt(mut policy_ctx, mut svc.spend_ledger, actual)
+            rec
+        }
+        .Err(err) => {
+            release_holds_opt(mut policy_ctx, mut svc.spend_ledger)
+            fail err
+        }
+    }
+}
+
+/// Completes a checkout after evaluating policies against the stored transaction for `caller`.
+pub fn GovernedCheckoutService.complete_checkout_as(
+    mut svc: GovernedCheckoutService,
+    move command: CompleteCheckoutCommand,
+    caller: PaymentCaller,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    let lookup = TransactionLookup {
+        transaction_id: command.context.transaction_id.clone()
+        session_identity: command.context.session_identity.clone()
+    }
+    let .Some(stored) = svc.inner.get_checkout(lookup) else {
+        fail badk_core.AdkError.not_found(
+            .Guardrail,
+            "payments.policy.checkout_not_found",
+            "checkout `${command.context.transaction_id.value}` was not found, so its payment policies cannot be evaluated",
+        )
+    }
+    let protocol = command.context.protocol.clone()
+    let policy_ctx = svc.authorize_operation(.CompleteCheckout, stored, protocol, caller)?
+    let res: Result<TransactionRecord, badk_core.AdkError> = try {
+        .Ok(svc.inner.complete_checkout(move command)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(rec) => {
+            let actual: Option<u64> = match usd_micro_amount(rec.cart.total) {
+                .Ok(a) => .Some(a)
+                .Err(_) => .None
+            }
+            commit_holds_opt(mut policy_ctx, mut svc.spend_ledger, actual)
+            rec
+        }
+        .Err(err) => {
+            release_holds_opt(mut policy_ctx, mut svc.spend_ledger)
+            fail err
+        }
+    }
+}
+
+/// Creates a checkout using the caller derived from `command.context`.
+pub fn GovernedCheckoutService.create_checkout(
+    mut svc: GovernedCheckoutService,
+    move command: CreateCheckoutCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    let caller = payment_caller_from_context(command.context)
+    svc.create_checkout_as(move command, caller)?
+}
+
+/// Completes a checkout using the caller derived from `command.context`.
+pub fn GovernedCheckoutService.complete_checkout(
+    mut svc: GovernedCheckoutService,
+    move command: CompleteCheckoutCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    let caller = payment_caller_from_context(command.context)
+    svc.complete_checkout_as(move command, caller)?
+}
+
+/// Updates an existing checkout (pass-through).
+pub fn GovernedCheckoutService.update_checkout(
+    mut svc: GovernedCheckoutService,
+    move command: UpdateCheckoutCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    svc.inner.update_checkout(move command)?
+}
+
+/// Looks up an existing checkout (pass-through).
+pub fn GovernedCheckoutService.get_checkout(
+    svc: GovernedCheckoutService,
+    lookup: TransactionLookup,
+) -> Option<TransactionRecord> {
+    svc.inner.get_checkout(lookup)
+}
+
+/// Cancels an existing checkout (pass-through).
+pub fn GovernedCheckoutService.cancel_checkout(
+    mut svc: GovernedCheckoutService,
+    move command: CancelCheckoutCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    svc.inner.cancel_checkout(move command)?
+}
+
+/// Applies an order update (pass-through).
+pub fn GovernedCheckoutService.apply_order_update(
+    mut svc: GovernedCheckoutService,
+    move command: OrderUpdateCommand,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    svc.inner.apply_order_update(move command)?
+}

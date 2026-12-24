@@ -1,0 +1,1129 @@
+/// Full ACP v1 & draft v2 Server Session Handler and JSON-RPC 2.0 Protocol Router.
+namespace badk_acp
+
+/// In-memory persisted session record managed by `AcpSessionHandler`.
+@derive(Eq)
+pub struct PersistedAcpSession {
+    pub session_id: str
+    pub state: Map<str, badk_core.JsonValue>
+    pub events: Vec<badk_core.Event>
+    pub updated_at: str
+}
+
+/// Active connection-scoped session state held while a session is open.
+@derive(Eq)
+pub struct ActiveSessionEntry {
+    pub session_id: str
+    pub cancelled: bool
+    pub running: bool
+    pub system_prompt: Option<SystemPromptHook>
+    pub mcp_servers: Vec<McpServer>
+    pub acp_tool_server_ids: Vec<(str, str)>
+}
+
+/// Outbound server-to-client message emitted while handling an ACP request.
+@derive(Eq)
+pub enum ServerOutbound {
+    /// v1 `session/update` notification.
+    V1SessionUpdate { notification: SessionNotification }
+    /// v2 `session/update` notification.
+    V2SessionUpdate { session_id: str, update: V2SessionUpdate }
+    /// `auth/status_update` notification.
+    AuthStatusUpdate { notification: AuthStatusUpdateNotification }
+    /// `session/request_permission` request (nested agent-to-client request).
+    PermissionRequest { request: RequestPermissionRequest }
+    /// `mcp/message` request (nested agent-to-client MCP-over-ACP tool call).
+    McpMessage { request: MessageMcpRequest }
+}
+
+/// Complete ACP v1 & v2 server session handler bridging JSON-RPC 2.0 to BAdk agents,
+/// sessions, governance, modes/config options, system prompts, permissions, auth, and providers.
+pub struct AcpSessionHandler {
+    pub config: AcpServerConfig
+    pub capabilities: AgentCapabilities
+    pub auth_state: ConnectionAuth
+    pub providers: Option<ModelProviders>
+    pub shutdown_requested: bool
+    pub negotiated_version: ProtocolVersion
+    priv persisted: Map<str, PersistedAcpSession>
+    priv active: Map<str, ActiveSessionEntry>
+    priv v2_lanes: V2Lanes
+    priv session_seq: u64
+    priv event_seq: u64
+    pub outbound: Vec<ServerOutbound>
+}
+
+/// Constructs an `AcpSessionHandler` from a validated `AcpServerConfig`.
+pub fn AcpSessionHandler.new(move config: AcpServerConfig) -> AcpSessionHandler {
+    let caps = build_agent_capabilities(config)
+    AcpSessionHandler {
+        config
+        capabilities: caps
+        auth_state: ConnectionAuth.new()
+        providers: .None
+        shutdown_requested: false
+        negotiated_version: .V1
+        persisted: Map.new()
+        active: Map.new()
+        v2_lanes: V2Lanes.new()
+        session_seq: 0
+        event_seq: 0
+        outbound: []
+    }
+}
+
+/// Attaches a `ModelProviders` registry and enables the `providers` capability.
+pub fn AcpSessionHandler.with_providers(move h: AcpSessionHandler, move providers: ModelProviders) -> AcpSessionHandler {
+    h.config.providers_enabled = true
+    h.capabilities = build_agent_capabilities(h.config)
+    h.providers = .Some(providers)
+    h
+}
+
+/// Returns true iff this server serves protocol v2 (requires no authenticator, matching upstream).
+pub fn AcpSessionHandler.serves_v2_protocol(h: AcpSessionHandler) -> bool {
+    h.config.auth.is_none()
+}
+
+/// Returns the number of currently active sessions on this connection.
+pub fn AcpSessionHandler.active_session_count(h: AcpSessionHandler) -> u64 {
+    h.active.len()
+}
+
+/// Returns true iff `session_id` is currently active on this connection.
+pub fn AcpSessionHandler.is_active(h: AcpSessionHandler, session_id: view str) -> bool {
+    h.active.contains(session_id.to_owned())
+}
+
+/// Requests graceful shutdown, refusing new sessions/prompts and cancelling active runs.
+pub fn AcpSessionHandler.drain_sessions(mut h: AcpSessionHandler) {
+    h.shutdown_requested = true
+    h.active = Map.new()
+    h.v2_lanes = V2Lanes.new()
+}
+
+/// Drains all buffered outbound notifications/requests emitted by the handler.
+pub fn AcpSessionHandler.drain_outbound(mut h: AcpSessionHandler) -> Vec<ServerOutbound> {
+    std.mem.take(mut h.outbound)
+}
+
+/// Returns a copy of the persisted session record, if it exists.
+pub fn AcpSessionHandler.get_persisted(h: AcpSessionHandler, session_id: view str) -> Option<PersistedAcpSession> {
+    h.persisted.get_cloned(session_id.to_owned())
+}
+
+/// Returns the persisted event history for `session_id`.
+pub fn AcpSessionHandler.history(h: AcpSessionHandler, session_id: view str) -> Vec<badk_core.Event> fails { AcpServerError } {
+    match h.persisted.get_cloned(session_id.to_owned()) {
+        .Some(rec) => rec.events
+        .None => fail .SessionNotFound { session_id: session_id.to_owned() }
+    }
+}
+
+priv fn handler_ensure_running(h: AcpSessionHandler) -> () fails { AcpServerError } {
+    if h.shutdown_requested {
+        fail .ShuttingDown
+    }
+}
+
+priv fn handler_validate_abs(path: view str, field: view str) -> () fails { AcpServerError } {
+    if !is_absolute_path_str(path) {
+        fail .MalformedMessage { message: "${field} must be an absolute path" }
+    }
+}
+
+priv fn handler_initial_config_state(
+    h: AcpSessionHandler,
+    initial: [InitialSessionConfigOption],
+) -> Vec<(str, badk_core.JsonValue)> fails { AcpServerError } {
+    let entries: Vec<(str, badk_core.JsonValue)> = []
+    if initial.len == 0 {
+        return entries
+    }
+    let options: Vec<SessionConfigOption> = match h.config.session_controls {
+        .Some(ctrl) => ctrl.config_options
+        .None => []
+    }
+    let i: u64 = 0
+    while i < initial.len {
+        let init = initial[i]
+        let found: Option<SessionConfigOption> = .None
+        for opt in options {
+            if opt.id == init.config_id {
+                found = .Some(opt.clone())
+                break
+            }
+        }
+        let option = match found {
+            .Some(o) => o
+            .None => fail .MalformedMessage { message: "unknown configuration option: ${init.config_id}" }
+        }
+        if !config_value_is_valid(option, init.value) {
+            fail .MalformedMessage { message: "invalid value for configuration option: ${init.config_id}" }
+        }
+        entries.push((config_state_key(init.config_id), init.value.to_json_value()))
+        i += 1
+    }
+    entries
+}
+
+priv fn handler_reserve_active(
+    mut h: AcpSessionHandler,
+    session_id: view str,
+    move system_prompt: Option<SystemPromptHook>,
+    move mcp_servers: Vec<McpServer>,
+) -> () fails { AcpServerError } {
+    let sid = session_id.to_owned()
+    if h.active.contains(sid.clone()) {
+        fail .Execution { message: "the session is already active on this ACP connection" }
+    }
+    if h.active.len() >= h.config.max_sessions {
+        fail .MaxSessionsReached { limit: h.config.max_sessions }
+    }
+    let acp_ids: Vec<(str, str)> = []
+    for s in mcp_servers {
+        if s is .Acp { name, server_id } {
+            acp_ids.push((name.clone(), server_id.clone()))
+        }
+    }
+    h.active.insert(sid.clone(), ActiveSessionEntry {
+        session_id: sid.clone()
+        cancelled: false
+        running: false
+        system_prompt
+        mcp_servers
+        acp_tool_server_ids: acp_ids
+    })
+    h.v2_lanes.open(sid)
+}
+
+priv fn handler_write_state(
+    mut h: AcpSessionHandler,
+    session_id: view str,
+    key: view str,
+    move val: badk_core.JsonValue,
+) -> () fails { AcpServerError } {
+    let sid = session_id.to_owned()
+    let rec = match h.persisted.get_cloned(sid.clone()) {
+        .Some(r) => r
+        .None => fail .SessionNotFound { session_id: sid }
+    }
+    rec.state.insert(key.to_owned(), val.clone())
+    // Append a content-less state-delta event so fork/replay preserve state transitions.
+    h.event_seq += 1
+    let ev = badk_core.Event.with_id("state-${h.event_seq}", sid)
+    ev.actions.state_delta.insert(key.to_owned(), move val)
+    rec.events.push(move ev)
+    h.persisted.insert(sid, rec)
+}
+
+/// Computes the current `(modes, config_options)` snapshot for `session_id`, layering
+/// persisted `acp:mode` and `acp:config:<id>` selections over provider defaults.
+pub fn AcpSessionHandler.session_controls_snapshot(
+    h: AcpSessionHandler,
+    session_id: view str,
+) -> (Option<SessionModeState>, Option<Vec<SessionConfigOption>>) {
+    let ctrl = match h.config.session_controls {
+        .Some(c) => c
+        .None => return (.None, .None)
+    }
+    let rec_opt = h.persisted.get_cloned(session_id.to_owned())
+    let modes: Option<SessionModeState> = match ctrl.modes {
+        .Some(ms) => {
+            let next_ms = ms.clone()
+            if rec_opt is .Some(rec) {
+                if rec.state.get_cloned(MODE_STATE_KEY) is .Some(mv) {
+                    if mv.as_str() is .Some(mid) {
+                        next_ms.current_mode_id = mid
+                    }
+                }
+            }
+            .Some(next_ms)
+        }
+        .None => .None
+    }
+    let config_options: Option<Vec<SessionConfigOption>> = if ctrl.config_options.is_empty() {
+        .None
+    } else {
+        let out: Vec<SessionConfigOption> = []
+        for opt in ctrl.config_options {
+            let applied = opt.clone()
+            if rec_opt is .Some(rec) {
+                let key = config_state_key(opt.id)
+                if rec.state.get_cloned(key) is .Some(val_json) {
+                    if (try { SessionConfigOptionValue.from_json_value(val_json)? }) is .Ok(parsed) {
+                        applied = option_with_current_value(move applied, parsed)
+                    }
+                }
+            }
+            out.push(move applied)
+        }
+        .Some(out)
+    }
+    (modes, config_options)
+}
+
+/// Emits session activation updates (`AvailableCommandsUpdate` if declared, `SessionInfoUpdate` if titled).
+pub fn AcpSessionHandler.emit_activation_updates(mut h: AcpSessionHandler, session_id: view str) {
+    if h.config.session_controls is .Some(ctrl) {
+        if !ctrl.available_commands.is_empty() {
+            h.outbound.push(.V1SessionUpdate {
+                notification: SessionNotification.new(
+                    session_id,
+                    .AvailableCommandsUpdate { available_commands: ctrl.available_commands.clone() },
+                )
+            })
+        }
+    }
+    if h.persisted.get_cloned(session_id.to_owned()) is .Some(rec) {
+        if rec.state.get_cloned(TITLE_STATE_KEY) is .Some(tv) {
+            if tv.as_str() is .Some(title) {
+                h.outbound.push(.V1SessionUpdate {
+                    notification: SessionNotification.new(
+                        session_id,
+                        .SessionInfoUpdate { info: SessionInfoUpdate { title: .Some(.Some(title)), updated_at: .None } },
+                    )
+                })
+            }
+        }
+    }
+}
+
+/// Answers ACP v1 `initialize`.
+pub fn AcpSessionHandler.handle_initialize(
+    mut h: AcpSessionHandler,
+    req: InitializeRequest,
+) -> InitializeResponse {
+    // Negotiate: if client asks for v2 and server serves v2, select v2; otherwise v1.
+    let selected: ProtocolVersion = match req.protocol_version {
+        .V2 => if h.serves_v2_protocol() { .V2 } else { .V1 }
+        .V1 => .V1
+        _ => .V1
+    }
+    h.negotiated_version = selected
+    let imp = Implementation.new(h.config.agent_name, package_version())
+    if !h.config.agent_description.is_empty() {
+        imp = imp.with_title(h.config.agent_description)
+    }
+    let methods: Vec<AuthMethod> = match h.config.auth {
+        .Some(a) => a.methods
+        .None => []
+    }
+    let caps = if selected == .V2 {
+        capabilities_to_v1(v2_capabilities_from_v1(h.capabilities))
+    } else {
+        h.capabilities
+    }
+    InitializeResponse {
+        protocol_version: selected
+        agent_capabilities: caps
+        agent_info: .Some(imp)
+        auth_methods: methods
+    }
+}
+
+/// Answers `authenticate` and emits `auth/status_update` when state changes.
+pub fn AcpSessionHandler.handle_authenticate(
+    mut h: AcpSessionHandler,
+    req: AuthenticateRequest,
+) -> () needs { AcpAuthenticatorService } fails { AcpServerError } {
+    let auth_cfg = match h.config.auth {
+        .Some(a) => a
+        .None => fail .MalformedMessage { message: "this agent advertises no authentication methods" }
+    }
+    let valid = for m in auth_cfg.methods {
+        if m.id == req.method_id {
+            break true
+        }
+    } else {
+        false
+    }
+    if !valid {
+        fail .MalformedMessage { message: "unknown authentication method: ${req.method_id}" }
+    }
+    AcpAuthenticatorService.authenticate(req)?
+    h.auth_state.mark_authenticated()
+    let st = h.auth_state.state(h.config.auth)
+    if h.auth_state.should_report(st) {
+        let accounts = if h.auth_state.is_authenticated() { auth_cfg.accounts } else { [] }
+        h.outbound.push(.AuthStatusUpdate { notification: AuthStatusUpdateNotification { state: st, accounts } })
+    }
+}
+
+/// Answers `logout` (when supported) and emits `auth/status_update` when state changes.
+pub fn AcpSessionHandler.handle_logout(
+    mut h: AcpSessionHandler,
+) -> () needs { AcpAuthenticatorService } fails { AcpServerError } {
+    let auth_cfg = match h.config.auth {
+        .Some(a) => a
+        .None => fail .Unsupported { message: "logout not supported" }
+    }
+    if !auth_cfg.supports_logout {
+        fail .Unsupported { message: "logout not supported" }
+    }
+    AcpAuthenticatorService.logout()?
+    h.auth_state.mark_logged_out()
+    let st = h.auth_state.state(h.config.auth)
+    if h.auth_state.should_report(st) {
+        h.outbound.push(.AuthStatusUpdate { notification: AuthStatusUpdateNotification { state: st, accounts: [] } })
+    }
+}
+
+/// Answers `auth/status` (never gated by `auth_required`).
+pub fn AcpSessionHandler.handle_auth_status(h: AcpSessionHandler) -> AuthStatusResponse {
+    let st = h.auth_state.state(h.config.auth)
+    let accounts: Vec<AuthAccount> = match h.config.auth {
+        .Some(a) => if h.auth_state.is_authenticated() { a.accounts } else { [] }
+        .None => []
+    }
+    AuthStatusResponse { state: st, accounts }
+}
+
+/// Answers `session/new` (`create_session`), validating cwd, additionalDirectories,
+/// systemPrompt, initial configOptions, and MCP servers.
+pub fn AcpSessionHandler.create_session(
+    mut h: AcpSessionHandler,
+    req: NewSessionRequest,
+    allow_acp_mcp: bool,
+) -> NewSessionResponse fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_ensure_running(h)?
+    handler_validate_abs(req.cwd, "cwd")?
+    for d in req.additional_directories {
+        handler_validate_abs(d, "additionalDirectories")?
+    }
+    if !allow_acp_mcp {
+        for s in req.mcp_servers {
+            if s is .Acp { .. } {
+                fail .MalformedMessage { message: "this ACP protocol version does not support acp MCP servers" }
+            }
+        }
+    }
+    validate_session_mcp_servers(req.mcp_servers.view_of())?
+    let sp = SystemPromptHook.resolve(req.system_prompt, h.config.system_prompts)?
+    let init_entries = handler_initial_config_state(h, req.config_options.view_of())?
+
+    h.session_seq += 1
+    let sid = "acp-session-${h.session_seq}"
+    handler_reserve_active(mut h, sid, move sp, req.mcp_servers.clone())?
+
+    let state: Map<str, badk_core.JsonValue> = Map.new()
+    for pair in init_entries {
+        let (k, v) = pair
+        state.insert(k.clone(), v.clone())
+    }
+    state.insert(CWD_STATE_KEY.clone(), badk_core.JsonValue.from_str(req.cwd))
+    let dir_vals: Vec<badk_core.JsonValue> = []
+    for d in req.additional_directories { dir_vals.push(badk_core.JsonValue.from_str(d)) }
+    state.insert(ADDITIONAL_DIRS_STATE_KEY.clone(), badk_core.JsonValue.from_list(move dir_vals))
+
+    h.persisted.insert(sid.clone(), PersistedAcpSession {
+        session_id: sid.clone()
+        state
+        events: []
+        updated_at: "2026-01-01T00:00:00Z"
+    })
+    if h.negotiated_version == .V1 {
+        h.emit_activation_updates(sid)
+    }
+    let (modes, config_options) = h.session_controls_snapshot(sid)
+    NewSessionResponse { session_id: sid, modes, config_options }
+}
+
+priv fn handler_reactivate(
+    mut h: AcpSessionHandler,
+    session_id: view str,
+    cwd: view str,
+    additional_directories: [str],
+    move mcp_servers: Vec<McpServer>,
+    system_prompt: Option<SystemPrompt>,
+    config_options: [InitialSessionConfigOption],
+    allow_acp_mcp: bool,
+    verb: view str,
+) -> PersistedAcpSession fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_ensure_running(h)?
+    handler_validate_abs(cwd, "cwd")?
+    let i: u64 = 0
+    while i < additional_directories.len {
+        handler_validate_abs(additional_directories[i], "additionalDirectories")?
+        i += 1
+    }
+    if !allow_acp_mcp {
+        for s in mcp_servers {
+            if s is .Acp { .. } {
+                fail .MalformedMessage { message: "this ACP protocol version does not support acp MCP servers" }
+            }
+        }
+    }
+    validate_session_mcp_servers(mcp_servers.view_of())?
+    let sp = SystemPromptHook.resolve(system_prompt, h.config.system_prompts)?
+    let init_entries = handler_initial_config_state(h, config_options)?
+
+    let rec = match h.persisted.get_cloned(session_id.to_owned()) {
+        .Some(r) => r
+        .None => fail .SessionNotFound { session_id: session_id.to_owned() }
+    }
+    let stored_cwd = match rec.state.get_cloned(CWD_STATE_KEY) {
+        .Some(cv) => cv.as_str() ?? cwd.to_owned()
+        .None => cwd.to_owned()
+    }
+    if stored_cwd != cwd {
+        fail .MalformedMessage { message: "${verb} session cwd does not match its original cwd" }
+    }
+    handler_reserve_active(mut h, session_id, move sp, move mcp_servers)?
+    for pair in init_entries {
+        let (k, v) = pair
+        handler_write_state(mut h, session_id, k, v.clone())?
+    }
+    rec
+}
+
+/// Answers `session/load`: reactivates session and replays stored events chronologically.
+pub fn AcpSessionHandler.load_session(
+    mut h: AcpSessionHandler,
+    req: LoadSessionRequest,
+) -> LoadSessionResponse fails { AcpServerError } {
+    let rec = handler_reactivate(
+        mut h,
+        req.session_id,
+        req.cwd,
+        req.additional_directories.view_of(),
+        req.mcp_servers.clone(),
+        req.system_prompt,
+        req.config_options.view_of(),
+        true,
+        "loaded",
+    )?
+    for ev in rec.events {
+        let updates = response_streamer_map_event(ev)
+        for u in updates {
+            h.outbound.push(.V1SessionUpdate {
+                notification: SessionNotification.new(req.session_id, u.clone())
+            })
+        }
+    }
+    h.emit_activation_updates(req.session_id)
+    let (modes, config_options) = h.session_controls_snapshot(req.session_id)
+    LoadSessionResponse { modes, config_options }
+}
+
+/// Options controlling `AcpSessionHandler.resume_session` protocol behavior.
+@derive(Copy, Eq)
+pub struct ResumeSessionOptions {
+    pub allow_acp_mcp: bool
+    pub replay_from_start: bool
+}
+
+/// Answers `session/resume` (v1: no history replay; v2 with `replay_from_start == true`:
+/// replays history with prompt `invocation_id` preserved as `message_id`, then emits `Idle`).
+pub fn AcpSessionHandler.resume_session(
+    mut h: AcpSessionHandler,
+    req: ResumeSessionRequest,
+    options: ResumeSessionOptions,
+) -> ResumeSessionResponse fails { AcpServerError } {
+    let rec = handler_reactivate(
+        mut h,
+        req.session_id,
+        req.cwd,
+        req.additional_directories.view_of(),
+        req.mcp_servers.clone(),
+        req.system_prompt,
+        req.config_options.view_of(),
+        options.allow_acp_mcp,
+        "resumed",
+    )?
+    if h.negotiated_version == .V2 {
+        if options.replay_from_start {
+            let mapper = V2UpdateMapper.new(req.session_id)
+            for ev in rec.events {
+                mapper.begin_event(ev.id, ev.invocation_id)
+                let updates = response_streamer_map_event(ev)
+                for u in updates {
+                    if mapper.map(u) is .Some(v2u) {
+                        h.outbound.push(.V2SessionUpdate { session_id: req.session_id.clone(), update: v2u })
+                    }
+                }
+            }
+        }
+        if rec.state.get_cloned(TITLE_STATE_KEY) is .Some(tv) {
+            if tv.as_str() is .Some(title) {
+                h.outbound.push(.V2SessionUpdate {
+                    session_id: req.session_id.clone()
+                    update: .SessionInfoUpdate { info: SessionInfoUpdate { title: .Some(.Some(title)), updated_at: .None } }
+                })
+            }
+        }
+        h.outbound.push(.V2SessionUpdate {
+            session_id: req.session_id.clone()
+            update: .StateUpdate { state: .Idle { stop_reason: .None, usage: .None } }
+        })
+    } else {
+        h.emit_activation_updates(req.session_id)
+    }
+    let (modes, config_options) = h.session_controls_snapshot(req.session_id)
+    ResumeSessionResponse { modes, config_options }
+}
+
+/// Answers `session/fork`: creates a new independent session copying events and ACP state
+/// (without mutating the source session, and starting unarchived).
+pub fn AcpSessionHandler.fork_session(
+    mut h: AcpSessionHandler,
+    req: ForkSessionRequest,
+) -> ForkSessionResponse fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_ensure_running(h)?
+    handler_validate_abs(req.cwd, "cwd")?
+    for d in req.additional_directories {
+        handler_validate_abs(d, "additionalDirectories")?
+    }
+    validate_session_mcp_servers(req.mcp_servers.view_of())?
+    let sp = SystemPromptHook.resolve(req.system_prompt, h.config.system_prompts)?
+
+    let source = match h.persisted.get_cloned(req.session_id.clone()) {
+        .Some(r) => r
+        .None => fail .SessionNotFound { session_id: req.session_id.clone() }
+    }
+    let state: Map<str, badk_core.JsonValue> = Map.new()
+    let copy_keys: Vec<str> = [CWD_STATE_KEY.clone(), ADDITIONAL_DIRS_STATE_KEY.clone(), MODE_STATE_KEY.clone()]
+    for k in copy_keys {
+        if source.state.get_cloned(k.clone()) is .Some(v) {
+            state.insert(k.clone(), move v)
+        }
+    }
+    source.state.for_each { k, v =>
+        if k.starts_with(CONFIG_STATE_KEY_PREFIX) {
+            state.insert(k.clone(), v.clone())
+        }
+    }
+    let copied_events: Vec<badk_core.Event> = []
+    for ev in source.events {
+        let c = ev.clone()
+        let _ = c.actions.state_delta.remove(ARCHIVED_STATE_KEY)
+        copied_events.push(move c)
+    }
+
+    h.session_seq += 1
+    let new_sid = "acp-session-${h.session_seq}"
+    handler_reserve_active(mut h, new_sid, move sp, req.mcp_servers.clone())?
+    h.persisted.insert(new_sid.clone(), PersistedAcpSession {
+        session_id: new_sid.clone()
+        state
+        events: copied_events
+        updated_at: source.updated_at
+    })
+    h.emit_activation_updates(new_sid)
+    let (modes, config_options) = h.session_controls_snapshot(new_sid)
+    ForkSessionResponse { session_id: new_sid, modes, config_options }
+}
+
+/// Answers `session/list` with `cwd`, pagination `cursor` (page size 50), and `archived` filtering.
+pub fn AcpSessionHandler.list_sessions(
+    h: AcpSessionHandler,
+    req: ListSessionsRequest,
+) -> ListSessionsResponse fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    let offset: u64 = match req.cursor {
+        .Some(c) => try { std.num.parse_u64(c)? } catch {
+            std.Malformed { .. } => fail .MalformedMessage { message: "invalid session cursor" }
+            std.Overflow { .. } => fail .MalformedMessage { message: "invalid session cursor" }
+        }
+        .None => 0
+    }
+    let all_recs: Vec<PersistedAcpSession> = []
+    h.persisted.for_each { _k, r => all_recs.push(r.clone()) }
+    let page_size: u64 = 50
+    let filtered: Vec<SessionInfo> = []
+    let filter_mode = req.archived ?? .Exclude
+    let idx: u64 = 0
+    let has_more = false
+    while idx < all_recs.len() {
+        if idx < offset {
+            idx += 1
+            continue
+        }
+        if idx >= offset + page_size {
+            has_more = true
+            break
+        }
+        let rec = all_recs[idx]
+        let cwd = match rec.state.get_cloned(CWD_STATE_KEY) {
+            .Some(v) => v.as_str() ?? "/"
+            .None => "/"
+        }
+        if req.cwd is .Some(fcwd) {
+            if fcwd != cwd {
+                idx += 1
+                continue
+            }
+        }
+        let archived = match rec.state.get_view(ARCHIVED_STATE_KEY) {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        let include = match filter_mode {
+            .Exclude => !archived
+            .Include => true
+            .Only => archived
+        }
+        if !include {
+            idx += 1
+            continue
+        }
+        let add_dirs: Vec<str> = []
+        if rec.state.get_cloned(ADDITIONAL_DIRS_STATE_KEY) is .Some(dv) {
+            let j: u64 = 0
+            while j < dv.len() {
+                if dv.at_cloned(j) is .Some(item) {
+                    if item.as_str() is .Some(s) { add_dirs.push(s) }
+                }
+                j += 1
+            }
+        }
+        let title: Option<str> = match rec.state.get_cloned(TITLE_STATE_KEY) {
+            .Some(tv) => tv.as_str()
+            .None => .None
+        }
+        filtered.push(SessionInfo {
+            session_id: rec.session_id.clone()
+            cwd
+            additional_directories: add_dirs
+            title
+            updated_at: .Some(rec.updated_at.clone())
+            archived: .Some(archived)
+        })
+        idx += 1
+    }
+    let next_cursor: Option<str> = if has_more { .Some("${offset + page_size}") } else { .None }
+    ListSessionsResponse { sessions: filtered, next_cursor }
+}
+
+/// Answers `session/status` (`Open` if active, `Saved` if persisted only, error if missing).
+pub fn AcpSessionHandler.session_status(
+    h: AcpSessionHandler,
+    session_id: view str,
+) -> SessionStatus fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    if h.active.contains(session_id.to_owned()) {
+        return .Open
+    }
+    if h.persisted.contains(session_id.to_owned()) {
+        return .Saved
+    }
+    fail .SessionNotFound { session_id: session_id.to_owned() }
+}
+
+/// Answers `session/archive`.
+pub fn AcpSessionHandler.archive_session(mut h: AcpSessionHandler, session_id: view str) -> () fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_ensure_running(h)?
+    handler_write_state(mut h, session_id, ARCHIVED_STATE_KEY, badk_core.JsonValue.from_bool(true))?
+}
+
+/// Answers `session/unarchive`.
+pub fn AcpSessionHandler.unarchive_session(mut h: AcpSessionHandler, session_id: view str) -> () fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_ensure_running(h)?
+    handler_write_state(mut h, session_id, ARCHIVED_STATE_KEY, badk_core.JsonValue.from_bool(false))?
+}
+
+/// Answers `session/options`.
+pub fn AcpSessionHandler.session_options(
+    h: AcpSessionHandler,
+    req: SessionOptionsRequest,
+) -> SessionOptionsResponse fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_validate_abs(req.cwd, "cwd")?
+    for d in req.additional_directories {
+        handler_validate_abs(d, "additionalDirectories")?
+    }
+    match req.session_id {
+        .Some(sid) => {
+            if !h.persisted.contains(sid.clone()) {
+                fail .SessionNotFound { session_id: sid.clone() }
+            }
+            let (modes, config_options) = h.session_controls_snapshot(sid)
+            SessionOptionsResponse { modes, config_options }
+        }
+        .None => match h.config.session_controls {
+            .None => SessionOptionsResponse { modes: .None, config_options: .None }
+            .Some(ctrl) => {
+                let opts: Option<Vec<SessionConfigOption>> = if ctrl.config_options.is_empty() { .None } else { .Some(ctrl.config_options.clone()) }
+                SessionOptionsResponse { modes: ctrl.modes.clone(), config_options: opts }
+            }
+        }
+    }
+}
+
+/// Answers `session/set_title`: persists `acp:title` and emits `SessionInfoUpdate`.
+pub fn AcpSessionHandler.set_session_title(
+    mut h: AcpSessionHandler,
+    session_id: view str,
+    title: view str,
+) -> str fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_ensure_running(h)?
+    handler_write_state(mut h, session_id, TITLE_STATE_KEY, badk_core.JsonValue.from_str(title))?
+    h.outbound.push(.V1SessionUpdate {
+        notification: SessionNotification.new(
+            session_id,
+            .SessionInfoUpdate { info: SessionInfoUpdate { title: .Some(.Some(title.to_owned())), updated_at: .None } },
+        )
+    })
+    title.to_owned()
+}
+
+/// Answers `session/set_mode`: validates against advertised modes, persists `acp:mode`,
+/// and emits `CurrentModeUpdate`.
+pub fn AcpSessionHandler.set_mode(
+    mut h: AcpSessionHandler,
+    session_id: view str,
+    mode_id: view str,
+) -> () fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_ensure_running(h)?
+    let advertised = match h.config.session_controls {
+        .Some(ctrl) => match ctrl.modes {
+            .Some(ms) => mode_is_advertised(ms, mode_id)
+            .None => false
+        }
+        .None => false
+    }
+    if !advertised {
+        fail .MalformedMessage { message: "unknown session mode: ${mode_id}" }
+    }
+    handler_write_state(mut h, session_id, MODE_STATE_KEY, badk_core.JsonValue.from_str(mode_id))?
+    h.outbound.push(.V1SessionUpdate {
+        notification: SessionNotification.new(
+            session_id,
+            .CurrentModeUpdate { current_mode_id: mode_id.to_owned() },
+        )
+    })
+}
+
+/// Answers `session/set_config_option`: validates, persists `acp:config:<id>`,
+/// emits `ConfigOptionUpdate` (v1), and returns the updated full option list.
+pub fn AcpSessionHandler.set_config_option(
+    mut h: AcpSessionHandler,
+    session_id: view str,
+    config_id: view str,
+    move value: SessionConfigOptionValue,
+) -> Vec<SessionConfigOption> fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_ensure_running(h)?
+    let options: Vec<SessionConfigOption> = match h.config.session_controls {
+        .Some(ctrl) => ctrl.config_options
+        .None => []
+    }
+    let found: Option<SessionConfigOption> = .None
+    for o in options {
+        if o.id == config_id {
+            found = .Some(o.clone())
+            break
+        }
+    }
+    let option = match found {
+        .Some(o) => o
+        .None => fail .MalformedMessage { message: "unknown configuration option: ${config_id}" }
+    }
+    if !config_value_is_valid(option, value) {
+        fail .MalformedMessage { message: "invalid value for configuration option: ${config_id}" }
+    }
+    handler_write_state(mut h, session_id, config_state_key(config_id), value.to_json_value())?
+    let (_modes, snapshot) = h.session_controls_snapshot(session_id)
+    let updated = snapshot ?? []
+    if h.negotiated_version == .V1 {
+        h.outbound.push(.V1SessionUpdate {
+            notification: SessionNotification.new(
+                session_id,
+                .ConfigOptionUpdate { config_options: updated.clone() },
+            )
+        })
+    }
+    updated
+}
+
+/// Answers `session/cancel`: marks session cancelled and bumps v2 lane epoch.
+pub fn AcpSessionHandler.cancel_session(mut h: AcpSessionHandler, session_id: view str) {
+    h.v2_lanes.cancel(session_id)
+    if h.active.get_cloned(session_id.to_owned()) is .Some(entry) {
+        entry.cancelled = true
+        h.active.insert(session_id.to_owned(), entry)
+    }
+}
+
+/// Answers `session/close` (v1 fails if not active; v2 is idempotent).
+pub fn AcpSessionHandler.close_session(
+    mut h: AcpSessionHandler,
+    session_id: view str,
+    idempotent: bool,
+) -> () fails { AcpServerError } {
+    h.v2_lanes.cancel(session_id)
+    let removed = h.active.remove(session_id.to_owned())
+    h.v2_lanes.remove(session_id)
+    if removed.is_none() && !idempotent {
+        fail .SessionNotFound { session_id: session_id.to_owned() }
+    }
+}
+
+/// Answers `session/delete`: closes if active and deletes persisted history.
+pub fn AcpSessionHandler.delete_session(
+    mut h: AcpSessionHandler,
+    session_id: view str,
+) -> () fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    let _ = h.active.remove(session_id.to_owned())
+    h.v2_lanes.remove(session_id)
+    if h.persisted.remove(session_id.to_owned()).is_none() {
+        fail .SessionNotFound { session_id: session_id.to_owned() }
+    }
+}
+
+/// Validates and converts ACP prompt `ContentBlock`s into a `badk_core.Content` user message.
+pub fn prompt_blocks_to_content(blocks: [ContentBlock]) -> badk_core.Content fails { AcpServerError } {
+    let parts: Vec<badk_core.Part> = []
+    let i: u64 = 0
+    while i < blocks.len {
+        let p = try { block_to_part(blocks[i])? } catch {
+            err => fail .MalformedMessage { message: err.message() }
+        }
+        parts.push(move p)
+        i += 1
+    }
+    if parts.is_empty() {
+        fail .MalformedMessage { message: "prompt must contain content" }
+    }
+    badk_core.Content { role: .User, parts }
+}
+
+/// Executes one prompt turn on an active session, checking `GovernanceControl` before start,
+/// applying any session `SystemPromptHook`, streaming `ResponseStreamer` updates (in v1 or v2
+/// wire form), accumulating `TurnUsage`, persisting user + agent events, and returning
+/// `(PromptResponse, v2_message_id)`.
+pub fn AcpSessionHandler.run_prompt_turn(
+    mut h: AcpSessionHandler,
+    session_id: view str,
+    blocks: [ContentBlock],
+    now_ms: i64,
+    agent_step: |badk_core.LlmRequest, Vec<(str, str)>| -> Result<Vec<badk_core.Event>, badk_core.AdkError>,
+) -> (PromptResponse, str) fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    handler_ensure_running(h)?
+    // Check governance kill switch before starting turn.
+    let gov_res: Result<(), badk_core.AdkError> = try { h.config.governance.check_at(now_ms)?; .Ok(()) } catch { e => .Err(e) }
+    if gov_res is .Err(e) {
+        fail .Execution { message: e.message }
+    }
+    let entry = match h.active.get_cloned(session_id.to_owned()) {
+        .Some(e) => e
+        .None => fail .SessionNotFound { session_id: session_id.to_owned() }
+    }
+    if entry.running {
+        fail .Execution { message: "a prompt is already running in this session" }
+    }
+    let user_content = prompt_blocks_to_content(blocks)?
+
+    h.event_seq += 1
+    let inv_id = "inv-${h.event_seq}"
+    let user_resp = badk_core.LlmResponse.empty()
+    user_resp.content = .Some(user_content.clone())
+    let user_ev = badk_core.Event.new("ev-user-${h.event_seq}", now_ms, inv_id, "", "user", move user_resp)
+    if h.persisted.get_cloned(session_id.to_owned()) is .Some(rec) {
+        rec.events.push(user_ev)
+        h.persisted.insert(session_id.to_owned(), rec)
+    }
+
+    // Build LlmRequest with agent instruction + persisted history, then apply SystemPromptHook.
+    let contents: Vec<badk_core.Content> = []
+    if !h.config.agent_description.is_empty() {
+        contents.push(badk_core.Content.with_text(.System, h.config.agent_description))
+    }
+    if h.persisted.get_cloned(session_id.to_owned()) is .Some(rec) {
+        for ev in rec.events {
+            if ev.llm_response.content is .Some(c) {
+                contents.push(c.clone())
+            }
+        }
+    }
+    let llm_req = badk_core.LlmRequest.new(h.config.agent_name, move contents)
+    if entry.system_prompt is .Some(hook) {
+        hook.apply(mut llm_req)
+    }
+
+    // For v2: emit UserMessage (with message_id == inv_id) and StateUpdate::Running.
+    let is_v2 = h.negotiated_version == .V2
+    let v2_mapper = V2UpdateMapper.new(session_id)
+    if is_v2 {
+        let prompt_vec: Vec<ContentBlock> = []
+        let k: u64 = 0
+        while k < blocks.len { prompt_vec.push(blocks[k].clone()); k += 1 }
+        h.outbound.push(.V2SessionUpdate {
+            session_id: session_id.to_owned()
+            update: .UserMessage { message_id: inv_id.clone(), content: prompt_vec }
+        })
+        h.outbound.push(.V2SessionUpdate {
+            session_id: session_id.to_owned()
+            update: .StateUpdate { state: .Running }
+        })
+    }
+
+    // Run agent step.
+    let events_res = agent_step(llm_req, entry.acp_tool_server_ids.clone())
+    match events_res {
+        .Err(err) => {
+            if is_v2 {
+                // Finalize any unfinished tool calls as Failed and emit Idle with Error stop reason.
+                for unfinished_id in v2_mapper.unfinished_tool_calls {
+                    h.outbound.push(.V2SessionUpdate {
+                        session_id: session_id.to_owned()
+                        update: .ToolCallUpdate {
+                            upsert: V2ToolCallUpsert {
+                                tool_call_id: unfinished_id.clone()
+                                title: .None
+                                name: .None
+                                kind: .None
+                                status: .Some(.Failed)
+                                content: .None
+                                locations: .None
+                                raw_input: .None
+                                raw_output: .None
+                            }
+                        }
+                    })
+                }
+                h.outbound.push(.V2SessionUpdate {
+                    session_id: session_id.to_owned()
+                    update: .StateUpdate {
+                        state: .Idle {
+                            stop_reason: .Some(.Error { code: ACP_ERR_INTERNAL, message: err.message.clone() })
+                            usage: .None
+                        }
+                    }
+                })
+            }
+            fail .Execution { message: err.message }
+        }
+        .Ok(events) => {
+            let turn_usage = TurnUsage.new()
+            for ev in events {
+                // Mid-turn governance kill-switch check before persisting/streaming tool calls.
+                let mid_gov: Result<(), badk_core.AdkError> = try { h.config.governance.check_at(now_ms)?; .Ok(()) } catch { e => .Err(e) }
+                if mid_gov is .Err(e) {
+                    fail .Execution { message: e.message }
+                }
+                if ev.llm_response.usage_metadata is .Some(um) {
+                    turn_usage.add(um)
+                }
+                if h.persisted.get_cloned(session_id.to_owned()) is .Some(rec) {
+                    rec.events.push(ev.clone())
+                    h.persisted.insert(session_id.to_owned(), rec)
+                }
+                let mapped = response_streamer_map_event(ev)
+                for u in mapped {
+                    if is_v2 {
+                        if v2_mapper.map(u) is .Some(v2u) {
+                            h.outbound.push(.V2SessionUpdate { session_id: session_id.to_owned(), update: v2u })
+                        }
+                    } else {
+                        h.outbound.push(.V1SessionUpdate {
+                            notification: SessionNotification.new(session_id, u.clone())
+                        })
+                    }
+                }
+            }
+            let acp_usage = turn_usage.into_acp()
+            let cancelled = match h.active.get_view(session_id.to_owned()) {
+                .Some(e) => e.cancelled
+                .None => false
+            }
+            let stop_reason: StopReason = if cancelled { .Cancelled } else { .EndTurn }
+            if is_v2 {
+                let final_st: V2ToolCallStatus = if stop_reason == .Cancelled { .Cancelled } else { .Failed }
+                for unfinished_id in v2_mapper.unfinished_tool_calls {
+                    h.outbound.push(.V2SessionUpdate {
+                        session_id: session_id.to_owned()
+                        update: .ToolCallUpdate {
+                            upsert: V2ToolCallUpsert {
+                                tool_call_id: unfinished_id.clone()
+                                title: .None
+                                name: .None
+                                kind: .None
+                                status: .Some(final_st)
+                                content: .None
+                                locations: .None
+                                raw_input: .None
+                                raw_output: .None
+                            }
+                        }
+                    })
+                }
+                h.outbound.push(.V2SessionUpdate {
+                    session_id: session_id.to_owned()
+                    update: .StateUpdate {
+                        state: .Idle {
+                            stop_reason: .Some(stop_reason_to_v2_wire(stop_reason))
+                            usage: acp_usage.clone()
+                        }
+                    }
+                })
+            }
+            (PromptResponse { stop_reason, usage: acp_usage }, inv_id)
+        }
+    }
+}
+
+/// Handles `providers/list` (gated by auth + `providers` capability).
+pub fn AcpSessionHandler.handle_list_providers(
+    h: AcpSessionHandler,
+) -> Vec<ProviderInfo> fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    match h.providers {
+        .Some(mp) => mp.list()
+        .None => fail .Unsupported { message: "providers not configured" }
+    }
+}
+
+/// Handles `providers/set` (gated by auth + `providers` capability).
+pub fn AcpSessionHandler.handle_set_provider(
+    mut h: AcpSessionHandler,
+    req: SetProviderRequest,
+) -> () fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    match h.providers {
+        .Some(mp) => {
+            let next_mp = mp.clone()
+            next_mp.set_provider(req)?
+            h.providers = .Some(next_mp)
+        }
+        .None => fail .Unsupported { message: "providers not configured" }
+    }
+}
+
+/// Handles `providers/disable` (gated by auth + `providers` capability).
+pub fn AcpSessionHandler.handle_disable_provider(
+    mut h: AcpSessionHandler,
+    req: DisableProviderRequest,
+) -> () fails { AcpServerError } {
+    h.auth_state.ensure(h.config.auth)?
+    match h.providers {
+        .Some(mp) => {
+            let next_mp = mp.clone()
+            next_mp.disable_provider(req)?
+            h.providers = .Some(next_mp)
+        }
+        .None => fail .Unsupported { message: "providers not configured" }
+    }
+}
+
+/// Handles v2 `tool_call/cancel` and `terminal/cancel`: server owns no cancellable tool calls
+/// or terminals, so both answer with `-32602` (`INVALID_PARAMS`).
+pub fn AcpSessionHandler.handle_v2_cancel_target(
+    _h: AcpSessionHandler,
+    method: view str,
+) -> jsonrpc.RpcError {
+    if method == "tool_call/cancel" {
+        rpc_invalid_params("no tool call is cancellable")
+    } else {
+        rpc_invalid_params("the server owns no terminals")
+    }
+}

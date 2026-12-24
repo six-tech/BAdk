@@ -1,0 +1,322 @@
+/// Security headers, CORS/Host/body request guards, SSRF URL validator, error redaction, and rate limiter.
+namespace badk_server
+
+/// Outcome of validating an inbound HTTP request against `SecurityConfig`.
+@derive(Eq)
+pub enum SecGuardDecision {
+    Allow { cors_origin: Option<str> }
+    Preflight { cors_origin: Option<str>, allow_methods: str, allow_headers: str, max_age_secs: u64 }
+    Reject { status: u16, code: str, message: str }
+}
+
+/// HTTP header key/value pair used across Track A middleware and responses.
+@derive(Eq)
+pub struct SecHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Standard defensive response headers applied to API responses.
+pub fn sec_default_response_headers(cors_origin: Option<str>) -> Vec<SecHeader> {
+    let headers: Vec<SecHeader> = [
+        SecHeader { name: "X-Content-Type-Options", value: "nosniff" },
+        SecHeader { name: "X-Frame-Options", value: "DENY" },
+        SecHeader { name: "Referrer-Policy", value: "no-referrer" },
+        SecHeader { name: "Cache-Control", value: "no-store" },
+    ]
+    if cors_origin is .Some(origin) {
+        headers.push(SecHeader { name: "Access-Control-Allow-Origin", value: origin.clone() })
+        headers.push(SecHeader { name: "Vary", value: "Origin" })
+    }
+    headers
+}
+
+/// Validates `Host`, `Origin`, CORS preflight (`OPTIONS`), and `body_len` against `security`.
+pub fn sec_validate_request(
+    security: SecurityConfig,
+    method: view str,
+    host_header: Option<str>,
+    origin_header: Option<str>,
+    body_len: u64,
+) -> SecGuardDecision {
+    if host_header is .Some(host) {
+        if !security.allows_host(host) {
+            return .Reject {
+                status: 403
+                code: "server.security.host_not_allowed"
+                message: "Host header is not permitted"
+            }
+        }
+    }
+    if body_len > security.max_body_size {
+        return .Reject {
+            status: 413
+            code: "server.security.payload_too_large"
+            message: "Request body exceeds maximum allowed size"
+        }
+    }
+    if method == "OPTIONS" {
+        let allowed_origin: Option<str> = match origin_header {
+            .Some(origin) => if security.allows_origin(origin) { .Some(origin.clone()) } else { .None }
+            .None => .None
+        }
+        return .Preflight {
+            cors_origin: allowed_origin
+            allow_methods: "GET, POST, PUT, DELETE, OPTIONS"
+            allow_headers: "Content-Type, Authorization, A2A-Version, A2A-Extensions, X-ADK-UI-Protocol, AWP-Subject"
+            max_age_secs: 86400
+        }
+    }
+    if origin_header is .Some(origin) {
+        // Same-origin requests whose Origin host matches the request Host are always permitted.
+        let is_same_origin = match host_header {
+            .Some(host) => sec_origin_matches_host(origin, host)
+            .None => false
+        }
+        if is_same_origin {
+            return .Allow { cors_origin: .None }
+        }
+        if security.allows_origin(origin) {
+            return .Allow { cors_origin: .Some(origin.clone()) }
+        }
+        return .Reject {
+            status: 403
+            code: "server.security.origin_not_allowed"
+            message: "Cross-origin request is not permitted"
+        }
+    }
+    .Allow { cors_origin: .None }
+}
+
+priv fn sec_origin_matches_host(origin: view str, host_header: view str) -> bool {
+    let parsed = try { badk_core.ParsedUrl.parse(origin)? } catch { badk_core.AdkError { .. } => return false }
+    let origin_host = parsed.host_str() ?? return false
+    let req_host = sec_host_name(host_header)
+    sec_host_name(origin_host) == req_host
+}
+
+/// Returns whether `err`'s own message may be returned to clients under `expose_error_details`.
+///
+/// Mirrors upstream `SecurityConfig::expose_error_details`:
+/// when `false`, exposes `err.message` only if:
+/// 1. `err.category.is_rejection()` (`InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`,
+///    `Unsupported`, `Conflict`, `ResourceExhausted`),
+/// 2. `err.component` is an inbound server-handled component (`Server`, `Auth`, `Session`, `Agent`, `Guardrail`),
+/// 3. `err.details.upstream_status_code` is `.None` and `err.details.provider` is `.None`.
+pub fn sec_should_expose_error(err: badk_core.AdkError, expose_error_details: bool) -> bool {
+    if expose_error_details {
+        return true
+    }
+    if !err.category.is_rejection() {
+        return false
+    }
+    let inbound_component = match err.component {
+        .Server | .Auth | .Session | .Agent | .Guardrail => true
+        _ => false
+    }
+    if !inbound_component {
+        return false
+    }
+    err.details.upstream_status_code.is_none() && err.details.provider.is_none()
+}
+
+/// Generic client-safe message for `category` when detailed errors are hidden.
+pub fn sec_generic_error_message(category: badk_core.ErrorCategory) -> str {
+    match category {
+        .InvalidInput => "Invalid request"
+        .Unauthorized => "Authentication failed"
+        .Forbidden => "Access denied"
+        .NotFound => "Resource not found"
+        .Unsupported => "Operation not supported"
+        .Conflict => "Resource conflict"
+        .ResourceExhausted | .RateLimited => "Rate limit exceeded"
+        .Timeout => "Request timed out"
+        .Unavailable => "Service temporarily unavailable"
+        .Cancelled => "Request cancelled"
+        .Internal => "Internal server error"
+    }
+}
+
+/// Returns either `err.message` or a generic sanitized message depending on `security`.
+pub fn sec_client_error_message(err: badk_core.AdkError, security: SecurityConfig) -> str {
+    if sec_should_expose_error(err, security.expose_error_details) {
+        err.message.clone()
+    } else {
+        sec_generic_error_message(err.category)
+    }
+}
+
+/// Validates an outbound webhook/callback URL against SSRF targets:
+/// rejects non-http(s) schemes, missing hosts, `localhost`/`*.localhost`,
+/// alternative numeric IPv4 spellings (`2130706433`, `0x7f.1`, octal `0177.0.0.1`),
+/// and any IPv4/IPv6 address that `badk_core.is_non_public` classifies as non-public.
+pub fn sec_validate_outbound_url(raw_url: view str) -> () fails { badk_core.AdkError } {
+    let parsed = try { badk_core.ParsedUrl.parse(raw_url)? } catch {
+        e => fail badk_core.AdkError.invalid_input(.Server, "server.ssrf.invalid_url", "invalid URL: ${e.message}")
+    }
+    let scheme = sec_ascii_lower(parsed.scheme)
+    if scheme != "http" && scheme != "https" {
+        fail badk_core.AdkError.invalid_input(.Server, "server.ssrf.bad_scheme", "unsupported URL scheme: ${scheme}")
+    }
+    let host_raw = parsed.host_str() ?? fail badk_core.AdkError.invalid_input(.Server, "server.ssrf.no_host", "URL has no host")
+    let unbracketed = if host_raw.starts_with("[") && host_raw.ends_with("]") {
+        let inner: view str = host_raw[1..(host_raw.len() - 1)]
+        inner.to_owned()
+    } else {
+        host_raw.clone()
+    }
+    if badk_core.IpAddr.parse(unbracketed) is .Some(ip) {
+        if badk_core.is_non_public(ip) {
+            fail badk_core.AdkError.invalid_input(.Server, "server.ssrf.non_public_ip", "URL must not target a non-public address: ${unbracketed}")
+        }
+        return ()
+    }
+    // Check alternative integer / hex / octal IPv4 spellings (e.g. 2130706433, 0x7f.1, 0177.0.0.1)
+    if sec_parse_alt_ipv4(unbracketed) is .Some(ipv4) {
+        if badk_core.is_non_public(.V4(ipv4)) {
+            fail badk_core.AdkError.invalid_input(.Server, "server.ssrf.non_public_ip", "URL must not target a non-public address: ${unbracketed}")
+        }
+        return ()
+    }
+    let name = sec_ascii_lower(sec_trim_trailing_dot(unbracketed))
+    if name.is_empty() || name == "localhost" || name.ends_with(".localhost") {
+        fail badk_core.AdkError.invalid_input(.Server, "server.ssrf.localhost", "URL must not target localhost")
+    }
+    ()
+}
+
+priv fn sec_trim_trailing_dot(s: view str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '.' {
+        end -= 1
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn sec_parse_num_component(part: view str) -> Option<u64> {
+    if part.is_empty() {
+        return .None
+    }
+    if part.starts_with("0x") || part.starts_with("0X") {
+        let hex_v: view str = part[2..part.len()]
+        if hex_v.is_empty() {
+            return .None
+        }
+        let val: u64 = 0
+        let i: u64 = 0
+        while i < hex_v.len() {
+            let b = hex_v.byte(i)
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10).to_u64()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10).to_u64()
+            } else {
+                return .None
+            }
+            if val > 0x0fffffff {
+                return .None
+            }
+            val = val * 16 + d
+            i += 1
+        }
+        return .Some(val)
+    }
+    if part.len() > 1 && part.byte(0) == '0' {
+        let val: u64 = 0
+        let i: u64 = 1
+        while i < part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '7' {
+                return .None
+            }
+            if val > 0x1fffffff {
+                return .None
+            }
+            val = val * 8 + (b - '0').to_u64()
+            i += 1
+        }
+        return .Some(val)
+    }
+    try { .Some(std.num.parse_u64(part)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Parses WHATWG/POSIX shorthand IPv4 forms (1 to 4 dot-separated decimal/hex/octal components).
+priv fn sec_parse_alt_ipv4(host: view str) -> Option<badk_core.Ipv4Addr> {
+    let trimmed = sec_trim_trailing_dot(host)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parts = trimmed.split(".")
+    let n = parts.len()
+    if n == 0 || n > 4 {
+        return .None
+    }
+    let vals: Vec<u64> = []
+    for p in parts {
+        let v = sec_parse_num_component(p) ?? return .None
+        vals.push(v)
+    }
+    let bits: u64 = if n == 1 {
+        if vals[0] > 0xffffffff { return .None }
+        vals[0]
+    } else if n == 2 {
+        if vals[0] > 255 || vals[1] > 0xffffff { return .None }
+        (vals[0] * 16777216) + vals[1]
+    } else if n == 3 {
+        if vals[0] > 255 || vals[1] > 255 || vals[2] > 0xffff { return .None }
+        (vals[0] * 16777216) + (vals[1] * 65536) + vals[2]
+    } else {
+        if vals[0] > 255 || vals[1] > 255 || vals[2] > 255 || vals[3] > 255 { return .None }
+        (vals[0] * 16777216) + (vals[1] * 65536) + (vals[2] * 256) + vals[3]
+    }
+    .Some(badk_core.Ipv4Addr.from_u32(bits.to_u32()))
+}
+
+/// Per-key token bucket state for deterministic rate limiting.
+@derive(Copy, Eq)
+pub struct SecTokenBucket {
+    pub tokens_milli: u64
+    pub last_refill_ms: u64
+}
+
+/// Pure, deterministic per-client token-bucket rate limiter (milli-token precision to avoid float drift).
+pub struct SecRateLimiter {
+    pub rps: u32
+    pub burst: u32
+    priv buckets: std.SecureMap<str, SecTokenBucket>
+}
+
+/// Creates a new `SecRateLimiter` allowing `rps` requests/sec with burst capacity `burst`.
+pub fn SecRateLimiter.new(rps: u32, burst: u32) -> SecRateLimiter {
+    let key = std.crypto.SipKey.from_bytes([71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86])
+    SecRateLimiter {
+        rps
+        burst
+        buckets: std.SecureMap.with_key(key)
+    }
+}
+
+/// Attempts to consume one token for `client_key` at timestamp `now_ms`.
+pub fn SecRateLimiter.try_consume_at(mut limiter: SecRateLimiter, client_key: view str, now_ms: u64) -> bool {
+    let cap_milli: u64 = limiter.burst.to_u64() * 1000
+    let bucket: SecTokenBucket = match limiter.buckets.get_view(client_key) {
+        .Some(b) => SecTokenBucket { tokens_milli: b.tokens_milli, last_refill_ms: b.last_refill_ms }
+        .None => SecTokenBucket { tokens_milli: cap_milli, last_refill_ms: now_ms }
+    }
+    let elapsed_ms = if now_ms >= bucket.last_refill_ms { now_ms - bucket.last_refill_ms } else { 0 }
+    let added_milli = elapsed_ms * limiter.rps.to_u64()
+    let refilled = bucket.tokens_milli + added_milli
+    let cur = if refilled > cap_milli { cap_milli } else { refilled }
+    let allowed = cur >= 1000
+    let remaining = if allowed { cur - 1000 } else { cur }
+    limiter.buckets.insert(client_key.to_owned(), SecTokenBucket { tokens_milli: remaining, last_refill_ms: now_ms })
+    allowed
+}
+
+/// Returns the number of distinct client buckets currently tracked.
+pub fn SecRateLimiter.bucket_count(limiter: SecRateLimiter) -> u64 {
+    limiter.buckets.len()
+}

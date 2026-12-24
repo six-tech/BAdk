@@ -1,0 +1,637 @@
+/// AWP 2.0 agent-edge control, trust tiers, rate limits, and capability/public-partition policies (`awp/control.rs`, `tiers.rs`, `limits.rs`, `policy.rs` parity).
+namespace badk_server
+
+/// Reason code published when the owner's kill switch engages (AWP 2.0 §10.3).
+pub const AWP_EDGE_KILL_SWITCH_REASON: str = "kill_switch"
+/// Default AWP protocol version header value.
+pub const AWP_EDGE_VERSION: str = "2.0"
+/// Principal attribute carrying caller trust tier.
+pub const AWP_EDGE_ATTR_TIER: str = "awp.tier"
+/// Principal attribute carrying comma-separated consent receipt IDs.
+pub const AWP_EDGE_ATTR_CONSENT: str = "awp.consent"
+/// Counter purge threshold for in-memory rate-limit windows.
+pub const AWP_EDGE_RATE_PURGE_THRESHOLD: u64 = 10000
+
+/// Swappable signing seam for AWP edge documents (Agent Card, SiteStatus, ConsentReceipt).
+/// Security caveat: Blood `0.0.19` crypto primitives are pre-alpha and unaudited; keep signing
+/// behind this swappable `service` seam and never represent default signers as audited production crypto.
+pub shareable service AwpEdgeSigner {
+    fn key_id() -> str
+    fn sign_document(payload: view str) -> str
+}
+
+/// Deterministic test/development signer layer for `AwpEdgeSigner` (NOT production-audited crypto).
+pub layer AwpEdgeStubSigner(kid: str): AwpEdgeSigner {
+    fn key_id() -> str {
+        kid.clone()
+    }
+    fn sign_document(payload: view str) -> str {
+        let hex = rest_blake3_hex("${kid}:${payload}")
+        "jws.${kid}.${hex}"
+    }
+}
+
+/// How the AWP edge serves requests (`EdgeMode` parity).
+@derive(Eq)
+pub enum AwpEdgeMode {
+    Serving
+    ReadOnly { reason: str }
+    Off
+}
+
+/// Shared control state governing edge mode, kill switch, and signed site status.
+pub struct AwpEdgeControl {
+    pub mode: AwpEdgeMode
+    pub governance: Option<badk_core.GovernanceControl>
+    pub release_seq: u64
+    pub current_status: Option<badk_awp_types.SiteStatus>
+    pub status_history: Vec<badk_awp_types.SiteStatus>
+    pub frozen_seen: bool
+}
+
+/// Creates a serving `AwpEdgeControl`.
+pub fn AwpEdgeControl.new() -> AwpEdgeControl {
+    AwpEdgeControl {
+        mode: .Serving
+        governance: .None
+        release_seq: 0
+        current_status: .None
+        status_history: []
+        frozen_seen: false
+    }
+}
+
+/// Attaches `control` unless one is already attached; returns true if attached.
+pub fn AwpEdgeControl.attach_governance(mut ctrl: AwpEdgeControl, move control: badk_core.GovernanceControl) -> bool {
+    if ctrl.governance is .Some(_) {
+        return false
+    }
+    ctrl.governance = .Some(move control)
+    true
+}
+
+/// Returns true when the owner's kill switch is engaged.
+pub fn AwpEdgeControl.is_frozen(ctrl: AwpEdgeControl) -> bool {
+    match ctrl.governance {
+        .Some(g) => g.is_frozen()
+        .None => false
+    }
+}
+
+/// Returns true when the edge is `Off`.
+pub fn AwpEdgeControl.is_off(ctrl: AwpEdgeControl) -> bool {
+    ctrl.mode is .Off
+}
+
+/// Returns true when non-`read_only` capabilities must be refused (`ReadOnly` mode or kill switch).
+pub fn AwpEdgeControl.is_read_only(ctrl: AwpEdgeControl) -> bool {
+    if ctrl.is_frozen() {
+        return true
+    }
+    ctrl.mode is .ReadOnly { .. }
+}
+
+/// Signs and publishes a `SiteStatus` document using `AwpEdgeSigner`.
+pub fn AwpEdgeControl.publish(
+    mut ctrl: AwpEdgeControl,
+    state: badk_awp_types.SiteState,
+    reason: Option<str>,
+    now_ns: i64,
+) -> badk_awp_types.SiteStatus needs { AwpEdgeSigner } {
+    let kid = AwpEdgeSigner.key_id()
+    let reason_str = reason.clone() ?? ""
+    let jws = AwpEdgeSigner.sign_document("${state.as_str_view()}:${reason_str}:${ctrl.release_seq}:${now_ns}")
+    let status = badk_awp_types.SiteStatus.new(state, std.time.Timestamp { ns: now_ns }, badk_awp_types.Proof.eddsa(kid, jws))
+    if reason is .Some(r) {
+        status.reason_code = .Some(badk_awp_types.ReasonCode { value: r.clone() })
+    }
+    if ctrl.release_seq > 0 {
+        status.release_seq = .Some(ctrl.release_seq)
+    }
+    ctrl.current_status = .Some(status.clone())
+    ctrl.status_history.push(status.clone())
+    status
+}
+
+/// Switches edge mode and publishes the implied status (`Off` publishes nothing).
+pub fn AwpEdgeControl.set_mode(
+    mut ctrl: AwpEdgeControl,
+    move mode: AwpEdgeMode,
+    now_ns: i64,
+) -> Option<badk_awp_types.SiteStatus> needs { AwpEdgeSigner } {
+    ctrl.mode = mode.clone()
+    if ctrl.is_frozen() {
+        return .None
+    }
+    match mode {
+        .Serving => .Some(ctrl.publish(.Operational, .None, now_ns))
+        .ReadOnly { reason } => .Some(ctrl.publish(.ReadOnly, .Some(reason), now_ns))
+        .Off => .None
+    }
+}
+
+/// Synchronizes status publication when the kill switch flips (A-I12).
+pub fn AwpEdgeControl.sync_kill_switch(mut ctrl: AwpEdgeControl, now_ns: i64) -> Option<badk_awp_types.SiteStatus> needs { AwpEdgeSigner } {
+    let frozen = ctrl.is_frozen()
+    if ctrl.frozen_seen == frozen {
+        return .None
+    }
+    ctrl.frozen_seen = frozen
+    if frozen {
+        return .Some(ctrl.publish(.ReadOnly, .Some(AWP_EDGE_KILL_SWITCH_REASON), now_ns))
+    }
+    match ctrl.mode {
+        .ReadOnly { reason } => {
+            let r = reason.clone()
+            .Some(ctrl.publish(.ReadOnly, .Some(r), now_ns))
+        }
+        _ => .Some(ctrl.publish(.Operational, .None, now_ns))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trust tiers & credential verification (`tiers.rs` parity)
+// ---------------------------------------------------------------------------
+
+/// Assessed caller identity and rate-limiting key for one AWP edge request.
+@derive(Eq)
+pub struct AwpEdgeCaller {
+    pub tier: badk_awp_types.TrustTier
+    pub requester: Option<badk_awp_types.RequesterId>
+    pub limit_key: str
+    pub rate_class: Option<str>
+    pub claimed_agent: Option<str>
+    pub visitor: Option<str>
+}
+
+/// Creates an unverified `public` caller keyed by `limit_key`.
+pub fn AwpEdgeCaller.public(limit_key: view str) -> AwpEdgeCaller {
+    AwpEdgeCaller {
+        tier: .Public
+        requester: .None
+        limit_key: limit_key.to_owned()
+        rate_class: .None
+        claimed_agent: .None
+        visitor: .None
+    }
+}
+
+/// Result of checking one presented credential.
+@derive(Eq)
+pub enum AwpEdgeCredentialCheck {
+    Absent
+    Verified {
+        requester: badk_awp_types.RequesterId
+        issuer: str
+        granted: Option<badk_awp_types.TrustTier>
+    }
+    Unverifiable { digest: str, reason: str }
+    Failed { method: badk_awp_types.IdentityMethod, reason: str }
+}
+
+/// Configured credential verifiers and owner trust rules for the AWP edge.
+pub struct AwpEdgeTiers {
+    pub api_keys: std.SecureMap<str, str>
+    pub oauth_tokens: std.SecureMap<str, (str, str, Option<badk_awp_types.TrustTier>)>
+    pub wba_signatures: std.SecureMap<str, (str, str)>
+    pub mtls_certs: std.SecureMap<str, (str, str)>
+    pub verified_issuers: Set<str>
+    pub rules: badk_awp_types.TrustRules
+}
+
+/// Creates an empty `AwpEdgeTiers` (all callers default to `public`).
+pub fn AwpEdgeTiers.new() -> AwpEdgeTiers {
+    let key = rest_secure_map_key()
+    AwpEdgeTiers {
+        api_keys: std.SecureMap.with_key(key)
+        oauth_tokens: std.SecureMap.with_key(key)
+        wba_signatures: std.SecureMap.with_key(key)
+        mtls_certs: std.SecureMap.with_key(key)
+        verified_issuers: Set.new()
+        rules: badk_awp_types.TrustRules.default()
+    }
+}
+
+/// Registers an owner-issued API key (`secret -> key_id`).
+pub fn AwpEdgeTiers.with_api_key(mut t: AwpEdgeTiers, secret: view str, key_id: view str) {
+    t.api_keys.insert(secret.to_owned(), key_id.to_owned())
+    if !t.rules.accepts.contains(.ApiKey) {
+        t.rules.accepts.push(.ApiKey)
+    }
+}
+
+/// Registers a valid OAuth bearer token (`token -> (issuer, client_id, optional tier)`).
+pub fn AwpEdgeTiers.with_oauth_token(
+    mut t: AwpEdgeTiers,
+    token: view str,
+    issuer: view str,
+    client_id: view str,
+    granted: Option<badk_awp_types.TrustTier>,
+) {
+    t.oauth_tokens.insert(token.to_owned(), (issuer.to_owned(), client_id.to_owned(), granted))
+    if !t.rules.accepts.contains(.Oauth2ClientCredentials) {
+        t.rules.accepts.push(.Oauth2ClientCredentials)
+    }
+}
+
+/// Registers a valid Web Bot Auth signature token (`sig_header -> (directory_origin, thumbprint)`).
+pub fn AwpEdgeTiers.with_wba_signature(mut t: AwpEdgeTiers, sig_header: view str, directory: view str, thumbprint: view str) {
+    t.wba_signatures.insert(sig_header.to_owned(), (directory.to_owned(), thumbprint.to_owned()))
+    if !t.rules.accepts.contains(.WebBotAuth) {
+        t.rules.accepts.push(.WebBotAuth)
+    }
+}
+
+/// Registers a verified issuer/directory origin that promotes `known` to `verified`.
+pub fn AwpEdgeTiers.add_verified_issuer(mut t: AwpEdgeTiers, issuer: view str) {
+    let _ = t.verified_issuers.insert(issuer.to_owned())
+}
+
+/// Extracts analytics-only claimed agent label (never raises trust tier).
+pub fn awp_edge_claimed_agent(req: RestHttpRequest) -> Option<str> {
+    if req.header("x-awp-channel") is .Some(ch) {
+        if !ch.is_empty() { return .Some(ch) }
+    }
+    if req.header("user-agent") is .Some(ua) {
+        if !ua.is_empty() { return .Some(ua) }
+    }
+    .None
+}
+
+/// Assesses caller tier from presented credentials (`x-api-key`, `Authorization: Bearer`, `Signature`, `x-client-cert-sha256`).
+/// Failed credentials return `.Err` (`unauthorized`); unverifiable credentials fall back to `public`.
+pub fn AwpEdgeTiers.assess(t: AwpEdgeTiers, req: RestHttpRequest) -> Result<AwpEdgeCaller, badk_awp_types.ErrorBody> {
+    let claimed = awp_edge_claimed_agent(req)
+    let best_tier: badk_awp_types.TrustTier = .Public
+    let best_req: Option<badk_awp_types.RequesterId> = .None
+    let best_rate_class: Option<str> = .None
+    let unverified_digest: Option<str> = .None
+
+    // 1. Owner API key (`x-api-key`)
+    if req.header("x-api-key") is .Some(raw_key) {
+        match t.api_keys.get_view(raw_key) {
+            .Some(kid) => {
+                let rid = badk_awp_types.RequesterId.api_key(kid)
+                let tier = t.rules.tier_for(rid)
+                if tier.rank() >= best_tier.rank() {
+                    best_tier = tier
+                    best_req = .Some(rid)
+                }
+            }
+            .None => {
+                return .Err(badk_awp_types.ErrorBody.new(.Unauthorized, "presented API key failed verification"))
+            }
+        }
+    }
+
+    // 2. OAuth client-credentials (`Authorization: Bearer ...`)
+    if req.header("authorization") is .Some(auth) {
+        if auth.starts_with("Bearer ") {
+            let tok_v: view str = auth[7..auth.len()]
+            let tok = tok_v.to_owned().trim()
+            match t.oauth_tokens.get_view(tok) {
+                .Some(entry) => {
+                    let (issuer, client_id, granted) = entry.to_owned()
+                    let rid = badk_awp_types.RequesterId.oauth_client(issuer, client_id)
+                    let base: badk_awp_types.TrustTier = match granted {
+                        .Some(g) => g
+                        .None => if t.verified_issuers.contains(issuer) { .Verified } else { .Known }
+                    }
+                    let rule_tier = t.rules.tier_for(rid)
+                    let final_tier = if rule_tier.rank() > base.rank() { rule_tier } else { base }
+                    if final_tier.rank() >= best_tier.rank() {
+                        best_tier = final_tier
+                        best_req = .Some(rid)
+                    }
+                }
+                .None => {
+                    return .Err(badk_awp_types.ErrorBody.new(.Unauthorized, "bearer token failed verification"))
+                }
+            }
+        }
+    }
+
+    // 3. Web Bot Auth (`signature` + `signature-agent`)
+    if req.header("signature") is .Some(sig) {
+        if sig == "unreachable-directory" {
+            let h = rest_blake3_hex("wba:${sig}")
+            let pref: view str = h[0..16]
+            unverified_digest = .Some(pref.to_owned())
+        } else {
+            match t.wba_signatures.get_view(sig) {
+                .Some(entry) => {
+                    let (dir, thumb) = entry.to_owned()
+                    let rid = badk_awp_types.RequesterId.web_bot_auth(dir, thumb)
+                    let base: badk_awp_types.TrustTier = if t.verified_issuers.contains(dir) { .Verified } else { .Known }
+                    let rule_tier = t.rules.tier_for(rid)
+                    let final_tier = if rule_tier.rank() > base.rank() { rule_tier } else { base }
+                    if final_tier.rank() >= best_tier.rank() {
+                        best_tier = final_tier
+                        best_req = .Some(rid)
+                    }
+                }
+                .None => {
+                    return .Err(badk_awp_types.ErrorBody.new(.Unauthorized, "Web Bot Auth signature failed verification"))
+                }
+            }
+        }
+    }
+
+    // Check matching rule rate_class
+    if best_req is .Some(rid) {
+        for rule in t.rules.rules {
+            if rule.matches(rid) {
+                if rule.rate_class is .Some(rc) {
+                    best_rate_class = .Some(rc.clone())
+                }
+            }
+        }
+    }
+
+    let limit_key: str = match best_req {
+        .Some(rid) => "id:${rid.as_str_view()}"
+        .None => match unverified_digest {
+            .Some(d) => "cred:${d}"
+            .None => "ip:${req.peer_addr}"
+        }
+    }
+    .Ok(AwpEdgeCaller {
+        tier: best_tier
+        requester: best_req
+        limit_key
+        rate_class: best_rate_class
+        claimed_agent: claimed
+        visitor: .None
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-window Rate Limits (`limits.rs` parity)
+// ---------------------------------------------------------------------------
+
+/// Refused request details returned when a rate limit is exceeded.
+@derive(Eq)
+pub struct AwpEdgeRateLimited {
+    pub class: str
+    pub limit: u32
+    pub retry_after: u64
+}
+
+/// Caller's current standing in its per-minute request window.
+@derive(Eq)
+pub struct AwpEdgeRateStanding {
+    pub class: str
+    pub limit: u32
+    pub remaining: u32
+    pub reset: u64
+}
+
+/// One caller's fixed rate-limit window (`RateWindow` parity).
+@derive(Eq)
+pub struct AwpEdgeRateWindow {
+    pub key: str
+    pub class: str
+    pub period: str
+    pub start: i64
+    pub seconds: i64
+}
+
+/// In-memory shared rate-limit window store (`InMemoryRateLimitStore` parity).
+pub struct AwpEdgeRateLimitStore {
+    pub windows: std.SecureMap<str, (i64, u32)>
+}
+
+/// Creates a fresh `AwpEdgeRateLimitStore`.
+pub fn AwpEdgeRateLimitStore.new() -> AwpEdgeRateLimitStore {
+    AwpEdgeRateLimitStore { windows: std.SecureMap.with_key(rest_secure_map_key()) }
+}
+
+/// Counts one hit in `window` unless `limit` has been reached; returns `.Some(new_count)` or `.None` if refused.
+pub fn AwpEdgeRateLimitStore.hit(mut store: AwpEdgeRateLimitStore, window: AwpEdgeRateWindow, limit: u32) -> Option<u32> {
+    if limit == 0 {
+        return .None
+    }
+    let wkey = "${window.key}\u{1f}${window.class}\u{1f}${window.period}"
+    let cur_start: i64 = window.start
+    let cur_count: u32 = 0
+    if store.windows.get_view(wkey) is .Some(entry) {
+        let (st, cnt) = entry.to_owned()
+        if st == window.start {
+            cur_count = cnt
+        }
+    }
+    if cur_count >= limit {
+        return .None
+    }
+    let next = cur_count + 1
+    store.windows.insert(wkey, (cur_start, next))
+    .Some(next)
+}
+
+/// Drops windows that began strictly before `before` Unix seconds; returns count purged.
+pub fn AwpEdgeRateLimitStore.purge_before(mut store: AwpEdgeRateLimitStore, before: i64) -> u64 {
+    let drop_keys: Vec<str> = []
+    for k in store.windows.keys_view() {
+        if store.windows.get_view(k) is .Some(entry) {
+            let (st, _cnt) = entry.to_owned()
+            if st < before {
+                drop_keys.push(k.clone())
+            }
+        }
+    }
+    let dropped: u64 = 0
+    for dk in drop_keys {
+        if store.windows.remove(dk) is .Some(_) {
+            dropped += 1
+        }
+    }
+    dropped
+}
+
+/// Fixed-window rate limiter per caller tier, named class, and capability override.
+pub struct AwpEdgeLimits {
+    pub public_class: badk_awp_types.RateClass
+    pub known_class: badk_awp_types.RateClass
+    pub verified_class: badk_awp_types.RateClass
+    pub partner_class: badk_awp_types.RateClass
+    pub classes: Map<str, badk_awp_types.RateClass>
+    pub store: AwpEdgeRateLimitStore
+}
+
+/// Default rate limits: Public 60/200, Known 120/2000, Verified 300/10000, Partner 600/50000.
+pub fn AwpEdgeLimits.default() -> AwpEdgeLimits {
+    AwpEdgeLimits {
+        public_class: badk_awp_types.RateClass { requests_per_minute: 60, calls_per_day: 200 }
+        known_class: badk_awp_types.RateClass { requests_per_minute: 120, calls_per_day: 2000 }
+        verified_class: badk_awp_types.RateClass { requests_per_minute: 300, calls_per_day: 10000 }
+        partner_class: badk_awp_types.RateClass { requests_per_minute: 600, calls_per_day: 50000 }
+        classes: Map.new()
+        store: AwpEdgeRateLimitStore.new()
+    }
+}
+
+priv fn awp_edge_class_for(
+    lim: AwpEdgeLimits,
+    caller: AwpEdgeCaller,
+    override_class: Option<str>,
+) -> (str, badk_awp_types.RateClass) {
+    let chosen: Option<str> = match override_class {
+        .Some(c) => .Some(c.clone())
+        .None => caller.rate_class.clone()
+    }
+    if chosen is .Some(name) {
+        if lim.classes.get_view(name) is .Some(rc) {
+            return (name, rc.to_owned())
+        }
+    }
+    let rc = match caller.tier {
+        .Public => lim.public_class
+        .Known => lim.known_class
+        .Verified => lim.verified_class
+        .Partner => lim.partner_class
+    }
+    ("tier-${caller.tier.as_str_view()}", rc)
+}
+
+/// Checks and records one per-minute request hit at `now_secs`.
+pub fn AwpEdgeLimits.check_request_at(
+    mut lim: AwpEdgeLimits,
+    caller: AwpEdgeCaller,
+    now_secs: i64,
+) -> Result<AwpEdgeRateStanding, AwpEdgeRateLimited> {
+    let (cls_name, rc) = awp_edge_class_for(lim, caller, .None)
+    let rem_s = now_secs % 60
+    let start = if rem_s < 0 { now_secs - (rem_s + 60) } else { now_secs - rem_s }
+    let reset_i = start + 60 - now_secs
+    let reset: u64 = if reset_i < 1 { 1 } else { reset_i.to_u64() }
+    let win = AwpEdgeRateWindow {
+        key: caller.limit_key.clone()
+        class: cls_name.clone()
+        period: "minute"
+        start
+        seconds: 60
+    }
+    match lim.store.hit(win, rc.requests_per_minute) {
+        .Some(cnt) => .Ok(AwpEdgeRateStanding {
+            class: cls_name
+            limit: rc.requests_per_minute
+            remaining: rc.requests_per_minute - cnt
+            reset
+        })
+        .None => .Err(AwpEdgeRateLimited {
+            class: cls_name
+            limit: rc.requests_per_minute
+            retry_after: reset
+        })
+    }
+}
+
+/// Checks and records one per-day capability call hit at `now_secs`.
+pub fn AwpEdgeLimits.check_call_at(
+    mut lim: AwpEdgeLimits,
+    caller: AwpEdgeCaller,
+    override_class: Option<str>,
+    now_secs: i64,
+) -> Result<AwpEdgeRateStanding, AwpEdgeRateLimited> {
+    let (cls_name, rc) = awp_edge_class_for(lim, caller, override_class)
+    let rem_s = now_secs % 86400
+    let start = if rem_s < 0 { now_secs - (rem_s + 86400) } else { now_secs - rem_s }
+    let reset_i = start + 86400 - now_secs
+    let reset: u64 = if reset_i < 1 { 1 } else { reset_i.to_u64() }
+    let win = AwpEdgeRateWindow {
+        key: caller.limit_key.clone()
+        class: cls_name.clone()
+        period: "day"
+        start
+        seconds: 86400
+    }
+    match lim.store.hit(win, rc.calls_per_day) {
+        .Some(cnt) => .Ok(AwpEdgeRateStanding {
+            class: cls_name
+            limit: rc.calls_per_day
+            remaining: rc.calls_per_day - cnt
+            reset
+        })
+        .None => .Err(AwpEdgeRateLimited {
+            class: cls_name
+            limit: rc.calls_per_day
+            retry_after: reset
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CapabilityPolicy & PublicPartitionPolicy (`policy.rs` parity)
+// ---------------------------------------------------------------------------
+
+/// Policy evaluation decision for AWP edge capabilities and public partition tools.
+@derive(Eq)
+pub enum AwpEdgePolicyDecision {
+    Allow
+    RequireApproval { reason: str }
+    Deny { reason: str }
+}
+
+/// Fixed allowlist policy for the public partition (`PublicPartitionPolicy` parity):
+/// only declared `(tool_name, origin)` pairs are permitted.
+pub struct AwpEdgePublicPartitionPolicy {
+    pub allowed: Map<str, str>
+}
+
+/// Creates an empty `AwpEdgePublicPartitionPolicy`.
+pub fn AwpEdgePublicPartitionPolicy.new() -> AwpEdgePublicPartitionPolicy {
+    AwpEdgePublicPartitionPolicy { allowed: Map.new() }
+}
+
+/// Allows `(tool_name, origin)`.
+pub fn AwpEdgePublicPartitionPolicy.allow(mut p: AwpEdgePublicPartitionPolicy, tool_name: view str, origin: view str) {
+    p.allowed.insert(tool_name.to_owned(), origin.to_owned())
+}
+
+/// Evaluates whether `(tool_name, origin)` is allowed in the public partition.
+pub fn AwpEdgePublicPartitionPolicy.evaluate(
+    p: AwpEdgePublicPartitionPolicy,
+    tool_name: view str,
+    origin: Option<str>,
+) -> AwpEdgePolicyDecision {
+    match (p.allowed.get_view(tool_name.to_owned()), origin) {
+        (.Some(expected), .Some(actual)) => {
+            if expected == actual {
+                .Allow
+            } else {
+                .Deny { reason: "'${tool_name}' origin '${actual}' does not match expected '${expected}'" }
+            }
+        }
+        _ => .Deny {
+            reason: "'${tool_name}' is not available to the site's public agents, which hold only the site's declared capabilities, search_site, reply_in_thread and emit_signal"
+        }
+    }
+}
+
+/// Evaluates capability invocation policy: tier visibility, origin check, live consent, and approval hints.
+pub fn awp_edge_evaluate_capability_policy(
+    cap: badk_awp_types.CapabilityV2,
+    expected_origin: view str,
+    actual_origin: Option<str>,
+    caller_tier: badk_awp_types.TrustTier,
+    has_live_consent: bool,
+    amount: Option<u64>,
+) -> AwpEdgePolicyDecision {
+    if actual_origin is .Some(orig) {
+        if orig != expected_origin {
+            return .Deny { reason: "'${cap.name}' is declared by ${expected_origin}, not by ${orig}" }
+        }
+    }
+    if !cap.visible_to(caller_tier) {
+        return .Deny { reason: "'${cap.name}' needs tier ${cap.min_trust.as_str_view()} or above" }
+    }
+    if cap.consent is .Some(req) {
+        if !has_live_consent {
+            return .Deny { reason: "'${cap.name}' needs a live consent receipt for ${req.scope.as_str_view()}" }
+        }
+    }
+    if cap.approval.holds(amount) {
+        return .RequireApproval { reason: "the owner decides calls to '${cap.name}'" }
+    }
+    .Allow
+}

@@ -1,0 +1,871 @@
+/// Server-side ACP primitives: authentication, capabilities builder, config builder,
+/// session controls (modes/config/commands), system prompt hook, standing permissions bridge,
+/// response streamer, and turn usage accumulator.
+namespace badk_acp
+
+/// Session-state key under which the selected mode ID is persisted.
+pub const MODE_STATE_KEY: str = "acp:mode"
+/// Prefix for session-state keys storing configuration option values (`acp:config:<id>`).
+pub const CONFIG_STATE_KEY_PREFIX: str = "acp:config:"
+/// Session-state key storing the session working directory.
+pub const CWD_STATE_KEY: str = "acp:cwd"
+/// Session-state key storing additional directories.
+pub const ADDITIONAL_DIRS_STATE_KEY: str = "acp:additional_directories"
+/// Session-state key storing a session's human-readable title.
+pub const TITLE_STATE_KEY: str = "acp:title"
+/// Session-state key recording whether a session is archived.
+pub const ARCHIVED_STATE_KEY: str = "acp:archived"
+
+/// Opaque permission option IDs offered by `PermissionBridge`.
+pub const ALLOW_OPTION_ID: str = "acp-allow-once"
+pub const REJECT_OPTION_ID: str = "acp-reject-once"
+pub const ALLOW_ALWAYS_OPTION_ID: str = "acp-allow-always"
+pub const REJECT_ALWAYS_OPTION_ID: str = "acp-reject-always"
+
+/// Builds the session-state key under which configuration option `id` is stored.
+pub fn config_state_key(id: view str) -> str {
+    "${CONFIG_STATE_KEY_PREFIX}${id}"
+}
+
+/// Which client-provided system prompts the ACP server accepts.
+@derive(Copy, Eq, Hash)
+pub enum SystemPromptSupport {
+    Disabled
+    Append
+    AppendAndOverride
+}
+
+/// Transport selection for the ACP Server.
+@derive(Copy, Eq, Hash)
+pub enum TransportConfig {
+    Stdio
+    ContentLength
+}
+
+/// Declarative authenticator descriptor for `AcpServerConfig` and `ConnectionAuth`.
+@derive(Eq)
+pub struct AcpAuthConfig {
+    pub methods: Vec<AuthMethod>
+    pub required: bool
+    pub supports_logout: bool
+    pub accounts: Vec<AuthAccount>
+}
+
+/// Creates a required authenticator offering a single agent auth method.
+pub fn AcpAuthConfig.required_method(id: view str, name: view str) -> AcpAuthConfig {
+    AcpAuthConfig {
+        methods: [AuthMethod.new(id, name)]
+        required: true
+        supports_logout: false
+        accounts: []
+    }
+}
+
+/// Service seam for custom ACP server authentication validation (`authenticate` / `logout`).
+pub shareable service AcpAuthenticatorService {
+    fn authenticate(request: AuthenticateRequest) -> () fails { AcpServerError }
+    fn logout() -> () fails { AcpServerError }
+}
+
+/// Default `AcpAuthenticatorService` layer accepting any advertised method ID.
+pub layer AllowConfiguredAuth: AcpAuthenticatorService {
+    fn authenticate(_request: AuthenticateRequest) -> () fails { AcpServerError } { () }
+    fn logout() -> () fails { AcpServerError } { () }
+}
+
+/// Per-connection authentication state machine (`auth/status`, `auth/status_update`, `auth_required`).
+@derive(Copy, Eq)
+pub struct ConnectionAuth {
+    priv state_code: u8
+    priv reported_code: u8
+}
+
+priv const AUTH_CODE_UNKNOWN: u8 = 0
+priv const AUTH_CODE_AUTHENTICATED: u8 = 1
+priv const AUTH_CODE_UNAUTHENTICATED: u8 = 2
+
+/// Creates a fresh unauthenticated `ConnectionAuth`.
+pub fn ConnectionAuth.new() -> ConnectionAuth {
+    ConnectionAuth { state_code: AUTH_CODE_UNKNOWN, reported_code: AUTH_CODE_UNKNOWN }
+}
+
+/// Marks the connection as authenticated.
+pub fn ConnectionAuth.mark_authenticated(mut a: ConnectionAuth) {
+    a.state_code = AUTH_CODE_AUTHENTICATED
+}
+
+/// Marks the connection as logged out (unauthenticated).
+pub fn ConnectionAuth.mark_logged_out(mut a: ConnectionAuth) {
+    a.state_code = AUTH_CODE_UNAUTHENTICATED
+}
+
+/// Returns true if the connection has completed authentication.
+pub fn ConnectionAuth.is_authenticated(a: ConnectionAuth) -> bool {
+    a.state_code == AUTH_CODE_AUTHENTICATED
+}
+
+/// Computes the `AuthState` reported by `auth/status` on this connection.
+pub fn ConnectionAuth.state(a: ConnectionAuth, auth_cfg: Option<AcpAuthConfig>) -> AuthState {
+    match auth_cfg {
+        .None => .NotRequired
+        .Some(cfg) => {
+            if a.is_authenticated() {
+                .Authenticated
+            } else if !cfg.required {
+                .NotRequired
+            } else {
+                .Unauthenticated
+            }
+        }
+    }
+}
+
+/// Returns true iff `next_state` differs from the last reported `auth/status_update`, recording it.
+pub fn ConnectionAuth.should_report(mut a: ConnectionAuth, next_state: AuthState) -> bool {
+    let code: u8 = match next_state {
+        .Authenticated => AUTH_CODE_AUTHENTICATED
+        .Unauthenticated => AUTH_CODE_UNAUTHENTICATED
+        .NotRequired => AUTH_CODE_UNKNOWN
+    }
+    let changed = a.reported_code != code
+    a.reported_code = code
+    changed
+}
+
+/// Fails with `AcpServerError.AuthRequired` when authentication is required and not yet completed.
+pub fn ConnectionAuth.ensure(a: ConnectionAuth, auth_cfg: Option<AcpAuthConfig>) -> () fails { AcpServerError } {
+    if auth_cfg is .Some(cfg) {
+        if cfg.required && !a.is_authenticated() {
+            fail .AuthRequired
+        }
+    }
+}
+
+/// Declarative session controls (modes, config options, available slash commands).
+@derive(Eq)
+pub struct SessionControlsConfig {
+    pub modes: Option<SessionModeState>
+    pub config_options: Vec<SessionConfigOption>
+    pub available_commands: Vec<AvailableCommand>
+}
+
+/// Returns empty `SessionControlsConfig` advertising no modes, options, or commands.
+pub fn SessionControlsConfig.empty() -> SessionControlsConfig {
+    SessionControlsConfig { modes: .None, config_options: [], available_commands: [] }
+}
+
+/// Returns true iff `mode_id` is listed in `state.available_modes`.
+pub fn mode_is_advertised(state: SessionModeState, mode_id: view str) -> bool {
+    for m in state.available_modes {
+        if m.id == mode_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `value` matches `option`'s kind and declared choices.
+pub fn config_value_is_valid(option: SessionConfigOption, value: SessionConfigOptionValue) -> bool {
+    match option.kind {
+        .Boolean { .. } => match value {
+            .Boolean { .. } => true
+            _ => false
+        }
+        .Select { options, .. } => match value {
+            .ValueId { value: vid } => match options {
+                .Ungrouped { items } => {
+                    for it in items {
+                        if it.value == vid { return true }
+                    }
+                    false
+                }
+                .Grouped { groups } => {
+                    for g in groups {
+                        for it in g.options {
+                            if it.value == vid { return true }
+                        }
+                    }
+                    false
+                }
+            }
+            _ => false
+        }
+    }
+}
+
+/// Returns a copy of `option` with its current value replaced by `value` if shapes match.
+pub fn option_with_current_value(
+    move option: SessionConfigOption,
+    value: SessionConfigOptionValue,
+) -> SessionConfigOption {
+    let next_kind: Option<SessionConfigKind> = match option.kind {
+        .Boolean { .. } => match value {
+            .Boolean { value: b } => .Some(.Boolean { current_value: b })
+            _ => .None
+        }
+        .Select { options, .. } => match value {
+            .ValueId { value: vid } => .Some(.Select { current_value: vid.clone(), options: options.clone() })
+            _ => .None
+        }
+    }
+    if next_kind is .Some(k) {
+        option.kind = k
+    }
+    option
+}
+
+/// Complete configuration for the ACP Server.
+@derive(Eq)
+pub struct AcpServerConfig {
+    pub agent_name: str
+    pub agent_description: str
+    pub user_id: str
+    pub max_sessions: u64
+    pub shutdown_timeout_ms: u64
+    pub transport: TransportConfig
+    pub session_controls: Option<SessionControlsConfig>
+    pub auth: Option<AcpAuthConfig>
+    pub system_prompts: SystemPromptSupport
+    pub providers_enabled: bool
+    pub governance: badk_core.GovernanceControl
+}
+
+/// Validated builder for `AcpServerConfig`.
+@derive(Eq)
+pub struct AcpServerConfigBuilder {
+    priv agent_name: str
+    priv agent_description: str
+    priv user_id: str
+    priv max_sessions: u64
+    priv shutdown_timeout_ms: u64
+    priv transport: TransportConfig
+    priv session_controls: Option<SessionControlsConfig>
+    priv auth: Option<AcpAuthConfig>
+    priv system_prompts: SystemPromptSupport
+    priv providers_enabled: bool
+    priv governance: Option<badk_core.GovernanceControl>
+}
+
+/// Creates a new `AcpServerConfigBuilder` with sensible defaults.
+pub fn AcpServerConfigBuilder.new() -> AcpServerConfigBuilder {
+    AcpServerConfigBuilder {
+        agent_name: "adk-agent"
+        agent_description: ""
+        user_id: "acp-client"
+        max_sessions: 16
+        shutdown_timeout_ms: 30000
+        transport: .Stdio
+        session_controls: .None
+        auth: .None
+        system_prompts: .AppendAndOverride
+        providers_enabled: false
+        governance: .None
+    }
+}
+
+pub fn AcpServerConfigBuilder.agent_name(move b: AcpServerConfigBuilder, name: view str) -> AcpServerConfigBuilder {
+    b.agent_name = name.to_owned()
+    b
+}
+
+pub fn AcpServerConfigBuilder.agent_description(move b: AcpServerConfigBuilder, desc: view str) -> AcpServerConfigBuilder {
+    b.agent_description = desc.to_owned()
+    b
+}
+
+pub fn AcpServerConfigBuilder.user_id(move b: AcpServerConfigBuilder, uid: view str) -> AcpServerConfigBuilder {
+    b.user_id = uid.to_owned()
+    b
+}
+
+pub fn AcpServerConfigBuilder.max_sessions(move b: AcpServerConfigBuilder, max: u64) -> AcpServerConfigBuilder {
+    b.max_sessions = max
+    b
+}
+
+pub fn AcpServerConfigBuilder.shutdown_timeout_ms(move b: AcpServerConfigBuilder, ms: u64) -> AcpServerConfigBuilder {
+    b.shutdown_timeout_ms = ms
+    b
+}
+
+pub fn AcpServerConfigBuilder.transport(move b: AcpServerConfigBuilder, t: TransportConfig) -> AcpServerConfigBuilder {
+    b.transport = t
+    b
+}
+
+pub fn AcpServerConfigBuilder.session_controls(move b: AcpServerConfigBuilder, move controls: SessionControlsConfig) -> AcpServerConfigBuilder {
+    b.session_controls = .Some(controls)
+    b
+}
+
+pub fn AcpServerConfigBuilder.authenticator(move b: AcpServerConfigBuilder, move auth: AcpAuthConfig) -> AcpServerConfigBuilder {
+    b.auth = .Some(auth)
+    b
+}
+
+pub fn AcpServerConfigBuilder.system_prompts(move b: AcpServerConfigBuilder, support: SystemPromptSupport) -> AcpServerConfigBuilder {
+    b.system_prompts = support
+    b
+}
+
+pub fn AcpServerConfigBuilder.providers_enabled(move b: AcpServerConfigBuilder, enabled: bool) -> AcpServerConfigBuilder {
+    b.providers_enabled = enabled
+    b
+}
+
+pub fn AcpServerConfigBuilder.governance(move b: AcpServerConfigBuilder, move gov: badk_core.GovernanceControl) -> AcpServerConfigBuilder {
+    b.governance = .Some(gov)
+    b
+}
+
+/// Validates and constructs `AcpServerConfig`.
+pub fn AcpServerConfigBuilder.build(move b: AcpServerConfigBuilder) -> AcpServerConfig fails { AcpServerError } {
+    if b.agent_name.trim().is_empty() {
+        fail .Internal { message: "agent_name is required" }
+    }
+    if b.max_sessions == 0 {
+        fail .Internal { message: "max_sessions must be greater than 0" }
+    }
+    if b.shutdown_timeout_ms == 0 {
+        fail .Internal { message: "shutdown_timeout_ms must be greater than 0" }
+    }
+    AcpServerConfig {
+        agent_name: b.agent_name
+        agent_description: b.agent_description
+        user_id: b.user_id
+        max_sessions: b.max_sessions
+        shutdown_timeout_ms: b.shutdown_timeout_ms
+        transport: b.transport
+        session_controls: b.session_controls
+        auth: b.auth
+        system_prompts: b.system_prompts
+        providers_enabled: b.providers_enabled
+        governance: b.governance ?? badk_core.GovernanceControl.new()
+    }
+}
+
+/// Builds the exact ACP v1 `AgentCapabilities` matching the server's registered handlers.
+pub fn build_agent_capabilities(config: AcpServerConfig) -> AgentCapabilities {
+    let sp: Option<SessionSystemPromptCapabilities> = match config.system_prompts {
+        .Disabled => .None
+        .Append => .Some(SessionSystemPromptCapabilities { append: true, override_mode: false })
+        .AppendAndOverride => .Some(SessionSystemPromptCapabilities { append: true, override_mode: true })
+    }
+    let session = SessionCapabilities {
+        list: true
+        delete: true
+        additional_directories: true
+        resume: true
+        fork: true
+        close: true
+        archive: true
+        status: true
+        options: true
+        title: true
+        system_prompt: sp
+    }
+    let supports_logout = match config.auth {
+        .Some(a) => a.supports_logout
+        .None => false
+    }
+    AgentCapabilities {
+        load_session: true
+        prompt_capabilities: PromptCapabilities {
+            image: true
+            audio: true
+            embedded_context: true
+        }
+        mcp_capabilities: McpCapabilities {
+            http: false
+            sse: false
+            acp: true
+        }
+        session_capabilities: session
+        auth: AgentAuthCapabilities {
+            status: true
+            logout: supports_logout
+        }
+        providers: config.providers_enabled
+    }
+}
+
+/// Resolved client system prompt applied to every model request of an active session.
+@derive(Eq)
+pub struct SystemPromptHook {
+    pub mode: SystemPromptMode
+    pub text: str
+}
+
+/// Resolves an optional `SystemPrompt` against `support`.
+/// Rejects unadvertised modes, non-text/non-embedded-text content, and blank prompts.
+pub fn SystemPromptHook.resolve(
+    prompt: Option<SystemPrompt>,
+    support: SystemPromptSupport,
+) -> Option<SystemPromptHook> fails { AcpServerError } {
+    let sp = match prompt {
+        .Some(p) => p
+        .None => return .None
+    }
+    match support {
+        .Disabled => fail .Unsupported { message: "this agent does not accept client system prompts" }
+        .Append => {
+            if sp.mode == .Override {
+                fail .Unsupported { message: "this agent accepts system prompts in append mode only" }
+            }
+        }
+        .AppendAndOverride => ()
+    }
+    let parts: Vec<str> = []
+    for blk in sp.content {
+        match blk {
+            .Text { content } => parts.push(content.text.clone())
+            .Resource { embedded } => match embedded.resource {
+                .Text { contents } => {
+                    parts.push("<resource uri=\"${contents.uri}\">\n${contents.text}\n</resource>")
+                }
+                _ => fail .Unsupported { message: "system prompts accept text and embedded text resources only" }
+            }
+            _ => fail .Unsupported { message: "system prompts accept text and embedded text resources only" }
+        }
+    }
+    let text = std.text.join(parts, "\n\n")
+    if text.trim().is_empty() {
+        fail .MalformedMessage { message: "systemPrompt content is empty" }
+    }
+    .Some(SystemPromptHook { mode: sp.mode, text })
+}
+
+/// Applies a resolved `SystemPromptHook` to `badk_core.LlmRequest`:
+/// - `Append`: inserts a system `Content` immediately after leading `.System` contents;
+/// - `Override`: replaces all leading `.System` contents with a single system `Content`.
+pub fn SystemPromptHook.apply(hook: SystemPromptHook, mut request: badk_core.LlmRequest) {
+    let leading: u64 = 0
+    while leading < request.contents.len() && request.contents[leading].role == .System {
+        leading += 1
+    }
+    let prompt_content = badk_core.Content.with_text(.System, hook.text)
+    let next: Vec<badk_core.Content> = []
+    match hook.mode {
+        .Append => {
+            let i: u64 = 0
+            while i < leading {
+                next.push(request.contents[i].clone())
+                i += 1
+            }
+            next.push(move prompt_content)
+            while i < request.contents.len() {
+                next.push(request.contents[i].clone())
+                i += 1
+            }
+        }
+        .Override => {
+            next.push(move prompt_content)
+            let i = leading
+            while i < request.contents.len() {
+                next.push(request.contents[i].clone())
+                i += 1
+            }
+        }
+    }
+    request.contents = next
+}
+
+/// Standing offer describing what "Always allow" / "Always deny" would cover (spec 3.3 §10 A1).
+@derive(Eq)
+pub struct StandingOffer {
+    pub scope: str
+    pub allow_warning: Option<str>
+}
+
+/// Constructs a `StandingOffer` covering `scope`.
+pub fn StandingOffer.new(scope: view str) -> StandingOffer {
+    StandingOffer { scope: scope.to_owned(), allow_warning: .None }
+}
+
+/// Attaches a warning appended to the "Always allow" label only.
+pub fn StandingOffer.with_allow_warning(move offer: StandingOffer, warning: view str) -> StandingOffer {
+    StandingOffer { scope: offer.scope, allow_warning: .Some(warning.to_owned()) }
+}
+
+/// Client's parsed answer to one server-side permission request.
+@derive(Copy, Eq)
+pub struct PermissionAnswer {
+    pub decision: badk_core.ToolConfirmationDecision
+    pub always: bool
+}
+
+/// Builds the permission options offered by `PermissionBridge` for a tool confirmation.
+pub fn permission_bridge_options(offer: Option<StandingOffer>) -> Vec<PermissionOption> {
+    let opts: Vec<PermissionOption> = [
+        PermissionOption.new(ALLOW_OPTION_ID, "Allow once", .AllowOnce)
+    ]
+    if offer is .Some(o) {
+        let allow_label = match o.allow_warning {
+            .Some(w) => "Always allow ${o.scope} — ${w}"
+            .None => "Always allow ${o.scope}"
+        }
+        opts.push(PermissionOption.new(ALLOW_ALWAYS_OPTION_ID, allow_label, .AllowAlways))
+    }
+    opts.push(PermissionOption.new(REJECT_OPTION_ID, "Deny", .RejectOnce))
+    if offer is .Some(o) {
+        opts.push(PermissionOption.new(REJECT_ALWAYS_OPTION_ID, "Always deny ${o.scope}", .RejectAlways))
+    }
+    opts
+}
+
+/// Derives the tool-call ID for a `ToolConfirmationRequest` (`function_call_id` or `"{tool_name}-call"`).
+pub fn permission_bridge_call_id(req: badk_core.ToolConfirmationRequest) -> str {
+    match req.function_call_id {
+        .Some(cid) => cid.clone()
+        .None => "${req.tool_name}-call"
+    }
+}
+
+/// Builds the ACP `RequestPermissionRequest` for an ADK `ToolConfirmationRequest`.
+pub fn permission_bridge_build_request(
+    session_id: view str,
+    req: badk_core.ToolConfirmationRequest,
+    offer: Option<StandingOffer>,
+) -> RequestPermissionRequest {
+    let cid = permission_bridge_call_id(req)
+    let fields = ToolCallUpdateFields {
+        title: .Some("Run tool '${req.tool_name}'")
+        kind: .Some(infer_tool_kind(req.tool_name))
+        status: .Some(.Pending)
+        content: .None
+        locations: .None
+        raw_input: .Some(req.args.clone())
+        raw_output: .None
+    }
+    RequestPermissionRequest {
+        session_id: session_id.to_owned()
+        tool_call: ToolCallUpdate.new(cid, move fields)
+        options: permission_bridge_options(offer)
+    }
+}
+
+/// Maps an ACP `RequestPermissionOutcome` to a `PermissionAnswer`.
+/// "Always" selections are honored only when `offered_always == true`; unknown/cancelled -> Deny.
+pub fn permission_bridge_answer_for(
+    outcome: RequestPermissionOutcome,
+    offered_always: bool,
+) -> PermissionAnswer {
+    let deny = PermissionAnswer { decision: .Deny, always: false }
+    match outcome {
+        .Selected { option_id } => {
+            if option_id == ALLOW_OPTION_ID {
+                PermissionAnswer { decision: .Approve, always: false }
+            } else if option_id == ALLOW_ALWAYS_OPTION_ID && offered_always {
+                PermissionAnswer { decision: .Approve, always: true }
+            } else if option_id == REJECT_ALWAYS_OPTION_ID && offered_always {
+                PermissionAnswer { decision: .Deny, always: true }
+            } else {
+                deny
+            }
+        }
+        .Cancelled => deny
+    }
+}
+
+/// Service seam for standing permission rules (`offer`, `standing_decision`, `remember`).
+pub shareable service StandingPermissionsService {
+    fn offer(scope: badk_core.ApprovalScope, req: badk_core.ToolConfirmationRequest) -> Option<StandingOffer>
+    fn standing_decision(scope: badk_core.ApprovalScope, req: badk_core.ToolConfirmationRequest) -> Option<badk_core.ToolConfirmationDecision>
+    fn remember(scope: badk_core.ApprovalScope, req: badk_core.ToolConfirmationRequest, decision: badk_core.ToolConfirmationDecision) -> () fails { badk_core.AdkError }
+}
+
+/// Default `StandingPermissionsService` layer that never remembers rules.
+pub layer NoStandingPermissions: StandingPermissionsService {
+    fn offer(_scope: badk_core.ApprovalScope, _req: badk_core.ToolConfirmationRequest) -> Option<StandingOffer> { .None }
+    fn standing_decision(_scope: badk_core.ApprovalScope, _req: badk_core.ToolConfirmationRequest) -> Option<badk_core.ToolConfirmationDecision> { .None }
+    fn remember(_scope: badk_core.ApprovalScope, _req: badk_core.ToolConfirmationRequest, _decision: badk_core.ToolConfirmationDecision) -> () fails { badk_core.AdkError } { () }
+}
+
+priv fn ascii_lower_str(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? raw.to_owned()
+}
+
+priv fn contains_any(haystack: view str, needles: [str]) -> bool {
+    let i: u64 = 0
+    while i < needles.len {
+        if haystack.contains(needles[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Infers a conservative ACP `ToolKind` from a tool's name using common naming conventions.
+pub fn infer_tool_kind(name: view str) -> ToolKind {
+    let lower = ascii_lower_str(name)
+    let read_words: Vec<str> = ["read", "cat", "view", "show", "list", "get"]
+    let del_words: Vec<str> = ["delete", "remove", "unlink"]
+    let mov_words: Vec<str> = ["move", "rename"]
+    let edit_words: Vec<str> = ["write", "edit", "update", "create", "patch", "insert", "append"]
+    let search_words: Vec<str> = ["search", "grep", "find", "query"]
+    let fetch_words: Vec<str> = ["fetch", "download", "http", "curl"]
+    let exec_words: Vec<str> = ["exec", "run", "bash", "shell", "command"]
+    if contains_any(lower, read_words.view_of()) {
+        .Read
+    } else if contains_any(lower, del_words.view_of()) {
+        .Delete
+    } else if contains_any(lower, mov_words.view_of()) {
+        .Move
+    } else if contains_any(lower, edit_words.view_of()) {
+        .Edit
+    } else if contains_any(lower, search_words.view_of()) {
+        .Search
+    } else if contains_any(lower, fetch_words.view_of()) {
+        .Fetch
+    } else if contains_any(lower, exec_words.view_of()) {
+        .Execute
+    } else {
+        .Other
+    }
+}
+
+/// Wraps plan entries into a `SessionUpdate.Plan`, preserving order.
+pub fn map_plan(move entries: Vec<PlanEntry>) -> SessionUpdate {
+    .Plan { plan: Plan { entries } }
+}
+
+priv fn tool_result_content(resp: badk_core.FunctionResponseData) -> Vec<ToolCallContent> {
+    let out: Vec<ToolCallContent> = []
+    if !resp.response.is_null() {
+        let text = match resp.response.as_str() {
+            .Some(s) => s
+            .None => resp.response.encode()
+        }
+        if !text.is_empty() {
+            out.push(.Content { content: ContentBlock.text(text) })
+        }
+    }
+    for inline in resp.inline_data {
+        let part: badk_core.Part = .InlineData {
+            mime_type: inline.mime_type.clone()
+            data: inline.data.clone()
+            uri: inline.uri.clone()
+            annotations: inline.annotations.clone()
+        }
+        if part_to_block(part) is .Some(blk) {
+            out.push(.Content { content: blk })
+        }
+    }
+    for file in resp.file_data {
+        let part: badk_core.Part = .FileData {
+            mime_type: file.mime_type.clone()
+            file_uri: file.file_uri.clone()
+            annotations: file.annotations.clone()
+        }
+        if part_to_block(part) is .Some(blk) {
+            out.push(.Content { content: blk })
+        }
+    }
+    out
+}
+
+priv fn tool_result_locations(resp: badk_core.JsonValue) -> Vec<ToolCallLocation> {
+    let locs: Vec<ToolCallLocation> = []
+    if !resp.is_object() {
+        return locs
+    }
+    if resp.get_raw_view("path") is .Some(pv) {
+        if pv.as_str() is .Some(p) {
+            locs.push(ToolCallLocation.new(p))
+        }
+    }
+    let arr_keys: Vec<str> = ["paths", "locations"]
+    for key in arr_keys {
+        if resp.get_cloned(key) is .Some(arr) {
+            if arr.is_array() {
+                let i: u64 = 0
+                while i < arr.len() {
+                    if arr.at_cloned(i) is .Some(item) {
+                        if item.as_str() is .Some(p) {
+                            locs.push(ToolCallLocation.new(p))
+                        } else if item.is_object() {
+                            if item.get_raw_view("path") is .Some(pv) {
+                                if pv.as_str() is .Some(p) {
+                                    locs.push(ToolCallLocation.new(p))
+                                }
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    locs
+}
+
+priv fn map_usage_metadata(u: badk_core.UsageMetadata) -> UsageUpdate {
+    let used: u64 = if u.total_token_count > 0 { u.total_token_count.to_u64() } else { 0 }
+    let cost: Option<Cost> = match u.cost {
+        .Some(c) => .Some(Cost.new(c, "USD"))
+        .None => .None
+    }
+    UsageUpdate { used, size: 0, cost }
+}
+
+/// Maps one committed `badk_core.Event` into zero or more ACP v1 `SessionUpdate`s,
+/// preserving part order and emitting `UsageUpdate` only when usage metadata is present.
+pub fn response_streamer_map_event(event: badk_core.Event) -> Vec<SessionUpdate> {
+    let updates: Vec<SessionUpdate> = []
+    if event.llm_response.content is .Some(content) {
+        let is_user = content.role == .User
+        for part in content.parts {
+            match part {
+                .Text { text } => {
+                    if !text.is_empty() {
+                        let chunk = ContentChunk { content: ContentBlock.text(text) }
+                        if is_user {
+                            updates.push(.UserMessageChunk { chunk })
+                        } else {
+                            updates.push(.AgentMessageChunk { chunk })
+                        }
+                    }
+                }
+                .InlineData { .. } => {
+                    if part_to_block(part) is .Some(blk) {
+                        let chunk = ContentChunk { content: blk }
+                        if is_user { updates.push(.UserMessageChunk { chunk }) } else { updates.push(.AgentMessageChunk { chunk }) }
+                    }
+                }
+                .FileData { .. } => {
+                    if part_to_block(part) is .Some(blk) {
+                        let chunk = ContentChunk { content: blk }
+                        if is_user { updates.push(.UserMessageChunk { chunk }) } else { updates.push(.AgentMessageChunk { chunk }) }
+                    }
+                }
+                .Resource { .. } => {
+                    if part_to_block(part) is .Some(blk) {
+                        let chunk = ContentChunk { content: blk }
+                        if is_user { updates.push(.UserMessageChunk { chunk }) } else { updates.push(.AgentMessageChunk { chunk }) }
+                    }
+                }
+                .Thinking { thinking, .. } => {
+                    if !thinking.is_empty() {
+                        updates.push(.AgentThoughtChunk { chunk: ContentChunk { content: ContentBlock.text(thinking) } })
+                    }
+                }
+                .FunctionCall { name, args, id, .. } => {
+                    let cid = match id {
+                        .Some(existing) => existing.clone()
+                        .None => "${name}-call"
+                    }
+                    let call = ToolCall {
+                        tool_call_id: cid
+                        title: name.clone()
+                        name: .None
+                        kind: infer_tool_kind(name)
+                        status: .InProgress
+                        content: []
+                        locations: []
+                        raw_input: .Some(args.clone())
+                        raw_output: .None
+                    }
+                    updates.push(.ToolCall { call })
+                }
+                .FunctionResponse { function_response, id, .. } => {
+                    let cid = match id {
+                        .Some(existing) => existing.clone()
+                        .None => "${function_response.name}-call"
+                    }
+                    let content_items = tool_result_content(function_response)
+                    let locs = tool_result_locations(function_response.response)
+                    let content_opt: Option<Vec<ToolCallContent>> = if content_items.is_empty() { .None } else { .Some(content_items) }
+                    let locs_opt: Option<Vec<ToolCallLocation>> = if locs.is_empty() { .None } else { .Some(locs) }
+                    let fields = ToolCallUpdateFields {
+                        title: .None
+                        kind: .Some(infer_tool_kind(function_response.name))
+                        status: .Some(.Completed)
+                        content: content_opt
+                        locations: locs_opt
+                        raw_input: .None
+                        raw_output: .Some(function_response.response.clone())
+                    }
+                    updates.push(.ToolCallUpdate { update: ToolCallUpdate.new(cid, move fields) })
+                }
+                _ => ()
+            }
+        }
+    }
+    if event.llm_response.usage_metadata is .Some(um) {
+        updates.push(.UsageUpdate { usage: map_usage_metadata(um) })
+    }
+    updates
+}
+
+/// Sums model call token usage across one prompt turn (`PromptResponse.usage`).
+/// Never fabricates counts when no event reported usage metadata.
+@derive(Eq)
+pub struct TurnUsage {
+    priv reported: bool
+    priv input: u64
+    priv output: u64
+    priv total: u64
+    priv thought: Option<u64>
+    priv cached_read: Option<u64>
+    priv cached_write: Option<u64>
+}
+
+/// Creates a blank `TurnUsage`.
+pub fn TurnUsage.new() -> TurnUsage {
+    TurnUsage {
+        reported: false
+        input: 0
+        output: 0
+        total: 0
+        thought: .None
+        cached_read: .None
+        cached_write: .None
+    }
+}
+
+priv fn non_neg_i32_to_u64(v: i32) -> u64 {
+    if v > 0 { v.to_u64() } else { 0 }
+}
+
+priv fn add_opt_tokens(cur: Option<u64>, add: Option<i32>) -> Option<u64> {
+    match add {
+        .Some(v) => .Some((cur ?? 0) + non_neg_i32_to_u64(v))
+        .None => cur
+    }
+}
+
+/// Accumulates one `badk_core.UsageMetadata` report into `TurnUsage`.
+pub fn TurnUsage.add(mut tu: TurnUsage, m: badk_core.UsageMetadata) {
+    tu.reported = true
+    tu.input += non_neg_i32_to_u64(m.prompt_token_count)
+    tu.output += non_neg_i32_to_u64(m.candidates_token_count)
+    tu.total += non_neg_i32_to_u64(m.total_token_count)
+    tu.thought = add_opt_tokens(tu.thought, m.thinking_token_count)
+    tu.cached_read = add_opt_tokens(tu.cached_read, m.cache_read_input_token_count)
+    tu.cached_write = add_opt_tokens(tu.cached_write, m.cache_creation_input_token_count)
+}
+
+/// Converts `TurnUsage` to `Option<Usage>` (`.None` when no event reported usage).
+pub fn TurnUsage.into_acp(tu: TurnUsage) -> Option<Usage> {
+    if !tu.reported {
+        return .None
+    }
+    let sum = tu.input + tu.output
+    let total = if tu.total >= sum { tu.total } else { sum }
+    .Some(Usage {
+        total_tokens: total
+        input_tokens: tu.input
+        output_tokens: tu.output
+        thought_tokens: tu.thought
+        cached_read_tokens: tu.cached_read
+        cached_write_tokens: tu.cached_write
+    })
+}

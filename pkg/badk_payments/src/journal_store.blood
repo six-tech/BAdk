@@ -1,0 +1,556 @@
+/// Durable transaction journal backed by `badk_session`, raw evidence store backed by
+/// `badk_artifact`, and safe-summary semantic memory indexer backed by `badk_memory`.
+namespace badk_payments
+
+/// Session-state key prefix for individual transaction records.
+pub const TRANSACTION_KEY_PREFIX: str = "payments:tx:"
+
+/// App-scoped session-state key for unresolved transaction locators.
+pub const ACTIVE_INDEX_KEY: str = "payments:index:active"
+
+/// App-scoped session-state key for terminal transaction locators.
+pub const COMPLETED_INDEX_KEY: str = "payments:index:completed"
+
+/// Maximum inline evidence artifact size (10 MiB, matching upstream `MAX_INLINE_DATA_SIZE`).
+pub const MAX_EVIDENCE_INLINE_BYTES: u64 = 10485760
+
+/// Locates one journal entry by session identity plus canonical transaction ID.
+@derive(Eq, Hash)
+pub struct TransactionLocator {
+    pub identity: badk_core.AdkIdentity
+    pub transaction_id: TransactionId
+}
+
+/// Encodes `TransactionLocator` to camelCase JSON.
+pub fn TransactionLocator.to_json_value(l: TransactionLocator) -> badk_core.JsonValue {
+    badk_core.JsonValue.from_entries(
+        ["identity", "transactionId"],
+        [
+            encode_adk_identity(l.identity)
+            badk_core.JsonValue.from_str(l.transaction_id.value)
+        ],
+    )
+}
+
+/// Decodes `TransactionLocator` from camelCase JSON.
+pub fn TransactionLocator.from_json_value(v: badk_core.JsonValue) -> TransactionLocator fails { badk_core.AdkError } {
+    let .Some(iv) = v.get_cloned("identity") else {
+        fail badk_core.AdkError.invalid_input(.Session, "payments.journal.locator_missing_identity", "missing identity")
+    }
+    let identity = decode_adk_identity(iv)?
+    let tx_id = payments_json_req_str(v, "transactionId", "payments.journal.locator_missing_tx")?
+    TransactionLocator { identity, transaction_id: TransactionId.new(tx_id) }
+}
+
+priv fn identity_hash_24(identity: badk_core.AdkIdentity) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(identity.app_name.as_str_view())
+    b.push_byte(0u8)
+    b.push_str(identity.user_id.as_str_view())
+    b.push_byte(0u8)
+    b.push_str(identity.session_id.as_str_view())
+    let hex = payments_sha256_hex(b.view_of())
+    if hex.len() >= 24 { hex[0..24].clone() } else { hex }
+}
+
+/// Returns the unprefixed state key for one transaction record.
+pub fn transaction_state_key(identity: badk_core.AdkIdentity, transaction_id: TransactionId) -> str {
+    "${TRANSACTION_KEY_PREFIX}${identity_hash_24(identity)}:${transaction_id.value}"
+}
+
+/// Returns the app-scoped state key storing unresolved transaction locators.
+pub fn active_index_state_key() -> str {
+    "${badk_session.KEY_PREFIX_APP}${ACTIVE_INDEX_KEY}"
+}
+
+/// Returns the app-scoped state key storing terminal transaction locators.
+pub fn completed_index_state_key() -> str {
+    "${badk_session.KEY_PREFIX_APP}${COMPLETED_INDEX_KEY}"
+}
+
+/// Returns the app-scoped state key storing one transaction record.
+pub fn transaction_state_storage_key(identity: badk_core.AdkIdentity, transaction_id: TransactionId) -> str {
+    "${badk_session.KEY_PREFIX_APP}${transaction_state_key(identity, transaction_id)}"
+}
+
+priv fn encode_locators(locators: [TransactionLocator]) -> badk_core.JsonValue {
+    let items: Vec<badk_core.JsonValue> = Vec.with_capacity(locators.len)
+    let i: u64 = 0
+    while i < locators.len {
+        items.push(locators[i].to_json_value())
+        i += 1
+    }
+    badk_core.JsonValue.from_list(move items)
+}
+
+/// Builds the redacted session event mirroring journal state into `badk_session`.
+pub fn build_journal_event(
+    record: TransactionRecord,
+    active: [TransactionLocator],
+    completed: [TransactionLocator],
+) -> badk_core.Event fails { badk_core.AdkError } {
+    let .Some(identity) = record.session_identity else {
+        fail badk_core.AdkError.new(
+            .Session,
+            .InvalidInput,
+            "payments.journal.identity_required",
+            "transaction journal writes require a session identity",
+        )
+    }
+    let summary_text = record.safe_summary.transcript_text()
+    let redacted_content = redact_payment_content(badk_core.Content.with_text(.System, summary_text))
+    let ev = badk_core.Event.with_id(
+        "payments-journal-${record.transaction_id.value}-${record.last_updated_at.millis}",
+        "payments.journal",
+    )
+    ev.timestamp_ms = record.last_updated_at.millis
+    ev.author = "adk-payments"
+    ev.llm_response.content = .Some(move redacted_content)
+    ev.actions.state_delta.insert(
+        transaction_state_storage_key(identity, record.transaction_id),
+        record.to_json_value(),
+    )
+    ev.actions.state_delta.insert(active_index_state_key(), encode_locators(active))
+    ev.actions.state_delta.insert(completed_index_state_key(), encode_locators(completed))
+    ev
+}
+
+/// Parses one serialized `TransactionRecord` from session state.
+pub fn parse_transaction_record(value: badk_core.JsonValue) -> TransactionRecord fails { badk_core.AdkError } {
+    try {
+        TransactionRecord.from_json_value(value)?
+    } catch {
+        err => fail badk_core.AdkError.new(
+            .Session,
+            .Internal,
+            "payments.journal.record_deserialize",
+            "failed to deserialize stored transaction record: ${err.message}",
+        )
+    }
+}
+
+/// Parses one serialized locator index from session state.
+pub fn parse_transaction_locators(
+    value: Option<badk_core.JsonValue>,
+) -> Vec<TransactionLocator> fails { badk_core.AdkError } {
+    let .Some(v) = value else {
+        return []
+    }
+    if !v.is_array() {
+        fail badk_core.AdkError.new(
+            .Session,
+            .Internal,
+            "payments.journal.index_deserialize",
+            "failed to deserialize stored transaction index: expected array",
+        )
+    }
+    let out: Vec<TransactionLocator> = Vec.with_capacity(v.len())
+    let i: u64 = 0
+    while i < v.len() {
+        if v.at_cloned(i) is .Some(item) {
+            out.push(TransactionLocator.from_json_value(item)?)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Indexes redacted safe transaction summaries into `badk_memory`.
+pub struct PaymentMemoryIndex {
+    pub memory_service: badk_memory.InMemoryMemoryService
+}
+
+/// Creates a new `PaymentMemoryIndex`.
+pub fn PaymentMemoryIndex.new(move memory_service: badk_memory.InMemoryMemoryService) -> PaymentMemoryIndex {
+    PaymentMemoryIndex { memory_service }
+}
+
+/// Indexes one redacted safe transaction summary under a transaction-scoped memory session key.
+pub fn PaymentMemoryIndex.index_summary(
+    mut idx: PaymentMemoryIndex,
+    identity: badk_core.AdkIdentity,
+    summary: SafeTransactionSummary,
+) -> () fails { badk_core.AdkError } {
+    let session_key = "payments:${identity.session_id.as_str_view()}:${summary.transaction_id.value}"
+    let content = redact_payment_content(badk_core.Content.with_text(.System, summary.transcript_text()))
+    let entry = badk_memory.MemoryEntry.new_at(move content, "adk-payments", summary.updated_at)
+    badk_memory.MemoryService.add_session(
+        mut idx.memory_service,
+        identity.app_name.as_str_view(),
+        identity.user_id.as_str_view(),
+        session_key,
+        [move entry],
+    )?
+}
+
+priv fn upsert_locator(mut index: Vec<TransactionLocator>, move locator: TransactionLocator) {
+    let out: Vec<TransactionLocator> = Vec.with_capacity(index.len() + 1)
+    for existing in index {
+        if existing != locator {
+            out.push(existing.clone())
+        }
+    }
+    out.push(move locator)
+    out.sort_by { a, b => payments_cmp_str(a.transaction_id.value, b.transaction_id.value) }
+    index = out
+}
+
+priv fn remove_locator(mut index: Vec<TransactionLocator>, locator: TransactionLocator) {
+    let out: Vec<TransactionLocator> = Vec.with_capacity(index.len())
+    for existing in index {
+        if existing != locator {
+            out.push(existing.clone())
+        }
+    }
+    index = out
+}
+
+/// Durable transaction store mirrored into app-scoped `badk_session` state.
+pub struct SessionBackedTransactionStore {
+    pub session_service: badk_session.InMemorySessionService
+    pub memory_index: Option<PaymentMemoryIndex>
+}
+
+/// Creates a new `SessionBackedTransactionStore`.
+pub fn SessionBackedTransactionStore.new(
+    move session_service: badk_session.InMemorySessionService,
+) -> SessionBackedTransactionStore {
+    SessionBackedTransactionStore { session_service, memory_index: .None }
+}
+
+/// Enables semantic indexing of redacted safe summaries into `badk_memory`.
+pub fn SessionBackedTransactionStore.with_memory_index(
+    move me: SessionBackedTransactionStore,
+    move memory_index: PaymentMemoryIndex,
+) -> SessionBackedTransactionStore {
+    SessionBackedTransactionStore {
+        session_service: me.session_service
+        memory_index: .Some(memory_index)
+    }
+}
+
+priv fn require_session_identity(
+    identity: Option<badk_core.AdkIdentity>,
+    code: view str,
+) -> badk_core.AdkIdentity fails { badk_core.AdkError } {
+    match identity {
+        .Some(id) => id.clone()
+        .None => fail badk_core.AdkError.new(
+            .Session,
+            .InvalidInput,
+            code,
+            "transaction journal operations require a session identity",
+        )
+    }
+}
+
+/// Upserts `record`, updating active/completed indices and optional memory index.
+pub fn SessionBackedTransactionStore.upsert(
+    mut store: SessionBackedTransactionStore,
+    move record: TransactionRecord,
+) -> () fails { badk_core.AdkError } {
+    record.recompute_safe_summary()
+    let identity = require_session_identity(record.session_identity, "payments.journal.identity_required")?
+    let snap = store.session_service.get_for_identity(identity)?
+    let active = parse_transaction_locators(snap.state.get_cloned(active_index_state_key()))?
+    let completed = parse_transaction_locators(snap.state.get_cloned(completed_index_state_key()))?
+    let locator = TransactionLocator {
+        identity: identity.clone()
+        transaction_id: record.transaction_id.clone()
+    }
+    if record.state.is_terminal() {
+        remove_locator(mut active, locator)
+        upsert_locator(mut completed, locator.clone())
+    } else {
+        upsert_locator(mut active, locator.clone())
+        remove_locator(mut completed, locator)
+    }
+    let event = build_journal_event(record, active.view_of(), completed.view_of())?
+    store.session_service.append_event_for_identity(
+        badk_session.AppendEventRequest.new(identity.clone(), move event),
+    )?
+    let taken = std.mem.take(mut store.memory_index)
+    if taken is .Some(m2) {
+        m2.index_summary(identity, record.safe_summary)?
+        store.memory_index = .Some(m2)
+    }
+}
+
+/// Loads one `TransactionRecord` by identity + transaction ID.
+pub fn SessionBackedTransactionStore.get(
+    store: SessionBackedTransactionStore,
+    lookup: TransactionLookup,
+) -> Option<TransactionRecord> fails { badk_core.AdkError } {
+    let identity = require_session_identity(lookup.session_identity, "payments.journal.lookup_identity")?
+    let snap = store.session_service.get_for_identity(identity)?
+    let key = transaction_state_storage_key(identity, lookup.transaction_id)
+    match snap.state.get_cloned(key) {
+        .Some(v) => .Some(parse_transaction_record(v)?)
+        .None => .None
+    }
+}
+
+/// Lists all non-terminal transactions for the requested session identity, sorted by ID.
+pub fn SessionBackedTransactionStore.list_unresolved(
+    store: SessionBackedTransactionStore,
+    request: ListUnresolvedTransactionsRequest,
+) -> Vec<TransactionRecord> fails { badk_core.AdkError } {
+    let identity = require_session_identity(request.session_identity, "payments.journal.list_identity_required")?
+    let snap = store.session_service.get_for_identity(identity)?
+    let active = parse_transaction_locators(snap.state.get_cloned(active_index_state_key()))?
+    let records: Vec<TransactionRecord> = []
+    for loc in active {
+        if loc.identity == identity {
+            let found = store.get(TransactionLookup {
+                transaction_id: loc.transaction_id.clone()
+                session_identity: .Some(identity.clone())
+            })?
+            if found is .Some(rec) {
+                if !rec.state.is_terminal() {
+                    records.push(move rec)
+                }
+            }
+        }
+    }
+    records.sort_by { a, b => payments_cmp_str(a.transaction_id.value, b.transaction_id.value) }
+    records
+}
+
+/// Immutable raw evidence store backed by `badk_artifact`.
+pub struct ArtifactBackedEvidenceStore {
+    pub artifact_service: badk_artifact.InMemoryArtifactService
+}
+
+/// Creates a new `ArtifactBackedEvidenceStore`.
+pub fn ArtifactBackedEvidenceStore.new(
+    move artifact_service: badk_artifact.InMemoryArtifactService,
+) -> ArtifactBackedEvidenceStore {
+    ArtifactBackedEvidenceStore { artifact_service }
+}
+
+priv fn evidence_artifact_key(command: StoreEvidenceCommand) -> str {
+    let hex = payments_sha256_str_hex(command.evidence_ref.evidence_id)
+    let prefix = if hex.len() >= 16 { hex[0..16].clone() } else { hex }
+    "payments:evidence:${command.transaction_id.value}:${command.evidence_ref.protocol.name}:${command.evidence_ref.artifact_kind}:${prefix}"
+}
+
+/// Stores one raw evidence artifact outside session state, transcript, and memory.
+pub fn ArtifactBackedEvidenceStore.store(
+    mut store: ArtifactBackedEvidenceStore,
+    move command: StoreEvidenceCommand,
+) -> StoredEvidence fails { badk_core.AdkError } {
+    if command.body.len() > MAX_EVIDENCE_INLINE_BYTES {
+        fail badk_core.AdkError.new(
+            .Artifact,
+            .InvalidInput,
+            "payments.evidence.too_large",
+            "evidence payload exceeds inline artifact size limit of ${MAX_EVIDENCE_INLINE_BYTES} bytes",
+        )
+    }
+    let .Some(identity) = command.session_identity else {
+        fail badk_core.AdkError.new(
+            .Artifact,
+            .InvalidInput,
+            "payments.evidence.identity_required",
+            "evidence storage requires a session identity",
+        )
+    }
+    let artifact_key = evidence_artifact_key(command)
+    let _ = store.artifact_service.save_artifact(badk_artifact.SaveRequest {
+        app_name: identity.app_name.to_str()
+        user_id: identity.user_id.to_str()
+        session_id: identity.session_id.to_str()
+        file_name: artifact_key.clone()
+        part: .InlineData {
+            mime_type: command.content_type.clone()
+            data: command.body.clone()
+            uri: .None
+            annotations: .None
+        }
+        version: .None
+    })?
+    let digest_hex = payments_sha256_hex(command.body.view_of())
+    let evidence_ref = EvidenceReference {
+        evidence_id: artifact_key
+        protocol: command.evidence_ref.protocol
+        artifact_kind: command.evidence_ref.artifact_kind
+        digest: .Some("sha256:${digest_hex}")
+    }
+    StoredEvidence {
+        evidence_ref
+        body: command.body
+        content_type: command.content_type
+    }
+}
+
+/// Loads one stored raw evidence artifact.
+pub fn ArtifactBackedEvidenceStore.load(
+    store: ArtifactBackedEvidenceStore,
+    lookup: EvidenceLookup,
+) -> Option<StoredEvidence> fails { badk_core.AdkError } {
+    let .Some(identity) = lookup.session_identity else {
+        fail badk_core.AdkError.new(
+            .Artifact,
+            .InvalidInput,
+            "payments.evidence.identity_required",
+            "evidence storage requires a session identity",
+        )
+    }
+    let loaded: Result<badk_artifact.LoadResponse, badk_core.AdkError> = try {
+        .Ok(store.artifact_service.load_artifact(badk_artifact.LoadRequest {
+            app_name: identity.app_name.to_str()
+            user_id: identity.user_id.to_str()
+            session_id: identity.session_id.to_str()
+            file_name: lookup.evidence_ref.evidence_id.clone()
+            version: .None
+        })?)
+    } catch {
+        err => .Err(err)
+    }
+    match loaded {
+        .Ok(resp) => match resp.part {
+            .InlineData { mime_type, data, .. } => .Some(StoredEvidence {
+                evidence_ref: lookup.evidence_ref.clone()
+                body: data
+                content_type: mime_type
+            })
+            _ => fail badk_core.AdkError.new(
+                .Artifact,
+                .Internal,
+                "payments.evidence.unsupported_part",
+                "stored payment evidence must use inline artifact data",
+            )
+        }
+        .Err(err) => {
+            if err.category == .NotFound {
+                .None
+            } else {
+                fail err
+            }
+        }
+    }
+}
+
+/// Lightweight in-memory canonical transaction store (works with or without `session_identity`).
+pub struct InMemoryTransactionStore {
+    priv records: Map<str, TransactionRecord>
+}
+
+/// Creates a new empty `InMemoryTransactionStore`.
+pub fn InMemoryTransactionStore.new() -> InMemoryTransactionStore {
+    InMemoryTransactionStore { records: Map.new() }
+}
+
+/// Upserts `record` keyed by `transaction_id`.
+pub fn InMemoryTransactionStore.upsert(
+    mut store: InMemoryTransactionStore,
+    move record: TransactionRecord,
+) {
+    record.recompute_safe_summary()
+    store.records.insert(record.transaction_id.value.clone(), move record)
+}
+
+/// Gets a transaction by `transaction_id` (optionally verifying `session_identity` if both set).
+pub fn InMemoryTransactionStore.get(
+    store: InMemoryTransactionStore,
+    lookup: TransactionLookup,
+) -> Option<TransactionRecord> {
+    match store.records.get_cloned(lookup.transaction_id.value.clone()) {
+        .Some(rec) => {
+            if lookup.session_identity is .Some(want_id) {
+                if rec.session_identity is .Some(got_id) {
+                    if want_id != got_id {
+                        return .None
+                    }
+                }
+            }
+            .Some(rec)
+        }
+        .None => .None
+    }
+}
+
+/// Lists all non-terminal transactions sorted by `transaction_id`.
+pub fn InMemoryTransactionStore.list_unresolved(
+    store: InMemoryTransactionStore,
+    request: ListUnresolvedTransactionsRequest,
+) -> Vec<TransactionRecord> {
+    let out: Vec<TransactionRecord> = []
+    store.records.for_each { _, rec =>
+        if !rec.state.is_terminal() {
+            let matches_id = match request.session_identity {
+                .None => true
+                .Some(want) => match rec.session_identity {
+                    .Some(got) => got == want
+                    .None => true
+                }
+            }
+            if matches_id {
+                out.push(rec.clone())
+            }
+        }
+    }
+    out.sort_by { a, b => payments_cmp_str(a.transaction_id.value, b.transaction_id.value) }
+    out
+}
+
+/// Returns all stored transactions sorted by `transaction_id`.
+pub fn InMemoryTransactionStore.list_all(store: InMemoryTransactionStore) -> Vec<TransactionRecord> {
+    let out: Vec<TransactionRecord> = []
+    store.records.for_each { _, rec => out.push(rec.clone()) }
+    out.sort_by { a, b => payments_cmp_str(a.transaction_id.value, b.transaction_id.value) }
+    out
+}
+
+/// Lightweight in-memory raw evidence store.
+pub struct InMemoryEvidenceStore {
+    priv items: Map<str, StoredEvidence>
+}
+
+/// Creates a new empty `InMemoryEvidenceStore`.
+pub fn InMemoryEvidenceStore.new() -> InMemoryEvidenceStore {
+    InMemoryEvidenceStore { items: Map.new() }
+}
+
+/// Stores one raw evidence artifact, computing its `sha256:` digest.
+pub fn InMemoryEvidenceStore.store(
+    mut store: InMemoryEvidenceStore,
+    move command: StoreEvidenceCommand,
+) -> StoredEvidence fails { badk_core.AdkError } {
+    if command.body.len() > MAX_EVIDENCE_INLINE_BYTES {
+        fail badk_core.AdkError.new(
+            .Artifact,
+            .InvalidInput,
+            "payments.evidence.too_large",
+            "evidence payload exceeds inline artifact size limit of ${MAX_EVIDENCE_INLINE_BYTES} bytes",
+        )
+    }
+    let key = evidence_artifact_key(command)
+    let digest_hex = payments_sha256_hex(command.body.view_of())
+    let evidence_ref = EvidenceReference {
+        evidence_id: key.clone()
+        protocol: command.evidence_ref.protocol
+        artifact_kind: command.evidence_ref.artifact_kind
+        digest: .Some("sha256:${digest_hex}")
+    }
+    let stored = StoredEvidence {
+        evidence_ref
+        body: command.body
+        content_type: command.content_type
+    }
+    store.items.insert(move key, stored.clone())
+    stored
+}
+
+/// Loads one stored evidence artifact by `evidence_id`.
+pub fn InMemoryEvidenceStore.load(
+    store: InMemoryEvidenceStore,
+    lookup: EvidenceLookup,
+) -> Option<StoredEvidence> {
+    store.items.get_cloned(lookup.evidence_ref.evidence_id.clone())
+}
+
+/// Returns the number of stored evidence artifacts.
+pub fn InMemoryEvidenceStore.len(store: InMemoryEvidenceStore) -> u64 {
+    store.items.len()
+}

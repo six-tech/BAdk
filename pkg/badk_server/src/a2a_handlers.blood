@@ -1,0 +1,1082 @@
+/// A2A v1.0.0 RequestHandler (all 11 operations), JSON-RPC 2.0 & REST handlers, A2A v0.3 JSON-RPC handler,
+/// SSE framing, and convenience `A2aServerBuilder` + `A2aClient` (`a2a/v1/request_handler.rs`,
+/// `jsonrpc_handler.rs`, `rest_handler.rs`, `convenience.rs`, `client.rs`).
+namespace badk_server
+
+/// A2A v0.3 JSON-RPC method constants.
+pub const A2A_V03_MESSAGE_SEND: str = "message/send"
+pub const A2A_V03_MESSAGE_STREAM: str = "message/stream"
+pub const A2A_V03_TASKS_GET: str = "tasks/get"
+pub const A2A_V03_TASKS_CANCEL: str = "tasks/cancel"
+
+/// HTTP response returned by A2A v1.0 / v0.3 dispatchers (carries response headers such as `A2A-Version`).
+@derive(Eq)
+pub struct A2aHttpReply {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+    pub is_sse: bool
+    pub headers: Vec<SecHeader>
+}
+
+/// Core A2A v1.0.0 request handler implementing all 11 protocol operations with owner isolation,
+/// push notification config CRUD, extended card support, required extension enforcement, and streaming events.
+pub struct A2aV1RequestHandler {
+    pub executor: A2aV1Executor
+    pub push_dispatcher: A2aPushDispatcher
+    pub cached_card: A2aCachedAgentCard
+    pub extended_card: Option<A2aV1AgentCard>
+    pub next_task_seq: u64
+    pub next_config_seq: u64
+}
+
+/// Creates a new `A2aV1RequestHandler` serving `card`.
+pub fn A2aV1RequestHandler.new(move card: A2aV1AgentCard) -> A2aV1RequestHandler {
+    A2aV1RequestHandler {
+        executor: A2aV1Executor.new()
+        push_dispatcher: A2aPushDispatcher.recording()
+        cached_card: A2aCachedAgentCard.new(move card, 1700000000000)
+        extended_card: .None
+        next_task_seq: 0
+        next_config_seq: 0
+    }
+}
+
+/// Configures an authenticated extended agent card served by `GetExtendedAgentCard` / `GET /extendedAgentCard`.
+pub fn A2aV1RequestHandler.with_extended_card(
+    move handler: A2aV1RequestHandler,
+    move card: A2aV1AgentCard,
+) -> A2aV1RequestHandler {
+    handler.extended_card = .Some(card)
+    handler
+}
+
+priv fn a2a_ensure_task_access(entry: A2aTaskStoreEntry, caller: AuthenticatedCaller) -> () fails { A2aV1Error } {
+    if entry.owner() is .Some(owner) {
+        match caller.user_id_view() {
+            .Some(uid) if uid == owner => ()
+            _ => fail .TaskNotFound { task_id: entry.id.clone() }
+        }
+    }
+    ()
+}
+
+priv fn a2a_message_first_text(msg: A2aMessage) -> str {
+    for p in msg.parts {
+        if p is .Text { text, .. } {
+            return text.clone()
+        }
+    }
+    ""
+}
+
+/// Enforces all required extensions advertised on the public card.
+pub fn A2aV1RequestHandler.require_extensions(
+    handler: A2aV1RequestHandler,
+    requested: A2aRequestedExtensions,
+) -> () fails { A2aV1Error } {
+    a2a_require_card_extensions(handler.cached_card.card, requested)?
+    ()
+}
+
+/// Operation 1: `SendMessage` — creates/continues a task, executes turn, emits artifact & completed status, returns `A2aTask`.
+pub fn A2aV1RequestHandler.message_send(
+    mut handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    move msg: A2aMessage,
+    history_length: Option<u32>,
+) -> A2aTask fails { A2aV1Error } {
+    let (_task, _events) = handler.run_message_internal(caller, move msg, history_length)?
+    _task
+}
+
+/// Operation 2: `SendStreamingMessage` — returns the full sequence of `A2aStreamResponse` frames.
+pub fn A2aV1RequestHandler.message_stream(
+    mut handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    move msg: A2aMessage,
+    history_length: Option<u32>,
+) -> Vec<A2aStreamResponse> fails { A2aV1Error } {
+    let (_task, events) = handler.run_message_internal(caller, move msg, history_length)?
+    events
+}
+
+priv fn A2aV1RequestHandler.run_message_internal(
+    mut handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    move msg: A2aMessage,
+    history_length: Option<u32>,
+) -> (A2aTask, Vec<A2aStreamResponse>) fails { A2aV1Error } {
+    handler.next_task_seq += 1
+    let seq = handler.next_task_seq
+    let task_id = msg.task_id ?? "task-${seq}"
+    let context_id = msg.context_id ?? "ctx-${seq}"
+    let owner_opt: Option<view str> = caller.user_id_view()
+
+    let _ = handler.executor.create_task(task_id, context_id, owner_opt)
+    handler.executor.store.add_history_message(task_id, msg.clone(), handler.executor.clock_ms)?
+
+    let events: Vec<A2aStreamResponse> = []
+    let work_ev = handler.executor.transition_state(task_id, .Working, .None)?
+    events.push(.StatusUpdate { event: work_ev })
+
+    let prompt = a2a_message_first_text(msg)
+    let reply_text = if prompt.is_empty() { "ok" } else { "echo: ${prompt}" }
+    let art = A2aArtifact.text("art-${seq}", reply_text)
+    let art_ev = handler.executor.emit_artifact(task_id, move art, A2aArtifactChunkOptions { append: false, last_chunk: true })?
+    events.push(.ArtifactUpdate { event: art_ev })
+
+    let reply_msg = A2aMessage.text("reply-${seq}", .Agent, reply_text)
+    handler.executor.store.add_history_message(task_id, move reply_msg, handler.executor.clock_ms)?
+
+    let done_ev = handler.executor.transition_state(task_id, .Completed, .None)?
+    events.push(.StatusUpdate { event: done_ev })
+
+    // Deliver push notifications to any registered configs on this task
+    let final_entry = handler.executor.store.get_task(task_id)?
+    for pcfg in final_entry.push_configs {
+        for ev in events {
+            let push_res = try handler.push_dispatcher.send_update(ev, pcfg)
+            let _ = push_res.is_ok()
+        }
+    }
+
+    let wire_task = final_entry.to_wire_task(history_length, true)
+    (wire_task, events)
+}
+
+/// Operation 3: `GetTask`.
+pub fn A2aV1RequestHandler.tasks_get(
+    handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    task_id: view str,
+    history_length: Option<u32>,
+) -> A2aTask fails { A2aV1Error } {
+    let entry = handler.executor.store.get_task(task_id)?
+    a2a_ensure_task_access(entry, caller)?
+    entry.to_wire_task(history_length, true)
+}
+
+/// Operation 4: `CancelTask`.
+pub fn A2aV1RequestHandler.tasks_cancel(
+    mut handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    task_id: view str,
+) -> A2aTask fails { A2aV1Error } {
+    let entry = handler.executor.store.get_task(task_id)?
+    a2a_ensure_task_access(entry, caller)?
+    if a2a_v1_is_terminal(entry.status.state) {
+        fail .TaskNotCancelable {
+            task_id: task_id.to_owned()
+            current_state: a2a_v1_state_name(entry.status.state).to_owned()
+        }
+    }
+    let _ = handler.executor.transition_state(task_id, .Canceled, .None)?
+    let updated = handler.executor.store.get_task(task_id)?
+    updated.to_wire_task(.None, true)
+}
+
+/// Operation 5: `ListTasks`.
+pub fn A2aV1RequestHandler.tasks_list(
+    handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    params: A2aListTasksParams,
+) -> A2aListTasksResponse {
+    let entries = handler.executor.store.list_tasks(params, caller.user_id_view())
+    let include_artifacts = params.include_artifacts ?? true
+    let wire_tasks: Vec<A2aTask> = []
+    for entry in entries {
+        wire_tasks.push(entry.to_wire_task(params.history_length, include_artifacts))
+    }
+    let total = wire_tasks.len()
+    let page_sz: u32 = params.page_size ?? total.to_u32()
+    A2aListTasksResponse {
+        tasks: wire_tasks
+        next_page_token: ""
+        page_size: page_sz
+        total_size: total
+    }
+}
+
+/// Operation 6: `SubscribeToTask` — refuses terminal tasks with `UnsupportedOperation` (-32004).
+pub fn A2aV1RequestHandler.tasks_subscribe(
+    handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    task_id: view str,
+) -> Vec<A2aStreamResponse> fails { A2aV1Error } {
+    let entry = handler.executor.store.get_task(task_id)?
+    a2a_ensure_task_access(entry, caller)?
+    if a2a_v1_is_terminal(entry.status.state) {
+        fail .UnsupportedOperation { method: "SubscribeToTask" }
+    }
+    let ev = A2aTaskStatusUpdateEvent {
+        task_id: entry.id.clone()
+        context_id: entry.context_id.clone()
+        status: entry.status.clone()
+        final_update: false
+    }
+    [.StatusUpdate { event: ev }]
+}
+
+/// Operation 7: `CreateTaskPushNotificationConfig`.
+pub fn A2aV1RequestHandler.push_config_create(
+    mut handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    task_id: view str,
+    move config: A2aPushNotificationConfig,
+) -> A2aPushNotificationConfig fails { A2aV1Error } {
+    a2a_validate_webhook_url(config.url)?
+    let entry = handler.executor.store.get_task(task_id)?
+    a2a_ensure_task_access(entry, caller)?
+    if config.id.is_empty() {
+        handler.next_config_seq += 1
+        config.id = "push-${handler.next_config_seq}"
+    }
+    config.task_id = task_id.to_owned()
+    let expected = entry.version
+    let out = config.clone()
+    entry.push_configs.push(move config)
+    entry.version = expected + 1
+    handler.executor.store.save_task_if_version(move entry, expected)?
+    out
+}
+
+/// Operation 8: `GetTaskPushNotificationConfig`.
+pub fn A2aV1RequestHandler.push_config_get(
+    handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    task_id: view str,
+    config_id: view str,
+) -> A2aPushNotificationConfig fails { A2aV1Error } {
+    let entry = handler.executor.store.get_task(task_id)?
+    a2a_ensure_task_access(entry, caller)?
+    for cfg in entry.push_configs {
+        if cfg.id == config_id {
+            return cfg.clone()
+        }
+    }
+    fail .TaskNotFound { task_id: "${task_id}/pushNotificationConfigs/${config_id}" }
+}
+
+/// Operation 9: `ListTaskPushNotificationConfigs`.
+pub fn A2aV1RequestHandler.push_config_list(
+    handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    task_id: view str,
+) -> Vec<A2aPushNotificationConfig> fails { A2aV1Error } {
+    let entry = handler.executor.store.get_task(task_id)?
+    a2a_ensure_task_access(entry, caller)?
+    entry.push_configs.clone()
+}
+
+/// Operation 10: `DeleteTaskPushNotificationConfig`.
+pub fn A2aV1RequestHandler.push_config_delete(
+    mut handler: A2aV1RequestHandler,
+    caller: AuthenticatedCaller,
+    task_id: view str,
+    config_id: view str,
+) -> () fails { A2aV1Error } {
+    let entry = handler.executor.store.get_task(task_id)?
+    a2a_ensure_task_access(entry, caller)?
+    let remaining: Vec<A2aPushNotificationConfig> = []
+    let removed = false
+    for cfg in entry.push_configs {
+        if cfg.id == config_id {
+            removed = true
+        } else {
+            remaining.push(cfg.clone())
+        }
+    }
+    if !removed {
+        fail .TaskNotFound { task_id: "${task_id}/pushNotificationConfigs/${config_id}" }
+    }
+    let expected = entry.version
+    entry.push_configs = remaining
+    entry.version = expected + 1
+    handler.executor.store.save_task_if_version(move entry, expected)?
+    ()
+}
+
+/// Operation 11: `GetExtendedAgentCard`.
+pub fn A2aV1RequestHandler.get_extended_agent_card(
+    handler: A2aV1RequestHandler,
+) -> A2aV1AgentCard fails { A2aV1Error } {
+    match handler.extended_card {
+        .Some(card) => card.clone()
+        .None => fail .ExtendedAgentCardNotConfigured
+    }
+}
+
+priv fn a2a_jsonrpc_envelope_error(id: badk_core.JsonValue, code: i32, message: view str, reason: view str, detail: view str) -> A2aHttpReply {
+    let info = badk_core.JsonValue.from_list([
+        badk_core.JsonValue.from_entries(
+            ["@type", "reason", "domain", "metadata"],
+            [
+                badk_core.JsonValue.from_str("type.googleapis.com/google.rpc.ErrorInfo"),
+                badk_core.JsonValue.from_str(reason),
+                badk_core.JsonValue.from_str("a2a-protocol.org"),
+                badk_core.JsonValue.from_entries(["message"], [badk_core.JsonValue.from_str(detail)]),
+            ],
+        ),
+    ])
+    let err_obj = badk_core.JsonValue.from_entries(
+        ["code", "message", "data"],
+        [badk_core.JsonValue.from_i64(code.to_i64()), badk_core.JsonValue.from_str(message), info],
+    )
+    let resp = badk_core.JsonValue.from_entries(
+        ["jsonrpc", "id", "error"],
+        [badk_core.JsonValue.from_str("2.0"), id.clone(), err_obj],
+    )
+    A2aHttpReply { status: 200, content_type: "application/json", body: resp.encode(), is_sse: false, headers: [] }
+}
+
+priv fn a2a_jsonrpc_ok(id: badk_core.JsonValue, move result: badk_core.JsonValue, version_hdr: view str) -> A2aHttpReply {
+    let resp = badk_core.JsonValue.from_entries(
+        ["jsonrpc", "id", "result"],
+        [badk_core.JsonValue.from_str("2.0"), id.clone(), result],
+    )
+    A2aHttpReply {
+        status: 200
+        content_type: "application/json"
+        body: resp.encode()
+        is_sse: false
+        headers: [SecHeader { name: "A2A-Version", value: version_hdr.to_owned() }]
+    }
+}
+
+priv fn a2a_jsonrpc_err(id: badk_core.JsonValue, err: A2aV1Error, version_hdr: Option<view str>) -> A2aHttpReply {
+    let hdrs: Vec<SecHeader> = match version_hdr {
+        .Some(v) => [SecHeader { name: "A2A-Version", value: v.to_owned() }]
+        .None => []
+    }
+    A2aHttpReply {
+        status: 200
+        content_type: "application/json"
+        body: err.to_jsonrpc_response(id).encode()
+        is_sse: false
+        headers: hdrs
+    }
+}
+
+priv fn a2a_jsonrpc_sse_events(id: badk_core.JsonValue, events: Vec<A2aStreamResponse>, version_hdr: view str) -> A2aHttpReply {
+    let body: str = ""
+    for ev in events {
+        let env = badk_core.JsonValue.from_entries(
+            ["jsonrpc", "id", "result"],
+            [badk_core.JsonValue.from_str("2.0"), id.clone(), ev.to_json_value()],
+        )
+        body.push("data: ")
+        body.push(env.encode())
+        body.push("\n\n")
+    }
+    A2aHttpReply {
+        status: 200
+        content_type: "text/event-stream"
+        body
+        is_sse: true
+        headers: [
+            SecHeader { name: "A2A-Version", value: version_hdr.to_owned() },
+            SecHeader { name: "X-Accel-Buffering", value: "no" },
+        ]
+    }
+}
+
+priv fn a2a_extract_message_from_params(params: badk_core.JsonValue) -> A2aMessage fails { A2aV1Error } {
+    let target = params.get_cloned("message") ?? params.clone()
+    let res = try A2aMessage.from_json_value(target)
+    match res {
+        .Ok(m) => m
+        .Err(e) => fail .InvalidParams { message: e.message }
+    }
+}
+
+priv fn a2a_extract_history_length(params: badk_core.JsonValue) -> Option<u32> {
+    if params.get_cloned("historyLength") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return .Some(n.to_u32())
+        }
+    }
+    if params.get_cloned("configuration") is .Some(cfg) {
+        if cfg.get_cloned("historyLength") is .Some(v) {
+            if v.as_u64() is .Some(n) {
+                return .Some(n.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+/// Dispatches an A2A v1.0.0 JSON-RPC 2.0 request (with §3.6 version negotiation, §3.2.4 required extensions,
+/// HTTP 200 error framing, and all 11 protocol methods).
+pub fn a2a_v1_dispatch_jsonrpc(
+    mut handler: A2aV1RequestHandler,
+    method: view str,
+    raw_target: view str,
+    headers: Vec<SecHeader>,
+    body: view str,
+    caller: AuthenticatedCaller,
+) -> A2aHttpReply {
+    if method != "POST" {
+        return a2a_jsonrpc_envelope_error(
+            badk_core.JsonValue.null(),
+            -32600,
+            "Request payload validation error",
+            "INVALID_REQUEST",
+            "JSON-RPC requests are sent with POST",
+        )
+    }
+    let parsed_val = match (try badk_core.JsonValue.parse(body)) {
+        .Ok(v) => v
+        .Err(_) => return a2a_jsonrpc_envelope_error(
+            badk_core.JsonValue.null(),
+            -32700,
+            "Invalid JSON payload",
+            "JSON_PARSE",
+            "invalid JSON syntax",
+        )
+    }
+    if !parsed_val.is_object() {
+        return a2a_jsonrpc_envelope_error(
+            badk_core.JsonValue.null(),
+            -32600,
+            "Request payload validation error",
+            "INVALID_REQUEST",
+            "the request must be a JSON object",
+        )
+    }
+    let req_id = parsed_val.get_cloned("id") ?? badk_core.JsonValue.null()
+    let ver_req = a2a_extract_requested_version(headers, raw_target)
+    let neg_res = match ver_req {
+        .Some(v) => try a2a_negotiate_version(.Some(v))
+        .None => try a2a_negotiate_version(.None)
+    }
+    let neg_version = match neg_res {
+        .Ok(v) => v
+        .Err(err) => return a2a_jsonrpc_err(req_id, err, .None)
+    }
+
+    let jsonrpc_v = match parsed_val.get_cloned("jsonrpc") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if jsonrpc_v != "2.0" {
+        return a2a_jsonrpc_envelope_error(req_id, -32600, "Request payload validation error", "INVALID_REQUEST", "'jsonrpc' must be '2.0'")
+    }
+    let rpc_method = match parsed_val.get_cloned("method") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if rpc_method.is_empty() {
+        return a2a_jsonrpc_envelope_error(req_id, -32600, "Request payload validation error", "INVALID_REQUEST", "'method' must not be empty")
+    }
+
+    let requested_exts = A2aRequestedExtensions.from_headers(headers)
+    let ext_res = try handler.require_extensions(requested_exts)
+    if ext_res is .Err(err) {
+        if rpc_method == "SendStreamingMessage" || rpc_method == "SubscribeToTask" {
+            let sse_err = "data: ${err.to_jsonrpc_response(req_id).encode()}\n\n"
+            return A2aHttpReply {
+                status: 200
+                content_type: "text/event-stream"
+                body: sse_err
+                is_sse: true
+                headers: [SecHeader { name: "A2A-Version", value: neg_version }]
+            }
+        }
+        return a2a_jsonrpc_err(req_id, err, .Some(neg_version))
+    }
+
+    let params = parsed_val.get_cloned("params") ?? badk_core.JsonValue.empty_object()
+
+    if rpc_method == "SendMessage" {
+        let msg_res = try a2a_extract_message_from_params(params)
+        let msg = match msg_res { .Ok(m) => m, .Err(e) => return a2a_jsonrpc_err(req_id, e, .Some(neg_version)) }
+        let hist_len = a2a_extract_history_length(params)
+        return match (try handler.message_send(caller, move msg, hist_len)) {
+            .Ok(task) => a2a_jsonrpc_ok(req_id, badk_core.JsonValue.from_entries(["task"], [task.to_json_value(true)]), neg_version)
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .Some(neg_version))
+        }
+    }
+    if rpc_method == "SendStreamingMessage" {
+        let msg_res = try a2a_extract_message_from_params(params)
+        let msg = match msg_res {
+            .Ok(m) => m
+            .Err(e) => {
+                let sse_err = "data: ${e.to_jsonrpc_response(req_id).encode()}\n\n"
+                return A2aHttpReply { status: 200, content_type: "text/event-stream", body: sse_err, is_sse: true, headers: [SecHeader { name: "A2A-Version", value: neg_version }] }
+            }
+        }
+        let hist_len = a2a_extract_history_length(params)
+        return match (try handler.message_stream(caller, move msg, hist_len)) {
+            .Ok(events) => a2a_jsonrpc_sse_events(req_id, events, neg_version)
+            .Err(e) => {
+                let sse_err = "data: ${e.to_jsonrpc_response(req_id).encode()}\n\n"
+                A2aHttpReply { status: 200, content_type: "text/event-stream", body: sse_err, is_sse: true, headers: [SecHeader { name: "A2A-Version", value: neg_version }] }
+            }
+        }
+    }
+    if rpc_method == "GetTask" {
+        let tid = match params.get_cloned("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match params.get_cloned("taskId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        if tid.is_empty() {
+            return a2a_jsonrpc_err(req_id, .InvalidParams { message: "missing 'id'" }, .Some(neg_version))
+        }
+        let hist_len = a2a_extract_history_length(params)
+        return match (try handler.tasks_get(caller, tid, hist_len)) {
+            .Ok(task) => a2a_jsonrpc_ok(req_id, task.to_json_value(true), neg_version)
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .Some(neg_version))
+        }
+    }
+    if rpc_method == "CancelTask" {
+        let tid = match params.get_cloned("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match params.get_cloned("taskId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        if tid.is_empty() {
+            return a2a_jsonrpc_err(req_id, .InvalidParams { message: "missing 'id'" }, .Some(neg_version))
+        }
+        return match (try handler.tasks_cancel(caller, tid)) {
+            .Ok(task) => a2a_jsonrpc_ok(req_id, task.to_json_value(true), neg_version)
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .Some(neg_version))
+        }
+    }
+    if rpc_method == "ListTasks" {
+        let lp = A2aListTasksParams.default()
+        if params.get_cloned("contextId") is .Some(v) { lp.context_id = v.as_str() }
+        if params.get_cloned("status") is .Some(v) {
+            if v.as_str() is .Some(s) { lp.state = A2aV1TaskState.parse(s) }
+        }
+        if params.get_cloned("pageSize") is .Some(v) {
+            if v.as_u64() is .Some(n) { lp.page_size = .Some(n.to_u32()) }
+        }
+        if params.get_cloned("historyLength") is .Some(v) {
+            if v.as_u64() is .Some(n) { lp.history_length = .Some(n.to_u32()) }
+        }
+        if params.get_cloned("includeArtifacts") is .Some(v) { lp.include_artifacts = v.as_bool() }
+        let list_resp = handler.tasks_list(caller, lp)
+        return a2a_jsonrpc_ok(req_id, list_resp.to_json_value(), neg_version)
+    }
+    if rpc_method == "SubscribeToTask" {
+        let tid = match params.get_cloned("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match params.get_cloned("taskId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        if tid.is_empty() {
+            let e: A2aV1Error = .InvalidParams { message: "missing 'id'" }
+            return A2aHttpReply { status: 200, content_type: "text/event-stream", body: "data: ${e.to_jsonrpc_response(req_id).encode()}\n\n", is_sse: true, headers: [SecHeader { name: "A2A-Version", value: neg_version }] }
+        }
+        return match (try handler.tasks_subscribe(caller, tid)) {
+            .Ok(events) => a2a_jsonrpc_sse_events(req_id, events, neg_version)
+            .Err(e) => A2aHttpReply { status: 200, content_type: "text/event-stream", body: "data: ${e.to_jsonrpc_response(req_id).encode()}\n\n", is_sse: true, headers: [SecHeader { name: "A2A-Version", value: neg_version }] }
+        }
+    }
+    if rpc_method == "CreateTaskPushNotificationConfig" {
+        let tid = match params.get_cloned("taskId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let cfg_res = try A2aPushNotificationConfig.from_json_value(params, tid, "")
+        let cfg = match cfg_res { .Ok(c) => c, .Err(e) => return a2a_jsonrpc_err(req_id, .InvalidParams { message: e.message }, .Some(neg_version)) }
+        return match (try handler.push_config_create(caller, tid, move cfg)) {
+            .Ok(created) => a2a_jsonrpc_ok(req_id, created.to_json_value(), neg_version)
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .Some(neg_version))
+        }
+    }
+    if rpc_method == "GetTaskPushNotificationConfig" {
+        let tid = match params.get_cloned("taskId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let cid = match params.get_cloned("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match params.get_cloned("configId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        return match (try handler.push_config_get(caller, tid, cid)) {
+            .Ok(cfg) => a2a_jsonrpc_ok(req_id, cfg.to_json_value(), neg_version)
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .Some(neg_version))
+        }
+    }
+    if rpc_method == "ListTaskPushNotificationConfigs" {
+        let tid = match params.get_cloned("taskId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        return match (try handler.push_config_list(caller, tid)) {
+            .Ok(cfgs) => {
+                let items: Vec<badk_core.JsonValue> = []
+                for c in cfgs { items.push(c.to_json_value()) }
+                a2a_jsonrpc_ok(req_id, badk_core.JsonValue.from_entries(["configs"], [badk_core.JsonValue.from_list(move items)]), neg_version)
+            }
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .Some(neg_version))
+        }
+    }
+    if rpc_method == "DeleteTaskPushNotificationConfig" {
+        let tid = match params.get_cloned("taskId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let cid = match params.get_cloned("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match params.get_cloned("configId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        return match (try handler.push_config_delete(caller, tid, cid)) {
+            .Ok(_) => a2a_jsonrpc_ok(req_id, badk_core.JsonValue.empty_object(), neg_version)
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .Some(neg_version))
+        }
+    }
+    if rpc_method == "GetExtendedAgentCard" {
+        return match (try handler.get_extended_agent_card()) {
+            .Ok(card) => a2a_jsonrpc_ok(req_id, card.to_json_value(), neg_version)
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .Some(neg_version))
+        }
+    }
+    a2a_jsonrpc_err(req_id, .MethodNotFound { method: rpc_method }, .Some(neg_version))
+}
+
+priv fn a2a_rest_err(err: A2aV1Error, version_hdr: Option<view str>) -> A2aHttpReply {
+    let hdrs: Vec<SecHeader> = match version_hdr {
+        .Some(v) => [SecHeader { name: "A2A-Version", value: v.to_owned() }]
+        .None => []
+    }
+    A2aHttpReply {
+        status: err.http_status()
+        content_type: "application/json"
+        body: err.to_http_error_response().encode()
+        is_sse: false
+        headers: hdrs
+    }
+}
+
+priv fn a2a_rest_ok(body_json: badk_core.JsonValue, version_hdr: view str) -> A2aHttpReply {
+    A2aHttpReply {
+        status: 200
+        content_type: "application/a2a+json"
+        body: body_json.encode()
+        is_sse: false
+        headers: [SecHeader { name: "A2A-Version", value: version_hdr.to_owned() }]
+    }
+}
+
+priv fn a2a_rest_sse(events: Vec<A2aStreamResponse>, version_hdr: view str) -> A2aHttpReply {
+    let body: str = ""
+    for ev in events {
+        body.push("data: ")
+        body.push(ev.to_json_value().encode())
+        body.push("\n\n")
+    }
+    A2aHttpReply {
+        status: 200
+        content_type: "text/event-stream"
+        body
+        is_sse: true
+        headers: [
+            SecHeader { name: "A2A-Version", value: version_hdr.to_owned() },
+            SecHeader { name: "X-Accel-Buffering", value: "no" },
+        ]
+    }
+}
+
+/// Dispatches A2A v1.0.0 REST endpoints (`POST /message:send`, `POST /message:stream`,
+/// `GET /tasks`, `GET /tasks/{id}`, `GET/POST /tasks/{id}:subscribe`, `POST /tasks/{id}:cancel`,
+/// `POST /tasks/{id}/cancel`, `POST /tasks/{id}/subscribe`, push config CRUD, `GET /extendedAgentCard`).
+pub fn a2a_v1_dispatch_rest(
+    mut handler: A2aV1RequestHandler,
+    method: view str,
+    raw_target: view str,
+    headers: Vec<SecHeader>,
+    body: view str,
+    caller: AuthenticatedCaller,
+) -> A2aHttpReply {
+    let ver_req = a2a_extract_requested_version(headers, raw_target)
+    let neg_res = match ver_req {
+        .Some(v) => try a2a_negotiate_version(.Some(v))
+        .None => try a2a_negotiate_version(.None)
+    }
+    let neg_version = match neg_res {
+        .Ok(v) => v
+        .Err(err) => return a2a_rest_err(err, .None)
+    }
+    let requested_exts = A2aRequestedExtensions.from_headers(headers)
+    if (try handler.require_extensions(requested_exts)) is .Err(err) {
+        return a2a_rest_err(err, .Some(neg_version))
+    }
+
+    let q_pos = try { raw_target.find("?")? } catch { std.NotFound { .. } => raw_target.len() }
+    let full_path: view str = raw_target[0..q_pos]
+    let query_v: view str = if q_pos + 1 <= raw_target.len() { raw_target[(q_pos + 1)..raw_target.len()] } else { "" }
+    let query_owned = query_v.to_owned()
+    let path: view str = if full_path.starts_with("/v1/") {
+        full_path[3..full_path.len()]
+    } else if full_path.starts_with("/a2a/v1/") {
+        full_path[7..full_path.len()]
+    } else {
+        full_path
+    }
+
+    if method == "POST" && path == "/message:send" {
+        let pval = match (try badk_core.JsonValue.parse(body)) {
+            .Ok(v) => v
+            .Err(_) => return a2a_rest_err(.InvalidParams { message: "invalid JSON body" }, .Some(neg_version))
+        }
+        let msg = match (try a2a_extract_message_from_params(pval)) {
+            .Ok(m) => m
+            .Err(e) => return a2a_rest_err(e, .Some(neg_version))
+        }
+        let hist_len = a2a_extract_history_length(pval)
+        return match (try handler.message_send(caller, move msg, hist_len)) {
+            .Ok(task) => a2a_rest_ok(badk_core.JsonValue.from_entries(["task"], [task.to_json_value(true)]), neg_version)
+            .Err(e) => a2a_rest_err(e, .Some(neg_version))
+        }
+    }
+    if method == "POST" && path == "/message:stream" {
+        let pval = match (try badk_core.JsonValue.parse(body)) {
+            .Ok(v) => v
+            .Err(_) => return a2a_rest_err(.InvalidParams { message: "invalid JSON body" }, .Some(neg_version))
+        }
+        let msg = match (try a2a_extract_message_from_params(pval)) {
+            .Ok(m) => m
+            .Err(e) => return a2a_rest_err(e, .Some(neg_version))
+        }
+        let hist_len = a2a_extract_history_length(pval)
+        return match (try handler.message_stream(caller, move msg, hist_len)) {
+            .Ok(events) => a2a_rest_sse(events, neg_version)
+            .Err(e) => a2a_rest_err(e, .Some(neg_version))
+        }
+    }
+    if method == "GET" && path == "/extendedAgentCard" {
+        return match (try handler.get_extended_agent_card()) {
+            .Ok(card) => a2a_rest_ok(card.to_json_value(), neg_version)
+            .Err(e) => a2a_rest_err(e, .Some(neg_version))
+        }
+    }
+    if method == "GET" && path == "/tasks" {
+        let lp = A2aListTasksParams.default()
+        if !query_owned.is_empty() {
+            for pair in query_owned.split("&") {
+                let eq = try { pair.find("=")? } catch { std.NotFound { .. } => pair.len() }
+                if eq < pair.len() {
+                    let kv: view str = pair[0..eq]
+                    let vv: view str = pair[(eq + 1)..pair.len()]
+                    if kv == "contextId" {
+                        lp.context_id = .Some(vv.to_owned())
+                    } else if kv == "status" {
+                        match A2aV1TaskState.parse(vv) {
+                            .Some(st) => { lp.state = .Some(st) }
+                            .None => return a2a_rest_err(.InvalidParams { message: "unknown task state '${vv}'" }, .Some(neg_version))
+                        }
+                    } else if kv == "pageSize" {
+                        let parsed_n: Option<u64> = try std.num.parse_u64(vv)
+                        if parsed_n is .Some(n) { lp.page_size = .Some(n.to_u32()) }
+                    } else if kv == "historyLength" {
+                        let parsed_n: Option<u64> = try std.num.parse_u64(vv)
+                        if parsed_n is .Some(n) { lp.history_length = .Some(n.to_u32()) }
+                    } else if kv == "includeArtifacts" {
+                        lp.include_artifacts = .Some(vv == "true")
+                    }
+                }
+            }
+        }
+        let resp = handler.tasks_list(caller, lp)
+        return a2a_rest_ok(resp.to_json_value(), neg_version)
+    }
+
+    if path.starts_with("/tasks/") {
+        let rest_v: view str = path[7..path.len()]
+        let rest_owned = rest_v.to_owned()
+        let segs = rest_owned.split("/")
+        if segs.len() == 1 {
+            let seg = segs[0]
+            let colon = try { seg.find(":")? } catch { std.NotFound { .. } => seg.len() }
+            if colon < seg.len() {
+                let tid_v: view str = seg[0..colon]
+                let verb_v: view str = seg[(colon + 1)..seg.len()]
+                if verb_v == "cancel" && method == "POST" {
+                    return match (try handler.tasks_cancel(caller, tid_v)) {
+                        .Ok(task) => a2a_rest_ok(task.to_json_value(true), neg_version)
+                        .Err(e) => a2a_rest_err(e, .Some(neg_version))
+                    }
+                }
+                if verb_v == "subscribe" && (method == "GET" || method == "POST") {
+                    return match (try handler.tasks_subscribe(caller, tid_v)) {
+                        .Ok(events) => a2a_rest_sse(events, neg_version)
+                        .Err(e) => a2a_rest_err(e, .Some(neg_version))
+                    }
+                }
+                return a2a_rest_err(.MethodNotFound { method: "${method} /tasks/${seg}" }, .Some(neg_version))
+            }
+            if method == "GET" {
+                let hist_len: Option<u32> = .None
+                if !query_owned.is_empty() {
+                    for pair in query_owned.split("&") {
+                        if pair.starts_with("historyLength=") {
+                            let vv: view str = pair[14..pair.len()]
+                            let parsed_n: Option<u64> = try std.num.parse_u64(vv)
+                            if parsed_n is .Some(n) { hist_len = .Some(n.to_u32()) }
+                        }
+                    }
+                }
+                return match (try handler.tasks_get(caller, seg, hist_len)) {
+                    .Ok(task) => a2a_rest_ok(task.to_json_value(true), neg_version)
+                    .Err(e) => a2a_rest_err(e, .Some(neg_version))
+                }
+            }
+            return a2a_rest_err(.MethodNotFound { method: "${method} /tasks/${seg}" }, .Some(neg_version))
+        }
+        if segs.len() == 2 {
+            let tid = segs[0]
+            let sub = segs[1]
+            if sub == "cancel" && method == "POST" {
+                return match (try handler.tasks_cancel(caller, tid)) {
+                    .Ok(task) => a2a_rest_ok(task.to_json_value(true), neg_version)
+                    .Err(e) => a2a_rest_err(e, .Some(neg_version))
+                }
+            }
+            if sub == "subscribe" && (method == "POST" || method == "GET") {
+                return match (try handler.tasks_subscribe(caller, tid)) {
+                    .Ok(events) => a2a_rest_sse(events, neg_version)
+                    .Err(e) => a2a_rest_err(e, .Some(neg_version))
+                }
+            }
+            if sub == "pushNotificationConfigs" {
+                if method == "POST" {
+                    let pv = match (try badk_core.JsonValue.parse(body)) {
+                        .Ok(v) => v
+                        .Err(_) => return a2a_rest_err(.InvalidParams { message: "invalid push config JSON" }, .Some(neg_version))
+                    }
+                    let cfg = match (try A2aPushNotificationConfig.from_json_value(pv, tid, "")) {
+                        .Ok(c) => c
+                        .Err(e) => return a2a_rest_err(.InvalidParams { message: e.message }, .Some(neg_version))
+                    }
+                    return match (try handler.push_config_create(caller, tid, move cfg)) {
+                        .Ok(created) => a2a_rest_ok(created.to_json_value(), neg_version)
+                        .Err(e) => a2a_rest_err(e, .Some(neg_version))
+                    }
+                }
+                if method == "GET" {
+                    return match (try handler.push_config_list(caller, tid)) {
+                        .Ok(cfgs) => {
+                            let items: Vec<badk_core.JsonValue> = []
+                            for c in cfgs { items.push(c.to_json_value()) }
+                            a2a_rest_ok(badk_core.JsonValue.from_entries(["configs"], [badk_core.JsonValue.from_list(move items)]), neg_version)
+                        }
+                        .Err(e) => a2a_rest_err(e, .Some(neg_version))
+                    }
+                }
+            }
+        }
+        if segs.len() == 3 && segs[1] == "pushNotificationConfigs" {
+            let tid = segs[0]
+            let cid = segs[2]
+            if method == "GET" {
+                return match (try handler.push_config_get(caller, tid, cid)) {
+                    .Ok(cfg) => a2a_rest_ok(cfg.to_json_value(), neg_version)
+                    .Err(e) => a2a_rest_err(e, .Some(neg_version))
+                }
+            }
+            if method == "DELETE" {
+                return match (try handler.push_config_delete(caller, tid, cid)) {
+                    .Ok(_) => A2aHttpReply { status: 204, content_type: "application/a2a+json", body: "", is_sse: false, headers: [SecHeader { name: "A2A-Version", value: neg_version }] }
+                    .Err(e) => a2a_rest_err(e, .Some(neg_version))
+                }
+            }
+        }
+    }
+
+    a2a_rest_err(.MethodNotFound { method: "${method} ${path}" }, .Some(neg_version))
+}
+
+/// Dispatches A2A v0.3 JSON-RPC requests (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`).
+pub fn a2a_v03_dispatch_jsonrpc(
+    mut handler: A2aV1RequestHandler,
+    body: view str,
+    caller: AuthenticatedCaller,
+) -> A2aHttpReply {
+    let parsed_val = match (try badk_core.JsonValue.parse(body)) {
+        .Ok(v) => v
+        .Err(_) => return a2a_jsonrpc_envelope_error(badk_core.JsonValue.null(), -32700, "Parse error", "JSON_PARSE", "invalid JSON")
+    }
+    let req_id = parsed_val.get_cloned("id") ?? badk_core.JsonValue.null()
+    let rpc_method = match parsed_val.get_cloned("method") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let params = parsed_val.get_cloned("params") ?? badk_core.JsonValue.empty_object()
+
+    if rpc_method == A2A_V03_MESSAGE_SEND {
+        let msg = match (try a2a_extract_message_from_params(params)) {
+            .Ok(m) => m
+            .Err(e) => return a2a_jsonrpc_err(req_id, e, .None)
+        }
+        return match (try handler.message_send(caller, move msg, .None)) {
+            .Ok(task) => a2a_jsonrpc_ok(req_id, task.to_json_value(false), "0.3")
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .None)
+        }
+    }
+    if rpc_method == A2A_V03_MESSAGE_STREAM {
+        let msg = match (try a2a_extract_message_from_params(params)) {
+            .Ok(m) => m
+            .Err(e) => return a2a_jsonrpc_err(req_id, e, .None)
+        }
+        return match (try handler.message_stream(caller, move msg, .None)) {
+            .Ok(events) => a2a_jsonrpc_sse_events(req_id, events, "0.3")
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .None)
+        }
+    }
+    if rpc_method == A2A_V03_TASKS_GET {
+        let tid = match params.get_cloned("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match params.get_cloned("taskId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        let hist_len = a2a_extract_history_length(params)
+        return match (try handler.tasks_get(caller, tid, hist_len)) {
+            .Ok(task) => a2a_jsonrpc_ok(req_id, task.to_json_value(false), "0.3")
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .None)
+        }
+    }
+    if rpc_method == A2A_V03_TASKS_CANCEL {
+        let tid = match params.get_cloned("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match params.get_cloned("taskId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        return match (try handler.tasks_cancel(caller, tid)) {
+            .Ok(task) => a2a_jsonrpc_ok(req_id, task.to_json_value(false), "0.3")
+            .Err(e) => a2a_jsonrpc_err(req_id, e, .None)
+        }
+    }
+    a2a_jsonrpc_err(req_id, .MethodNotFound { method: rpc_method }, .None)
+}
+
+/// Convenience builder for configuring an A2A server (`a2a/convenience.rs` parity).
+@derive(Eq)
+pub struct A2aServerBuilder {
+    pub agent_name: str
+    pub agent_description: str
+    pub bind_addr: str
+    pub card_url: str
+    pub card_version: str
+    pub streaming: bool
+    pub push_notifications: bool
+    pub security: SecurityConfig
+    pub skills: Vec<A2aV1AgentSkill>
+}
+
+/// Creates a new `A2aServerBuilder` defaulting to loopback `127.0.0.1:8080`, streaming enabled.
+pub fn A2aServerBuilder.new(agent_name: view str, agent_description: view str) -> A2aServerBuilder {
+    A2aServerBuilder {
+        agent_name: agent_name.to_owned()
+        agent_description: agent_description.to_owned()
+        bind_addr: "127.0.0.1:8080"
+        card_url: "http://127.0.0.1:8080"
+        card_version: "1.0.0"
+        streaming: true
+        push_notifications: false
+        security: SecurityConfig.default()
+        skills: []
+    }
+}
+
+/// Sets the bind address.
+pub fn A2aServerBuilder.with_bind_addr(move b: A2aServerBuilder, addr: view str) -> A2aServerBuilder {
+    b.bind_addr = addr.to_owned()
+    b
+}
+
+/// Sets the advertised AgentCard URL.
+pub fn A2aServerBuilder.with_card_url(move b: A2aServerBuilder, url: view str) -> A2aServerBuilder {
+    b.card_url = url.to_owned()
+    b
+}
+
+/// Sets the advertised AgentCard version.
+pub fn A2aServerBuilder.with_card_version(move b: A2aServerBuilder, version: view str) -> A2aServerBuilder {
+    b.card_version = version.to_owned()
+    b
+}
+
+/// Enables or disables streaming capability advertisement.
+pub fn A2aServerBuilder.with_streaming(move b: A2aServerBuilder, enabled: bool) -> A2aServerBuilder {
+    b.streaming = enabled
+    b
+}
+
+/// Enables or disables push notification capability advertisement.
+pub fn A2aServerBuilder.with_push_notifications(move b: A2aServerBuilder, enabled: bool) -> A2aServerBuilder {
+    b.push_notifications = enabled
+    b
+}
+
+/// Appends skills derived from a `badk_skill.SkillIndex`.
+pub fn A2aServerBuilder.with_skill_index(move b: A2aServerBuilder, index: badk_skill.SkillIndex) -> A2aServerBuilder {
+    for sk in a2a_agent_skills_from_index(index) {
+        b.skills.push(sk.clone())
+    }
+    b
+}
+
+/// Builds an `A2aV1RequestHandler` ready to serve A2A v1.0 & v0.3 requests.
+pub fn A2aServerBuilder.build_handler(move b: A2aServerBuilder) -> A2aV1RequestHandler fails { badk_core.AdkError } {
+    if b.agent_name.trim().is_empty() {
+        fail badk_core.AdkError.invalid_input(.Server, "a2a.builder.empty_name", "AgentCard requires a non-empty 'name'")
+    }
+    if b.card_url.trim().is_empty() {
+        fail badk_core.AdkError.invalid_input(.Server, "a2a.builder.empty_url", "AgentCard requires a non-empty 'url'")
+    }
+    let caps = A2aAgentCapabilities {
+        streaming: b.streaming
+        push_notifications: b.push_notifications
+        state_transition_history: true
+        extended_agent_card: false
+        extensions: []
+    }
+    let card = a2a_build_v1_agent_card(
+        A2aCardMetadata {
+            name: b.agent_name
+            description: b.agent_description
+            url: b.card_url
+            version: b.card_version
+        },
+        move b.skills,
+        move caps,
+    )
+    A2aV1RequestHandler.new(move card)
+}
+
+/// Lightweight A2A client building v1.0 JSON-RPC/REST requests and parsing SSE/JSON responses (`a2a/client.rs` parity).
+@derive(Eq)
+pub struct A2aClient {
+    pub base_url: str
+    pub protocol_version: str
+    pub bearer_token: Option<str>
+}
+
+/// Creates an `A2aClient` targeting `base_url` with A2A protocol version `"1.0"`.
+pub fn A2aClient.new(base_url: view str) -> A2aClient {
+    A2aClient {
+        base_url: base_url.to_owned()
+        protocol_version: "1.0"
+        bearer_token: .None
+    }
+}
+
+/// Attaches a bearer token to outbound requests.
+pub fn A2aClient.with_bearer_token(move client: A2aClient, token: view str) -> A2aClient {
+    client.bearer_token = .Some(token.to_owned())
+    client
+}
+
+/// Builds a JSON-RPC 2.0 `SendMessage` request body string.
+pub fn A2aClient.build_send_message_jsonrpc(client: A2aClient, req_id: u64, msg: A2aMessage) -> str {
+    let _ = client.protocol_version.len()
+    let params = badk_core.JsonValue.from_entries(["message"], [msg.to_json_value(true)])
+    badk_core.JsonValue.from_entries(
+        ["jsonrpc", "id", "method", "params"],
+        [
+            badk_core.JsonValue.from_str("2.0"),
+            badk_core.JsonValue.from_u64(req_id),
+            badk_core.JsonValue.from_str("SendMessage"),
+            params,
+        ],
+    ).encode()
+}
+
+/// Builds standard request headers (`A2A-Version`, optional `Authorization`) for `client`.
+pub fn A2aClient.request_headers(client: A2aClient) -> Vec<SecHeader> {
+    let hdrs: Vec<SecHeader> = [
+        SecHeader { name: "A2A-Version", value: client.protocol_version.clone() },
+        SecHeader { name: "Content-Type", value: "application/json" },
+    ]
+    if client.bearer_token is .Some(tok) {
+        hdrs.push(SecHeader { name: "Authorization", value: "Bearer ${tok}" })
+    }
+    hdrs
+}

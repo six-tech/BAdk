@@ -1,0 +1,689 @@
+/// Signed webhook ingress (`webhooks/ingress.rs`), OpenAI webhook receiver (`webhooks/openai.rs`),
+/// retry/delivery dispatcher, and dead-letter tracking.
+namespace badk_server
+
+/// Largest accepted inbound webhook body in bytes (1 MiB).
+pub const DEFAULT_HOOK_BODY_LIMIT: u64 = 1048576
+
+/// Authentication method configured for a `WebhookHook`.
+@derive(Eq)
+pub enum WebhookAuth {
+    Standard { secrets: Vec<badk_core.WebhookSecret>, tolerance_secs: u64 }
+    Forge { signature: ForgeSignature }
+}
+
+/// Inbound webhook definition mapping verified deliveries onto durable runs (`POST /hooks/{name}`).
+@derive(Eq)
+pub struct WebhookHook {
+    pub name: str
+    pub auth: WebhookAuth
+    pub queue: str
+    pub app_name: str
+    pub target: str
+    pub user_id: str
+    pub session_id: Option<str>
+    pub input_template: Option<badk_core.JsonValue>
+    pub concurrency_key: Option<str>
+    pub on_conflict: badk_core.OnConflict
+    pub max_attempts: u32
+    pub max_pending: Option<u64>
+}
+
+/// Creates a Standard Webhooks authenticated hook.
+pub fn WebhookHook.new(
+    name: view str,
+    move secret: badk_core.WebhookSecret,
+    app_name: view str,
+    target: view str,
+) -> WebhookHook {
+    WebhookHook {
+        name: name.to_owned()
+        auth: .Standard { secrets: [secret], tolerance_secs: badk_core.DEFAULT_WEBHOOK_TOLERANCE_SECS }
+        queue: "default"
+        app_name: app_name.to_owned()
+        target: target.to_owned()
+        user_id: "webhook:${name}"
+        session_id: .None
+        input_template: .None
+        concurrency_key: .None
+        on_conflict: .Enqueue
+        max_attempts: badk_core.DEFAULT_RUN_MAX_ATTEMPTS
+        max_pending: .None
+    }
+}
+
+/// Appends a secondary signing secret for zero-downtime key rotation on a Standard Webhooks hook.
+pub fn WebhookHook.with_rotation_secret(
+    move hook: WebhookHook,
+    move secret: badk_core.WebhookSecret,
+) -> WebhookHook {
+    match hook.auth {
+        .Standard { secrets, tolerance_secs } => {
+            let next = secrets.clone()
+            next.push(move secret)
+            hook.auth = .Standard { secrets: next, tolerance_secs }
+        }
+        .Forge { .. } => {}
+    }
+    hook
+}
+
+/// Sets the timestamp replay tolerance in seconds on a Standard Webhooks hook.
+pub fn WebhookHook.with_tolerance_secs(move hook: WebhookHook, tolerance_secs: u64) -> WebhookHook {
+    match hook.auth {
+        .Standard { secrets, .. } => {
+            hook.auth = .Standard { secrets: secrets.clone(), tolerance_secs }
+        }
+        .Forge { .. } => {}
+    }
+    hook
+}
+
+/// Creates a forge-authenticated hook (GitHub HMAC-SHA256 or GitLab secret token).
+pub fn WebhookHook.forge(
+    name: view str,
+    move signature: ForgeSignature,
+    app_name: view str,
+    target: view str,
+) -> WebhookHook {
+    WebhookHook {
+        name: name.to_owned()
+        auth: .Forge { signature }
+        queue: "default"
+        app_name: app_name.to_owned()
+        target: target.to_owned()
+        user_id: "webhook:${name}"
+        session_id: .None
+        input_template: .None
+        concurrency_key: .None
+        on_conflict: .Enqueue
+        max_attempts: badk_core.DEFAULT_RUN_MAX_ATTEMPTS
+        max_pending: .None
+    }
+}
+
+/// Sets the queue name for enqueued runs.
+pub fn WebhookHook.with_queue(move hook: WebhookHook, queue: view str) -> WebhookHook {
+    hook.queue = queue.to_owned()
+    hook
+}
+
+/// Sets the `userId` template (strict: missing pointer fails with 422).
+pub fn WebhookHook.with_user_id(move hook: WebhookHook, template: view str) -> WebhookHook {
+    hook.user_id = template.to_owned()
+    hook
+}
+
+/// Sets the `sessionId` template (strict: missing pointer fails with 422).
+pub fn WebhookHook.with_session_id(move hook: WebhookHook, template: view str) -> WebhookHook {
+    hook.session_id = .Some(template.to_owned())
+    hook
+}
+
+/// Sets a JSON template rendered against `{"payload", "webhook", "hook"}`.
+pub fn WebhookHook.with_input_template(move hook: WebhookHook, move template: badk_core.JsonValue) -> WebhookHook {
+    hook.input_template = .Some(template)
+    hook
+}
+
+/// Sets the concurrency key template and conflict policy.
+pub fn WebhookHook.with_concurrency_key(
+    move hook: WebhookHook,
+    template: view str,
+    on_conflict: badk_core.OnConflict,
+) -> WebhookHook {
+    hook.concurrency_key = .Some(template.to_owned())
+    hook.on_conflict = on_conflict
+    hook
+}
+
+/// Sets the maximum delivery/execution attempts.
+pub fn WebhookHook.with_max_attempts(move hook: WebhookHook, max_attempts: u32) -> WebhookHook {
+    hook.max_attempts = max_attempts
+    hook
+}
+
+/// Caps the number of unfinished runs created by this hook before returning 429.
+pub fn WebhookHook.with_max_pending(move hook: WebhookHook, max_pending: u64) -> WebhookHook {
+    hook.max_pending = .Some(max_pending)
+    hook
+}
+
+/// Canonical idempotency key for a hook delivery (`hook:{hook}:{webhook_id}`).
+pub fn webhook_idempotency_key(hook_name: view str, webhook_id: view str) -> str {
+    "hook:${hook_name}:${webhook_id}"
+}
+
+/// Resolves an RFC 6901 JSON Pointer (`/a/b/0`) against `root`.
+pub fn wh_json_pointer(root: badk_core.JsonValue, pointer: view str) -> Option<badk_core.JsonValue> {
+    if pointer.is_empty() {
+        return .Some(root.clone())
+    }
+    if !pointer.starts_with("/") {
+        return .None
+    }
+    let rest_v: view str = pointer[1..pointer.len()]
+    let rest_owned = rest_v.to_owned()
+    let cur = root.clone()
+    for raw_seg in rest_owned.split("/") {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~")
+        if cur.is_object() {
+            let next = cur.get_cloned(seg) ?? return .None
+            cur = next
+        } else if cur.is_array() {
+            let idx = try { std.num.parse_u64(seg)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            let next = cur.at_cloned(idx) ?? return .None
+            cur = next
+        } else {
+            return .None
+        }
+    }
+    .Some(cur)
+}
+
+/// Replaces `{{/pointer}}` placeholders in `template`; when `strict` is true, missing/null values fail.
+pub fn wh_render_placeholders(
+    template: view str,
+    context: badk_core.JsonValue,
+    strict: bool,
+) -> str fails { badk_core.AdkError } {
+    let out: str = ""
+    let pos: u64 = 0
+    let n = template.len()
+    while pos < n {
+        let start = try { template.find_from("{{", pos)? } catch { std.NotFound { .. } => n }
+        if start >= n {
+            let tail: view str = template[pos..n]
+            out.push(tail)
+            break
+        }
+        let end = try { template.find_from("}}", start + 2)? } catch { std.NotFound { .. } => n }
+        if end >= n {
+            let tail: view str = template[pos..n]
+            out.push(tail)
+            break
+        }
+        let head: view str = template[pos..start]
+        out.push(head)
+        let ptr_v: view str = template[(start + 2)..end]
+        let ptr = ptr_v.trim()
+        match wh_json_pointer(context, ptr) {
+            .Some(v) => {
+                if v.is_null() {
+                    if strict {
+                        fail badk_core.AdkError.invalid_input(.Server, "hook.mapping_failed", "`${ptr}` is missing from the delivery")
+                    }
+                } else if v.as_str() is .Some(s) {
+                    out.push(s)
+                } else {
+                    out.push(v.encode())
+                }
+            }
+            .None => {
+                if strict {
+                    fail badk_core.AdkError.invalid_input(.Server, "hook.mapping_failed", "`${ptr}` is missing from the delivery")
+                }
+            }
+        }
+        pos = end + 2
+    }
+    out
+}
+
+/// Renders a JSON template recursively against `context`: whole-string `{{/ptr}}` keeps JSON type;
+/// embedded `{{/ptr}}` interpolates as text. Missing values render as `null` or empty text.
+pub fn wh_render_template(template: badk_core.JsonValue, context: badk_core.JsonValue) -> badk_core.JsonValue {
+    match template.inner {
+        .Str { value } => {
+            let trimmed = value.trim()
+            if trimmed.starts_with("{{") && trimmed.ends_with("}}") {
+                let inner_v: view str = trimmed[2..(trimmed.len() - 2)]
+                if !inner_v.contains("{{") {
+                    let ptr = inner_v.trim()
+                    return wh_json_pointer(context, ptr) ?? badk_core.JsonValue.null()
+                }
+            }
+            let rendered = match (try wh_render_placeholders(value, context, false)) {
+                .Ok(r) => r
+                .Err(_) => value.clone()
+            }
+            badk_core.JsonValue.from_str(rendered)
+        }
+        .List { items } => {
+            let out: Vec<badk_core.JsonValue> = []
+            let n = std.buf.len(items)
+            let i: u64 = 0
+            while i < n {
+                out.push(wh_render_template(badk_core.JsonValue.from_raw(std.buf.get(items, i).clone()), context))
+                i += 1
+            }
+            badk_core.JsonValue.from_list(move out)
+        }
+        .Object { keys, values } => {
+            let out_k: Vec<str> = []
+            let out_v: Vec<badk_core.JsonValue> = []
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                out_k.push(std.buf.get(keys, i).clone())
+                out_v.push(wh_render_template(badk_core.JsonValue.from_raw(std.buf.get(values, i).clone()), context))
+                i += 1
+            }
+            badk_core.JsonValue.from_entries(move out_k, move out_v)
+        }
+        _ => template.clone()
+    }
+}
+
+/// Response from `WebhookIngress.receive_at`, including optional `Retry-After` seconds header.
+@derive(Eq)
+pub struct WebhookIngressReply {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+    pub retry_after_secs: Option<u64>
+}
+
+/// Dead-letter record capturing a failed outbound/inbound webhook delivery after retries.
+@derive(Eq)
+pub struct WebhookDeadLetter {
+    pub delivery_id: str
+    pub hook_name: str
+    pub target_url: str
+    pub attempts: u32
+    pub last_status: Option<u16>
+    pub error_message: str
+    pub payload_json: str
+    pub failed_at_ms: i64
+}
+
+/// Inbound webhook ingress router backed by `badk_core.InMemoryRunStore` and optional kill-switch `GovernanceControl`.
+pub struct WebhookIngress {
+    pub store: badk_core.InMemoryRunStore
+    priv hooks: std.SecureMap<str, WebhookHook>
+    pub governance: Option<badk_core.GovernanceControl>
+    pub retry_after_secs: u64
+    pub body_limit: u64
+    pub dead_letters: Vec<WebhookDeadLetter>
+}
+
+/// Creates a new `WebhookIngress` over `store`.
+pub fn WebhookIngress.new(move store: badk_core.InMemoryRunStore) -> WebhookIngress {
+    let key = std.crypto.SipKey.from_bytes([91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106])
+    WebhookIngress {
+        store
+        hooks: std.SecureMap.with_key(key)
+        governance: .None
+        retry_after_secs: 30
+        body_limit: DEFAULT_HOOK_BODY_LIMIT
+        dead_letters: []
+    }
+}
+
+/// Registers (or replaces) `hook` on `ingress`.
+pub fn WebhookIngress.with_hook(move ingress: WebhookIngress, move hook: WebhookHook) -> WebhookIngress {
+    let name = hook.name.clone()
+    ingress.hooks.insert(name, move hook)
+    ingress
+}
+
+/// Installs a `badk_core.GovernanceControl` kill switch on `ingress`.
+pub fn WebhookIngress.with_governance(
+    move ingress: WebhookIngress,
+    move governance: badk_core.GovernanceControl,
+) -> WebhookIngress {
+    ingress.governance = .Some(governance)
+    ingress
+}
+
+/// Overrides the `Retry-After` seconds sent on 429 and 503 responses.
+pub fn WebhookIngress.with_retry_after_secs(move ingress: WebhookIngress, secs: u64) -> WebhookIngress {
+    ingress.retry_after_secs = if secs == 0 { 1 } else { secs }
+    ingress
+}
+
+/// Overrides the maximum accepted body size in bytes.
+pub fn WebhookIngress.with_body_limit(move ingress: WebhookIngress, limit: u64) -> WebhookIngress {
+    ingress.body_limit = limit
+    ingress
+}
+
+/// Records a dead-letter entry when a delivery cannot be processed or forwarded.
+pub fn WebhookIngress.record_dead_letter(mut ingress: WebhookIngress, move dl: WebhookDeadLetter) {
+    ingress.dead_letters.push(move dl)
+}
+
+priv fn wh_reply(status: u16, body: view str, retry_after: Option<u64>) -> WebhookIngressReply {
+    WebhookIngressReply {
+        status
+        content_type: "application/json"
+        body: body.to_owned()
+        retry_after_secs: retry_after
+    }
+}
+
+priv fn wh_verify_hook_auth(
+    auth: WebhookAuth,
+    headers: Vec<SecHeader>,
+    body: [u8],
+    now_secs: i64,
+) -> badk_core.VerifiedWebhook fails { badk_core.WebhookError } {
+    match auth {
+        .Standard { secrets, tolerance_secs } => {
+            if secrets.is_empty() {
+                fail .InvalidSecret { reason: "no webhook signing secrets configured" }
+            }
+            let verifier = badk_core.WebhookVerifier.new(secrets[0].clone()).with_tolerance_secs(tolerance_secs)
+            let i: u64 = 1
+            while i < secrets.len() {
+                verifier = verifier.with_secret(secrets[i].clone())
+                i += 1
+            }
+            let parsed = badk_core.WebhookHeaders.from_lookup { name => auth_header_lookup(headers, name) }?
+            verifier.verify_at(parsed, body, now_secs)?
+        }
+        .Forge { signature } => {
+            signature.verify_at(headers, body, now_secs * 1000)?
+        }
+    }
+}
+
+/// Processes a `POST /hooks/{hook_name}` delivery at `now_secs`.
+pub fn WebhookIngress.receive_at(
+    mut ingress: WebhookIngress,
+    hook_name: view str,
+    headers: Vec<SecHeader>,
+    body: view str,
+    now_secs: i64,
+) -> WebhookIngressReply {
+    if body.len() > ingress.body_limit {
+        return wh_reply(413, "{\"error\":\"hook.payload_too_large\"}", .None)
+    }
+    let hook = match ingress.hooks.get_cloned(hook_name) {
+        .Some(h) => h
+        .None => return wh_reply(404, "{\"error\":\"hook.not_found\"}", .None)
+    }
+    let body_bytes = std.bytes.of_str(body.to_owned())
+    let ver_res = try wh_verify_hook_auth(hook.auth, headers, body_bytes.view_of(), now_secs)
+    let verified = match ver_res {
+        .Ok(v) => v
+        .Err(_) => return wh_reply(401, "{\"error\":\"unauthorized\"}", .None)
+    }
+    if ingress.governance is .Some(gov) {
+        let gov_res = try gov.check()
+        if gov_res is .Err(err) {
+            let msg = badk_core.JsonValue.from_entries(
+                ["error", "message"],
+                [badk_core.JsonValue.from_str(err.code), badk_core.JsonValue.from_str(err.message)],
+            ).encode()
+            return wh_reply(503, msg, .Some(ingress.retry_after_secs))
+        }
+    }
+
+    let idemp_key = webhook_idempotency_key(hook.name, verified.id)
+    if hook.max_pending is .Some(max_pending) {
+        let prefix = "hook:${hook.name}:"
+        let unfinished = ingress.store.list(badk_core.RunFilter {
+            queue: .Some(hook.queue.clone())
+            app_name: .None
+            user_id: .None
+            session_id: .None
+            concurrency_key: .None
+            states: [.Queued, .Running, .Waiting]
+            limit: .None
+        })
+        let pending_count: u64 = 0
+        for run in unfinished {
+            if run.idempotency_key is .Some(k) {
+                if k == idemp_key {
+                    let dup_body = badk_core.JsonValue.from_entries(
+                        ["runId", "state", "duplicate"],
+                        [
+                            badk_core.JsonValue.from_str(run.run_id),
+                            badk_core.JsonValue.from_str(run.state.as_str_view()),
+                            badk_core.JsonValue.from_bool(true),
+                        ],
+                    ).encode()
+                    return wh_reply(200, dup_body, .None)
+                }
+                if k.starts_with(prefix) {
+                    pending_count += 1
+                }
+            }
+        }
+        if pending_count >= max_pending {
+            let body_429 = badk_core.JsonValue.from_entries(
+                ["error", "message"],
+                [
+                    badk_core.JsonValue.from_str("hook.max_pending"),
+                    badk_core.JsonValue.from_str("hook '${hook.name}' has ${pending_count} unfinished runs (max ${max_pending})"),
+                ],
+            ).encode()
+            return wh_reply(429, body_429, .Some(ingress.retry_after_secs))
+        }
+    }
+
+    let payload = match (try badk_core.JsonValue.parse(body)) {
+        .Ok(p) => p
+        .Err(_) => return wh_reply(422, "{\"error\":\"hook.invalid_body\",\"message\":\"body is not JSON\"}", .None)
+    }
+    let context = badk_core.JsonValue.from_entries(
+        ["payload", "webhook", "hook"],
+        [
+            payload.clone(),
+            badk_core.JsonValue.from_entries(
+                ["id", "timestamp"],
+                [badk_core.JsonValue.from_str(verified.id), badk_core.JsonValue.from_i64(verified.timestamp.millis)],
+            ),
+            badk_core.JsonValue.from_entries(["name"], [badk_core.JsonValue.from_str(hook.name)]),
+        ],
+    )
+
+    let user_res = try wh_render_placeholders(hook.user_id, context, true)
+    let user_id = match user_res {
+        .Ok(u) if !u.trim().is_empty() => u
+        .Ok(_) => return wh_reply(422, "{\"error\":\"hook.mapping_failed\",\"message\":\"userId template rendered empty\"}", .None)
+        .Err(e) => {
+            let b = badk_core.JsonValue.from_entries(["error", "message"], [badk_core.JsonValue.from_str("hook.mapping_failed"), badk_core.JsonValue.from_str(e.message)]).encode()
+            return wh_reply(422, b, .None)
+        }
+    }
+
+    let rendered_input = match hook.input_template {
+        .Some(tpl) => wh_render_template(tpl, context)
+        .None => payload
+    }
+
+    let run_target = badk_core.RunTarget {
+        app_name: hook.app_name.clone()
+        user_id
+        target: hook.target.clone()
+    }
+    let new_run = badk_core.NewRun.new(hook.queue, move run_target, move rendered_input)
+        .with_max_attempts(hook.max_attempts)
+        .with_idempotency_key(idemp_key)
+        .with_service_subject()
+
+    if hook.session_id is .Some(stpl) {
+        let sres = try wh_render_placeholders(stpl, context, true)
+        match sres {
+            .Ok(sid) if !sid.trim().is_empty() => {
+                new_run = new_run.with_session_id(sid)
+            }
+            .Ok(_) => return wh_reply(422, "{\"error\":\"hook.mapping_failed\",\"message\":\"sessionId template rendered empty\"}", .None)
+            .Err(e) => {
+                let b = badk_core.JsonValue.from_entries(["error", "message"], [badk_core.JsonValue.from_str("hook.mapping_failed"), badk_core.JsonValue.from_str(e.message)]).encode()
+                return wh_reply(422, b, .None)
+            }
+        }
+    }
+
+    if hook.concurrency_key is .Some(ctpl) {
+        let cres = try wh_render_placeholders(ctpl, context, true)
+        match cres {
+            .Ok(ck) if !ck.trim().is_empty() => {
+                new_run = new_run.with_concurrency_key(ck, hook.on_conflict)
+            }
+            .Ok(_) => return wh_reply(422, "{\"error\":\"hook.mapping_failed\",\"message\":\"concurrencyKey template rendered empty\"}", .None)
+            .Err(e) => {
+                let b = badk_core.JsonValue.from_entries(["error", "message"], [badk_core.JsonValue.from_str("hook.mapping_failed"), badk_core.JsonValue.from_str(e.message)]).encode()
+                return wh_reply(422, b, .None)
+            }
+        }
+    }
+
+    let enq_res = try ingress.store.enqueue(move new_run)
+    match enq_res {
+        .Ok(.Created { record }) => {
+            let resp = badk_core.JsonValue.from_entries(
+                ["runId", "state", "duplicate"],
+                [
+                    badk_core.JsonValue.from_str(record.run_id),
+                    badk_core.JsonValue.from_str(record.state.as_str_view()),
+                    badk_core.JsonValue.from_bool(false),
+                ],
+            ).encode()
+            wh_reply(202, resp, .None)
+        }
+        .Ok(.Existing { record }) => {
+            let resp = badk_core.JsonValue.from_entries(
+                ["runId", "state", "duplicate"],
+                [
+                    badk_core.JsonValue.from_str(record.run_id),
+                    badk_core.JsonValue.from_str(record.state.as_str_view()),
+                    badk_core.JsonValue.from_bool(true),
+                ],
+            ).encode()
+            wh_reply(200, resp, .None)
+        }
+        .Ok(.Rejected { blocking_run_id }) => {
+            let resp = badk_core.JsonValue.from_entries(
+                ["error", "blockingRunId"],
+                [
+                    badk_core.JsonValue.from_str("hook.concurrency_conflict"),
+                    badk_core.JsonValue.from_str(blocking_run_id),
+                ],
+            ).encode()
+            wh_reply(409, resp, .None)
+        }
+        .Err(err) => {
+            let msg = badk_core.JsonValue.from_entries(
+                ["error", "message"],
+                [badk_core.JsonValue.from_str(err.code), badk_core.JsonValue.from_str(err.message)],
+            ).encode()
+            wh_reply(503, msg, .Some(ingress.retry_after_secs))
+        }
+    }
+}
+
+/// Configuration for the OpenAI Standard Webhooks receiver (`webhooks/openai.rs` parity).
+@derive(Eq)
+pub struct OpenAIWebhookConfig {
+    pub webhook_secret: str
+    pub path: str
+}
+
+impl std.Show for OpenAIWebhookConfig {
+    fn show(cfg: OpenAIWebhookConfig, mut out: str) {
+        out.push("OpenAIWebhookConfig { webhook_secret: [REDACTED], path: \"")
+        out.push(cfg.path)
+        out.push("\" }")
+    }
+}
+
+/// Parsed OpenAI webhook event broadcast to subscribers.
+@derive(Eq)
+pub struct OpenAIWebhookEvent {
+    pub event_type: str
+    pub response_id: str
+    pub response: Option<badk_core.JsonValue>
+    pub error: Option<str>
+}
+
+/// OpenAI webhook receiver with Standard Webhooks verification and replay deduplication.
+pub struct OpenAIWebhookHandler {
+    pub config: OpenAIWebhookConfig
+    pub verifier: badk_core.WebhookVerifier
+    pub seen: badk_core.InMemoryWebhookReplayGuard
+    pub events: Vec<OpenAIWebhookEvent>
+}
+
+/// Creates a new `OpenAIWebhookHandler` validating `config.webhook_secret` as `whsec_`/base64.
+pub fn OpenAIWebhookHandler.new(move config: OpenAIWebhookConfig) -> OpenAIWebhookHandler fails { badk_core.WebhookError } {
+    let secret = badk_core.WebhookSecret.from_base64(config.webhook_secret)?
+    OpenAIWebhookHandler {
+        config
+        verifier: badk_core.WebhookVerifier.new(move secret)
+        seen: badk_core.InMemoryWebhookReplayGuard.new()
+        events: []
+    }
+}
+
+/// Handles an inbound OpenAI webhook POST at `now_secs`, returning HTTP 200, 400, or 401.
+pub fn OpenAIWebhookHandler.handle_at(
+    mut handler: OpenAIWebhookHandler,
+    headers: Vec<SecHeader>,
+    body: view str,
+    now_secs: i64,
+) -> u16 {
+    let body_bytes = std.bytes.of_str(body.to_owned())
+    let hdr_res = try badk_core.WebhookHeaders.from_lookup { name => auth_header_lookup(headers, name) }
+    let parsed_hdrs = match hdr_res {
+        .Ok(h) => h
+        .Err(_) => return 401
+    }
+    let ver_res = try handler.verifier.verify_at(parsed_hdrs, body_bytes.view_of(), now_secs)
+    let verified = match ver_res {
+        .Ok(v) => v
+        .Err(_) => return 401
+    }
+    let payload = match (try badk_core.JsonValue.parse(body)) {
+        .Ok(p) => p
+        .Err(_) => return 400
+    }
+    let type_v = match payload.get_cloned("type") {
+        .Some(v) => v
+        .None => return 400
+    }
+    let event_type = match type_v.as_str() {
+        .Some(s) => s
+        .None => return 400
+    }
+    let response_opt = payload.get_cloned("response")
+    let response_id: str = match response_opt {
+        .Some(r) => match r.get_cloned("id") {
+            .Some(iv) => iv.as_str() ?? ""
+            .None => match payload.get_cloned("response_id") {
+                .Some(rv) => rv.as_str() ?? ""
+                .None => ""
+            }
+        }
+        .None => match payload.get_cloned("response_id") {
+            .Some(rv) => rv.as_str() ?? ""
+            .None => ""
+        }
+    }
+    let error_opt: Option<str> = match payload.get_cloned("error") {
+        .Some(ev) => .Some(ev.encode())
+        .None => match response_opt {
+            .Some(r) => match r.get_cloned("error") {
+                .Some(ev) => .Some(ev.encode())
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    let window_secs = badk_core.replay_window_secs(handler.verifier.tolerance_secs()).to_i64()
+    let keep_until = badk_core.UtcTimestamp { millis: (now_secs + window_secs) * 1000 }
+    let now_ts = badk_core.UtcTimestamp { millis: now_secs * 1000 }
+    if !handler.seen.record_at(verified.id, keep_until, now_ts) {
+        return 200
+    }
+    handler.events.push(OpenAIWebhookEvent {
+        event_type
+        response_id
+        response: response_opt
+        error: error_opt
+    })
+    200
+}

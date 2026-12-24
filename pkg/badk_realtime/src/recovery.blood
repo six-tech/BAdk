@@ -1,0 +1,758 @@
+/// Bounded session recovery policy, pure supervisor state machine (`SupervisorCore`),
+/// and provider hooks (`GeminiLiveRecovery`, `LiveSidebandRecovery`).
+namespace badk_realtime
+
+/// Default recovery attempts after one transport loss.
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3
+/// Default total recoveries over the life of one supervised session.
+pub const DEFAULT_MAX_RECOVERIES: u32 = 16
+/// Default initial backoff in milliseconds.
+pub const DEFAULT_INITIAL_BACKOFF_MS: u64 = 250
+/// Default backoff ceiling in milliseconds.
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 5000
+/// Default timeout for one recovery attempt in milliseconds.
+pub const DEFAULT_ATTEMPT_TIMEOUT_MS: u64 = 15000
+/// Default close/detach timeout in milliseconds.
+pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 2000
+/// Default forwarded write timeout in milliseconds.
+pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 10000
+/// Default maximum queued control writes during reconnection.
+pub const DEFAULT_MAX_QUEUED_WRITES: u64 = 64
+/// Maximum tool calls remembered in the supervisor call ledger.
+pub const CALL_MEMORY: u64 = 128
+
+/// Bounded recovery policy configuration (`recovery/policy.rs` parity).
+@derive(Copy, Eq)
+pub struct RecoveryPolicy {
+    pub max_attempts: u32
+    pub max_recoveries: u32
+    pub initial_backoff_ms: u64
+    pub max_backoff_ms: u64
+    pub attempt_timeout_ms: u64
+    pub close_timeout_ms: u64
+    pub write_timeout_ms: u64
+    pub max_queued_writes: u64
+}
+
+/// Returns the default `RecoveryPolicy`.
+pub fn RecoveryPolicy.default() -> RecoveryPolicy {
+    RecoveryPolicy {
+        max_attempts: DEFAULT_MAX_ATTEMPTS
+        max_recoveries: DEFAULT_MAX_RECOVERIES
+        initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS
+        max_backoff_ms: DEFAULT_MAX_BACKOFF_MS
+        attempt_timeout_ms: DEFAULT_ATTEMPT_TIMEOUT_MS
+        close_timeout_ms: DEFAULT_CLOSE_TIMEOUT_MS
+        write_timeout_ms: DEFAULT_WRITE_TIMEOUT_MS
+        max_queued_writes: DEFAULT_MAX_QUEUED_WRITES
+    }
+}
+
+/// Sets `max_attempts`.
+pub fn RecoveryPolicy.with_max_attempts(move p: RecoveryPolicy, attempts: u32) -> RecoveryPolicy {
+    p.max_attempts = attempts
+    p
+}
+
+/// Sets `max_recoveries`.
+pub fn RecoveryPolicy.with_max_recoveries(move p: RecoveryPolicy, recoveries: u32) -> RecoveryPolicy {
+    p.max_recoveries = recoveries
+    p
+}
+
+/// Sets initial backoff and ceiling (ceiling raised to initial if lower).
+pub fn RecoveryPolicy.with_backoff_ms(move p: RecoveryPolicy, initial_ms: u64, ceiling_ms: u64) -> RecoveryPolicy {
+    p.initial_backoff_ms = initial_ms
+    p.max_backoff_ms = std.num.max(ceiling_ms, initial_ms)
+    p
+}
+
+/// Sets `max_queued_writes` (clamped to at least 1).
+pub fn RecoveryPolicy.with_max_queued_writes(move p: RecoveryPolicy, writes: u64) -> RecoveryPolicy {
+    p.max_queued_writes = if writes == 0 { 1 } else { writes }
+    p
+}
+
+/// Exponential backoff in milliseconds for 1-based `attempt`, capped at `max_backoff_ms`.
+pub fn RecoveryPolicy.backoff_ms(p: RecoveryPolicy, attempt: u32) -> u64 {
+    let doublings: u32 = if attempt <= 1 { 0 } else { std.num.min(attempt - 1, 31) }
+    let mult: u64 = 1u64 << doublings.to_u64()
+    if p.initial_backoff_ms == 0 {
+        return 0
+    }
+    let max_before_ovf = std.u64.MAX / mult
+    let doubled = if p.initial_backoff_ms >= max_before_ovf { std.u64.MAX } else { p.initial_backoff_ms * mult }
+    std.num.min(doubled, p.max_backoff_ms)
+}
+
+/// Applies decorrelated half-to-full jitter to `delay_ms` using caller-supplied `random`.
+pub fn recovery_jittered_ms(delay_ms: u64, random: u64) -> u64 {
+    let half = delay_ms / 2
+    let spread = delay_ms - half
+    if spread == 0 {
+        return delay_ms
+    }
+    half + (random % (spread + 1))
+}
+
+/// How one generation of a supervised session ended.
+@derive(Eq)
+pub enum SessionEnd {
+    Closed { reason: Option<DisconnectReason> }
+    Error { error: RealtimeError }
+}
+
+/// Classification decision returned by a recovery hook.
+@derive(Copy, Eq, Hash)
+pub enum RecoveryDecision {
+    Recover
+    Terminal
+}
+
+/// Signal observed from a server event (e.g. Gemini Live `goAway`).
+@derive(Copy, Eq, Hash)
+pub enum RecoverySignal {
+    RotationRequested { time_left_ms: Option<u64> }
+}
+
+/// Reason a replacement generation is being opened.
+@derive(Copy, Eq, Hash)
+pub enum RecoveryCause {
+    TransportLost
+    Rotation
+}
+
+/// Wire/metric name for `RecoveryCause`.
+pub fn RecoveryCause.as_str_view(c: RecoveryCause) -> view str {
+    match c {
+        .TransportLost => "transport_lost"
+        .Rotation => "rotation"
+    }
+}
+
+/// Phase of one supervised generation.
+@derive(Copy, Eq, Hash)
+pub enum GenerationPhase {
+    Open
+    GracefulEndPending
+    GracefulEnded
+    Failed
+}
+
+/// Returns true if the generation phase is terminal (`GracefulEnded` or `Failed`).
+pub fn GenerationPhase.is_terminal(p: GenerationPhase) -> bool {
+    p == .GracefulEnded || p == .Failed
+}
+
+/// Returns true if writes reach the provider (`Open`).
+pub fn GenerationPhase.admits_writes(p: GenerationPhase) -> bool {
+    p == .Open
+}
+
+/// Fixed diagnostic name of `GenerationPhase`.
+pub fn GenerationPhase.as_str_view(p: GenerationPhase) -> view str {
+    match p {
+        .Open => "open"
+        .GracefulEndPending => "graceful_end_pending"
+        .GracefulEnded => "graceful_ended"
+        .Failed => "failed"
+    }
+}
+
+/// Final outcome once a supervisor stops.
+@derive(Copy, Eq, Hash)
+pub enum RecoveryOutcome {
+    Closed
+    Terminal
+    Exhausted
+    Frozen
+    CallsInFlight
+}
+
+/// Fixed diagnostic name of `RecoveryOutcome`.
+pub fn RecoveryOutcome.as_str_view(o: RecoveryOutcome) -> view str {
+    match o {
+        .Closed => "closed"
+        .Terminal => "terminal"
+        .Exhausted => "exhausted"
+        .Frozen => "frozen"
+        .CallsInFlight => "calls_in_flight"
+    }
+}
+
+/// Internal recovery activity state.
+@derive(Copy, Eq, Hash)
+pub enum SupervisorActivity {
+    Idle
+    Recovering { attempt: u32 }
+    RotationPlanned
+    Rotating
+    Stopped { outcome: RecoveryOutcome }
+}
+
+/// Event applied to `SupervisorCore`.
+@derive(Eq)
+pub enum SupervisorInput {
+    ReaderEnded { generation: u64, decision: RecoveryDecision }
+    GracefulEndRequested
+    GracefulEndCompleted { generation: u64 }
+    GracefulEndAborted { generation: u64 }
+    RotationRequested
+    RotationDetached
+    AttemptFailed { decision: RecoveryDecision }
+    CandidateReady
+    Frozen
+    Activity
+    ResponseDone
+    CallAnswered { call_id: str, output: badk_core.JsonValue }
+}
+
+/// Side-effect command returned by `SupervisorCore.apply`.
+@derive(Copy, Eq)
+pub enum SupervisorEffect {
+    BroadcastGeneration { generation: u64, phase: GenerationPhase, epoch: u64 }
+    StartAttempt { attempt: u32, delay_ms: u64 }
+    StartRotation
+    InstallCandidate { generation: u64, retired: u64 }
+    CloseSessionBackground { generation: u64 }
+    CloseSessionBlocking { generation: u64 }
+    RetireCandidate
+    CancelPlanned
+    Stop { outcome: RecoveryOutcome }
+}
+
+/// Kind of write submitted to a supervised session.
+@derive(Copy, Eq, Hash)
+pub enum WriteKind {
+    Control
+    Media
+}
+
+/// Admission decision for an outbound write.
+@derive(Copy, Eq, Hash)
+pub enum WriteAdmission {
+    Forward
+    Queue
+    Drop
+    Refuse
+}
+
+/// Admission decision for a tool call delivered by the provider.
+@derive(Eq)
+pub enum CallAdmission {
+    Deliver
+    Duplicate
+    Reanswer { output: badk_core.JsonValue }
+}
+
+priv enum CallRecordState {
+    InFlight
+    Answered { output: badk_core.JsonValue }
+}
+
+priv struct CallLedgerEntry {
+    priv call_id: str
+    priv state: CallRecordState
+}
+
+/// Bounded ledger of tool calls (`CALL_MEMORY = 128`), evicting oldest answered calls first.
+pub struct CallLedger {
+    priv entries: Vec<CallLedgerEntry>
+}
+
+/// Constructs an empty `CallLedger`.
+pub fn CallLedger.new() -> CallLedger {
+    CallLedger { entries: [] }
+}
+
+priv fn CallLedger.find_idx(l: CallLedger, call_id: view str) -> Option<u64> {
+    let i: u64 = 0
+    while i < l.entries.len() {
+        if l.entries[i].call_id == call_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn CallLedger.insert_bounded(mut l: CallLedger, call_id: view str, move state: CallRecordState) {
+    if l.entries.len() >= CALL_MEMORY {
+        let evict_idx: u64 = 0
+        let i: u64 = 0
+        while i < l.entries.len() {
+            if l.entries[i].state is .Answered { .. } {
+                evict_idx = i
+                break
+            }
+            i += 1
+        }
+        let kept: Vec<CallLedgerEntry> = Vec.with_capacity(l.entries.len())
+        let old = std.mem.take(mut l.entries)
+        let k: u64 = 0
+        for e in old {
+            if k != evict_idx {
+                kept.push(e.clone())
+            }
+            k += 1
+        }
+        l.entries = move kept
+    }
+    l.entries.push(CallLedgerEntry { call_id: call_id.to_owned(), state })
+}
+
+/// Admits a provider tool call, suppressing in-flight duplicates and re-answering already-settled calls.
+pub fn CallLedger.admit(mut l: CallLedger, call_id: view str) -> CallAdmission {
+    if call_id.is_empty() {
+        return .Deliver
+    }
+    if l.find_idx(call_id) is .Some(idx) {
+        match l.entries[idx].state {
+            .InFlight => return .Duplicate
+            .Answered { output } => return .Reanswer { output: output.clone() }
+        }
+    }
+    l.insert_bounded(call_id, .InFlight)
+    .Deliver
+}
+
+/// Records the settled output of `call_id`.
+pub fn CallLedger.answer(mut l: CallLedger, call_id: view str, move output: badk_core.JsonValue) {
+    if call_id.is_empty() {
+        return
+    }
+    if l.find_idx(call_id) is .Some(idx) {
+        l.entries[idx].state = .Answered { output }
+    } else {
+        l.insert_bounded(call_id, .Answered { output })
+    }
+}
+
+/// Returns the number of currently in-flight calls.
+pub fn CallLedger.in_flight(l: CallLedger) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < l.entries.len() {
+        if l.entries[i].state is .InFlight {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Total entries remembered in the ledger.
+pub fn CallLedger.len(l: CallLedger) -> u64 {
+    l.entries.len()
+}
+
+/// Pure, synchronous state machine for `RecoverySupervisor` (`recovery/machine.rs` parity).
+pub struct SupervisorCore {
+    pub policy: RecoveryPolicy
+    pub preserves_calls: bool
+    pub generation: u64
+    pub epoch: u64
+    pub phase: GenerationPhase
+    pub activity: SupervisorActivity
+    pub recoveries: u32
+    priv planned: bool
+    priv deferrals: u32
+    priv active: bool
+    pub calls: CallLedger
+}
+
+/// Constructs a `SupervisorCore` starting at `first_generation` in `.Open` phase.
+pub fn SupervisorCore.new(policy: RecoveryPolicy, preserves_calls: bool, first_generation: u64) -> SupervisorCore {
+    SupervisorCore {
+        policy
+        preserves_calls
+        generation: first_generation
+        epoch: 0
+        phase: .Open
+        activity: .Idle
+        recoveries: 0
+        planned: false
+        deferrals: 0
+        active: false
+        calls: CallLedger.new()
+    }
+}
+
+/// Returns the terminal `RecoveryOutcome` if stopped.
+pub fn SupervisorCore.stopped(c: SupervisorCore) -> Option<RecoveryOutcome> {
+    match c.activity {
+        .Stopped { outcome } => .Some(outcome)
+        _ => .None
+    }
+}
+
+/// Returns where an outbound write of `kind` should go.
+pub fn SupervisorCore.admit_write(c: SupervisorCore, kind: WriteKind) -> WriteAdmission {
+    match (c.phase, c.activity) {
+        (.Open, _) => .Forward
+        (.Failed, .Recovering { .. }) => match kind {
+            .Control => .Queue
+            .Media => .Drop
+        }
+        _ => .Refuse
+    }
+}
+
+/// Admits tool call `call_id`, marking session activity if open.
+pub fn SupervisorCore.admit_call(mut c: SupervisorCore, call_id: view str) -> CallAdmission {
+    if c.phase == .Open {
+        c.active = true
+    }
+    c.calls.admit(call_id)
+}
+
+priv fn SupervisorCore.busy(c: SupervisorCore) -> bool {
+    c.active || c.calls.in_flight() > 0
+}
+
+priv fn SupervisorCore.stop_with(mut c: SupervisorCore, outcome: RecoveryOutcome, mut effects: Vec<SupervisorEffect>) {
+    let final_outcome = c.stopped() ?? outcome
+    c.activity = .Stopped { outcome: final_outcome }
+    c.planned = false
+    effects.push(.Stop { outcome: final_outcome })
+}
+
+priv fn SupervisorCore.start_planned_when_idle(mut c: SupervisorCore, mut effects: Vec<SupervisorEffect>) {
+    if c.activity == .RotationPlanned && c.phase == .Open && !c.busy() {
+        c.activity = .Rotating
+        effects.push(.StartRotation)
+    }
+}
+
+/// Applies `input` synchronously and returns ordered `SupervisorEffect`s.
+pub fn SupervisorCore.apply(mut c: SupervisorCore, move input: SupervisorInput) -> Vec<SupervisorEffect> {
+    let before_gen = c.generation
+    let before_phase = c.phase
+    let before_act = c.activity
+    let before_rec = c.recoveries
+    let effects: Vec<SupervisorEffect> = []
+
+    match move input {
+        .ReaderEnded { generation, decision } => {
+            if generation == c.generation {
+                match c.phase {
+                    .GracefulEndPending => {
+                        c.phase = .GracefulEnded
+                        c.stop_with(.Closed, mut effects)
+                    }
+                    .GracefulEnded => {
+                        if c.stopped() is .Some(o) { effects.push(.Stop { outcome: o }) }
+                    }
+                    .Failed => {
+                        if c.stopped() is .Some(o) { effects.push(.Stop { outcome: o }) }
+                    }
+                    .Open => {
+                        c.phase = .Failed
+                        let rotating = c.activity == .Rotating
+                        if c.activity == .RotationPlanned {
+                            c.activity = .Idle
+                            c.planned = false
+                            effects.push(.CancelPlanned)
+                        }
+                        if decision == .Terminal {
+                            c.stop_with(.Terminal, mut effects)
+                        } else if c.calls.in_flight() > 0 && !c.preserves_calls {
+                            c.stop_with(.CallsInFlight, mut effects)
+                        } else if c.policy.max_attempts == 0 || c.recoveries >= c.policy.max_recoveries {
+                            c.stop_with(.Exhausted, mut effects)
+                        } else {
+                            c.activity = .Recovering { attempt: 1 }
+                            c.planned = false
+                            if !rotating {
+                                effects.push(.StartAttempt { attempt: 1, delay_ms: c.policy.backoff_ms(1) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .GracefulEndRequested => {
+            if c.stopped() is .Some(o) {
+                effects.push(.Stop { outcome: o })
+            } else {
+                match c.phase {
+                    .Open => {
+                        if c.activity == .RotationPlanned {
+                            c.activity = .Idle
+                            c.planned = false
+                            effects.push(.CancelPlanned)
+                        }
+                        c.phase = .GracefulEndPending
+                        effects.push(.CloseSessionBlocking { generation: c.generation })
+                    }
+                    .Failed => c.stop_with(.Closed, mut effects)
+                    _ => ()
+                }
+            }
+        }
+        .GracefulEndCompleted { generation } => {
+            if generation == c.generation && c.phase == .GracefulEndPending {
+                c.phase = .GracefulEnded
+                c.stop_with(.Closed, mut effects)
+            }
+        }
+        .GracefulEndAborted { generation } => {
+            if generation == c.generation && c.phase == .GracefulEndPending {
+                c.phase = .Open
+            }
+        }
+        .RotationRequested => {
+            if c.phase == .Open && c.activity == .Idle {
+                c.planned = true
+                c.deferrals = 0
+                if c.busy() {
+                    c.activity = .RotationPlanned
+                } else {
+                    c.activity = .Rotating
+                    effects.push(.StartRotation)
+                }
+            }
+        }
+        .RotationDetached => {
+            if c.activity == .Rotating && c.phase == .Open {
+                c.phase = .Failed
+                c.activity = .Recovering { attempt: 1 }
+            }
+        }
+        .AttemptFailed { decision } => {
+            match c.activity {
+                .Rotating => {
+                    c.activity = .Idle
+                    c.planned = false
+                    effects.push(.CancelPlanned)
+                }
+                .Recovering { attempt } => {
+                    if decision == .Terminal {
+                        c.stop_with(.Terminal, mut effects)
+                    } else if attempt >= c.policy.max_attempts {
+                        c.stop_with(.Exhausted, mut effects)
+                    } else {
+                        let next = attempt + 1
+                        c.activity = .Recovering { attempt: next }
+                        effects.push(.StartAttempt { attempt: next, delay_ms: c.policy.backoff_ms(next) })
+                    }
+                }
+                _ => ()
+            }
+        }
+        .CandidateReady => {
+            let installable = match (c.activity, c.phase) {
+                (.Recovering { .. }, .Failed) => true
+                (.Rotating, .Open) => {
+                    if c.busy() {
+                        c.deferrals += 1
+                        let limit = if c.policy.max_attempts == 0 { 1 } else { c.policy.max_attempts }
+                        if c.deferrals >= limit {
+                            c.activity = .Idle
+                            c.planned = false
+                            effects.push(.CancelPlanned)
+                        } else {
+                            c.activity = .RotationPlanned
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => false
+            }
+            if !installable {
+                effects.push(.RetireCandidate)
+            } else {
+                let retired = c.generation
+                if !c.planned {
+                    c.recoveries += 1
+                }
+                c.planned = false
+                c.generation += 1
+                c.phase = .Open
+                c.activity = .Idle
+                c.active = false
+                effects.push(.InstallCandidate { generation: c.generation, retired })
+                effects.push(.CloseSessionBackground { generation: retired })
+            }
+        }
+        .Frozen => {
+            match c.activity {
+                .Recovering { .. } => c.stop_with(.Frozen, mut effects)
+                .RotationPlanned => {
+                    c.activity = .Idle
+                    c.planned = false
+                    effects.push(.CancelPlanned)
+                }
+                .Rotating => {
+                    c.activity = .Idle
+                    c.planned = false
+                    effects.push(.CancelPlanned)
+                }
+                _ => ()
+            }
+        }
+        .Activity => {
+            if c.phase == .Open {
+                c.active = true
+            }
+        }
+        .ResponseDone => {
+            c.active = false
+            c.start_planned_when_idle(mut effects)
+        }
+        .CallAnswered { call_id, output } => {
+            c.calls.answer(call_id, move output)
+            c.start_planned_when_idle(mut effects)
+        }
+    }
+
+    let changed = c.generation != before_gen || c.phase != before_phase || c.activity != before_act || c.recoveries != before_rec
+    if changed {
+        c.epoch += 1
+        let out: Vec<SupervisorEffect> = Vec.with_capacity(effects.len() + 1)
+        out.push(.BroadcastGeneration { generation: c.generation, phase: c.phase, epoch: c.epoch })
+        for ef in effects {
+            out.push(move ef)
+        }
+        return out
+    }
+    effects
+}
+
+// ── Provider Recovery Hooks ────────────────────────────────────────────────
+
+/// Parses Gemini `goAway.timeLeft` protobuf duration string (e.g. `"9.5s"`) into milliseconds.
+pub fn parse_gemini_time_left_ms(raw: view str) -> Option<u64> {
+    if !raw.ends_with("s") || raw.len() < 2 {
+        return .None
+    }
+    let num_view: view str = raw[0..(raw.len() - 1)]
+    let parsed = try { std.num.parse_f64(num_view.to_owned())? } catch { std.Malformed { .. } => return .None }
+    if parsed < 0.0 || parsed != parsed {
+        return .None
+    }
+    .Some((parsed * 1000.0).to_u64())
+}
+
+/// Gemini Live session resumption recovery hook (`recovery/gemini.rs` parity).
+/// Redacts the resumption handle in `diagnostic_summary()`.
+pub struct GeminiLiveRecovery {
+    priv handle: Option<str>
+    priv go_away: bool
+}
+
+/// Constructs a `GeminiLiveRecovery` hook with no handle yet.
+pub fn GeminiLiveRecovery.new() -> GeminiLiveRecovery {
+    GeminiLiveRecovery { handle: .None, go_away: false }
+}
+
+/// Returns true if a resumption handle has been observed.
+pub fn GeminiLiveRecovery.has_handle(r: GeminiLiveRecovery) -> bool {
+    r.handle.is_some()
+}
+
+/// Returns a redacted diagnostic string that never exposes the resumption handle.
+pub fn GeminiLiveRecovery.diagnostic_summary(r: GeminiLiveRecovery) -> str {
+    "GeminiLiveRecovery { has_handle: ${r.has_handle()}, go_away: ${r.go_away} }"
+}
+
+/// Observes a Gemini session update JSON payload for `resumeToken` and `goAway`.
+pub fn GeminiLiveRecovery.observe_session_json(mut r: GeminiLiveRecovery, session: badk_core.JsonValue) -> Option<RecoverySignal> {
+    if session.get_cloned("resumeToken") is .Some(tv) {
+        if tv.as_str() is .Some(tok) {
+            r.handle = .Some(tok)
+        }
+    }
+    if session.get_cloned("goAway") is .Some(ga) {
+        r.go_away = true
+        let left_ms: Option<u64> = match ga.get_cloned("timeLeft") {
+            .Some(lv) => match lv.as_str() {
+                .Some(s) => parse_gemini_time_left_ms(s)
+                .None => .None
+            }
+            .None => .None
+        }
+        return .Some(.RotationRequested { time_left_ms: left_ms })
+    }
+    .None
+}
+
+/// Classifies a Gemini Live session end (terminal without a handle; normal 1000 recoverable only after `goAway`).
+pub fn GeminiLiveRecovery.classify(r: GeminiLiveRecovery, end: SessionEnd) -> RecoveryDecision {
+    if !r.has_handle() {
+        return .Terminal
+    }
+    match end {
+        .Closed { reason } => {
+            let code_opt: Option<u16> = match reason {
+                .Some(dr) => dr.code
+                .None => .None
+            }
+            match code_opt {
+                .None => .Recover
+                .Some(1000) => if r.go_away { .Recover } else { .Terminal }
+                .Some(1001) => .Recover
+                .Some(1006) => .Recover
+                .Some(1011) => .Recover
+                .Some(1012) => .Recover
+                .Some(1013) => .Recover
+                .Some(1014) => .Recover
+                _ => .Terminal
+            }
+        }
+        .Error { error } => {
+            if error.is_recovery_terminal() {
+                return .Terminal
+            }
+            match error.kind {
+                .Transport => .Recover
+                .Timeout => .Recover
+                .Closed => .Recover
+                _ => .Terminal
+            }
+        }
+    }
+}
+
+/// Returns the stored resumption handle for reconnecting, clearing `go_away`.
+pub fn GeminiLiveRecovery.take_resume_handle(mut r: GeminiLiveRecovery) -> Option<str> {
+    if r.handle is .Some(h) {
+        r.go_away = false
+        return .Some(h.clone())
+    }
+    .None
+}
+
+/// GPT-Live sideband recovery hook (`recovery/openai_live.rs` parity).
+pub struct LiveSidebandRecovery {
+    pub session_id: str
+    pub preserves_in_flight_calls: bool
+}
+
+/// Constructs a `LiveSidebandRecovery` for `session_id`.
+pub fn LiveSidebandRecovery.new(session_id: view str) -> LiveSidebandRecovery {
+    LiveSidebandRecovery { session_id: session_id.to_owned(), preserves_in_flight_calls: true }
+}
+
+/// Classifies a GPT-Live sideband disconnect (`connection_lost` / no close frame / transport errors are recoverable).
+pub fn LiveSidebandRecovery.classify(r: LiveSidebandRecovery, end: SessionEnd) -> RecoveryDecision {
+    let _ = r
+    match end {
+        .Closed { reason } => match reason {
+            .None => .Recover
+            .Some(dr) => if dr.reason == "connection_lost" { .Recover } else { .Terminal }
+        }
+        .Error { error } => {
+            if error.is_recovery_terminal() {
+                return .Terminal
+            }
+            match error.kind {
+                .Transport => .Recover
+                .Timeout => .Recover
+                _ => .Terminal
+            }
+        }
+    }
+}

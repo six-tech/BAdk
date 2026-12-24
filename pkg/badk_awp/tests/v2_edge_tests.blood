@@ -1,0 +1,572 @@
+/// AWP 2.0 edge routes, governed `DirectExecutor`, tier filtering, idempotency, held calls,
+/// consent receipts, read-only mode, version negotiation, v1+v2 coexistence, and config migration
+/// (`tests/v2_edge_tests.rs` + `v2/{tier,negotiation,capability,migrate}.rs` unit tests parity).
+namespace badk_awp
+
+/// Test-only tier assigner reading `x-test-tier` and `x-test-requester` headers.
+@derive(Copy)
+priv struct HeaderTiers {}
+
+impl TierAssigner for HeaderTiers {
+    fn assign(_me: HeaderTiers, head: HttpRequestHead) -> TierAssignment {
+        let tier: badk_awp_types.TrustTier = match head.headers.get("x-test-tier") {
+            .Some("known") => .Known
+            .Some("verified") => .Verified
+            .Some("partner") => .Partner
+            _ => .Public
+        }
+        let requester: Option<badk_awp_types.RequesterId> = match head.headers.get("x-test-requester") {
+            .Some(v) => .Some(badk_awp_types.RequesterId.new(v))
+            .None => .None
+        }
+        TierAssignment { tier, requester }
+    }
+}
+
+/// Counting capability handler using `std.cell.Cell<u64>` (zero-overhead single-thread counter).
+priv struct CountingHandler {
+    pub calls: std.cell.Cell<u64>
+}
+
+priv fn CountingHandler.new() -> CountingHandler {
+    CountingHandler { calls: std.cell.Cell.new(0) }
+}
+
+priv fn CountingHandler.count(me: CountingHandler) -> u64 {
+    me.calls.get()
+}
+
+impl CapabilityHandler for CountingHandler {
+    fn handle(me: CountingHandler, call: CapabilityCall) -> std.json.Value fails { CapabilityError } {
+        let n = me.calls.get() + 1
+        me.calls.set(n)
+        if call.input.get_view("sku") is .Some(v) {
+            if v.as_str() == .Some("SOLD-OUT") {
+                fail CapabilityError.refused(.InventoryUnavailable, "sold out")
+            }
+        }
+        let b = awp_obj_new()
+        awp_obj_push_u64(mut b, "call", n)
+        awp_obj_push(mut b, "input", call.input.clone())
+        match call.requester {
+            .Some(r) => awp_obj_push_str(mut b, "requester", r.to_str())
+            .None => awp_obj_push(mut b, "requester", .Null)
+        }
+        awp_obj_push(mut b, "tier", call.tier.to_json_value())
+        awp_obj_push_str(mut b, "key", call.idempotency_key)
+        awp_obj_finish(move b)
+    }
+}
+
+/// Dispatches calls to per-capability counters so tests can assert exact invocation counts.
+priv struct MultiCountingHandler {
+    pub orders: std.cell.Cell<u64>
+    pub bookings: std.cell.Cell<u64>
+    pub searches: std.cell.Cell<u64>
+}
+
+priv fn MultiCountingHandler.new() -> MultiCountingHandler {
+    MultiCountingHandler {
+        orders: std.cell.Cell.new(0)
+        bookings: std.cell.Cell.new(0)
+        searches: std.cell.Cell.new(0)
+    }
+}
+
+impl CapabilityHandler for MultiCountingHandler {
+    fn handle(me: MultiCountingHandler, call: CapabilityCall) -> std.json.Value fails { CapabilityError } {
+        let n: u64 = if call.capability == "place_order" {
+            let v = me.orders.get() + 1
+            me.orders.set(v)
+            v
+        } else if call.capability == "book" {
+            let v = me.bookings.get() + 1
+            me.bookings.set(v)
+            v
+        } else {
+            let v = me.searches.get() + 1
+            me.searches.set(v)
+            v
+        }
+        if call.input.get_view("sku") is .Some(v) {
+            if v.as_str() == .Some("SOLD-OUT") {
+                fail CapabilityError.refused(.InventoryUnavailable, "sold out")
+            }
+        }
+        let b = awp_obj_new()
+        awp_obj_push_u64(mut b, "call", n)
+        awp_obj_push(mut b, "input", call.input.clone())
+        match call.requester {
+            .Some(r) => awp_obj_push_str(mut b, "requester", r.to_str())
+            .None => awp_obj_push(mut b, "requester", .Null)
+        }
+        awp_obj_push(mut b, "tier", call.tier.to_json_value())
+        awp_obj_push_str(mut b, "key", call.idempotency_key)
+        awp_obj_finish(move b)
+    }
+}
+
+priv fn dummy_edge_proof() -> badk_awp_types.Proof {
+    badk_awp_types.Proof.eddsa("edge-2026-10", "e30..c2ln")
+}
+
+priv fn build_test_edge() -> EdgeState<MultiCountingHandler, HeaderTiers> fails { CapabilityDefinitionError, std.json.Bad } {
+    let handler = MultiCountingHandler.new()
+    let registry = CapabilityRegistry.new("example.com")
+    registry.declare(
+        badk_awp_types.CapabilityV2.new("search_site", "Search", .ReadOnly),
+        MultiCountingHandler.new(),
+    )?
+
+    let place_order = badk_awp_types.CapabilityV2.new("place_order", "Order", .NonIdempotent)
+        .with_min_trust(.Known)
+    place_order.input_schema = .Some(std.json.Value.parse("{\"type\":\"object\",\"required\":[\"sku\"],\"properties\":{\"sku\":{\"type\":\"string\"},\"amount\":{\"type\":\"integer\"}}}")?)
+    place_order.approval = .AboveAmount { amount: 100000 }
+    registry.declare(move place_order, handler)?
+
+    let book = badk_awp_types.CapabilityV2.new("book", "Book", .Idempotent)
+    book.consent = .Some(badk_awp_types.ConsentRequirement {
+        scope: .PersistentProfile
+        policy_version: "2026-10"
+    })
+    registry.declare(move book, MultiCountingHandler.new())?
+
+    registry.declare(
+        badk_awp_types.CapabilityV2.new("wholesale", "Partners only", .ReadOnly).with_min_trust(.Partner),
+        MultiCountingHandler.new(),
+    )?
+
+    let old_search = badk_awp_types.CapabilityV2.new("old_search", "Retired", .ReadOnly)
+    old_search.deprecated = .Some(badk_awp_types.Deprecation {
+        successor: .Some("search_site")
+        sunset: .Some(awp_timestamp_add_secs(fixture_time(), -86400))
+    })
+    registry.declare(move old_search, MultiCountingHandler.new())?
+
+    let rules = badk_awp_types.TrustRules {
+        accepts: []
+        rules: [
+            badk_awp_types.TrustRule {
+                subject: "wba:https://partner.example#*"
+                tier: .Partner
+                rate_class: .None
+                note: .None
+            },
+        ]
+        rate_classes: Map.new()
+    }
+    EdgeState.new(move registry, HeaderTiers {}, MemoryEdgeStores.new(), move rules)
+}
+
+priv fn edge_call(name: view str, body: view str) -> HttpRequest {
+    HttpRequest.post_json("/awp/v2/capabilities/${name}", body)
+}
+
+priv fn edge_known(move req: HttpRequest, requester: view str) -> HttpRequest {
+    req.with_header("x-test-tier", "known").with_header("x-test-requester", requester)
+}
+
+priv fn edge_json(resp: HttpResponse) -> std.json.Value fails { std.json.Bad } {
+    let txt = resp.body_str()
+    if txt.is_empty() { .Null } else { std.json.Value.parse(txt)? }
+}
+
+priv fn err_code_of(val: std.json.Value) -> Option<str> {
+    let .Some(err) = val.get_view("error") else { return .None }
+    let .Some(code) = err.get_view("code") else { return .None }
+    code.as_str()
+}
+
+test "v2 edge manifest lists only what the caller tier may see" {
+    let edge = build_test_edge()?
+    let resp = awp_v2_dispatch(mut edge, HttpRequest.get("/awp/v2/manifest"))
+    assert resp.status == 200
+    assert resp.headers.get("content-type") == .Some("application/awp+json")
+    assert resp.headers.get("awp-version") == .Some("2.0")
+    assert resp.headers.get("vary") == .Some("AWP-Version")
+
+    let manifest = badk_awp_types.CapabilityManifestV2.from_json_str(resp.body_str())?
+    assert manifest.tier == .Some(.Public)
+    let names: Vec<str> = []
+    for c in manifest.capabilities { names.push(c.name.clone()) }
+    assert names == ["book", "old_search", "search_site"]
+
+    let p_resp = awp_v2_dispatch(mut edge, HttpRequest.get("/awp/v2/manifest").with_header("x-test-tier", "partner"))
+    let p_manifest = badk_awp_types.CapabilityManifestV2.from_json_str(p_resp.body_str())?
+    assert p_manifest.capabilities.len() == 5
+}
+
+test "v2 edge hidden, missing, and past-sunset capabilities answer identically" {
+    let edge = build_test_edge()?
+    let hidden = awp_v2_dispatch(mut edge, edge_call("place_order", "{}"))
+    let missing = awp_v2_dispatch(mut edge, edge_call("no_such", "{}"))
+    assert hidden.status == 404
+    assert hidden.status == missing.status
+    let h_body = edge_json(hidden)?
+    let m_body = edge_json(missing)?
+    assert h_body == m_body
+    assert err_code_of(h_body) == .Some("capability_not_found")
+
+    let retired = awp_v2_dispatch(mut edge, edge_call("old_search", "{}"))
+    assert retired.status == 404
+    assert edge_json(retired)? == m_body
+}
+
+test "v2 edge NonIdempotent calls execute once per key, reject conflicts, scope by requester, and replay refusals" {
+    let edge = build_test_edge()?
+    let buyer = "wba:https://buyer.example#k1"
+
+    // Missing Idempotency-Key -> 400
+    let no_key = awp_v2_dispatch(mut edge, edge_known(edge_call("place_order", "{\"sku\":\"PANEL-400\"}"), buyer))
+    assert no_key.status == 400
+    assert err_code_of(edge_json(no_key)?) == .Some("idempotency_key_required")
+
+    // First call with quoted key -> 200
+    let first = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{\"sku\":\"PANEL-400\"}"), buyer)
+            .with_header("Idempotency-Key", "\"order-1\""),
+    )
+    assert first.status == 200
+    assert first.headers.get("content-type") == .Some("application/json")
+    let first_body = edge_json(first)?
+    assert first_body.get_view("requester") is .Some(rv) && rv.as_str() == .Some(buyer.clone())
+    assert first_body.get_view("key") is .Some(kv) && kv.as_str() == .Some("order-1")
+    assert first_body.get_view("call") is .Some(cv) && cv.as_u64() == .Some(1)
+
+    // Repeat with semantically identical JSON -> exact replay, call count unchanged
+    let repeat = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{ \"sku\": \"PANEL-400\" }"), buyer)
+            .with_header("Idempotency-Key", "order-1"),
+    )
+    assert repeat.status == 200
+    assert edge_json(repeat)? == first_body
+
+    // Same key with different payload -> 409 idempotency_conflict (retryable: false)
+    let conflict = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{\"sku\":\"INVERTER\"}"), buyer)
+            .with_header("Idempotency-Key", "order-1"),
+    )
+    assert conflict.status == 409
+    let cbody = edge_json(conflict)?
+    assert err_code_of(cbody) == .Some("idempotency_conflict")
+    if cbody.get_view("error") is .Some(err) {
+        assert err.get_view("retryable") is .Some(rv) && rv.as_bool() == .Some(false)
+    }
+
+    // Scoped to requester: another buyer with same key runs as a new call (call == 2)
+    let other = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{\"sku\":\"PANEL-400\"}"), "wba:https://other.example#k2")
+            .with_header("Idempotency-Key", "order-1"),
+    )
+    assert other.status == 200
+    let other_body = edge_json(other)?
+    assert other_body.get_view("call") is .Some(cv2) && cv2.as_u64() == .Some(2)
+
+    // Handler refusal recorded and replayed without re-running handler
+    let sold_out1 = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{\"sku\":\"SOLD-OUT\"}"), buyer)
+            .with_header("Idempotency-Key", "order-2"),
+    )
+    assert sold_out1.status == 409
+    let so1 = edge_json(sold_out1)?
+    assert err_code_of(so1) == .Some("inventory_unavailable")
+    let sold_out2 = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{\"sku\":\"SOLD-OUT\"}"), buyer)
+            .with_header("Idempotency-Key", "order-2"),
+    )
+    assert sold_out2.status == 409
+    assert edge_json(sold_out2)? == so1
+}
+
+test "v2 edge invalid input schema, bad JSON, and bad AWP-Consent are refused before execution" {
+    let edge = build_test_edge()?
+    let buyer = "wba:https://buyer.example#k1"
+
+    let bad_schema = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{\"sku\": 7}"), buyer)
+            .with_header("Idempotency-Key", "k"),
+    )
+    assert bad_schema.status == 400
+    assert err_code_of(edge_json(bad_schema)?) == .Some("schema_validation_failed")
+
+    let bad_json = awp_v2_dispatch(mut edge, edge_call("search_site", "not json"))
+    assert bad_json.status == 400
+    assert err_code_of(edge_json(bad_json)?) == .Some("invalid_request")
+
+    let bad_consent = awp_v2_dispatch(
+        mut edge,
+        edge_call("search_site", "{}").with_header("AWP-Consent", "\"not-a-uuid\""),
+    )
+    assert bad_consent.status == 400
+}
+
+test "v2 edge held calls answer 202, enforce owner-only polling, and resolve on approve/reject/expire" {
+    let edge = build_test_edge()?
+    let buyer = "wba:https://buyer.example#k1"
+
+    let first = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{\"sku\":\"ARRAY\",\"amount\":250000}"), buyer)
+            .with_header("Idempotency-Key", "big-1"),
+    )
+    assert first.status == 202
+    let first_body = edge_json(first)?
+    let held = badk_awp_types.HeldCall.from_json_value(first_body)?
+    assert held.state == .Pending
+    assert first.headers.get("location") == .Some(held.status.clone())
+    assert held.id.len() >= 32
+
+    // Repeat returns exact same held call
+    let repeat = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{\"sku\":\"ARRAY\",\"amount\":250000}"), buyer)
+            .with_header("Idempotency-Key", "big-1"),
+    )
+    assert repeat.status == 202
+    assert edge_json(repeat)? == first_body
+
+    // Owner polls -> 200 pending + Retry-After: 30
+    let polled = awp_v2_dispatch(mut edge, edge_known(HttpRequest.get(held.status), buyer))
+    assert polled.status == 200
+    assert polled.headers.get("retry-after") == .Some("30")
+    assert edge_json(polled)?.get_view("state") is .Some(pv) && pv.as_str() == .Some("pending")
+
+    // Another requester cannot read it -> 404
+    let other_poll = awp_v2_dispatch(
+        mut edge,
+        edge_known(HttpRequest.get(held.status), "wba:https://other.example#k9"),
+    )
+    assert other_poll.status == 404
+
+    // Owner approves -> completed with handler output
+    let decided = edge.executor.decide(held.id.clone(), .Approve)?
+    assert decided.state == .Completed
+    assert decided.result is .Some(_)
+
+    let polled_done = awp_v2_dispatch(mut edge, edge_known(HttpRequest.get(held.status), buyer))
+    assert polled_done.status == 200
+    assert edge_json(polled_done)?.get_view("state") is .Some(dv) && dv.as_str() == .Some("completed")
+
+    // Second decision fails
+    let second_dec = try { edge.executor.decide(held.id, .Approve)? }
+    assert second_dec is .Err(_)
+
+    // Reject path
+    let rej_resp = awp_v2_dispatch(
+        mut edge,
+        edge_known(edge_call("place_order", "{\"sku\":\"ARRAY\",\"amount\":250000}"), buyer)
+            .with_header("Idempotency-Key", "big-rej"),
+    )
+    let rej_held = badk_awp_types.HeldCall.from_json_value(edge_json(rej_resp)?)?
+    let rejected = edge.executor.decide(rej_held.id, .Reject { message: "too large" })?
+    assert rejected.state == .Rejected
+    assert rejected.error is .Some(eb) && eb.message == "too large"
+
+    // Hold expiry path
+    edge.executor.set_hold_expiry_secs(600)
+    let inv = Invocation {
+        capability: "place_order"
+        input: std.json.Value.parse("{\"sku\":\"ARRAY\",\"amount\":250000}")?
+        tier: .Known
+        requester: .Some(badk_awp_types.RequesterId.new(buyer))
+        idempotency_key: .Some("big-exp")
+        consent: []
+        binding: .Http
+    }
+    let out = edge.executor.invoke(inv)
+    let .Held { call } = out else { assert false; return }
+    let .Some(exp_at) = call.expires_at else { assert false; return }
+    assert edge.executor.expire_due(awp_timestamp_add_secs(exp_at, -1))?.is_empty()
+    assert edge.executor.expire_due(exp_at)? == [call.id.clone()]
+    let stored = edge.executor.stores.held_calls.get(call.id)?
+    assert stored is .Some(rec) && rec.call.state == .Expired && rec.call.error.is_some()
+}
+
+test "v2 edge consent-bound calls require a live receipt and reject after revocation" {
+    let edge = build_test_edge()?
+    let r451 = awp_v2_dispatch(mut edge, edge_call("book", "{}"))
+    assert r451.status == 451
+    assert err_code_of(edge_json(r451)?) == .Some("consent_required")
+
+    let receipt = badk_awp_types.ConsentReceipt {
+        id: format_uuid(0x018f_2222_0000_7000, 1)
+        subject_ref: "subj_1"
+        scope: .PersistentProfile
+        policy_version: "2026-10"
+        policy_digest: badk_awp_types.Digest.from_repeated_byte(1)
+        legal_basis: .ExplicitConsent
+        jurisdiction: "KE"
+        granted_at: awp_timestamp_add_secs(fixture_time(), -300)
+        expires_at: .None
+        channel: .Web
+        proof: dummy_edge_proof()
+    }
+    edge.executor.stores.consent.insert(receipt.clone())?
+
+    let header_val = "\"${format_uuid(0x018f_2222_0000_7000, 99)}\", \"${receipt.id}\""
+    let ok = awp_v2_dispatch(mut edge, edge_call("book", "{}").with_header("AWP-Consent", header_val.clone()))
+    assert ok.status == 200
+
+    let _ = edge.executor.stores.consent.revoke(receipt.id, fixture_time())?
+    let after_rev = awp_v2_dispatch(mut edge, edge_call("book", "{}").with_header("AWP-Consent", header_val))
+    assert after_rev.status == 451
+}
+
+test "v2 edge read-only mode returns 503 with status while read-only capabilities still answer" {
+    let edge = build_test_edge()?
+
+    // Before status is set -> 404 resource_not_found
+    let no_st = awp_v2_dispatch(mut edge, HttpRequest.get("/awp/v2/status"))
+    assert no_st.status == 404
+    assert err_code_of(edge_json(no_st)?) == .Some("resource_not_found")
+
+    // Trust rules published
+    let trust = awp_v2_dispatch(mut edge, HttpRequest.get("/awp/v2/trust"))
+    assert trust.status == 200
+    let tr = badk_awp_types.TrustRules.from_json_str(trust.body_str())?
+    assert tr.rules.len() == 1 && tr.rules[0].tier == .Partner
+
+    // Set ReadOnly status
+    let status = badk_awp_types.SiteStatus.new(.ReadOnly, fixture_time(), dummy_edge_proof())
+    status.reason_code = .Some(badk_awp_types.ReasonCode.from_str("drift_detected"))
+    status.release_seq = .Some(42)
+    let _ = edge.executor.stores.status.set(status.clone())?
+
+    let r503 = awp_v2_dispatch(mut edge, edge_call("book", "{}"))
+    assert r503.status == 503
+    assert r503.headers.get("content-type") == .Some("application/awp+json")
+    let env = badk_awp_types.ErrorEnvelope.from_json_str(r503.body_str())?
+    assert env.error.code == .ReadOnly
+    assert env.status == .Some(status.clone())
+
+    let ro_ok = awp_v2_dispatch(mut edge, edge_call("search_site", "{}"))
+    assert ro_ok.status == 200
+
+    let served_st = awp_v2_dispatch(mut edge, HttpRequest.get("/awp/v2/status"))
+    assert served_st.status == 200
+    assert badk_awp_types.SiteStatus.from_json_str(served_st.body_str())? == status
+
+    // Operational status + manual read-only flag override -> still 503
+    let _ = edge.executor.stores.status.set(badk_awp_types.SiteStatus.new(.Operational, fixture_time(), dummy_edge_proof()))?
+    edge.set_read_only(true)
+    let r503_flag = awp_v2_dispatch(mut edge, edge_call("book", "{}"))
+    assert r503_flag.status == 503
+    edge.set_read_only(false)
+}
+
+test "v2 edge version negotiation matrix and v1+v2 coexistence" {
+    let edge = build_test_edge()?
+    let cases: Vec<(Option<str>, u16)> = [
+        (.None, 200),
+        (.Some("2.0"), 200),
+        (.Some("2.0, 1.0"), 200),
+        (.Some("1.0, 2.1"), 200),
+        (.Some("1.0"), 406),
+        (.Some("3.0"), 406),
+        (.Some("two"), 400),
+    ]
+    for (offered, expected) in cases {
+        let req = HttpRequest.get("/awp/v2/manifest")
+        if offered is .Some(v) {
+            req = req.with_header("AWP-Version", v)
+        }
+        let resp = awp_v2_dispatch(mut edge, req)
+        assert resp.status == expected
+        assert resp.headers.get("awp-version") == .Some("2.0")
+        if resp.status == 406 {
+            assert err_code_of(edge_json(resp)?) == .Some("version_not_supported")
+        }
+    }
+
+    // v1 and v2 side by side
+    let v1_state = AwpState.builder(badk_awp_types.BusinessContext.core("Shop", "A shop", "example.com")).build()
+    let r1 = awp_routes(
+        mut v1_state,
+        DefaultTrustAssigner.new(),
+        UnconfiguredA2aHandler.new(),
+        HttpRequest.get("/awp/manifest").with_header("AWP-Version", "2.0, 1.0"),
+    )
+    assert r1.status == 200 && r1.headers.get("AWP-Version") == .Some("1.0")
+
+    let r2 = awp_v2_dispatch(mut edge, HttpRequest.get("/awp/v2/manifest").with_header("AWP-Version", "2.0, 1.0"))
+    assert r2.status == 200 && r2.headers.get("AWP-Version") == .Some("2.0")
+
+    let r1_reject = awp_routes(
+        mut v1_state,
+        DefaultTrustAssigner.new(),
+        UnconfiguredA2aHandler.new(),
+        HttpRequest.get("/awp/manifest").with_header("AWP-Version", "2.0"),
+    )
+    assert r1_reject.status == 406
+}
+
+test "v2 edge served manifest and calls never exceed caller tier across all TrustTier combinations" {
+    let all_tiers: [badk_awp_types.TrustTier; 4] = [.Public, .Known, .Verified, .Partner]
+    for caller in all_tiers {
+        let registry = CapabilityRegistry.new("example.com")
+        let idx: u64 = 0
+        for min_t in all_tiers {
+            registry.declare(
+                badk_awp_types.CapabilityV2.new("cap_${idx}", "c", .ReadOnly).with_min_trust(min_t),
+                CountingHandler.new(),
+            )?
+            idx += 1
+        }
+        let state = EdgeState.new(move registry, HeaderTiers {}, MemoryEdgeStores.new(), badk_awp_types.TrustRules.default())
+        let m_resp = awp_v2_dispatch(mut state, HttpRequest.get("/awp/v2/manifest").with_header("x-test-tier", caller.to_str()))
+        let manifest = badk_awp_types.CapabilityManifestV2.from_json_str(m_resp.body_str())?
+
+        let expected_count: u64 = 0
+        let j: u64 = 0
+        for min_t in all_tiers {
+            let allowed = min_t.rank() <= caller.rank()
+            if allowed { expected_count += 1 }
+            let call_resp = awp_v2_dispatch(
+                mut state,
+                edge_call("cap_${j}", "{}").with_header("x-test-tier", caller.to_str()),
+            )
+            let expected_status: u16 = if allowed { 200 } else { 404 }
+            assert call_resp.status == expected_status
+            j += 1
+        }
+        assert manifest.capabilities.len() == expected_count
+        for cap in manifest.capabilities {
+            assert cap.min_trust.rank() <= caller.rank()
+        }
+    }
+}
+
+test "v2 capability name rules, PublicTierAssigner fail-closed, and v1-to-v2 migrate_config" {
+    assert is_valid_capability_name("search_site")
+    assert is_valid_capability_name("a0_b1")
+    assert !is_valid_capability_name("")
+    assert !is_valid_capability_name("SearchSite")
+    assert !is_valid_capability_name("bad-name")
+    assert !is_valid_capability_name("bad.name")
+    assert !is_valid_capability_name("1start")
+
+    // PublicTierAssigner never trusts User-Agent or x-test-tier
+    let head = HttpRequestHead.new("GET", "/awp/v2/manifest")
+    head.headers.insert("user-agent", "ClaimedPartner/1.0 (agent)")
+    head.headers.insert("accept", "application/awp+json")
+    head.headers.insert("x-test-tier", "partner")
+    assert claimed_agent(head.headers) == .Some("ClaimedPartner/1.0")
+    let assigned = PublicTierAssigner.new().assign(head)
+    assert assigned.tier == .Public && assigned.requester.is_none()
+
+    // migrate_config converts BusinessContext -> v2 SiteContract + Capabilities + PublicTerms
+    let ctx = sample_v1_context()
+    let mig = migrate_config(ctx, format_uuid(0, 1))
+    assert mig.contract.site.domain == "test.example.com"
+    assert mig.contract.site.name == "Conformance Test Site"
+    assert mig.capabilities.len() == 2
+    assert mig.capabilities[0].name == "read_data" && mig.capabilities[0].effect == .ReadOnly
+    assert mig.capabilities[1].name == "write_data" && mig.capabilities[1].effect == .NonIdempotent
+}
