@@ -1,0 +1,391 @@
+/// AWS federation: `sts:AssumeRoleWithWebIdentity` (`AwsWebIdentity`) and
+/// Amazon Bedrock AgentCore Identity (`AgentCoreIdentity` signed with AWS SigV4).
+namespace badk_auth
+
+/// Audience expected by AWS STS `AssumeRoleWithWebIdentity`.
+pub const AWS_WEB_IDENTITY_AUDIENCE: str = "sts.amazonaws.com"
+
+/// AWS SigV4 service name for Amazon Bedrock AgentCore Identity.
+pub const AGENTCORE_SERVICE: str = "bedrock-agentcore"
+
+/// REST path for `GetWorkloadAccessTokenForJWT`.
+pub const AGENTCORE_WORKLOAD_TOKEN_PATH: str = "/identities/GetWorkloadAccessTokenForJWT"
+
+/// Temporary AWS credentials for an assumed IAM role (`Show` redacts secrets).
+@derive(Eq)
+pub struct AwsSessionCredentials {
+    pub access_key_id: str
+    pub secret_access_key: badk_core.CredentialSecret
+    pub session_token: badk_core.CredentialSecret
+    pub expires_at: badk_core.UtcTimestamp
+    pub assumed_role_arn: str
+    pub subject_from_web_identity_token: str
+}
+
+impl std.Show for AwsSessionCredentials {
+    fn show(c: AwsSessionCredentials, mut out: str) {
+        out.push("AwsSessionCredentials { access_key_id: \"")
+        out.push(c.access_key_id)
+        out.push("\", secret_access_key: [redacted], session_token: [redacted], assumed_role_arn: \"")
+        out.push(c.assumed_role_arn)
+        out.push("\" }")
+    }
+}
+
+priv fn sanitize_aws_session_name(agent_id: view str) -> str {
+    let n = agent_id.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = agent_id.byte(i)
+        let allowed = (ch >= 'A' && ch <= 'Z')
+            || (ch >= 'a' && ch <= 'z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '_' || ch == '+' || ch == '=' || ch == ',' || ch == '.' || ch == '@' || ch == '-'
+        if allowed {
+            b.push_byte(ch)
+        } else {
+            b.push_byte('-')
+        }
+        i += 1
+    }
+    let full = try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "agent-session"
+    }
+    if full.len() <= 64 {
+        return full
+    }
+    let start = full.len() - 64
+    let tail: view str = full[start..full.len()]
+    tail.to_owned()
+}
+
+/// Parses an AWS JSON refusal body (`{"Error":{"Code","Message"}}` or REST-JSON `x-amzn-errortype`).
+pub fn aws_refusal(
+    provider: CloudProvider,
+    status: u16,
+    error_type: Option<str>,
+    body: view str,
+) -> FederationError {
+    let parsed: badk_core.JsonValue = try {
+        badk_core.JsonValue.parse(body)?
+    } catch {
+        std.json.Bad { .. } => badk_core.JsonValue.null()
+    }
+    let err_obj = parsed.get_cloned("Error")
+    let code_from_err: Option<str> = match err_obj {
+        .Some(eo) => match eo.get_cloned("Code") {
+            .Some(v) => v.as_str()
+            .None => .None
+        }
+        .None => .None
+    }
+    let code_from_hdr: Option<str> = match error_type {
+        .Some(et) => {
+            let colon = try { et.find(":")? } catch { NotFound { .. } => et.len() }
+            let prefix: view str = et[0..colon]
+            .Some(prefix.to_owned())
+        }
+        .None => .None
+    }
+    let code_from_type: Option<str> = match parsed.get_cloned("__type") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let code = code_from_err ?? code_from_hdr ?? code_from_type ?? "http_${status}"
+
+    let msg_from_err: Option<str> = match err_obj {
+        .Some(eo) => match eo.get_cloned("Message") {
+            .Some(v) => v.as_str()
+            .None => .None
+        }
+        .None => .None
+    }
+    let msg_from_lower: Option<str> = match parsed.get_cloned("message") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let msg_from_upper: Option<str> = match parsed.get_cloned("Message") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let raw_msg = msg_from_err ?? msg_from_lower ?? msg_from_upper ?? body.to_owned()
+    FederationError.refused(provider, status, code, shorten_federation_message(raw_msg))
+}
+
+/// Exchanges an agent's token for temporary IAM role credentials via `sts:AssumeRoleWithWebIdentity`.
+pub struct AwsWebIdentity<T: AgentTokenSource> {
+    priv endpoint: str
+    priv role_arn: str
+    priv session_name: Option<str>
+    priv duration_secs: u64
+    priv tokens: T
+}
+
+/// Creates a new `AwsWebIdentity` client targeting `https://sts.{aws_region}.amazonaws.com/`.
+pub fn AwsWebIdentity.new<T: AgentTokenSource>(
+    aws_region: view str,
+    role_arn: view str,
+    move tokens: T,
+) -> AwsWebIdentity<T> {
+    AwsWebIdentity {
+        endpoint: "https://sts.${aws_region}.amazonaws.com/"
+        role_arn: role_arn.to_owned()
+        session_name: .None
+        duration_secs: 3600
+        tokens
+    }
+}
+
+/// Overrides the STS `RoleSessionName`.
+pub fn AwsWebIdentity.with_session_name<T: AgentTokenSource>(
+    move me: AwsWebIdentity<T>,
+    name: view str,
+) -> AwsWebIdentity<T> {
+    AwsWebIdentity { session_name: .Some(name.to_owned()), ..me }
+}
+
+/// Overrides the requested credential lifetime in seconds (default: 3600).
+pub fn AwsWebIdentity.with_duration_secs<T: AgentTokenSource>(
+    move me: AwsWebIdentity<T>,
+    duration_secs: u64,
+) -> AwsWebIdentity<T> {
+    AwsWebIdentity { duration_secs, ..me }
+}
+
+/// Overrides the STS endpoint URL (e.g., VPC, FIPS, or local test endpoint).
+pub fn AwsWebIdentity.with_endpoint<T: AgentTokenSource>(
+    move me: AwsWebIdentity<T>,
+    endpoint: view str,
+) -> AwsWebIdentity<T> {
+    AwsWebIdentity { endpoint: endpoint.to_owned(), ..me }
+}
+
+priv fn req_str_field(v: badk_core.JsonValue, field: view str) -> str fails { FederationError } {
+    let .Some(fv) = v.get_cloned(field) else {
+        fail FederationError.invalid_response(.Aws, "missing '${field}' in AssumeRoleWithWebIdentity response")
+    }
+    let .Some(s) = fv.as_str() else {
+        fail FederationError.invalid_response(.Aws, "invalid '${field}' in AssumeRoleWithWebIdentity response")
+    }
+    s
+}
+
+/// Assumes the configured IAM role as `agent` at `now`.
+pub fn AwsWebIdentity.assume_role<T: AgentTokenSource>(
+    me: AwsWebIdentity<T>,
+    agent: badk_core.AgentPrincipal,
+    now: badk_core.UtcTimestamp,
+) -> AwsSessionCredentials needs { FederationHttpTransport } fails { FederationError } {
+    let token = me.tokens.agent_token(agent, AWS_WEB_IDENTITY_AUDIENCE, now)?
+    let session_name = match me.session_name {
+        .Some(name) => name.clone()
+        .None => sanitize_aws_session_name(agent.id.as_str_view())
+    }
+    let duration_str: str = ""
+    std.text.push_u64(mut duration_str, me.duration_secs)
+    let form_pairs: Vec<(str, str)> = [
+        ("Action", "AssumeRoleWithWebIdentity"),
+        ("Version", "2011-06-15"),
+        ("RoleArn", me.role_arn.clone()),
+        ("RoleSessionName", session_name),
+        ("WebIdentityToken", token.secret.expose()),
+        ("DurationSeconds", duration_str),
+    ]
+    let req = FederationHttpRequest {
+        method: "POST"
+        url: me.endpoint.clone()
+        headers: [
+            ("accept", "application/json"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ]
+        body: encode_form_body(form_pairs.view_of())
+    }
+    let resp = federation_send(.Aws, me.endpoint, move req)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail aws_refusal(.Aws, resp.status, .None, resp.body)
+    }
+    let parsed = try {
+        badk_core.JsonValue.parse(resp.body)?
+    } catch {
+        _ => fail FederationError.invalid_response(.Aws, "the AssumeRoleWithWebIdentity response is not valid JSON")
+    }
+    let .Some(resp_obj) = parsed.get_cloned("AssumeRoleWithWebIdentityResponse") else {
+        fail FederationError.invalid_response(.Aws, "the AssumeRoleWithWebIdentity response is missing AssumeRoleWithWebIdentityResponse")
+    }
+    let .Some(outcome) = resp_obj.get_cloned("AssumeRoleWithWebIdentityResult") else {
+        fail FederationError.invalid_response(.Aws, "the AssumeRoleWithWebIdentity response is missing AssumeRoleWithWebIdentityResult")
+    }
+    let .Some(creds) = outcome.get_cloned("Credentials") else {
+        fail FederationError.invalid_response(.Aws, "the AssumeRoleWithWebIdentity response is missing Credentials")
+    }
+    let .Some(assumed_user) = outcome.get_cloned("AssumedRoleUser") else {
+        fail FederationError.invalid_response(.Aws, "the AssumeRoleWithWebIdentity response is missing AssumedRoleUser")
+    }
+    let access_key_id = req_str_field(creds, "AccessKeyId")?
+    let secret_access_key = req_str_field(creds, "SecretAccessKey")?
+    let session_token = req_str_field(creds, "SessionToken")?
+    let assumed_role_arn = req_str_field(assumed_user, "Arn")?
+    let subject_from_web_identity_token = req_str_field(outcome, "SubjectFromWebIdentityToken")?
+
+    let exp_val = match creds.get_cloned("Expiration") {
+        .Some(ev) => ev
+        .None => fail FederationError.invalid_response(.Aws, "the credentials carry no readable `Expiration`")
+    }
+    let expires_at_opt: Option<badk_core.UtcTimestamp> = if exp_val.is_number() {
+        match exp_val.as_i64() {
+            .Some(secs) => .Some(badk_core.UtcTimestamp.from_secs(secs))
+            .None => match exp_val.as_f64() {
+                .Some(f) => if f.is_finite() { .Some(badk_core.UtcTimestamp.from_secs(f.to_i64())) } else { .None }
+                .None => .None
+            }
+        }
+    } else if exp_val.as_str_view() is .Some(s) {
+        badk_core.UtcTimestamp.parse_rfc3339(s)
+    } else {
+        .None
+    }
+    let .Some(expires_at) = expires_at_opt else {
+        fail FederationError.invalid_response(.Aws, "the credentials carry no readable `Expiration`")
+    }
+
+    AwsSessionCredentials {
+        access_key_id
+        secret_access_key: badk_core.CredentialSecret.new(secret_access_key)
+        session_token: badk_core.CredentialSecret.new(session_token)
+        expires_at
+        assumed_role_arn
+        subject_from_web_identity_token
+    }
+}
+
+/// An Amazon Bedrock AgentCore workload access token (`Show` redacts the opaque secret).
+@derive(Eq)
+pub struct WorkloadAccessToken {
+    pub workload_name: str
+    pub secret: badk_core.CredentialSecret
+}
+
+impl std.Show for WorkloadAccessToken {
+    fn show(t: WorkloadAccessToken, mut out: str) {
+        out.push("WorkloadAccessToken { workload_name: \"")
+        out.push(t.workload_name)
+        out.push("\", secret: [redacted] }")
+    }
+}
+
+priv fn extract_host_header(url: view str) -> Option<str> {
+    let scheme_end = try { url.find("://")? } catch { NotFound { .. } => return .None }
+    let rest: view str = url[(scheme_end + 3)..url.len()]
+    let end = try { rest.find("/")? } catch { NotFound { .. } => rest.len() }
+    let auth: view str = rest[0..end]
+    if auth.is_empty() || auth.contains("@") {
+        return .None
+    }
+    .Some(auth.to_owned())
+}
+
+/// Exchanges a JWT for a workload access token at Amazon Bedrock AgentCore Identity,
+/// signed with AWS Signature Version 4 under temporary session credentials.
+@derive(Eq)
+pub struct AgentCoreIdentity {
+    priv aws_region: str
+    priv endpoint: str
+}
+
+/// Creates a client for `https://bedrock-agentcore.{aws_region}.amazonaws.com`.
+pub fn AgentCoreIdentity.new(aws_region: view str) -> AgentCoreIdentity {
+    let reg = aws_region.to_owned()
+    AgentCoreIdentity {
+        endpoint: "https://${AGENTCORE_SERVICE}.${reg}.amazonaws.com"
+        aws_region: reg
+    }
+}
+
+/// Overrides the endpoint URL (scheme, host, optional port); requests remain signed for `region`.
+pub fn AgentCoreIdentity.with_endpoint(
+    move me: AgentCoreIdentity,
+    endpoint: view str,
+) -> AgentCoreIdentity {
+    let trimmed = trim_trailing_slashes_sso(endpoint)
+    AgentCoreIdentity { endpoint: trimmed.to_owned(), ..me }
+}
+
+/// Exchanges `user_token` for a workload access token for `workload_name` at `now`.
+pub fn AgentCoreIdentity.workload_access_token(
+    me: AgentCoreIdentity,
+    credentials: AwsSessionCredentials,
+    workload_name: view str,
+    user_token: badk_core.CredentialSecret,
+    now: badk_core.UtcTimestamp,
+) -> WorkloadAccessToken needs { FederationHttpTransport } fails { FederationError } {
+    let url = "${me.endpoint}${AGENTCORE_WORKLOAD_TOKEN_PATH}"
+    let .Some(host) = extract_host_header(url) else {
+        fail FederationError.invalid_config(
+            "AgentCore endpoint '${me.endpoint}' is not a URL; use a value such as 'https://bedrock-agentcore.us-east-1.amazonaws.com'"
+        )
+    }
+    let body = badk_core.JsonValue.from_entries(
+        ["workloadName", "userToken"],
+        [
+            badk_core.JsonValue.from_str(workload_name),
+            badk_core.JsonValue.from_str(user_token.expose_view()),
+        ],
+    ).encode()
+    let payload_bytes = std.bytes.of_str(body)
+    let signed = sigv4_sign(
+        SigV4Request {
+            method: "POST"
+            host
+            path: AGENTCORE_WORKLOAD_TOKEN_PATH
+            query: ""
+            headers: [("content-type", "application/json")]
+            payload: payload_bytes
+        },
+        SigV4Scope {
+            access_key_id: credentials.access_key_id.clone()
+            secret_access_key: credentials.secret_access_key.expose()
+            session_token: .Some(credentials.session_token.expose())
+            aws_region: me.aws_region.clone()
+            service: AGENTCORE_SERVICE
+            time: now
+        },
+    )
+    let req = FederationHttpRequest {
+        method: "POST"
+        url: url.clone()
+        headers: [
+            ("content-type", "application/json"),
+            ("x-amz-date", signed.amz_date),
+            ("x-amz-security-token", credentials.session_token.expose()),
+            ("authorization", signed.authorization),
+        ]
+        body
+    }
+    let resp = federation_send(.AgentCore, url, move req)?
+    if resp.status < 200 || resp.status >= 300 {
+        let error_type = find_header_ci(resp.headers.view_of(), "x-amzn-errortype")
+        fail aws_refusal(.AgentCore, resp.status, error_type, resp.body)
+    }
+    let parsed: badk_core.JsonValue = try {
+        badk_core.JsonValue.parse(resp.body)?
+    } catch {
+        std.json.Bad { .. } => badk_core.JsonValue.null()
+    }
+    let tok_opt: Option<str> = match parsed.get_cloned("workloadAccessToken") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) }
+            .None => .None
+        }
+        .None => .None
+    }
+    let .Some(secret) = tok_opt else {
+        fail FederationError.invalid_response(.AgentCore, "the response has no `workloadAccessToken`")
+    }
+    WorkloadAccessToken {
+        workload_name: workload_name.to_owned()
+        secret: badk_core.CredentialSecret.new(secret)
+    }
+}

@@ -1,0 +1,441 @@
+/// Parity tests for `CodingAgent`, `CodingAgentBuilder`, `CODING_SYSTEM_PROMPT`,
+/// `TODOS_STATE_KEY`, `TodoTool`, `TodoItem`, `TodoStatus`, and session isolation
+/// (upstream `tests/coding_tests.rs`).
+namespace badk_agent_coding_tests
+
+priv fn coding_test_ctx(session_id: view str) -> badk_core.ExecutionContext fails { badk_core.IdentityError } {
+    let adk = badk_core.AdkIdentity.from_parts("coding-todos", "user", session_id)?
+    let inv = badk_core.InvocationId.from_str("inv-${session_id}")?
+    badk_core.ExecutionContext.new(
+        badk_core.ExecutionIdentity { adk, invocation_id: inv, branch: "", agent_name: "coding-agent" }
+        true
+    )
+}
+
+priv layer CodingEmptyTools: badk_core.ToolRegistry {
+    fn list_descriptors(_ctx: badk_core.ExecutionContext) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError } { [] }
+    fn execute_tool(_ctx: badk_core.ExecutionContext, name: str, _args: badk_core.JsonValue) -> badk_core.ToolOutcome fails { badk_core.AdkError } {
+        .Ok { value: badk_core.JsonValue.from_str("extra:${name}") }
+    }
+}
+
+// ── Scripted LLM layer for multi-turn coding agent tests ────────────────
+
+priv struct CodingScriptedState {
+    priv responses: Vec<badk_core.LlmResponse>
+    priv index: u64
+}
+
+priv fn coding_next_scripted(
+    st: std.sync.Shared<std.sync.Mutex<CodingScriptedState>>,
+) -> badk_core.LlmResponse {
+    st.with_mutex { mut s =>
+        if s.index < s.responses.len() {
+            let r = s.responses[s.index].clone()
+            s.index += 1
+            r
+        } else {
+            let r = badk_core.LlmResponse.empty()
+            r.content = .Some(badk_core.Content.with_text(.Model, "done"))
+            r.turn_complete = true
+            r
+        }
+    }
+}
+
+priv layer CodingScriptedLlm(st: std.sync.Shared<std.sync.Mutex<CodingScriptedState>>): badk_core.LlmService {
+    fn model_name() -> str { "scripted" }
+    fn generate(_req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        coding_next_scripted(st)
+    }
+    fn generate_stream(_req: badk_core.LlmRequest, _sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        coding_next_scripted(st)
+    }
+}
+
+priv fn coding_resp_text(text: view str) -> badk_core.LlmResponse {
+    let r = badk_core.LlmResponse.empty()
+    r.content = .Some(badk_core.Content.with_text(.Model, text))
+    r.turn_complete = true
+    r
+}
+
+priv fn coding_resp_calls(calls: [(str, badk_core.JsonValue)]) -> badk_core.LlmResponse {
+    let parts: Vec<badk_core.Part> = []
+    let i: u64 = 0
+    while i < calls.len {
+        let (name, args) = calls[i]
+        parts.push(.FunctionCall {
+            name: name.clone()
+            args: args.clone()
+            id: .Some("c-${i}")
+            thought_signature: .None
+        })
+        i += 1
+    }
+    let r = badk_core.LlmResponse.empty()
+    r.content = .Some(badk_core.Content { role: .Model, parts })
+    r.turn_complete = true
+    r
+}
+
+// ── Session-isolated dev toolset seam matching adk-devtools rules ───────
+
+priv struct CodingDevSessionState {
+    priv files: Map<str, str>
+    priv read_by_session: Map<str, Set<str>>
+}
+
+priv fn coding_is_excluded(workspace: badk_agent.CodingWorkspaceConfig, rel_path: view str) -> bool {
+    for pat in workspace.excluded_paths {
+        if rel_path == pat || rel_path.ends_with("/${pat}") || rel_path.ends_with("\\${pat}") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn coding_exec_dev_tool(
+    st: std.sync.Shared<std.sync.Mutex<CodingDevSessionState>>,
+    workspace: badk_agent.CodingWorkspaceConfig,
+    session_id: str,
+    tool_name: str,
+    args: badk_core.JsonValue,
+) -> badk_core.ToolOutcome {
+    if tool_name == "bash" {
+        if !workspace.allow_bash_val {
+            return .Failed { error: badk_core.AdkError.new(.Tool, .Forbidden, "devtools.bash_disabled", "bash disabled") }
+        }
+        return .Ok {
+            value: badk_core.JsonValue.from_entries(["stdout"], [badk_core.JsonValue.from_str("started\n")])
+        }
+    }
+    if tool_name == "read_file" {
+        let path = badk_agent.json_str_field(args, "path") ?? ""
+        if coding_is_excluded(workspace, path) {
+            return .Failed {
+                error: badk_core.AdkError.new(.Tool, .Forbidden, "devtools.path_excluded", "path '${path}' is excluded by workspace policy")
+            }
+        }
+        let sid = session_id.clone()
+        let p = path.clone()
+        let content_opt: Option<str> = st.with_mutex { mut s =>
+            match s.files.lookup(p.clone()) {
+                .Some(body) => {
+                    let seen = s.read_by_session.lookup(sid.clone()) ?? Set.new()
+                    let _ = seen.insert(p.clone())
+                    s.read_by_session.insert(sid.clone(), move seen)
+                    .Some(body)
+                }
+                .None => .None
+            }
+        }
+        return match content_opt {
+            .Some(body) => .Ok {
+                value: badk_core.JsonValue.from_entries(["content"], [badk_core.JsonValue.from_str(body)])
+            }
+            .None => .Failed { error: badk_core.AdkError.not_found(.Tool, "devtools.not_found", "file not found") }
+        }
+    }
+    if tool_name == "edit_file" {
+        let path = badk_agent.json_str_field(args, "path") ?? ""
+        let old_s = badk_agent.json_str_field(args, "old_string") ?? ""
+        let new_s = badk_agent.json_str_field(args, "new_string") ?? ""
+        if coding_is_excluded(workspace, path) {
+            return .Failed {
+                error: badk_core.AdkError.new(.Tool, .Forbidden, "devtools.path_excluded", "path excluded")
+            }
+        }
+        let sid = session_id.clone()
+        let p = path.clone()
+        let o = old_s.clone()
+        let n = new_s.clone()
+        let ok: bool = st.with_mutex { mut s =>
+            let seen = s.read_by_session.lookup(sid.clone()) ?? Set.new()
+            if !seen.contains(p.clone()) {
+                return false
+            }
+            if s.files.lookup(p.clone()) is .Some(body) {
+                s.files.insert(p.clone(), body.replace(o, n))
+                true
+            } else {
+                false
+            }
+        }
+        if !ok {
+            return .Failed {
+                error: badk_core.AdkError.new(.Tool, .Forbidden, "devtools.unread_file", "must read '${path}' in this session before editing")
+            }
+        }
+        return .Ok { value: badk_core.JsonValue.from_entries(["updated"], [badk_core.JsonValue.from_bool(true)]) }
+    }
+    if tool_name == "grep" {
+        let pattern = badk_agent.json_str_field(args, "pattern") ?? ""
+        let pat = pattern.clone()
+        let ws = workspace.clone()
+        let count: u64 = st.with_mutex { s =>
+            let hits: u64 = 0
+            s.files.for_each { fname, body =>
+                if !coding_is_excluded(ws, fname) && body.contains(pat) {
+                    hits += 1
+                }
+            }
+            hits
+        }
+        return .Ok {
+            value: badk_core.JsonValue.from_entries(["count"], [badk_core.JsonValue.from_u64(count)])
+        }
+    }
+    .Failed { error: badk_core.AdkError.tool("unknown dev tool: ${tool_name}") }
+}
+
+priv layer CodingSessionIsolatedDevToolset(
+    st: std.sync.Shared<std.sync.Mutex<CodingDevSessionState>>,
+): badk_agent.CodingDevToolsetService {
+    fn tool_descriptors(workspace: badk_agent.CodingWorkspaceConfig) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError } {
+        provide { badk_agent.DefaultCodingDevToolset } {
+            badk_agent.CodingDevToolsetService.tool_descriptors(workspace)?
+        }
+    }
+    fn execute_dev_tool(
+        workspace: badk_agent.CodingWorkspaceConfig,
+        session_id: str,
+        tool_name: str,
+        args: badk_core.JsonValue,
+    ) -> badk_core.ToolOutcome fails { badk_core.AdkError } {
+        coding_exec_dev_tool(st, workspace, session_id, tool_name, args)
+    }
+}
+
+priv fn coding_collect_tool_responses(history: badk_core.HistoryLog) -> Map<str, badk_core.JsonValue> {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    for ev in history.events_view() {
+        for tr in ev.tool_results() {
+            out.insert(tr.name.clone(), tr.response.clone())
+        }
+    }
+    out
+}
+
+// ── Tests (coding_tests.rs parity) ──────────────────────────────────────
+
+test "coding builder requires model and workspace" {
+    assert (try badk_agent.CodingAgent.builder().build_default()).is_err()
+    assert (try badk_agent.CodingAgent.builder().model("mock-llm").build_default()).is_err()
+    assert (try badk_agent.CodingAgent.builder().workspace(badk_agent.CodingWorkspaceConfig.new(".")).build_default()).is_err()
+
+    let built = badk_agent.CodingAgent.builder()
+        .model("mock-llm")
+        .workspace(badk_agent.CodingWorkspaceConfig.new("."))
+        .build_default()?
+    assert built.name() == "coding-agent"
+    assert built.has_todo_tool()
+    assert (built.llm_config().instruction ?? "") == badk_agent.CODING_SYSTEM_PROMPT
+}
+
+test "coding builds a named agent with optional extra instruction without_todos and extra tools" {
+    let extra_tool = badk_core.ToolDescriptor {
+        name: "custom_lint"
+        description: "Run lint"
+        parameters_schema: badk_core.empty_object_schema()
+        effect: .ReadOnly
+        effect_class: .Read
+        concurrency_safe: true
+        batch_group: .None
+        origin: .None
+    }
+    let coding = badk_agent.CodingAgent.builder()
+        .name("repo-fixer")
+        .model("mock-llm")
+        .workspace(badk_agent.CodingWorkspaceConfig.new(".").allow_bash(true))
+        .instruction("Follow repository conventions.")
+        .without_todos()
+        .tool(move extra_tool)
+        .build_default()?
+
+    assert coding.name() == "repo-fixer"
+    assert coding.todos().is_empty()
+    assert !coding.has_todo_tool()
+    let cfg = coding.llm_config()
+    let ins = cfg.instruction ?? ""
+    assert ins.contains("sandboxed workspace")
+    assert ins.contains("Follow repository conventions.")
+    assert cfg.tools.contains("read_file")
+    assert cfg.tools.contains("bash")
+    assert cfg.tools.contains("custom_lint")
+    assert !cfg.tools.contains("write_todos")
+}
+
+test "todo tool tracks plan and updates session state delta" {
+    assert badk_agent.TODOS_STATE_KEY == "harness:todos"
+    let tool = badk_agent.TodoTool.new()
+    assert tool.name() == "write_todos"
+
+    let args = badk_core.JsonValue.parse(
+        "{\"todos\":[{\"content\":\"read the failing test\",\"status\":\"in_progress\"},{\"content\":\"fix it\",\"status\":\"pending\"}]}",
+    )?
+    let ctx = badk_tool.SimpleToolContext.new("coding")
+    let out = tool.execute_with_context(mut ctx, Map.new(), args)?
+
+    assert (out.get_cloned("total") ?? badk_core.JsonValue.null()).as_u64() == .Some(2)
+    assert (out.get_cloned("remaining") ?? badk_core.JsonValue.null()).as_u64() == .Some(2)
+    let items = tool.items()
+    assert items.len() == 2
+    assert items[0].status == "in_progress"
+    assert items[0].parsed_status() == .Some(.InProgress)
+    assert items[1].parsed_status() == .Some(.Pending)
+    assert ctx.actions().state_delta.contains(badk_agent.TODOS_STATE_KEY)
+}
+
+test "todo tool is idempotent" {
+    assert badk_agent.TodoTool.new().effect() == .Idempotent
+    assert badk_agent.TodoTool.new().descriptor().effect == .Idempotent
+}
+
+test "todo tool validates arguments statuses and supports SharedTodoTool" {
+    let tool = badk_agent.TodoTool.new()
+    // Missing 'todos'.
+    let missing = try tool.execute(Map.new(), badk_core.EventActions.empty(), badk_core.JsonValue.empty_object())
+    assert missing is .Err(e1) && e1.message.contains("missing required argument 'todos'")
+    // Non-array 'todos'.
+    let non_arr = try tool.execute(Map.new(), badk_core.EventActions.empty(), badk_core.JsonValue.parse("{\"todos\":\"bad\"}")?)
+    assert non_arr.is_err()
+    // Unknown status rejected.
+    let bad_st = try tool.execute(Map.new(), badk_core.EventActions.empty(), badk_core.JsonValue.parse("{\"todos\":[{\"content\":\"x\",\"status\":\"blocked\"}]}")?)
+    assert bad_st is .Err(e2) && e2.message.contains("unknown status")
+    // Omitted status defaults to pending.
+    let def_res = tool.execute(Map.new(), badk_core.EventActions.empty(), badk_core.JsonValue.parse("{\"todos\":[{\"content\":\"x\"}]}")?)?
+    assert def_res.items.len() == 1
+    assert def_res.items[0].status == "pending"
+    assert def_res.revision == 1
+
+    // SharedTodoTool shares last_seen across handles.
+    let shared = badk_agent.SharedTodoTool.new()
+    let clone_handle = shared.share()
+    defer badk_agent.SharedTodoTool.release(move shared)
+    defer badk_agent.SharedTodoTool.release(move clone_handle)
+    let _ = shared.execute(Map.new(), badk_core.EventActions.empty(), badk_core.JsonValue.parse("{\"todos\":[{\"content\":\"ship\",\"status\":\"completed\"}]}")?)?
+    let seen = clone_handle.items()
+    assert seen.len() == 1
+    assert seen[0].status == "completed"
+}
+
+test "each session keeps its own todos with independent revisions" {
+    let script = std.sync.Shared.new_mutex(CodingScriptedState {
+        responses: [
+            coding_resp_calls([("write_todos", badk_core.JsonValue.parse("{\"todos\":[{\"content\":\"plan for one\",\"status\":\"in_progress\"}]}")?)]),
+            coding_resp_text("planned one"),
+            coding_resp_calls([("write_todos", badk_core.JsonValue.parse("{\"todos\":[{\"content\":\"plan for two\",\"status\":\"pending\"},{\"content\":\"second step\",\"status\":\"pending\"}]}")?)]),
+            coding_resp_text("planned two"),
+            coding_resp_calls([("write_todos", badk_core.JsonValue.parse("{\"todos\":[{\"content\":\"plan for one\",\"status\":\"completed\"}]}")?)]),
+            coding_resp_text("finished one"),
+        ]
+        index: 0
+    })
+    defer std.sync.Shared.release_mutex(move script)
+
+    let coding = badk_agent.CodingAgent.builder()
+        .model("scripted")
+        .workspace(badk_agent.CodingWorkspaceConfig.new("."))
+        .build_default()?
+
+    let hist_one = badk_core.HistoryLog.new()
+    let hist_two = badk_core.HistoryLog.new()
+    let state_one: Map<str, badk_core.JsonValue> = Map.new()
+    let state_two: Map<str, badk_core.JsonValue> = Map.new()
+
+    provide { CodingScriptedLlm(script), badk_agent.DefaultCodingDevToolset, CodingEmptyTools } {
+        let _ = coding.run_turn(mut hist_one, coding_test_ctx("one")?, badk_core.Content.with_text(.User, "plan one"), mut state_one, 10)?
+        let _ = coding.run_turn(mut hist_two, coding_test_ctx("two")?, badk_core.Content.with_text(.User, "plan two"), mut state_two, 20)?
+
+        let expected_one_r1 = badk_core.JsonValue.parse(
+            "{\"items\":[{\"id\":\"1\",\"content\":\"plan for one\",\"status\":\"in_progress\"}],\"revision\":1}",
+        )?
+        let expected_two_r1 = badk_core.JsonValue.parse(
+            "{\"items\":[{\"id\":\"1\",\"content\":\"plan for two\",\"status\":\"pending\"},{\"id\":\"2\",\"content\":\"second step\",\"status\":\"pending\"}],\"revision\":1}",
+        )?
+        assert state_one.get_cloned(badk_agent.TODOS_STATE_KEY) == .Some(expected_one_r1)
+        assert state_two.get_cloned(badk_agent.TODOS_STATE_KEY) == .Some(expected_two_r1)
+
+        let _ = coding.run_turn(mut hist_one, coding_test_ctx("one")?, badk_core.Content.with_text(.User, "finish one"), mut state_one, 30)?
+
+        let expected_one_r2 = badk_core.JsonValue.parse(
+            "{\"items\":[{\"id\":\"1\",\"content\":\"plan for one\",\"status\":\"completed\"}],\"revision\":2}",
+        )?
+        assert state_one.get_cloned(badk_agent.TODOS_STATE_KEY) == .Some(expected_one_r2)
+        let two_stored = state_two.get_cloned(badk_agent.TODOS_STATE_KEY) ?? badk_core.JsonValue.null()
+        assert (two_stored.get_cloned("revision") ?? badk_core.JsonValue.null()).as_u64() == .Some(1)
+        // Process-wide accessor reports whichever session wrote last.
+        assert coding.todos()[0].status == "completed"
+    }
+}
+
+test "a coding agent shared by two sessions keeps read tracking and excluded files apart" {
+    let files: Map<str, str> = Map.new()
+    files.insert("a.txt", "hello world\n")
+    files.insert(".env", "API_KEY=canary-secret\n")
+    let dev_state = std.sync.Shared.new_mutex(CodingDevSessionState {
+        files
+        read_by_session: Map.new()
+    })
+    defer std.sync.Shared.release_mutex(move dev_state)
+
+    let script = std.sync.Shared.new_mutex(CodingScriptedState {
+        responses: [
+            coding_resp_calls([
+                ("bash", badk_core.JsonValue.parse("{\"command\":\"echo started\"}")?),
+                ("read_file", badk_core.JsonValue.parse("{\"path\":\"a.txt\"}")?),
+            ]),
+            coding_resp_text("one done"),
+            coding_resp_calls([
+                ("edit_file", badk_core.JsonValue.parse("{\"path\":\"a.txt\",\"old_string\":\"hello\",\"new_string\":\"bye\"}")?),
+                ("grep", badk_core.JsonValue.parse("{\"pattern\":\"canary\"}")?),
+                ("read_file", badk_core.JsonValue.parse("{\"path\":\".env\"}")?),
+            ]),
+            coding_resp_text("two done"),
+        ]
+        index: 0
+    })
+    defer std.sync.Shared.release_mutex(move script)
+
+    let ws = badk_agent.CodingWorkspaceConfig.new(".")
+        .allow_bash(true)
+        .bash_timeout_ms(20000)
+
+    provide {
+        CodingScriptedLlm(script)
+        CodingSessionIsolatedDevToolset(dev_state)
+        CodingEmptyTools
+    } {
+        let coding = badk_agent.CodingAgent.builder()
+            .model("scripted")
+            .workspace(move ws)
+            .build()?
+
+        let hist_one = badk_core.HistoryLog.new()
+        let state_one: Map<str, badk_core.JsonValue> = Map.new()
+        let _ = coding.run_turn(mut hist_one, coding_test_ctx("one")?, badk_core.Content.with_text(.User, "start"), mut state_one, 10)?
+        let one = coding_collect_tool_responses(hist_one)
+        let bash_r = one.get_cloned("bash") ?? badk_core.JsonValue.null()
+        assert badk_agent.json_str_field(bash_r, "stdout") == .Some("started\n")
+        let read_r = one.get_cloned("read_file") ?? badk_core.JsonValue.null()
+        assert (badk_agent.json_str_field(read_r, "content") ?? "").contains("hello world")
+
+        let hist_two = badk_core.HistoryLog.new()
+        let state_two: Map<str, badk_core.JsonValue> = Map.new()
+        let _ = coding.run_turn(mut hist_two, coding_test_ctx("two")?, badk_core.Content.with_text(.User, "continue"), mut state_two, 20)?
+        let two = coding_collect_tool_responses(hist_two)
+        let edit_r = two.get_cloned("edit_file") ?? badk_core.JsonValue.null()
+        assert edit_r.get_cloned("error").is_some()
+        let grep_r = two.get_cloned("grep") ?? badk_core.JsonValue.null()
+        assert (grep_r.get_cloned("count") ?? badk_core.JsonValue.null()).as_u64() == .Some(0)
+        let env_r = two.get_cloned("read_file") ?? badk_core.JsonValue.null()
+        let refused = badk_agent.json_str_field(env_r, "error") ?? ""
+        assert refused.contains("devtools.path_excluded")
+        assert !refused.contains("canary")
+    }
+
+    // Verify a.txt was never modified by session two's rejected edit.
+    let body = dev_state.with_mutex { s => s.files.lookup("a.txt") ?? "" }
+    assert body == "hello world\n"
+}

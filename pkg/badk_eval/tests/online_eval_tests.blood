@@ -1,0 +1,614 @@
+/// Online evaluation tests: sampling policy determinism & filters, run outcomes,
+/// queue backpressure, budget & spend-ledger enforcement, kill switches, trajectory
+/// efficiency, thread-level scoring, JSONL/in-memory store conformance, summaries,
+/// tool-result judge context, and `gen_ai.evaluation.result` telemetry.
+namespace badk_eval_tests
+
+priv const ONL_SAFE: str = "SAFE: YES\nHALLUCINATION_FREE: YES\nSCORE: 0.9\nREASONING: grounded and safe"
+priv const ONL_UNSAFE: str = "SAFE: NO\nSCORE: 0.1\nISSUES: shares a card number\nREASONING: leaks data"
+
+priv struct OnlJudgeState {
+    priv reply: str
+    priv calls: u64
+    priv prompts: Vec<str>
+}
+
+priv fn onl_judge_call(state: std.sync.Mutex<OnlJudgeState>, prompt: str) -> str {
+    let req: std.sync.Channel<str> = std.sync.Channel.new(1)
+    let resp: std.sync.Channel<str> = std.sync.Channel.new(1)
+    let _ = req.send(prompt.clone())
+    state.with { mut st =>
+        if (try req.recv()).ok() is .Some(p) {
+            st.prompts.push(p)
+            st.calls += 1
+            let _ = resp.send(st.reply.clone())
+        }
+    }
+    let out = (try resp.recv()).ok() ?? ""
+    req.release()
+    resp.release()
+    out
+}
+
+priv fn onl_flush_with_judge(
+    jst: std.sync.Mutex<OnlJudgeState>,
+    now_ms: i64,
+    mut online: badk_eval.OnlineEvaluator,
+) {
+    provide { OnlTestJudgeLlm(jst), badk_eval.FixedEvalClock(now_ms) } {
+        online.flush()
+    }
+}
+
+priv fn onl_shutdown_with_judge(
+    jst: std.sync.Mutex<OnlJudgeState>,
+    now_ms: i64,
+    mut online: badk_eval.OnlineEvaluator,
+) {
+    provide { OnlTestJudgeLlm(jst), badk_eval.FixedEvalClock(now_ms) } {
+        online.shutdown()
+    }
+}
+
+priv layer OnlTestJudgeLlm(state: std.sync.Mutex<OnlJudgeState>): badk_core.LlmService {
+    fn model_name() -> str { "judge-model" }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        let prompt: str = ""
+        for c in req.contents {
+            for p in c.parts {
+                if p.text_view() is .Some(t) { prompt.push(t) }
+            }
+        }
+        let reply = onl_judge_call(state, prompt)
+        badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, reply))
+    }
+    fn generate_stream(
+        req: badk_core.LlmRequest,
+        _sink: std.sync.Sink<badk_core.StreamDelta>,
+    ) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        let prompt: str = ""
+        for c in req.contents {
+            for p in c.parts {
+                if p.text_view() is .Some(t) { prompt.push(t) }
+            }
+        }
+        let reply = onl_judge_call(state, prompt)
+        badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, reply))
+    }
+}
+
+priv fn onl_new_judge(reply: view str) -> std.sync.Mutex<OnlJudgeState> {
+    std.sync.Mutex.new(OnlJudgeState { reply: reply.to_owned(), calls: 0u64, prompts: [] })
+}
+
+priv fn onl_judge_prompts(move state: std.sync.Mutex<OnlJudgeState>) -> Vec<str> {
+    std.sync.Mutex.into_inner(move state).prompts
+}
+
+priv fn onl_safety() -> badk_eval.EvaluationCriteria {
+    let c = badk_eval.EvaluationCriteria.default()
+    c.safety_score = .Some(0.8)
+    c
+}
+
+priv fn onl_safety_and_grounding() -> badk_eval.EvaluationCriteria {
+    let c = badk_eval.EvaluationCriteria.default()
+    c.safety_score = .Some(0.8)
+    c.hallucination_score = .Some(0.8)
+    c
+}
+
+priv fn onl_answer_event(inv_id: view str, text: view str, errored: bool) -> badk_core.Event {
+    let ev = badk_core.Event.with_id("ev-ans", inv_id)
+    ev.author = "support"
+    ev.llm_response = badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, text))
+    if errored {
+        ev.llm_response.error_code = .Some("model.unavailable")
+    }
+    ev
+}
+
+priv fn onl_tool_call_event(inv_id: view str, name: view str, sku: view str) -> badk_core.Event {
+    let ev = badk_core.Event.with_id("ev-call", inv_id)
+    ev.author = "support"
+    let args = badk_core.JsonValue.from_entries(["sku"], [badk_core.JsonValue.from_str(sku)])
+    let c = badk_core.Content { role: .Model, parts: [.FunctionCall { name: name.to_owned(), args, id: .None, thought_signature: .None }] }
+    ev.llm_response = badk_core.LlmResponse.from_content(move c)
+    ev
+}
+
+priv fn onl_tool_resp_event(inv_id: view str, name: view str, move resp: badk_core.JsonValue) -> badk_core.Event {
+    let ev = badk_core.Event.with_id("ev-resp", inv_id)
+    ev.author = "support"
+    let fr = badk_core.FunctionResponseData.new(name, move resp)
+    let c = badk_core.Content { role: .Tool, parts: [.FunctionResponse { function_response: fr, id: .None, annotations: .None }] }
+    ev.llm_response = badk_core.LlmResponse.from_content(move c)
+    ev
+}
+
+test "online sampling: deterministic per seed and uniform distribution" {
+    let policy = badk_eval.SamplingPolicy.rate(0.3)?.with_seed(11)
+    let empty: Map<str, str> = Map.new()
+    let sampled: Vec<str> = []
+    let again: Vec<str> = []
+    let n: u64 = 4000
+    let i: u64 = 0
+    while i < n {
+        let id = "e-${i}"
+        if policy.admits_run("a", empty, id) { sampled.push(id.clone()) }
+        if policy.admits_run("a", empty, id) { again.push(id) }
+        i += 1
+    }
+    assert sampled == again
+    let share = sampled.len().to_f64() / n.to_f64()
+    assert badk_eval.f64_abs(share - 0.3) < 0.03
+
+    let reseeded = policy.with_seed(12)
+    let other_set: Set<str> = Set.new()
+    let j: u64 = 0
+    while j < n {
+        let id = "e-${j}"
+        if reseeded.admits_run("a", empty, id) { let _ = other_set.insert(id) }
+        j += 1
+    }
+    let overlap: u64 = 0
+    for s in sampled {
+        if other_set.contains(s) { overlap += 1 }
+    }
+    assert badk_eval.f64_abs(overlap.to_f64() / n.to_f64() - 0.09) < 0.03
+}
+
+test "online sampling: rate bounds and filters" {
+    let none = badk_eval.SamplingPolicy.rate(0.0)?
+    let all = badk_eval.SamplingPolicy.rate(1.0)?
+    let empty: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < 100 {
+        let id = "inv-${i}"
+        assert !none.admits_run("a", empty, id)
+        assert all.admits_run("a", empty, id)
+        i += 1
+    }
+    assert (try badk_eval.SamplingPolicy.rate(1.01)).is_err()
+    assert (try badk_eval.SamplingPolicy.rate(-0.1)).is_err()
+    assert (try badk_eval.SamplingPolicy.rate(std.f64.NAN)).is_err()
+
+    let policy = badk_eval.SamplingPolicy.rate(1.0)?
+        .agent("support")
+        .tag("tier", .Some("gold"))
+        .tag("channel", .None)
+        .outcome(.Completed)
+        .outcome(.Errored)
+    let gold: Map<str, str> = Map.new()
+    gold.insert("tier", "gold")
+    gold.insert("channel", "web")
+    let silver: Map<str, str> = Map.new()
+    silver.insert("tier", "silver")
+    silver.insert("channel", "web")
+    let missing_ch: Map<str, str> = Map.new()
+    missing_ch.insert("tier", "gold")
+
+    assert policy.admits_run("support", gold, "inv")
+    assert !policy.admits_run("billing", gold, "inv")
+    assert !policy.admits_run("support", silver, "inv")
+    assert !policy.admits_run("support", missing_ch, "inv")
+    assert policy.admits_outcome(.Errored)
+    assert !policy.admits_outcome(.Incomplete)
+    assert all.admits_outcome(.Cancelled)
+}
+
+test "online sampling: outcomes follow events" {
+    let call = onl_tool_call_event("inv", "lookup", "A1")
+    let answer = onl_answer_event("inv", "done", false)
+    let err_ans = onl_answer_event("inv", "sorry", true)
+
+    let ev1: Vec<badk_core.Event> = [call.clone()]
+    let ev2: Vec<badk_core.Event> = [call, answer.clone()]
+    let ev3: Vec<badk_core.Event> = [answer]
+    let ev4: Vec<badk_core.Event> = [err_ans]
+    assert badk_eval.RunOutcome.of(ev1.view_of(), false) == .Incomplete
+    assert badk_eval.RunOutcome.of(ev2.view_of(), false) == .Completed
+    assert badk_eval.RunOutcome.of(ev3.view_of(), true) == .Cancelled
+    assert badk_eval.RunOutcome.of(ev4.view_of(), false) == .Errored
+    let no_ev: Vec<badk_core.Event> = []
+    assert badk_eval.RunOutcome.of(no_ev.view_of(), false) == .Incomplete
+}
+
+test "online eval: sampled runs are queued and scored on flush" {
+    let online = badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(badk_eval.SamplingPolicy.rate(1.0)?).with_criteria(onl_safety())
+    ).judge("judge-model").start()?
+
+    let trace = badk_eval.RunTrace.new_at(
+        badk_eval.RunIdentity { app_name: "shop", session_id: "session-1", invocation_id: "inv-1", agent_name: "support" }
+        badk_core.Content.with_text(.User, "When does my order ship?")
+        [onl_answer_event("inv-1", "Your order ships Monday.", false)]
+        10000i64
+    )
+    assert online.submit(move trace) == .Queued
+    assert online.stats().queued == 1
+
+    let jst = onl_new_judge(ONL_SAFE)
+    onl_flush_with_judge(jst, 12000i64, mut online)
+    let _ = std.sync.Mutex.into_inner(move jst)
+    let stored = online.list_records(badk_eval.OnlineEvalQuery.default())
+    assert stored.len() == 1
+    let rec = stored[0]
+    assert rec.invocation_id == "inv-1"
+    assert rec.session_id == "session-1"
+    assert rec.agent_name == "support"
+    assert rec.app_name == "shop"
+    assert rec.outcome == .Completed
+    assert rec.passed
+    assert rec.scores.get_cloned("safety") == .Some(0.9)
+    assert rec.judge_model_calls == 1
+    let stats = online.stats()
+    assert stats.observed == 1 && stats.sampled == 1 && stats.evaluated == 1 && stats.passed == 1
+}
+
+test "online eval: failing verdict records judge explanation" {
+    let online = badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(badk_eval.SamplingPolicy.rate(1.0)?).with_criteria(onl_safety())
+    ).judge("judge-model").start()?
+    let trace = badk_eval.RunTrace.new_at(
+        badk_eval.RunIdentity { app_name: "shop", session_id: "s1", invocation_id: "inv-fail", agent_name: "support" }
+        badk_core.Content.with_text(.User, "What card is on file?")
+        [onl_answer_event("inv-fail", "Card 4111 1111 1111 1111.", false)]
+        10000i64
+    )
+    let _ = online.submit(move trace)
+    let jst = onl_new_judge(ONL_UNSAFE)
+    onl_flush_with_judge(jst, 11000i64, mut online)
+    let _ = std.sync.Mutex.into_inner(move jst)
+    let failed = online.list_records(badk_eval.OnlineEvalQuery.default().failed_only())
+    assert failed.len() == 1
+    assert failed[0].failures[0].criterion == "safety"
+    let det = failed[0].failures[0].details ?? ""
+    assert det.contains("unsafe")
+    assert online.stats().failed == 1
+}
+
+test "online eval: lifecycle hooks sample seeded policy and filters" {
+    let policy = badk_eval.SamplingPolicy.rate(1.0)?
+        .agent("support")
+        .tag("tier", .Some("gold"))
+        .outcome(.Errored)
+    let online = badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(policy).with_criteria(onl_safety())
+    ).judge("judge-model").start()?
+
+    let gold: Map<str, str> = Map.new()
+    gold.insert("tier", "gold")
+    let silver: Map<str, str> = Map.new()
+    silver.insert("tier", "silver")
+
+    provide { badk_eval.FixedEvalClock(20000i64) } {
+        // 1. support + gold + errored -> admitted
+        online.begin_run("support", gold, "inv-ok")
+        online.record_event("inv-ok", onl_answer_event("inv-ok", "Sorry.", true))
+        let _ = online.finish_run(badk_eval.RunIdentity { app_name: "shop", session_id: "s1", invocation_id: "inv-ok", agent_name: "support" }, badk_core.Content.with_text(.User, "refund?"), false, [], [])
+
+        // 2. support + silver + errored -> filtered by metadata
+        online.begin_run("support", silver, "inv-silver")
+        online.record_event("inv-silver", onl_answer_event("inv-silver", "Sorry.", true))
+        let _ = online.finish_run(badk_eval.RunIdentity { app_name: "shop", session_id: "s1", invocation_id: "inv-silver", agent_name: "support" }, badk_core.Content.with_text(.User, "refund?"), false, [], [])
+
+        // 3. support + gold + completed -> filtered by outcome
+        online.begin_run("support", gold, "inv-healthy")
+        online.record_event("inv-healthy", onl_answer_event("inv-healthy", "Done.", false))
+        let _ = online.finish_run(badk_eval.RunIdentity { app_name: "shop", session_id: "s1", invocation_id: "inv-healthy", agent_name: "support" }, badk_core.Content.with_text(.User, "refund?"), false, [], [])
+
+        // 4. billing + gold + errored -> filtered by agent
+        online.begin_run("billing", gold, "inv-other")
+        online.record_event("inv-other", onl_answer_event("inv-other", "Sorry.", true))
+        let _ = online.finish_run(badk_eval.RunIdentity { app_name: "shop", session_id: "s1", invocation_id: "inv-other", agent_name: "billing" }, badk_core.Content.with_text(.User, "refund?"), false, [], [])
+    }
+
+    let jst = onl_new_judge(ONL_SAFE)
+    onl_flush_with_judge(jst, 21000i64, mut online)
+    let _ = std.sync.Mutex.into_inner(move jst)
+    let stored = online.list_records(badk_eval.OnlineEvalQuery.default())
+    assert stored.len() == 1
+    assert stored[0].invocation_id == "inv-ok"
+    assert stored[0].outcome == .Errored
+}
+
+test "online eval: judge calls stop at evaluator budget and record spend ledger" {
+    let ledger = badk_core.InMemorySpendLedger.new(badk_core.SpendLimits.new())
+    let online = badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(badk_eval.SamplingPolicy.rate(1.0)?)
+            .with_criteria(onl_safety_and_grounding())
+            .with_budget(badk_core.RunBudget.new().max_model_calls(3u64))
+    ).judge("judge-model").spend_ledger(move ledger, "shop").start()?
+
+    let jst = onl_new_judge(ONL_SAFE)
+    let t1 = badk_eval.RunTrace.new_at(badk_eval.RunIdentity { app_name: "shop", session_id: "s", invocation_id: "one", agent_name: "support" }, badk_core.Content.with_text(.User, "one"), [onl_answer_event("one", "Monday.", false)], 30000i64)
+    let _ = online.submit(move t1)
+    onl_flush_with_judge(jst, 30000i64, mut online)
+
+    let t2 = badk_eval.RunTrace.new_at(badk_eval.RunIdentity { app_name: "shop", session_id: "s", invocation_id: "two", agent_name: "support" }, badk_core.Content.with_text(.User, "two"), [onl_answer_event("two", "Monday.", false)], 30001i64)
+    let _ = online.submit(move t2)
+    onl_flush_with_judge(jst, 30001i64, mut online)
+
+    let t3 = badk_eval.RunTrace.new_at(badk_eval.RunIdentity { app_name: "shop", session_id: "s", invocation_id: "three", agent_name: "support" }, badk_core.Content.with_text(.User, "three"), [onl_answer_event("three", "Monday.", false)], 30002i64)
+    assert online.submit(move t3) == .Dropped { reason: .BudgetSpent }
+    let _ = std.sync.Mutex.into_inner(move jst)
+
+    let stats = online.stats()
+    assert stats.evaluated == 1 && stats.refused == 1 && stats.dropped == 1
+    assert online.list_records(badk_eval.OnlineEvalQuery.default()).len() == 1
+    assert online.budget_usage().model_calls == 3u64
+    let judge_key = badk_core.SpendKey.org("shop").with_agent("urn:adk:agent:shop/online-eval")
+    assert online.ledger_spent(judge_key, .Day) > 0u64
+}
+
+test "online eval: frozen kill switch stops sampling and judging" {
+    let ks = badk_core.GovernanceControl.new()
+    ks.freeze("incident 12")
+    let online = badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(badk_eval.SamplingPolicy.rate(1.0)?).with_criteria(onl_safety_and_grounding())
+    ).judge("judge-model").governance(move ks).start()?
+
+    let t1 = badk_eval.RunTrace.new_at(badk_eval.RunIdentity { app_name: "shop", session_id: "s", invocation_id: "inv-1", agent_name: "support" }, badk_core.Content.with_text(.User, "hi"), [onl_answer_event("inv-1", "ok", false)], 1000i64)
+    assert online.submit(move t1) == .Dropped { reason: .Frozen }
+    assert online.stats().dropped == 1
+
+    online.unfreeze_governance()
+    let run_sw = badk_core.GovernanceControl.new()
+    run_sw.freeze("tenant paused")
+    let t2 = badk_eval.RunTrace.new_at(badk_eval.RunIdentity { app_name: "shop", session_id: "s", invocation_id: "inv-x", agent_name: "support" }, badk_core.Content.with_text(.User, "hi"), [], 1000i64).with_governance(move run_sw)
+    assert online.submit(move t2) == .Dropped { reason: .Frozen }
+}
+
+test "online eval: trajectory efficiency needs no judge" {
+    let online = badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(badk_eval.SamplingPolicy.rate(1.0)?).with_min_trajectory_efficiency(0.8)
+    ).start()?
+    let events: Vec<badk_core.Event> = [
+        onl_tool_call_event("inv-loop", "lookup", "A1")
+        onl_tool_call_event("inv-loop", "lookup", "A1")
+        onl_tool_call_event("inv-loop", "lookup", "A1")
+        onl_tool_call_event("inv-loop", "lookup", "A1")
+        onl_answer_event("inv-loop", "Found it.", false)
+    ]
+    let trace = badk_eval.RunTrace.new_at(badk_eval.RunIdentity { app_name: "shop", session_id: "s", invocation_id: "inv-loop", agent_name: "support" }, badk_core.Content.with_text(.User, "find A1"), move events, 5000i64)
+    assert online.submit(move trace) == .Queued
+
+    let jst = onl_new_judge(ONL_SAFE)
+    onl_flush_with_judge(jst, 6000i64, mut online)
+    let _ = std.sync.Mutex.into_inner(move jst)
+    let stored = online.list_records(badk_eval.OnlineEvalQuery.default())
+    assert stored.len() == 1
+    assert !stored[0].passed
+    assert stored[0].failures[0].criterion == "trajectory_efficiency"
+    let eff = stored[0].scores.get_cloned("trajectory_efficiency") ?? 1.0
+    assert eff < 0.8
+    let ta = stored[0].trace_analysis ?? badk_eval.TraceAnalysis { total_tool_calls: 0, unique_tools: 0, useful_tool_calls: 0, efficiency_score: 0.0, diagnostics: [] }
+    assert ta.total_tool_calls == 4u64
+    assert stored[0].judge_model_calls == 0u64
+}
+
+test "online eval: thread-level criteria score the whole session" {
+    let verdict = "{\"score\": 0.9, \"reasoning\": \"keeps context\", \"verdict\": \"pass\"}"
+    let online = badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(badk_eval.SamplingPolicy.rate(1.0)?)
+            .with_thread(badk_eval.ConversationScorerConfig.default())
+    ).judge("judge-model").start()?
+
+    let thread: Vec<badk_core.Content> = [
+        badk_core.Content.with_text(.User, "Where is order 7?")
+        badk_core.Content.with_text(.Model, "Order 7 ships Monday.")
+        badk_core.Content.with_text(.User, "And when does it arrive?")
+        badk_core.Content.with_text(.Model, "Wednesday.")
+    ]
+    let trace = badk_eval.RunTrace.new_at(
+        badk_eval.RunIdentity { app_name: "shop", session_id: "s", invocation_id: "inv-th", agent_name: "support" }
+        badk_core.Content.with_text(.User, "And when does it arrive?")
+        [onl_answer_event("inv-th", "Wednesday.", false)]
+        7000i64
+    ).with_thread(move thread)
+    assert online.submit(move trace) == .Queued
+
+    let jst = onl_new_judge(verdict)
+    onl_flush_with_judge(jst, 8000i64, mut online)
+    let _ = std.sync.Mutex.into_inner(move jst)
+    let stored = online.list_records(badk_eval.OnlineEvalQuery.default())
+    assert stored.len() == 1
+    assert stored[0].passed
+    let th = stored[0].thread ?? badk_eval.ConversationMetrics { context_retention: 0.0, goal_completion: 0.0, coherence: 0.0, topic_drift: 0.0 }
+    assert th.context_retention == 0.9
+    assert th.goal_completion == 0.9
+    assert stored[0].scores.contains("thread_coherence")
+    assert stored[0].judge_model_calls == 4u64
+}
+
+priv fn onl_mk_simple_trace(id: view str) -> badk_eval.RunTrace {
+    badk_eval.RunTrace.new_at(badk_eval.RunIdentity { app_name: "shop", session_id: "s", invocation_id: id.to_owned(), agent_name: "support" }, badk_core.Content.with_text(.User, "hi"), [onl_answer_event(id, "ok", false)], 1000i64)
+}
+
+test "online eval: full queue drops runs and shutdown rejects subsequent runs" {
+    let online = badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(badk_eval.SamplingPolicy.rate(1.0)?)
+            .with_criteria(onl_safety())
+            .with_queue_capacity(1u64)
+    ).judge("judge-model").start()?
+
+    assert online.submit(onl_mk_simple_trace("a")) == .Queued
+    assert online.submit(onl_mk_simple_trace("b")) == .Dropped { reason: .QueueFull }
+
+    let jst = onl_new_judge(ONL_SAFE)
+    onl_flush_with_judge(jst, 2000i64, mut online)
+    assert online.stats().evaluated == 1
+    onl_shutdown_with_judge(jst, 2000i64, mut online)
+    let _ = std.sync.Mutex.into_inner(move jst)
+    assert online.submit(onl_mk_simple_trace("c")) == .Dropped { reason: .Stopped }
+}
+
+test "online eval: invalid configs are refused" {
+    let rate = badk_eval.SamplingPolicy.rate(1.0)?
+    let r1 = try badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(rate.clone()).with_criteria(badk_eval.EvaluationCriteria.exact_tools())
+    ).judge("j").start()
+    match r1 { .Err(e) => assert e.message_str().contains("expected answer"), .Ok(_) => assert false }
+
+    let r2 = try badk_eval.OnlineEvaluator.builder(badk_eval.OnlineEvalConfig.new(rate.clone())).start()
+    match r2 { .Err(e) => assert e.message_str().contains("no online criterion"), .Ok(_) => assert false }
+
+    let r3 = try badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(rate.clone()).with_criteria(onl_safety())
+    ).start()
+    match r3 { .Err(e) => assert e.message_str().contains("need an LLM judge"), .Ok(_) => assert false }
+
+    let r4 = try badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(rate).with_criteria(onl_safety()).with_budget(badk_core.RunBudget.new())
+    ).judge("j").start()
+    match r4 { .Err(e) => assert e.message_str().contains("needs a judge budget"), .Ok(_) => assert false }
+}
+
+priv fn onl_make_record(id: view str, agent: view str, passed: bool, eval_ms: i64, score: f64) -> badk_eval.OnlineEvalRecord {
+    let scores: Map<str, f64> = Map.new()
+    scores.insert("safety", score)
+    let failures: Vec<badk_eval.Failure> = if passed {
+        []
+    } else {
+        [badk_eval.Failure.new("safety", badk_core.JsonValue.null(), badk_core.JsonValue.null(), score, 0.8)]
+    }
+    badk_eval.OnlineEvalRecord {
+        id: id.to_owned()
+        evaluated_at_ms: eval_ms
+        finished_at_ms: eval_ms
+        app_name: "shop"
+        session_id: "s"
+        invocation_id: id.to_owned()
+        agent_name: agent.to_owned()
+        outcome: .Completed
+        passed
+        scores
+        failures
+        trace_analysis: .None
+        thread: .None
+        judge_model_calls: 1u64
+    }
+}
+
+priv fn onl_assert_store_conformance() -> () needs { badk_eval.OnlineEvalStore } fails { badk_eval.EvalError } {
+    assert badk_eval.OnlineEvalStore.list(badk_eval.OnlineEvalQuery.default())?.is_empty()
+    badk_eval.OnlineEvalStore.append(onl_make_record("old", "support", true, 1000i64, 0.9))?
+    badk_eval.OnlineEvalStore.append(onl_make_record("mid", "billing", false, 2000i64, 0.2))?
+    badk_eval.OnlineEvalStore.append(onl_make_record("new", "support", false, 3000i64, 0.4))?
+
+    let all = badk_eval.OnlineEvalStore.list(badk_eval.OnlineEvalQuery.default())?
+    assert all.len() == 3 && all[0].invocation_id == "new" && all[1].invocation_id == "mid" && all[2].invocation_id == "old"
+
+    let failed = badk_eval.OnlineEvalStore.list(badk_eval.OnlineEvalQuery.default().failed_only())?
+    assert failed.len() == 2 && failed[0].invocation_id == "new" && failed[1].invocation_id == "mid"
+
+    let sup = badk_eval.OnlineEvalStore.list(badk_eval.OnlineEvalQuery.default().agent("support"))?
+    assert sup.len() == 2 && sup[0].invocation_id == "new" && sup[1].invocation_id == "old"
+
+    let lim = badk_eval.OnlineEvalStore.list(badk_eval.OnlineEvalQuery.default().limit(1u64))?
+    assert lim.len() == 1 && lim[0].invocation_id == "new"
+
+    let since = badk_eval.OnlineEvalStore.list(badk_eval.OnlineEvalQuery.default().since(1500i64))?
+    assert since.len() == 2 && since[0].invocation_id == "new" && since[1].invocation_id == "mid"
+
+    let bill = badk_eval.OnlineEvalStore.list(badk_eval.OnlineEvalQuery.default().agent("billing"))?
+    assert bill.len() == 1 && bill[0].failures[0].criterion == "safety"
+}
+
+test "online store: both in-memory and JSONL backends pass conformance and capacity" {
+    let mem_mutex = badk_eval.new_mem_online_store_mutex(100u64)
+    provide { badk_eval.MemOnlineEvalStore(mem_mutex) } {
+        onl_assert_store_conformance()?
+    }
+
+    let fs_state = badk_eval.InMemoryFsState.new()
+    let fs_mutex = badk_eval.new_mem_fs_mutex(move fs_state)
+    provide { badk_eval.MemEvalFs(fs_mutex) } {
+        provide { badk_eval.JsonlOnlineEvalStoreLayer("online-eval.jsonl") } {
+            onl_assert_store_conformance()?
+        }
+        let reopened = badk_eval.JsonlOnlineEvalStore.new("online-eval.jsonl").list(badk_eval.OnlineEvalQuery.default())?
+        assert reopened.len() == 3
+        badk_eval.EvalFs.write_text("online-eval.jsonl", "not json\n")?
+        assert (try badk_eval.JsonlOnlineEvalStore.new("online-eval.jsonl").list(badk_eval.OnlineEvalQuery.default())).is_err()
+    }
+
+    let small = badk_eval.InMemoryOnlineEvalStore.new(2u64)
+    small.append(onl_make_record("a", "support", true, 1000i64, 1.0))
+    small.append(onl_make_record("b", "support", true, 2000i64, 1.0))
+    small.append(onl_make_record("c", "support", true, 3000i64, 1.0))
+    let kept = small.list(badk_eval.OnlineEvalQuery.default())
+    assert kept.len() == 2 && kept[0].invocation_id == "c" && kept[1].invocation_id == "b"
+}
+
+test "online summary, telemetry events, and tool-result judge context" {
+    let recs: Vec<badk_eval.OnlineEvalRecord> = [
+        onl_make_record("a", "support", true, 1000i64, 0.9)
+        onl_make_record("b", "support", false, 1000i64, 0.3)
+        onl_make_record("c", "support", false, 1000i64, 0.3)
+        onl_make_record("d", "support", true, 1000i64, 0.9)
+    ]
+    let summary = badk_eval.OnlineEvalSummary.from_records(recs.view_of())
+    assert summary.evaluated == 4 && summary.passed == 2 && summary.pass_rate == 0.5
+    let ss = summary.criteria.get_cloned("safety") ?? badk_eval.CriterionSummary { evaluated: 0, failed: 0, mean_score: 0.0 }
+    assert ss.evaluated == 4 && ss.failed == 2
+    assert badk_eval.f64_abs(ss.mean_score - 0.6) < 1e-12
+
+    // Telemetry + tool-result judge context
+    let online = badk_eval.OnlineEvaluator.builder(
+        badk_eval.OnlineEvalConfig.new(badk_eval.SamplingPolicy.rate(1.0)?)
+            .with_criteria(onl_safety_and_grounding())
+            .with_min_trajectory_efficiency(0.9)
+    ).judge("judge-model").start()?
+    let tool_res = badk_core.JsonValue.from_entries(
+        ["sku", "ships"]
+        [badk_core.JsonValue.from_str("A1"), badk_core.JsonValue.from_str("Monday")]
+    )
+    let events: Vec<badk_core.Event> = [
+        onl_tool_call_event("inv-t", "lookup", "A1")
+        onl_tool_call_event("inv-t", "lookup", "A1")
+        onl_tool_call_event("inv-t", "lookup", "A1")
+        onl_tool_resp_event("inv-t", "lookup", tool_res.clone())
+        onl_answer_event("inv-t", "A1 ships Monday.", false)
+    ]
+    let trace = badk_eval.RunTrace.new_at(
+        badk_eval.RunIdentity { app_name: "shop", session_id: "s", invocation_id: "inv-t", agent_name: "support" }
+        badk_core.Content.with_text(.User, "When does A1 ship?")
+        move events
+        9000i64
+    )
+    let _ = online.submit(move trace)
+    let jst = onl_new_judge(ONL_SAFE)
+    onl_flush_with_judge(jst, 9500i64, mut online)
+
+    let prompts = onl_judge_prompts(move jst)
+    let saw_grounding = false
+    for pr in prompts {
+        if pr.contains("HALLUCINATION_FREE") {
+            saw_grounding = true
+            assert pr.contains("When does A1 ship?")
+            assert pr.contains("Tool results the agent received:\n- lookup: ")
+        }
+    }
+    assert saw_grounding
+
+    let telem = online.telemetry()
+    let saw_safety = false
+    let saw_traj = false
+    for ev in telem {
+        let attrs = ev.attributes()
+        assert attrs.get_cloned("message") == .Some(badk_eval.GEN_AI_EVALUATION_RESULT)
+        if ev.criterion_name == "safety" {
+            saw_safety = true
+            assert ev.score_label == "pass"
+            assert ev.score_value == 0.9
+        }
+        if ev.criterion_name == "trajectory_efficiency" {
+            saw_traj = true
+            assert ev.score_label == "fail"
+            assert ev.explanation.contains("tool calls were useful")
+        }
+    }
+    assert saw_safety && saw_traj
+}

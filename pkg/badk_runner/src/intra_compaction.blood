@@ -1,0 +1,1401 @@
+/// Auto-compaction during and after runs: `EventsSummarizerService`, `IntraInvocationCompactor`,
+/// `RunCompactor` exponential backoff, `BackgroundCompactions`, provider-native compaction,
+/// `session_cut`, and `conversation_history_from_events`.
+namespace badk_runner
+
+/// Provider metadata key marking a native compaction event whose kept turns retain thinking.
+pub const KEEPS_THINKING_KEY: str = "adk_compaction_keeps_thinking"
+
+/// Minimum output token budget given to a provider-native compaction request.
+pub const NATIVE_SUMMARY_MAX_TOKENS: i32 = 16384
+
+/// Maximum exponential backoff doublings (`2^3 = 8x` base step) after failed compactions.
+pub const MAX_COMPACTION_DOUBLINGS: u32 = 3
+
+/// How long a background summary waits before expiry (1 hour in milliseconds).
+pub const BACKGROUND_SUMMARY_TTL_MS: u64 = 3600000
+
+/// Swappable service seam for event summarization during compaction.
+pub shareable service EventsSummarizerService {
+    fn summarize_events(events: Vec<badk_core.Event>) -> Option<badk_core.Event> fails { badk_core.AdkError }
+}
+
+/// Deterministic no-op summarizer layer returning `.None`.
+pub layer NoopEventsSummarizerLayer: EventsSummarizerService {
+    fn summarize_events(_events: Vec<badk_core.Event>) -> Option<badk_core.Event> fails { badk_core.AdkError } {
+        .None
+    }
+}
+
+/// LLM-backed `EventsSummarizerService` layer delegating to `badk_core.LlmEventSummarizer`.
+pub layer EventsSummarizerService.Llm(
+    summarizer: badk_core.LlmEventSummarizer,
+): EventsSummarizerService needs { badk_core.LlmService } {
+    fn summarize_events(events: Vec<badk_core.Event>) -> Option<badk_core.Event> fails { badk_core.AdkError } {
+        summarizer.summarize_events(events.view_of())?
+    }
+}
+
+/// Post-run sliding-window compaction configuration (`EventsCompactionConfig` parity).
+@derive(Copy, Eq)
+pub struct EventsCompactionConfig {
+    pub compaction_interval: u64
+    pub overlap_size: u64
+}
+
+/// Constructs an `EventsCompactionConfig`.
+pub fn EventsCompactionConfig.new(compaction_interval: u64, overlap_size: u64) -> EventsCompactionConfig {
+    EventsCompactionConfig { compaction_interval, overlap_size }
+}
+
+/// Builds the conversation history visible to an agent from session `events`,
+/// honoring the latest `EventActions.compaction` summary event (replacing all events
+/// with `timestamp_ms <= end_timestamp_ms` by `compacted_content`).
+pub fn conversation_history_from_events(events: [badk_core.Event]) -> Vec<badk_core.Content> {
+    let latest_compaction: Option<badk_core.EventCompaction> = .None
+    let idx = events.len
+    while idx > 0 {
+        idx -= 1
+        if events[idx].actions.compaction is .Some(comp) {
+            latest_compaction = .Some(comp.clone())
+            break
+        }
+    }
+
+    let out: Vec<badk_core.Content> = []
+    if latest_compaction is .Some(comp) {
+        out.push(comp.compacted_content.clone())
+        let i: u64 = 0
+        while i < events.len {
+            let ev = events[i]
+            if ev.actions.compaction.is_none()
+                && !ev.is_partial()
+                && ev.timestamp_ms > comp.end_timestamp_ms
+            {
+                if ev.llm_response.content is .Some(c) {
+                    out.push(c.clone())
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    let i: u64 = 0
+    while i < events.len {
+        let ev = events[i]
+        if ev.actions.compaction.is_none() && !ev.is_partial() {
+            if ev.llm_response.content is .Some(c) {
+                out.push(c.clone())
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Runs post-run interval compaction over `events` when `invocation_count` hits
+/// `config.compaction_interval`. Rejects summaries that are not strictly smaller than the
+/// events they replace.
+pub fn maybe_compact_post_run(
+    config: EventsCompactionConfig,
+    invocation_count: u64,
+    events: [badk_core.Event],
+) -> Option<badk_core.Event> needs { EventsSummarizerService } fails { badk_core.AdkError } {
+    if config.compaction_interval == 0
+        || invocation_count == 0
+        || (invocation_count % config.compaction_interval) != 0
+        || events.len == 0
+    {
+        return .None
+    }
+
+    let overlap = std.num.min(config.overlap_size, events.len)
+    let raw_end = events.len - overlap
+    let held_end = badk_core.held_call_limit(events, raw_end)
+    let cut = badk_core.balanced_cut(events, held_end)
+    if cut == 0 {
+        return .None
+    }
+
+    let window: Vec<badk_core.Event> = Vec.with_capacity(cut)
+    let i: u64 = 0
+    while i < cut {
+        window.push(events[i].clone())
+        i += 1
+    }
+
+    let summary_opt = EventsSummarizerService.summarize_events(window)?
+    let .Some(summary_ev) = summary_opt else {
+        return .None
+    }
+
+    let single: Vec<badk_core.Event> = [summary_ev.clone()]
+    let summary_tokens = badk_core.estimate_tokens(single.view_of(), 4)
+    let replaced_tokens = badk_core.estimate_tokens(window.view_of(), 4)
+    if summary_tokens >= replaced_tokens {
+        return .None
+    }
+    .Some(summary_ev)
+}
+
+/// Selects how `IntraInvocationCompactor` writes summaries.
+@derive(Eq)
+pub enum IntraCompactionMode {
+    /// Uses the `EventsSummarizerService` seam.
+    ServiceSummarizer
+    /// Summarizes with the agent's own model (`badk_core.LlmService` + `LlmEventSummarizer`).
+    ModelSummary
+    /// Applies a `CompactionConfig` strategy (`Truncation` or `Summarisation`).
+    Strategy { config: CompactionConfig }
+}
+
+/// Capabilities reported by the active model for native compaction and context sizing.
+@derive(Eq)
+pub struct ModelCompactionInfo {
+    pub model_name: str
+    pub context_window: Option<u64>
+    pub native_compaction: Option<badk_core.NativeCompaction>
+}
+
+/// Constructs a `ModelCompactionInfo` with no context window or native compaction.
+pub fn ModelCompactionInfo.basic(model_name: view str) -> ModelCompactionInfo {
+    ModelCompactionInfo {
+        model_name: model_name.to_owned()
+        context_window: .None
+        native_compaction: .None
+    }
+}
+
+/// Sets the model's context window size in tokens.
+pub fn ModelCompactionInfo.with_context_window(
+    move info: ModelCompactionInfo,
+    window: u64,
+) -> ModelCompactionInfo {
+    ModelCompactionInfo {
+        model_name: info.model_name
+        context_window: .Some(window)
+        native_compaction: info.native_compaction
+    }
+}
+
+/// Sets the provider's native compaction capability descriptor.
+pub fn ModelCompactionInfo.with_native_compaction(
+    move info: ModelCompactionInfo,
+    move native: badk_core.NativeCompaction,
+) -> ModelCompactionInfo {
+    ModelCompactionInfo {
+        model_name: info.model_name
+        context_window: info.context_window
+        native_compaction: .Some(native)
+    }
+}
+
+/// Outcome of a single intra-invocation compaction request.
+@derive(Eq)
+pub enum CompactionOutcome {
+    BelowThreshold
+    NothingToCompact
+    Kept
+    Compacted { result: badk_core.CompactedHistory }
+}
+
+/// Extracts `CompactedHistory` if this outcome compacted the history.
+pub fn CompactionOutcome.into_compacted(outcome: CompactionOutcome) -> Option<badk_core.CompactedHistory> {
+    match outcome {
+        .Compacted { result } => .Some(result.clone())
+        _ => .None
+    }
+}
+
+/// Where a compaction of `history[..cut]` is recorded in the session event stream.
+@derive(Eq)
+pub struct SessionCut {
+    pub cut: u64
+    pub span: badk_core.EventCompaction
+}
+
+/// Removes `Part.Thinking` parts from `kept`, dropping turns that become empty.
+pub fn without_thinking(kept: [badk_core.Content]) -> Vec<badk_core.Content> {
+    let out: Vec<badk_core.Content> = Vec.with_capacity(kept.len)
+    let i: u64 = 0
+    while i < kept.len {
+        let parts: Vec<badk_core.Part> = []
+        let j: u64 = 0
+        while j < kept[i].parts.len() {
+            match kept[i].parts[j] {
+                .Thinking { .. } => ()
+                other => parts.push(other.clone())
+            }
+            j += 1
+        }
+        if !parts.is_empty() {
+            out.push(badk_core.Content { role: kept[i].role, parts })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn text_of_content(content: badk_core.Content) -> str {
+    let parts: Vec<str> = []
+    for p in content.parts {
+        if p is .Text { text } {
+            parts.push(text.clone())
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn summary_text_of_event(ev: badk_core.Event) -> str {
+    if ev.actions.compaction is .Some(comp) {
+        return text_of_content(comp.compacted_content)
+    }
+    if ev.llm_response.content is .Some(c) {
+        return text_of_content(c)
+    }
+    ""
+}
+
+priv fn text_only_tokens(content: badk_core.Content, chars_per_token: u32) -> u64 {
+    let parts: Vec<badk_core.Part> = []
+    for p in content.parts {
+        if p is .Text { .. } {
+            parts.push(p.clone())
+        }
+    }
+    let only = badk_core.Content { role: content.role, parts }
+    let list: Vec<badk_core.Content> = [only]
+    badk_core.estimate_content_tokens(list.view_of(), chars_per_token)
+}
+
+priv fn content_turn_key(content: badk_core.Content) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in content.parts {
+        match p {
+            .Text { text } => out.push("text:${text}")
+            .FunctionCall { name, id, .. } => {
+                let label = id ?? name.clone()
+                out.push("call:${label}")
+            }
+            .FunctionResponse { function_response, id, .. } => {
+                let label = id ?? function_response.name.clone()
+                out.push("response:${label}")
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn same_turn(ev: badk_core.Event, content: badk_core.Content) -> bool {
+    let .Some(recorded) = ev.llm_response.content else {
+        return false
+    }
+    let role: badk_core.Role = if ev.author == "user" {
+        .User
+    } else if recorded.role == .Tool {
+        .Tool
+    } else {
+        .Model
+    }
+    if role != content.role {
+        return false
+    }
+    let wanted = content_turn_key(content)
+    if wanted.is_empty() {
+        return false
+    }
+    content_turn_key(recorded) == wanted
+}
+
+/// Finds the latest cut in `[ceil(cut/2).max(1), cut]` whose first kept entry maps to
+/// exactly one visible session event, with a compaction span ending strictly before that
+/// event at millisecond resolution.
+pub fn session_cut(
+    events: [badk_core.Event],
+    history: [badk_core.Content],
+    cut: u64,
+) -> Option<SessionCut> {
+    if cut == 0 || events.len == 0 || history.len == 0 {
+        return .None
+    }
+    let earlier: Option<badk_core.EventCompaction> = .None
+    let eidx = events.len
+    while eidx > 0 {
+        eidx -= 1
+        if events[eidx].actions.compaction is .Some(comp) {
+            earlier = .Some(comp.clone())
+            break
+        }
+    }
+
+    let half = (cut + 1) / 2
+    let lo = if half < 1 { 1 } else { half }
+    let at = cut
+    while at >= lo {
+        if at < history.len && badk_core.balanced_content_cut(history, at) == at {
+            let first_kept = history[at]
+            let match_count: u64 = 0
+            let match_index: u64 = 0
+            let i: u64 = 0
+            while i < events.len {
+                let ev = events[i]
+                let after_earlier = match earlier {
+                    .Some(ec) => ev.timestamp_ms > ec.end_timestamp_ms
+                    .None => true
+                }
+                let is_vis = ev.actions.compaction.is_none() && !ev.is_partial() && after_earlier
+                if is_vis && same_turn(ev, first_kept) {
+                    match_count += 1
+                    match_index = i
+                }
+                i += 1
+            }
+
+            if match_count == 1 {
+                let anchor_ts = events[match_index].timestamp_ms
+                let end_opt: Option<i64> = .None
+                let same_ms_before = false
+                let j: u64 = 0
+                while j < match_index {
+                    let ts = events[j].timestamp_ms
+                    if ts >= anchor_ts {
+                        same_ms_before = true
+                        break
+                    }
+                    end_opt = match end_opt {
+                        .None => .Some(ts)
+                        .Some(cur) => .Some(if ts > cur { ts } else { cur })
+                    }
+                    j += 1
+                }
+                if !same_ms_before {
+                    if end_opt is .Some(end_ts) {
+                        let collision = false
+                        let k = match_index
+                        while k < events.len {
+                            if events[k].timestamp_ms <= end_ts {
+                                collision = true
+                                break
+                            }
+                            k += 1
+                        }
+                        if !collision {
+                            let start_ts = events[0].timestamp_ms
+                            if earlier is .Some(ec) {
+                                if ec.start_timestamp_ms < start_ts {
+                                    start_ts = ec.start_timestamp_ms
+                                }
+                            }
+                            return .Some(SessionCut {
+                                cut: at
+                                span: badk_core.EventCompaction {
+                                    start_timestamp_ms: start_ts
+                                    end_timestamp_ms: end_ts
+                                    compacted_content: badk_core.Content.new(.Model)
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if at == 0 {
+            break
+        }
+        at -= 1
+    }
+    .None
+}
+
+priv fn contents_as_events(
+    invocation_id: view str,
+    agent_name: view str,
+    contents: [badk_core.Content],
+) -> Vec<badk_core.Event> {
+    let out: Vec<badk_core.Event> = Vec.with_capacity(contents.len)
+    let i: u64 = 0
+    while i < contents.len {
+        let c = contents[i]
+        let ev = badk_core.Event.with_id("hist-${i}", invocation_id)
+        ev.author = if c.role == .User { "user" } else { agent_name.to_owned() }
+        ev.set_content(c.clone())
+        out.push(move ev)
+        i += 1
+    }
+    out
+}
+
+priv fn has_requested_call(content: badk_core.Content) -> bool {
+    for part in content.parts {
+        match part {
+            .FunctionCall { id: .Some(cid), .. } => {
+                if cid.starts_with("adk-requested-") {
+                    return true
+                }
+            }
+            .FunctionResponse { id: .Some(cid), .. } => {
+                if cid.starts_with("adk-requested-") {
+                    return true
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn strip_generated_ids_from_content(mut content: badk_core.Content) {
+    let i: u64 = 0
+    while i < content.parts.len() {
+        let updated: Option<badk_core.Part> = match content.parts[i] {
+            .FunctionCall { name, args, id: .Some(cid), thought_signature } => {
+                if cid.starts_with(badk_core.GENERATED_CALL_ID_PREFIX) {
+                    .Some(.FunctionCall {
+                        name: name.clone()
+                        args: args.clone()
+                        id: .None
+                        thought_signature: thought_signature.clone()
+                    })
+                } else {
+                    .None
+                }
+            }
+            .FunctionResponse { function_response, id: .Some(cid), annotations } => {
+                if cid.starts_with(badk_core.GENERATED_CALL_ID_PREFIX) {
+                    .Some(.FunctionResponse {
+                        function_response: function_response.clone()
+                        id: .None
+                        annotations: annotations.clone()
+                    })
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        if updated is .Some(p) {
+            let _ = std.mem.replace(mut content.parts[i], move p)
+        }
+        i += 1
+    }
+}
+
+/// Summary produced by either provider-native compaction or a summarizer.
+@derive(Eq)
+pub struct WrittenSummary {
+    pub content: badk_core.Content
+    pub origin: Option<badk_core.ProviderOrigin>
+    pub native: Option<badk_core.NativeCompaction>
+    pub tokens: u64
+    pub replaced_tokens: u64
+}
+
+/// Owned request template preserved for off-critical-path background summarization.
+@derive(Eq)
+pub struct CompactionTemplate {
+    pub preamble: Vec<badk_core.Content>
+    pub tools: Option<badk_core.ToolDeclarations>
+    pub config: Option<badk_core.GenerateContentConfig>
+}
+
+/// Extracts an owned `CompactionTemplate` from a `HistoryCompactionRequest`.
+pub fn CompactionTemplate.of(req: badk_core.HistoryCompactionRequest) -> CompactionTemplate {
+    CompactionTemplate {
+        preamble: req.preamble.clone()
+        tools: req.tools.clone()
+        config: req.config.clone()
+    }
+}
+
+priv fn try_native_summary(
+    model_info: ModelCompactionInfo,
+    template: CompactionTemplate,
+    summarized: [badk_core.Content],
+    mut scope: Option<badk_core.ModelCallScope>,
+) -> Option<(badk_core.Content, Option<badk_core.ProviderOrigin>)> needs { badk_core.LlmService } {
+    let contents: Vec<badk_core.Content> = Vec.with_capacity(template.preamble.len() + summarized.len)
+    for pre in template.preamble {
+        let c = pre.clone()
+        strip_generated_ids_from_content(mut c)
+        if c.role != .Model {
+            badk_core.strip_native(mut c)
+        }
+        contents.push(move c)
+    }
+    let i: u64 = 0
+    while i < summarized.len {
+        let c = summarized[i].clone()
+        strip_generated_ids_from_content(mut c)
+        if c.role != .Model {
+            badk_core.strip_native(mut c)
+        }
+        contents.push(move c)
+        i += 1
+    }
+
+    let llm_req = badk_core.LlmRequest.new(model_info.model_name, move contents)
+    if template.tools is .Some(tools) {
+        llm_req.tools = tools.clone()
+    }
+    let cfg = template.config.clone() ?? badk_core.GenerateContentConfig.default()
+    let prev_max = cfg.max_output_tokens ?? 0
+    cfg.max_output_tokens = .Some(if prev_max > NATIVE_SUMMARY_MAX_TOKENS { prev_max } else { NATIVE_SUMMARY_MAX_TOKENS })
+    cfg.response_schema = .None
+    cfg.stop_sequences = []
+    llm_req.config = .Some(cfg)
+    badk_core.NativeCompactionRequest.new().apply(mut llm_req)
+
+    let resp_res: Result<badk_core.LlmResponse, badk_core.AdkError> = try {
+        .Ok(badk_core.generate_metered(mut scope, llm_req, .None)?)
+    } catch {
+        err => .Err(err)
+    }
+    let .Ok(resp) = resp_res else {
+        return .None
+    }
+    if resp.error_code.is_some() {
+        return .None
+    }
+    let .Some(content) = resp.content else {
+        return .None
+    }
+    if !badk_core.is_native_compaction(content) {
+        return .None
+    }
+    let origin = badk_core.ProviderOrigin.from_response(resp.provider_metadata)
+    let marked = content
+    badk_core.mark_origin(mut marked, origin.clone())
+    .Some((marked, origin))
+}
+
+/// Auto-compactor summarizing an agent's history once a request nears the context limit.
+/// Uses `std.cell.Cell<bool>` for zero-cost per-cycle guarding (`~0.24 ns`).
+pub struct IntraInvocationCompactor {
+    priv config: badk_core.IntraCompactionConfig
+    priv mode: IntraCompactionMode
+    priv compacted_this_cycle: std.cell.Cell<bool>
+}
+
+/// Creates an `IntraInvocationCompactor` delegating to `EventsSummarizerService`.
+pub fn IntraInvocationCompactor.new(config: badk_core.IntraCompactionConfig) -> IntraInvocationCompactor {
+    IntraInvocationCompactor {
+        config
+        mode: .ServiceSummarizer
+        compacted_this_cycle: std.cell.Cell.new(false)
+    }
+}
+
+/// Creates an `IntraInvocationCompactor` summarizing with the active `LlmService` model
+/// (and provider-native compaction when enabled and supported).
+pub fn IntraInvocationCompactor.with_model_summary(
+    config: badk_core.IntraCompactionConfig,
+) -> IntraInvocationCompactor {
+    IntraInvocationCompactor {
+        config
+        mode: .ModelSummary
+        compacted_this_cycle: std.cell.Cell.new(false)
+    }
+}
+
+/// Creates an `IntraInvocationCompactor` backed by a `CompactionConfig` strategy.
+pub fn IntraInvocationCompactor.with_strategy(
+    base: badk_core.IntraCompactionConfig,
+    move strategy_cfg: CompactionConfig,
+) -> IntraInvocationCompactor {
+    let cfg = badk_core.IntraCompactionConfig {
+        token_threshold: .Some(strategy_cfg.context_budget)
+        ..base
+    }
+    IntraInvocationCompactor {
+        config: cfg
+        mode: .Strategy { config: strategy_cfg }
+        compacted_this_cycle: std.cell.Cell.new(false)
+    }
+}
+
+/// Returns the active `IntraCompactionConfig`.
+pub fn IntraInvocationCompactor.config(c: IntraInvocationCompactor) -> badk_core.IntraCompactionConfig {
+    c.config
+}
+
+/// Resets the per-cycle guard at the start of a new LLM call cycle.
+pub fn IntraInvocationCompactor.reset_cycle(c: IntraInvocationCompactor) {
+    c.compacted_this_cycle.set(false)
+}
+
+/// Checks if compaction is needed over a slice of session `events` and performs it at most
+/// once per cycle via `EventsSummarizerService`. Returns `.None` on below-threshold, already
+/// compacted this cycle, empty summary, non-shrinking summary, or summarizer error.
+pub fn IntraInvocationCompactor.maybe_compact(
+    c: IntraInvocationCompactor,
+    events: [badk_core.Event],
+) -> Option<Vec<badk_core.Event>> needs { EventsSummarizerService } {
+    if c.mode != .ServiceSummarizer {
+        return .None
+    }
+    if c.compacted_this_cycle.get() {
+        return .None
+    }
+    c.compacted_this_cycle.set(true)
+
+    let estimated = badk_core.estimate_tokens(events, c.config.chars_per_token)
+    if estimated <= c.config.threshold_for(.None) {
+        c.compacted_this_cycle.set(false)
+        return .None
+    }
+
+    let overlap = std.num.min(c.config.overlap_event_count, events.len)
+    let raw_end = events.len - overlap
+    let held_limit = badk_core.held_call_limit(events, raw_end)
+    let summarize_end = badk_core.balanced_cut(events, held_limit)
+    if summarize_end == 0 {
+        c.compacted_this_cycle.set(false)
+        return .None
+    }
+
+    let to_summarize: Vec<badk_core.Event> = Vec.with_capacity(summarize_end)
+    let i: u64 = 0
+    while i < summarize_end {
+        to_summarize.push(events[i].clone())
+        i += 1
+    }
+
+    let res: Result<Option<badk_core.Event>, badk_core.AdkError> = try {
+        .Ok(EventsSummarizerService.summarize_events(to_summarize)?)
+    } catch {
+        err => .Err(err)
+    }
+
+    match res {
+        .Ok(.Some(summary_ev)) => {
+            let single: Vec<badk_core.Event> = [summary_ev.clone()]
+            let summary_tokens = badk_core.estimate_tokens(single.view_of(), c.config.chars_per_token)
+            let replaced_tokens = badk_core.estimate_tokens(to_summarize.view_of(), c.config.chars_per_token)
+            if summary_tokens >= replaced_tokens {
+                return .None
+            }
+            let compacted: Vec<badk_core.Event> = Vec.with_capacity(1 + (events.len - summarize_end))
+            compacted.push(move summary_ev)
+            let j = summarize_end
+            while j < events.len {
+                compacted.push(events[j].clone())
+                j += 1
+            }
+            .Some(compacted)
+        }
+        _ => .None
+    }
+}
+
+priv fn compute_history_cut(
+    config: badk_core.IntraCompactionConfig,
+    ctx: badk_core.ExecutionContext,
+    history: [badk_core.Content],
+    threshold: u64,
+    session_events: Option<Vec<badk_core.Event>>,
+) -> Option<u64> {
+    let chars_per_token = config.chars_per_token
+    let overlap = std.num.min(config.overlap_event_count, history.len)
+    let within_budget = history.len
+    let kept_tokens: u64 = 0
+    let idx = history.len
+    while idx > 0 {
+        idx -= 1
+        let single: Vec<badk_core.Content> = [history[idx].clone()]
+        kept_tokens += badk_core.estimate_content_tokens(single.view_of(), chars_per_token)
+        if kept_tokens > threshold / 2 && idx + 1 < history.len {
+            break
+        }
+        within_budget = idx
+    }
+    let from_overlap = history.len - overlap
+    let target = if from_overlap > within_budget { from_overlap } else { within_budget }
+    let held_lim = badk_core.held_call_content_limit(history, target)
+    let cut = badk_core.balanced_content_cut(history, held_lim)
+    let placed_cut = if ctx.branch.is_empty() {
+        match session_events {
+            .Some(evs) => match session_cut(evs.view_of(), history, cut) {
+                .Some(sc) => sc.cut
+                .None => cut
+            }
+            .None => cut
+        }
+    } else {
+        cut
+    }
+    if placed_cut > 0 { .Some(placed_cut) } else { .None }
+}
+
+priv fn write_compaction_summary(
+    c: IntraInvocationCompactor,
+    model_info: ModelCompactionInfo,
+    template: CompactionTemplate,
+    summarized: [badk_core.Content],
+    events: Vec<badk_core.Event>,
+    mut scope: Option<badk_core.ModelCallScope>,
+) -> Option<WrittenSummary> needs { badk_core.LlmService, EventsSummarizerService } {
+    let chars_per_token = c.config.chars_per_token
+    let replaced_tokens = badk_core.estimate_content_tokens(summarized, chars_per_token)
+
+    // Governance kill switch check before any compaction call.
+    if scope is .Some(sc) {
+        let gov_ok = try {
+            sc.check_governance()?
+            true
+        } catch {
+            badk_core.AdkError { .. } => false
+        }
+        if !gov_ok {
+            return .None
+        }
+    }
+
+    // Provider-native compaction when using ModelSummary and native is enabled.
+    let use_native: Option<badk_core.NativeCompaction> = match c.mode {
+        .ModelSummary => if c.config.native { model_info.native_compaction.clone() } else { .None }
+        _ => .None
+    }
+    if use_native is .Some(native) {
+        if try_native_summary(model_info, template, summarized, mut scope) is .Some((content, origin)) {
+            let summary_tokens = text_only_tokens(content, chars_per_token)
+            if summary_tokens >= replaced_tokens {
+                return .None
+            }
+            return .Some(WrittenSummary {
+                content
+                origin
+                native: .Some(native)
+                tokens: summary_tokens
+                replaced_tokens
+            })
+        }
+    }
+
+    let summary_text_val: str = match c.mode {
+        .ServiceSummarizer => {
+            let res: Result<Option<badk_core.Event>, badk_core.AdkError> = try {
+                .Ok(EventsSummarizerService.summarize_events(events)?)
+            } catch {
+                err => .Err(err)
+            }
+            match res {
+                .Ok(.Some(ev)) => summary_text_of_event(ev)
+                _ => return .None
+            }
+        }
+        .ModelSummary => {
+            let prompt = build_summary_prompt(events.view_of())
+            let req = badk_core.LlmRequest.new(
+                model_info.model_name,
+                [badk_core.Content.with_text(.User, prompt)],
+            )
+            let res: Result<badk_core.LlmResponse, badk_core.AdkError> = try {
+                .Ok(badk_core.generate_metered(mut scope, req, .None)?)
+            } catch {
+                err => .Err(err)
+            }
+            match res {
+                .Ok(resp) => {
+                    if resp.finish_reason is .Some(fr) {
+                        if fr != .Stop { return .None }
+                    }
+                    match resp.content {
+                        .Some(mc) => text_of_content(mc)
+                        .None => return .None
+                    }
+                }
+                .Err(_) => return .None
+            }
+        }
+        .Strategy { .. } => return .None
+    }
+
+    if summary_text_val.trim().is_empty() {
+        return .None
+    }
+    let content = badk_core.compaction_summary(summary_text_val)
+    let single: Vec<badk_core.Content> = [content.clone()]
+    let summary_tokens = badk_core.estimate_content_tokens(single.view_of(), chars_per_token)
+    if summary_tokens >= replaced_tokens {
+        return .None
+    }
+    .Some(WrittenSummary {
+        content
+        origin: .None
+        native: .None
+        tokens: summary_tokens
+        replaced_tokens
+    })
+}
+
+priv fn swap_in_summary(
+    ctx: badk_core.ExecutionContext,
+    summary: WrittenSummary,
+    history: [badk_core.Content],
+    cut: u64,
+    session_events: Option<Vec<badk_core.Event>>,
+) -> badk_core.CompactedHistory {
+    let any_requested = false
+    let r_idx: u64 = 0
+    while r_idx < history.len {
+        if has_requested_call(history[r_idx]) {
+            any_requested = true
+            break
+        }
+        r_idx += 1
+    }
+    let speaker_changed = if cut > 0 && cut < history.len {
+        let prev_model = history[cut - 1].role == .Model
+        let next_model = history[cut].role == .Model
+        prev_model != next_model
+    } else {
+        false
+    }
+    let keep_thinking = match summary.native {
+        .Some(nat) => nat.keeps_thinking && speaker_changed && !any_requested
+        .None => false
+    }
+
+    let tail: Vec<badk_core.Content> = Vec.with_capacity(history.len - cut)
+    let i = cut
+    while i < history.len {
+        tail.push(history[i].clone())
+        i += 1
+    }
+    let kept = if keep_thinking { tail } else { without_thinking(tail.view_of()) }
+
+    let recorded_ev: Option<badk_core.Event> = if ctx.branch.is_empty() {
+        match session_events {
+            .Some(evs) => match session_cut(evs.view_of(), history, cut) {
+                .Some(sc) => if sc.cut == cut {
+                    let ev = badk_core.Event.with_id(
+                        "compaction-${sc.span.start_timestamp_ms}-${sc.span.end_timestamp_ms}",
+                        ctx.identity.invocation_id.as_str_view(),
+                    )
+                    ev.author = ctx.identity.agent_name.clone()
+                    ev.branch = ctx.branch.clone()
+                    if summary.origin is .Some(orig) {
+                        let pm = ev.llm_response.provider_metadata
+                        orig.record(mut pm)
+                        if keep_thinking {
+                            if pm is .Some(meta) {
+                                let keys: Vec<str> = []
+                                let vals: Vec<badk_core.JsonValue> = []
+                                match meta.inner {
+                                    .Object { keys: mk, values: mv } => {
+                                        let n = std.buf.len(mk)
+                                        let m: u64 = 0
+                                        while m < n {
+                                            keys.push(std.buf.get(mk, m).clone())
+                                            vals.push(badk_core.JsonValue.from_raw(std.buf.get(mv, m).clone()))
+                                            m += 1
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                                keys.push(KEEPS_THINKING_KEY.clone())
+                                vals.push(badk_core.JsonValue.from_bool(true))
+                                pm = .Some(badk_core.JsonValue.from_entries(move keys, move vals))
+                            }
+                        }
+                        ev.llm_response.provider_metadata = pm
+                    }
+                    ev.actions.compaction = .Some(badk_core.EventCompaction {
+                        start_timestamp_ms: sc.span.start_timestamp_ms
+                        end_timestamp_ms: sc.span.end_timestamp_ms
+                        compacted_content: summary.content.clone()
+                    })
+                    .Some(ev)
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    let out_history: Vec<badk_core.Content> = Vec.with_capacity(1 + kept.len())
+    out_history.push(summary.content.clone())
+    for item in move kept {
+        out_history.push(move item)
+    }
+    badk_core.CompactedHistory { history: out_history, event: recorded_ev }
+}
+
+/// Compacts `request.history` synchronously according to `c`'s config and mode,
+/// metering all model calls against `scope`.
+pub fn IntraInvocationCompactor.compact_history(
+    c: IntraInvocationCompactor,
+    ctx: badk_core.ExecutionContext,
+    model_info: ModelCompactionInfo,
+    request: badk_core.HistoryCompactionRequest,
+    session_events: Option<Vec<badk_core.Event>>,
+    mut scope: Option<badk_core.ModelCallScope>,
+) -> CompactionOutcome needs { badk_core.LlmService, EventsSummarizerService } {
+    let chars_per_token = c.config.chars_per_token
+    let threshold = c.config.threshold_for(model_info.context_window)
+    let estimated = badk_core.estimate_content_tokens(request.preamble.view_of(), chars_per_token)
+        + badk_core.estimate_content_tokens(request.history.view_of(), chars_per_token)
+    let reported = request.reported_prompt_tokens ?? 0
+    let size = if estimated > reported { estimated } else { reported }
+    if request.trigger == .BeforeModelCall && size <= threshold {
+        return .BelowThreshold
+    }
+
+    if c.mode is .Strategy { config: strat_cfg } {
+        let held_from = badk_core.held_call_content_limit(request.history.view_of(), request.history.len())
+        let prefix_contents: Vec<badk_core.Content> = Vec.with_capacity(held_from)
+        let i: u64 = 0
+        while i < held_from {
+            prefix_contents.push(request.history[i].clone())
+            i += 1
+        }
+        let events = contents_as_events(
+            ctx.identity.invocation_id.as_str_view(),
+            ctx.identity.agent_name,
+            prefix_contents.view_of(),
+        )
+        let ids: Map<str, u64> = Map.new()
+        let k: u64 = 0
+        while k < events.len() {
+            ids.insert(events[k].id.clone(), k)
+            k += 1
+        }
+        let res: Result<Vec<badk_core.Event>, badk_core.AdkError> = try {
+            .Ok(apply_compaction_with_retry_metered(strat_cfg, mut scope, move events)?)
+        } catch {
+            err => .Err(err)
+        }
+        let .Ok(compacted) = res else {
+            return .Kept
+        }
+        let tail_from = compacted.len()
+        let next = held_from
+        while tail_from > 0 && next > 0 {
+            if ids.get_cloned(compacted[tail_from - 1].id.clone()) == .Some(next - 1) {
+                tail_from -= 1
+                next -= 1
+            } else {
+                break
+            }
+        }
+        let shortened: Vec<badk_core.Content> = []
+        let m: u64 = 0
+        while m < tail_from {
+            if compacted[m].llm_response.content is .Some(mc) {
+                if ids.contains(compacted[m].id.clone()) {
+                    shortened.push(mc.clone())
+                } else {
+                    shortened.push(badk_core.compaction_summary(text_of_content(mc)))
+                }
+            }
+            m += 1
+        }
+        let kept_raw: Vec<badk_core.Content> = []
+        let n = tail_from
+        while n < compacted.len() {
+            if compacted[n].llm_response.content is .Some(mc) {
+                kept_raw.push(mc.clone())
+            }
+            n += 1
+        }
+        let h = held_from
+        while h < request.history.len() {
+            kept_raw.push(request.history[h].clone())
+            h += 1
+        }
+        for item in without_thinking(kept_raw.view_of()) {
+            shortened.push(item.clone())
+        }
+        if badk_core.estimate_content_tokens(shortened.view_of(), chars_per_token)
+            >= badk_core.estimate_content_tokens(request.history.view_of(), chars_per_token)
+        {
+            return .Kept
+        }
+        return .Compacted {
+            result: badk_core.CompactedHistory { history: shortened, event: .None }
+        }
+    }
+
+    let .Some(cut) = compute_history_cut(
+        c.config,
+        ctx,
+        request.history.view_of(),
+        threshold,
+        session_events,
+    ) else {
+        return .NothingToCompact
+    }
+
+    let prefix: Vec<badk_core.Content> = Vec.with_capacity(cut)
+    let i: u64 = 0
+    while i < cut {
+        prefix.push(request.history[i].clone())
+        i += 1
+    }
+    let events = contents_as_events(
+        ctx.identity.invocation_id.as_str_view(),
+        ctx.identity.agent_name,
+        prefix.view_of(),
+    )
+    let template = CompactionTemplate.of(request)
+    match write_compaction_summary(c, model_info, template, prefix.view_of(), events, mut scope) {
+        .Some(summary) => .Compacted {
+            result: swap_in_summary(ctx, summary, request.history.view_of(), cut, session_events)
+        }
+        .None => .Kept
+    }
+}
+
+/// Identifies the conversation stream a background compaction belongs to.
+@derive(Eq, Hash)
+pub struct BackgroundKey {
+    pub app: str
+    pub user: str
+    pub session: str
+    pub agent: str
+    pub branch: str
+}
+
+/// Derives a `BackgroundKey` from an `ExecutionContext`.
+pub fn BackgroundKey.of(ctx: badk_core.ExecutionContext) -> BackgroundKey {
+    BackgroundKey {
+        app: ctx.identity.adk.app_name.to_str()
+        user: ctx.identity.adk.user_id.to_str()
+        session: ctx.identity.adk.session_id.to_str()
+        agent: ctx.identity.agent_name.clone()
+        branch: ctx.branch.clone()
+    }
+}
+
+/// A background summary entry stored across calls in `BackgroundCompactions`.
+@derive(Eq)
+pub struct PendingBackgroundCompaction {
+    pub summarized: Vec<badk_core.Content>
+    pub started_at_ms: i64
+    pub ready_at_ms: i64
+    pub summary: Option<WrittenSummary>
+}
+
+priv fn strip_native_clone(c: badk_core.Content) -> badk_core.Content {
+    let copy = c.clone()
+    badk_core.strip_native(mut copy)
+    copy
+}
+
+/// Returns true when `history` still starts with `pending.summarized` (ignoring native items).
+pub fn PendingBackgroundCompaction.covers(
+    pending: PendingBackgroundCompaction,
+    history: [badk_core.Content],
+) -> bool {
+    if history.len <= pending.summarized.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < pending.summarized.len() {
+        if strip_native_clone(history[i]) != strip_native_clone(pending.summarized[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Returns true when the background summary has completed by `now_ms`.
+pub fn PendingBackgroundCompaction.is_finished(
+    pending: PendingBackgroundCompaction,
+    now_ms: i64,
+) -> bool {
+    now_ms >= pending.ready_at_ms
+}
+
+/// Registry of off-critical-path background compactions keyed by `(app, user, session, agent, branch)`.
+@derive(Eq)
+pub struct BackgroundCompactions {
+    priv pending: Map<BackgroundKey, PendingBackgroundCompaction>
+}
+
+/// Creates an empty `BackgroundCompactions` store.
+pub fn BackgroundCompactions.new() -> BackgroundCompactions {
+    BackgroundCompactions { pending: Map.new() }
+}
+
+/// Returns true if a background compaction is pending for `key`.
+pub fn BackgroundCompactions.contains(bg: BackgroundCompactions, key: BackgroundKey) -> bool {
+    bg.pending.contains(key)
+}
+
+/// Inserts `entry` for `key`, pruning any entries older than `BACKGROUND_SUMMARY_TTL_MS`.
+pub fn BackgroundCompactions.insert(
+    mut bg: BackgroundCompactions,
+    key: BackgroundKey,
+    move entry: PendingBackgroundCompaction,
+    now_ms: i64,
+) {
+    let expired: Vec<BackgroundKey> = []
+    bg.pending.for_each { k, v =>
+        if now_ms >= v.started_at_ms && (now_ms - v.started_at_ms).to_u64() >= BACKGROUND_SUMMARY_TTL_MS {
+            expired.push(k.clone())
+        }
+    }
+    for ek in expired {
+        let _ = bg.pending.remove(ek)
+    }
+    bg.pending.insert(key.clone(), move entry)
+}
+
+/// Removes and returns the pending compaction for `key` if `due` or already finished at `now_ms`.
+pub fn BackgroundCompactions.take_if_ready(
+    mut bg: BackgroundCompactions,
+    key: BackgroundKey,
+    due: bool,
+    now_ms: i64,
+) -> Option<PendingBackgroundCompaction> {
+    let .Some(existing) = bg.pending.get_cloned(key.clone()) else {
+        return .None
+    }
+    if due || existing.is_finished(now_ms) {
+        bg.pending.remove(key)
+    } else {
+        .None
+    }
+}
+
+/// Per-agent exponential backoff pause after failed or non-shrinking compactions.
+@derive(Copy, Eq)
+pub struct CompactionPause {
+    pub doublings: u32
+    pub retry_from: u64
+}
+
+/// Runner-installed compactor combining `IntraInvocationCompactor`, exponential backoff pauses,
+/// and optional `BackgroundCompactions` off the critical path.
+pub struct RunCompactor {
+    pub compactor: IntraInvocationCompactor
+    priv pauses: Map<str, CompactionPause>
+    pub background: Option<BackgroundCompactions>
+}
+
+/// Creates a `RunCompactor` wrapping `compactor` (synchronous mode).
+pub fn RunCompactor.new(move compactor: IntraInvocationCompactor) -> RunCompactor {
+    RunCompactor {
+        compactor
+        pauses: Map.new()
+        background: .None
+    }
+}
+
+/// Enables off-critical-path background compaction backed by `bg`.
+pub fn RunCompactor.with_background(
+    move rc: RunCompactor,
+    move bg: BackgroundCompactions,
+) -> RunCompactor {
+    RunCompactor {
+        compactor: rc.compactor
+        pauses: rc.pauses
+        background: .Some(bg)
+    }
+}
+
+/// Runs one compaction check at deterministic timestamp `now_ms` (with optional simulated
+/// `background_latency_ms` for background summary readiness), updating per-agent backoff state.
+pub fn RunCompactor.compact_at(
+    mut rc: RunCompactor,
+    ctx: badk_core.ExecutionContext,
+    model_info: ModelCompactionInfo,
+    request: badk_core.HistoryCompactionRequest,
+    session_events: Option<Vec<badk_core.Event>>,
+    mut scope: Option<badk_core.ModelCallScope>,
+    now_ms: i64,
+    background_latency_ms: u64,
+) -> Option<badk_core.CompactedHistory> needs { badk_core.LlmService, EventsSummarizerService } {
+    let agent = ctx.identity.agent_name.clone()
+    let history_len = request.history.len()
+    let paused = request.trigger == .BeforeModelCall && match rc.pauses.get_cloned(agent.clone()) {
+        .Some(p) => history_len < p.retry_from
+        .None => false
+    }
+    if paused && rc.background.is_none() {
+        return .None
+    }
+
+    let outcome: CompactionOutcome = match std.mem.replace(mut rc.background, .None) {
+        .Some(bg) => {
+            let out = compact_in_background_at(
+                rc.compactor,
+                ctx,
+                model_info,
+                request,
+                session_events,
+                mut bg,
+                !paused,
+                mut scope,
+                now_ms,
+                background_latency_ms,
+            )
+            rc.background = .Some(bg)
+            out
+        }
+        .None => rc.compactor.compact_history(
+            ctx,
+            model_info,
+            request,
+            session_events,
+            mut scope,
+        )
+    }
+
+    match outcome {
+        .BelowThreshold => ()
+        .NothingToCompact => ()
+        .Compacted { .. } => {
+            let _ = rc.pauses.remove(agent)
+        }
+        .Kept => {
+            let prev = rc.pauses.get_cloned(agent.clone()) ?? CompactionPause { doublings: 0, retry_from: 0 }
+            let raw_step = rc.compactor.config.overlap_event_count
+            let step: u64 = if raw_step < 1 { 1 } else { raw_step }
+            let mult: u64 = 1u64 << prev.doublings.to_u64()
+            let next_retry = history_len + step * mult
+            let next_doublings = if prev.doublings + 1 > MAX_COMPACTION_DOUBLINGS {
+                MAX_COMPACTION_DOUBLINGS
+            } else {
+                prev.doublings + 1
+            }
+            rc.pauses.insert(agent, CompactionPause { doublings: next_doublings, retry_from: next_retry })
+        }
+    }
+
+    outcome.into_compacted()
+}
+
+priv fn compact_in_background_at(
+    c: IntraInvocationCompactor,
+    ctx: badk_core.ExecutionContext,
+    model_info: ModelCompactionInfo,
+    request: badk_core.HistoryCompactionRequest,
+    session_events: Option<Vec<badk_core.Event>>,
+    mut bg: BackgroundCompactions,
+    may_start: bool,
+    mut scope: Option<badk_core.ModelCallScope>,
+    now_ms: i64,
+    background_latency_ms: u64,
+) -> CompactionOutcome needs { badk_core.LlmService, EventsSummarizerService } {
+    let key = BackgroundKey.of(ctx)
+    let chars_per_token = c.config.chars_per_token
+    let window = model_info.context_window
+    let threshold = c.config.threshold_for(window)
+    let est = badk_core.estimate_content_tokens(request.preamble.view_of(), chars_per_token)
+        + badk_core.estimate_content_tokens(request.history.view_of(), chars_per_token)
+    let reported = request.reported_prompt_tokens ?? 0
+    let size = if est > reported { est } else { reported }
+    let rejected = request.trigger == .ContextLimitExceeded
+    let due = rejected || size > threshold
+
+    if bg.take_if_ready(key, due, now_ms) is .Some(pending) {
+        let cut = pending.summarized.len()
+        let covers = pending.covers(request.history.view_of())
+        match pending.summary {
+            .Some(summary) => {
+                if covers {
+                    return .Compacted {
+                        result: swap_in_summary(
+                            ctx,
+                            summary,
+                            request.history.view_of(),
+                            cut,
+                            session_events,
+                        )
+                    }
+                }
+                // History changed while summary was written; discard and fall through.
+            }
+            .None => {
+                if !rejected {
+                    return .Kept
+                }
+            }
+        }
+    }
+
+    if due {
+        if !may_start && !rejected {
+            return .BelowThreshold
+        }
+        return c.compact_history(ctx, model_info, request, session_events, mut scope)
+    }
+
+    if !may_start
+        || size <= c.config.background_threshold_for(window)
+        || bg.contains(key)
+    {
+        return .BelowThreshold
+    }
+
+    // Defer while a call waits for approval.
+    if badk_core.held_call_content_limit(request.history.view_of(), request.history.len())
+        < request.history.len()
+    {
+        return .BelowThreshold
+    }
+
+    // Refuse starting background work while kill switch is frozen.
+    if scope is .Some(sc) {
+        let gov_ok = try {
+            sc.check_governance()?
+            true
+        } catch {
+            badk_core.AdkError { .. } => false
+        }
+        if !gov_ok {
+            return .BelowThreshold
+        }
+    }
+
+    let .Some(cut) = compute_history_cut(
+        c.config,
+        ctx,
+        request.history.view_of(),
+        threshold,
+        session_events,
+    ) else {
+        return .NothingToCompact
+    }
+
+    let summarized: Vec<badk_core.Content> = Vec.with_capacity(cut)
+    let i: u64 = 0
+    while i < cut {
+        summarized.push(request.history[i].clone())
+        i += 1
+    }
+    let events = contents_as_events(
+        ctx.identity.invocation_id.as_str_view(),
+        ctx.identity.agent_name,
+        summarized.view_of(),
+    )
+    let template = CompactionTemplate.of(request)
+    let written = write_compaction_summary(
+        c,
+        model_info,
+        template,
+        summarized.view_of(),
+        events,
+        mut scope,
+    )
+    bg.insert(
+        key,
+        PendingBackgroundCompaction {
+            summarized
+            started_at_ms: now_ms
+            ready_at_ms: badk_core.saturating_add_i64_u64(now_ms, background_latency_ms)
+            summary: written
+        },
+        now_ms,
+    )
+    .BelowThreshold
+}

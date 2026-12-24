@@ -1,0 +1,1152 @@
+/// Comprehensive tests for `badk_runner` cache lifecycle/metrics, compaction strategies,
+/// intra-invocation compaction, metering, native & background compaction, backoff, and properties.
+namespace badk_runner_compaction_tests
+
+// ---------------------------------------------------------------------------
+// Helpers & Deterministic Test Layers
+// ---------------------------------------------------------------------------
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn repeat_str(s: view str, n: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < n {
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+priv fn make_user_events(count: u64) -> Vec<badk_core.Event> {
+    let out: Vec<badk_core.Event> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let ev = badk_core.Event.with_id("ev-${i}", "test-inv")
+        ev.author = if i == 0 { "system" } else { "user" }
+        ev.timestamp_ms = 1000 + i.to_i64()
+        ev.set_content(badk_core.Content.with_text(.User, "message ${i}"))
+        out.push(move ev)
+        i += 1
+    }
+    out
+}
+
+priv fn make_text_event(id: view str, author: view str, role: badk_core.Role, text: view str, ts: i64) -> badk_core.Event {
+    let ev = badk_core.Event.with_id(id, "inv-test")
+    ev.author = author.to_owned()
+    ev.timestamp_ms = ts
+    ev.set_content(badk_core.Content.with_text(role, text))
+    ev
+}
+
+priv fn call_and_result_events(id: view str, payload: badk_core.JsonValue, ts0: i64) -> (badk_core.Event, badk_core.Event) {
+    let call = badk_core.Event.with_id("call-${id}", "inv")
+    call.author = "desk"
+    call.timestamp_ms = ts0
+    call.set_content(badk_core.Content {
+        role: .Model
+        parts: [.FunctionCall {
+            name: "lookup"
+            args: badk_core.JsonValue.from_entries(["order"], [badk_core.JsonValue.from_str("A1")])
+            id: .Some(id.to_owned())
+            thought_signature: .None
+        }]
+    })
+    let res = badk_core.Event.with_id("resp-${id}", "inv")
+    res.author = "desk"
+    res.timestamp_ms = ts0 + 1
+    res.set_content(badk_core.Content {
+        role: .Tool
+        parts: [.FunctionResponse {
+            function_response: badk_core.FunctionResponseData.new("lookup", payload.clone())
+            id: .Some(id.to_owned())
+            annotations: .None
+        }]
+    })
+    (call, res)
+}
+
+priv fn make_events_with_held_call(before: u64, after: u64) -> Vec<badk_core.Event> {
+    let events = make_user_events(before)
+    let call = badk_core.Event.with_id("held-call", "inv-held")
+    call.author = "ops"
+    call.set_content(badk_core.Content {
+        role: .Model
+        parts: [.FunctionCall {
+            name: "transfer"
+            args: badk_core.JsonValue.from_entries(["amount"], [badk_core.JsonValue.from_i64(10)])
+            id: .Some("c1")
+            thought_signature: .None
+        }]
+    })
+    let pending = badk_core.Event.with_id("held-pending", "inv-held")
+    pending.author = "ops"
+    pending.set_content(badk_core.Content {
+        role: .Tool
+        parts: [.FunctionResponse {
+            function_response: badk_core.FunctionResponseData.new(
+                "transfer",
+                badk_core.confirmation_pending_response("held"),
+            )
+            id: .Some("c1")
+            annotations: .None
+        }]
+    })
+    let hold = badk_core.Event.with_id("held-req", "inv-held")
+    hold.author = "ops"
+    hold.actions.tool_confirmation = .Some(badk_core.ToolConfirmationRequest {
+        agent_id: "ops"
+        tool_name: "transfer"
+        function_call_id: .Some("c1")
+        args: badk_core.JsonValue.from_entries(["amount"], [badk_core.JsonValue.from_i64(10)])
+        origin: .None
+        evidence: []
+    })
+    events.push(move call)
+    events.push(move pending)
+    events.push(move hold)
+    let tail = make_user_events(after)
+    let k: u64 = 0
+    while k < tail.len() {
+        let ev = tail[k].clone()
+        ev.id = "after-${k}"
+        events.push(move ev)
+        k += 1
+    }
+    let idx: u64 = 0
+    while idx < events.len() {
+        events[idx].timestamp_ms = 5000 + idx.to_i64()
+        idx += 1
+    }
+    events
+}
+
+priv fn make_exec_ctx(agent: view str, session: view str) -> badk_core.ExecutionContext fails { badk_core.AdkError } {
+    let adk = try { badk_core.AdkIdentity.from_parts("acme", "user-1", session)? } catch { e => fail e.to_adk_error() }
+    let inv = try { badk_core.InvocationId.from_str("inv-1")? } catch { e => fail e.to_adk_error() }
+    badk_core.ExecutionContext.new(
+        badk_core.ExecutionIdentity { adk, invocation_id: inv, branch: "", agent_name: agent.to_owned() },
+        true,
+    )
+}
+
+priv fn make_event_with_usage(
+    prompt: i32,
+    candidates: i32,
+    cache_read: Option<i32>,
+    cache_creation: Option<i32>,
+) -> badk_core.Event {
+    let ev = badk_core.Event.with_id("usage-ev", "test-invocation")
+    let u = badk_core.UsageMetadata.empty()
+    u.prompt_token_count = prompt
+    u.candidates_token_count = candidates
+    u.total_token_count = prompt + candidates
+    u.cache_read_input_token_count = cache_read
+    u.cache_creation_input_token_count = cache_creation
+    ev.llm_response.usage_metadata = .Some(u)
+    ev
+}
+
+priv struct ScriptedLlmState {
+    priv text: str
+    priv finish: badk_core.FinishReason
+    priv prompts: Vec<str>
+    priv requests: Vec<badk_core.LlmRequest>
+    priv priced_tokens: i32
+    priv priced_cost: Option<f64>
+    priv provider: Option<str>
+    priv model: str
+    priv native_reply: bool
+    priv fail_stream: bool
+}
+
+priv fn ScriptedLlmState.new(text: view str, finish: badk_core.FinishReason) -> ScriptedLlmState {
+    ScriptedLlmState {
+        text: text.to_owned()
+        finish
+        prompts: []
+        requests: []
+        priced_tokens: 0
+        priced_cost: .None
+        provider: .None
+        model: "summary"
+        native_reply: false
+        fail_stream: false
+    }
+}
+
+priv fn scripted_llm_gen(
+    st_m: std.sync.Shared<std.sync.Mutex<ScriptedLlmState>>,
+    req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    let res: Result<badk_core.LlmResponse, badk_core.AdkError> = st_m.with_mutex { mut st =>
+        st.requests.push(req.clone())
+        if !req.contents.is_empty() && !req.contents[0].parts.is_empty() {
+            if req.contents[0].parts[0] is .Text { text } {
+                st.prompts.push(text.clone())
+            }
+        }
+        if st.fail_stream {
+            let err = badk_core.AdkError.new(
+                .Model,
+                .Timeout,
+                "model.openai_compat.request",
+                "the response stopped arriving",
+            )
+            err.details.provider = .Some("openai")
+            .Err(err)
+        } else {
+            let asked_native = badk_core.NativeCompactionRequest.of(req).is_some()
+            let content: badk_core.Content = if st.native_reply && asked_native {
+                badk_core.Content {
+                    role: .Model
+                    parts: [
+                        .Text { text: badk_core.compaction_summary_text(st.text) },
+                        .ServerToolResponse {
+                            server_tool_response: badk_core.JsonValue.from_entries(
+                                ["type", "adk_replay_only", "adk_native_compaction"],
+                                [
+                                    badk_core.JsonValue.from_str("native_message"),
+                                    badk_core.JsonValue.from_bool(true),
+                                    badk_core.JsonValue.from_bool(true),
+                                ],
+                            )
+                        },
+                    ]
+                }
+            } else {
+                badk_core.Content.with_text(.Model, st.text)
+            }
+            let r = badk_core.LlmResponse.empty()
+            r.content = .Some(move content)
+            r.finish_reason = .Some(st.finish)
+            r.turn_complete = true
+            r.model = .Some(st.model.clone())
+            r.provider = st.provider.clone()
+            if st.priced_tokens > 0 || st.priced_cost.is_some() {
+                let u = badk_core.UsageMetadata.empty()
+                u.prompt_token_count = 400
+                u.candidates_token_count = 100
+                u.total_token_count = st.priced_tokens
+                u.cost = st.priced_cost
+                r.usage_metadata = .Some(u)
+            }
+            if st.native_reply && asked_native {
+                let pm = r.provider_metadata
+                badk_core.ProviderOrigin.new("native-vendor", "native-model").record(mut pm)
+                r.provider_metadata = pm
+            }
+            .Ok(r)
+        }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn scripted_llm_name(st_m: std.sync.Shared<std.sync.Mutex<ScriptedLlmState>>) -> str {
+    st_m.with_mutex { mut st => st.model.clone() }
+}
+
+layer ScriptedLlmLayer(st_m: std.sync.Shared<std.sync.Mutex<ScriptedLlmState>>): badk_core.LlmService {
+    fn model_name() -> str { scripted_llm_name(st_m) }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        scripted_llm_gen(st_m, req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, _sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        scripted_llm_gen(st_m, req)?
+    }
+}
+
+priv struct MockSummarizerState {
+    priv summary: str
+    priv call_count: u64
+    priv fail_mode: bool
+    priv dynamic_count_text: bool
+    priv attempts: Vec<u64>
+    priv works_from: Option<u64>
+}
+
+priv fn MockSummarizerState.fixed(text: view str) -> MockSummarizerState {
+    MockSummarizerState {
+        summary: text.to_owned()
+        call_count: 0
+        fail_mode: false
+        dynamic_count_text: false
+        attempts: []
+        works_from: .None
+    }
+}
+
+priv fn mock_summarize(
+    st_m: std.sync.Shared<std.sync.Mutex<MockSummarizerState>>,
+    events: Vec<badk_core.Event>,
+) -> Option<badk_core.Event> fails { badk_core.AdkError } {
+    let res: Result<Option<badk_core.Event>, badk_core.AdkError> = st_m.with_mutex { mut st =>
+        st.call_count += 1
+        st.attempts.push(events.len() + 1)
+        if st.fail_mode {
+            .Err(badk_core.AdkError.new(.Agent, .Internal, "compaction.mock_failure", "mock summarizer failure"))
+        } else if events.is_empty() {
+            .Ok(.None)
+        } else if st.works_from is .Some(wf) {
+            if events.len() + 1 < wf {
+                .Ok(.None)
+            } else {
+                let ev = badk_core.Event.with_id("comp-${st.call_count}", "compaction")
+                ev.author = "system"
+                ev.actions.compaction = .Some(badk_core.EventCompaction {
+                    start_timestamp_ms: events[0].timestamp_ms
+                    end_timestamp_ms: events[events.len() - 1].timestamp_ms
+                    compacted_content: badk_core.Content.with_text(.Model, "summary")
+                })
+                .Ok(.Some(ev))
+            }
+        } else if st.summary == "__ALWAYS_NONE__" {
+            .Ok(.None)
+        } else {
+            let txt = if st.dynamic_count_text {
+                "[Compaction #${st.call_count}: summarized ${events.len()} events]"
+            } else {
+                st.summary.clone()
+            }
+            let content = badk_core.Content.with_text(.Model, txt)
+            let ev = badk_core.Event.with_id("comp-${st.call_count}", "compaction")
+            ev.author = "system"
+            ev.set_content(content.clone())
+            ev.actions.compaction = .Some(badk_core.EventCompaction {
+                start_timestamp_ms: events[0].timestamp_ms
+                end_timestamp_ms: events[events.len() - 1].timestamp_ms
+                compacted_content: content
+            })
+            .Ok(.Some(ev))
+        }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+layer MockSummarizerLayer(st_m: std.sync.Shared<std.sync.Mutex<MockSummarizerState>>): badk_runner.EventsSummarizerService {
+    fn summarize_events(events: Vec<badk_core.Event>) -> Option<badk_core.Event> fails { badk_core.AdkError } {
+        mock_summarize(st_m, events)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. CacheManager & CachePerformanceAnalyzer (cache.rs parity)
+// ---------------------------------------------------------------------------
+
+test "cache_manager_lifecycle_and_enable_guards" {
+    let default_cfg = badk_core.ContextCacheConfig { min_tokens: 4096, ttl_seconds: 600, cache_intervals: 3 }
+    let cm = badk_runner.CacheManager.new(default_cfg)
+    assert cm.active_cache_name_view().is_none()
+    assert cm.invocation_count() == 0
+    assert cm.is_enabled()
+    assert !cm.needs_refresh()
+
+    let zero_min = badk_runner.CacheManager.new(badk_core.ContextCacheConfig { min_tokens: 0, ttl_seconds: 600, cache_intervals: 3 })
+    assert !zero_min.is_enabled()
+    let zero_ttl = badk_runner.CacheManager.new(badk_core.ContextCacheConfig { min_tokens: 4096, ttl_seconds: 0, cache_intervals: 3 })
+    assert !zero_ttl.is_enabled()
+    let zero_both = badk_runner.CacheManager.new(badk_core.ContextCacheConfig { min_tokens: 0, ttl_seconds: 0, cache_intervals: 3 })
+    assert !zero_both.is_enabled()
+
+    assert cm.record_invocation().is_none()
+    assert !cm.needs_refresh()
+    let _ = cm.record_invocation()
+    assert !cm.needs_refresh()
+    let _ = cm.record_invocation()
+    assert cm.needs_refresh()
+    assert cm.invocation_count() == 3
+
+    cm.set_active_cache("cachedContents/v1")
+    assert cm.invocation_count() == 0
+    assert !cm.needs_refresh()
+    assert cm.record_invocation() == .Some("cachedContents/v1")
+    assert cm.active_cache_name_view() == .Some("cachedContents/v1")
+
+    let old = cm.clear_active_cache()
+    assert old == .Some("cachedContents/v1")
+    assert cm.active_cache_name_view().is_none()
+    assert cm.invocation_count() == 0
+    assert cm.clear_active_cache().is_none()
+}
+
+test "cache_performance_analyzer_metrics_and_edge_cases" {
+    let empty_ev: Vec<badk_core.Event> = []
+    let m0 = badk_runner.CachePerformanceAnalyzer.analyze(empty_ev.view_of())
+    assert m0.total_requests == 0
+    assert m0.cache_hit_ratio == 0.0
+    assert m0.cache_utilization_ratio == 0.0
+    assert m0.avg_cached_tokens_per_request == 0.0
+
+    let no_usage: Vec<badk_core.Event> = [
+        badk_core.Event.with_id("e1", "inv"),
+        badk_core.Event.with_id("e2", "inv"),
+    ]
+    assert badk_runner.CachePerformanceAnalyzer.analyze(no_usage.view_of()).total_requests == 0
+
+    let single_hit: Vec<badk_core.Event> = [make_event_with_usage(1000, 200, .Some(500), .None)]
+    let mh = badk_runner.CachePerformanceAnalyzer.analyze(single_hit.view_of())
+    assert mh.total_requests == 1
+    assert mh.requests_with_cache_hits == 1
+    assert mh.cache_hit_ratio == 50.0
+    assert mh.cache_utilization_ratio == 100.0
+    assert mh.avg_cached_tokens_per_request == 500.0
+
+    let mixed: Vec<badk_core.Event> = [
+        make_event_with_usage(1000, 200, .Some(800), .Some(200)),
+        make_event_with_usage(1000, 300, .None, .None),
+        make_event_with_usage(1000, 100, .Some(600), .None),
+        badk_core.Event.with_id("skip", "inv"),
+    ]
+    let mm = badk_runner.CachePerformanceAnalyzer.analyze(mixed.view_of())
+    assert mm.total_requests == 3
+    assert mm.requests_with_cache_hits == 2
+    assert mm.total_prompt_tokens == 3000
+    assert mm.total_cache_read_tokens == 1400
+    assert mm.total_cache_creation_tokens == 200
+    assert abs_f64(mm.cache_hit_ratio - (1400.0 / 3000.0 * 100.0)) < 1e-10
+    assert abs_f64(mm.cache_utilization_ratio - (2.0 / 3.0 * 100.0)) < 1e-10
+    assert abs_f64(mm.avg_cached_tokens_per_request - (1400.0 / 3.0)) < 1e-10
+
+    // Zero prompt tokens avoids division by zero.
+    let zero_p: Vec<badk_core.Event> = [make_event_with_usage(0, 100, .None, .Some(1500))]
+    let mz = badk_runner.CachePerformanceAnalyzer.analyze(zero_p.view_of())
+    assert mz.total_requests == 1
+    assert mz.total_cache_creation_tokens == 1500
+    assert mz.cache_hit_ratio == 0.0
+}
+
+// ---------------------------------------------------------------------------
+// 2. Compaction Strategies & Retry Loop (compaction.rs parity)
+// ---------------------------------------------------------------------------
+
+test "truncation_compaction_preserves_system_recent_and_call_pairs" {
+    let strat = badk_runner.TruncationCompaction { preserve_recent: 3 }
+    let evs = make_user_events(10)
+    let compacted = strat.compact(evs.clone(), 4096)
+    assert compacted.len() == 4
+    assert compacted[0].author == "system"
+    assert compacted[1].id == evs[7].id
+    assert compacted[2].id == evs[8].id
+    assert compacted[3].id == evs[9].id
+
+    // No-op when few events or exact boundary.
+    assert (badk_runner.TruncationCompaction { preserve_recent: 5 }).compact(make_user_events(3), 4096).len() == 3
+    assert (badk_runner.TruncationCompaction { preserve_recent: 4 }).compact(make_user_events(5), 4096).len() == 5
+
+    // Never splits a FunctionResponse from its FunctionCall.
+    let events = make_user_events(3)
+    let (c1, r1) = call_and_result_events("c1", badk_core.JsonValue.from_entries(["status"], [badk_core.JsonValue.from_str("shipped")]), 2000)
+    events.push(c1)
+    events.push(r1)
+    events.push(make_text_event("tail-0", "user", .User, "a2", 2002))
+    events.push(make_text_event("tail-1", "user", .User, "q3", 2003))
+    let kept = (badk_runner.TruncationCompaction { preserve_recent: 3 }).compact(events.clone(), 4096)
+    // Keeps event 0 + events[3..] (call, result, a2, q3) = 5 events.
+    assert kept.len() == 5
+    assert kept[1].id == events[3].id
+}
+
+test "context_overflow_error_and_token_limit_detection" {
+    let err = badk_runner.ContextOverflowError { token_count: 50000, limit: 32000 }
+    assert err.message() == "Context overflow: 50000 tokens (limit: 32000)"
+    let adk_err = err.to_adk_error()
+    assert adk_err.component == .Model
+    assert adk_err.code == "runner.context_overflow"
+    assert badk_runner.is_token_limit_error(adk_err)
+
+    let openai = badk_core.AdkError.new(.Model, .InvalidInput, "model.openai.bad_request", "This model's maximum context length is 128000 tokens")
+    assert badk_runner.is_token_limit_error(openai)
+    let anth = badk_core.AdkError.new(.Model, .InvalidInput, "model.anthropic.bad_request", "prompt is too long: 200000 tokens > 100000 maximum")
+    assert badk_runner.is_token_limit_error(anth)
+    let tool_err = badk_core.AdkError.new(.Tool, .InvalidInput, "tool.error", "token limit exceeded")
+    assert !badk_runner.is_token_limit_error(tool_err)
+    let internal_err = badk_core.AdkError.new(.Model, .Internal, "model.internal", "token limit exceeded")
+    assert !badk_runner.is_token_limit_error(internal_err)
+    let unrelated = badk_core.AdkError.new(.Model, .InvalidInput, "model.openai.bad_request", "invalid JSON in request body")
+    assert !badk_runner.is_token_limit_error(unrelated)
+
+    // Estimate counts tool payloads as well as text.
+    let (tc, tr) = call_and_result_events("c1", badk_core.JsonValue.from_entries(["notes"], [badk_core.JsonValue.from_str(repeat_str("n", 4000))]), 100)
+    let tool_evs: Vec<badk_core.Event> = [tc, tr]
+    assert badk_runner.estimate_event_tokens(tool_evs.view_of()) > 1000
+}
+
+test "apply_compaction_with_retry_keeps_held_call_and_enforces_budget" {
+    let llm_m = std.sync.Shared.new_mutex(ScriptedLlmState.new("ok", .Stop))
+    defer std.sync.Shared.release_mutex(move llm_m)
+    provide { ScriptedLlmLayer(llm_m) } {
+        let events = make_events_with_held_call(8, 3)
+        let cfg = badk_runner.CompactionConfig.new(
+            .Truncation { strategy: badk_runner.TruncationCompaction { preserve_recent: 1 } },
+            std.u64.MAX,
+        )
+        assert cfg.max_retries == 2
+        let compacted = badk_runner.apply_compaction_with_retry(cfg, events.clone())?
+        assert compacted[0].id == events[0].id
+        assert compacted[1].id == events[7].id
+        assert compacted.len() == 2 + (events.len() - 8)
+        assert badk_core.held_tool_calls(compacted.view_of(), "ops", "").len() == 1
+
+        // Impossible budget returns runner.context_overflow after max_retries.
+        let zero_cfg = badk_runner.CompactionConfig.new(
+            .Truncation { strategy: badk_runner.TruncationCompaction { preserve_recent: 2 } },
+            0,
+        )
+        let res: Result<Vec<badk_core.Event>, badk_core.AdkError> = try {
+            .Ok(badk_runner.apply_compaction_with_retry(zero_cfg, make_user_events(6))?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Err(e) => assert e.code == "runner.context_overflow"
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "summarisation_compaction_balanced_cut_tool_facts_shrinking_and_failures" {
+    let st = ScriptedLlmState.new("short", .Stop)
+    let llm_m = std.sync.Shared.new_mutex(st)
+    defer std.sync.Shared.release_mutex(move llm_m)
+    provide { ScriptedLlmLayer(llm_m) } {
+        let events: Vec<badk_core.Event> = [
+            make_text_event("bg", "user", .User, repeat_str("background ", 50), 100),
+        ]
+        let (c1, r1) = call_and_result_events("c1", badk_core.JsonValue.from_entries(["warehouse"], [badk_core.JsonValue.from_str("Nairobi-7")]), 101)
+        events.push(c1)
+        events.push(r1)
+        events.push(make_text_event("t1", "user", .User, "a1", 103))
+        events.push(make_text_event("t2", "user", .User, "q2", 104))
+
+        // Summarising 2 would split call/result -> balanced cut drops back to 1.
+        let s2 = badk_runner.SummarisationCompaction.new("summary", 2)
+        let c_two = s2.compact(events.clone(), 4096)?
+        assert c_two.len() == 5
+        assert c_two[1].id == events[1].id
+
+        // Summarising 3 includes call + result and renders tool facts into prompt.
+        let s3 = badk_runner.SummarisationCompaction.new("summary", 3)
+        let c_three = s3.compact(events.clone(), 4096)?
+        assert c_three.len() == 3
+    }
+    let prompts = llm_m.with_mutex { mut s => s.prompts.clone() }
+    assert prompts.len() == 2
+    assert prompts[1].contains("Nairobi-7")
+    assert prompts[1].contains("[function call] lookup(")
+
+    // Non-shrinking summary keeps original events.
+    let long_m = std.sync.Shared.new_mutex(ScriptedLlmState.new(repeat_str("long summary ", 50), .Stop))
+    defer std.sync.Shared.release_mutex(move long_m)
+    provide { ScriptedLlmLayer(long_m) } {
+        let orig = make_user_events(6)
+        let kept = badk_runner.SummarisationCompaction.new("summary", 3).compact(orig.clone(), 4096)?
+        assert kept.len() == orig.len()
+    }
+
+    // Cut-short (MaxTokens) and Refusal fail with model.summary_incomplete.
+    let cut_m = std.sync.Shared.new_mutex(ScriptedLlmState.new("Summary: the cust", .MaxTokens))
+    defer std.sync.Shared.release_mutex(move cut_m)
+    provide { ScriptedLlmLayer(cut_m) } {
+        let r: Result<Vec<badk_core.Event>, badk_core.AdkError> = try {
+            .Ok(badk_runner.SummarisationCompaction.new("summary", 3).compact(make_user_events(6), 4096)?)
+        } catch { e => .Err(e) }
+        match r { .Err(e) => assert e.code == "model.summary_incomplete", .Ok(_) => assert false }
+    }
+    let ref_m = std.sync.Shared.new_mutex(ScriptedLlmState.new("Cannot summarize", .Refusal))
+    defer std.sync.Shared.release_mutex(move ref_m)
+    provide { ScriptedLlmLayer(ref_m) } {
+        let r: Result<Vec<badk_core.Event>, badk_core.AdkError> = try {
+            .Ok(badk_runner.SummarisationCompaction.new("summary", 3).compact(make_user_events(6), 4096)?)
+        } catch { e => .Err(e) }
+        match r { .Err(e) => assert e.code == "model.summary_incomplete", .Ok(_) => assert false }
+    }
+
+    // Stream failure preserves cause category, retryability, provider, and metadata.cause_code.
+    let fail_st = ScriptedLlmState.new("", .Stop)
+    fail_st.fail_stream = true
+    let fail_m = std.sync.Shared.new_mutex(fail_st)
+    defer std.sync.Shared.release_mutex(move fail_m)
+    provide { ScriptedLlmLayer(fail_m) } {
+        let r: Result<Vec<badk_core.Event>, badk_core.AdkError> = try {
+            .Ok(badk_runner.SummarisationCompaction.new("summary", 3).compact(make_user_events(6), 4096)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(e) => {
+                assert e.code == "model.summary_incomplete"
+                assert e.category == .Timeout
+                assert e.retry.should_retry
+                assert e.details.provider == .Some("openai")
+                assert (e.details.metadata.get_cloned("cause_code") ?? badk_core.JsonValue.null()).as_str() == .Some("model.openai_compat.request")
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "summarisation_metered_counts_against_budget_and_stops_over_budget" {
+    let st = ScriptedLlmState.new("summary", .Stop)
+    st.model = "gemini-3.5-flash-lite"
+    st.priced_tokens = 50
+    st.priced_cost = .Some(0.0005)
+    st.provider = .Some("gemini")
+    let llm_m = std.sync.Shared.new_mutex(st)
+    defer std.sync.Shared.release_mutex(move llm_m)
+    provide { ScriptedLlmLayer(llm_m) } {
+        let tracker = badk_core.BudgetTracker.new(badk_core.RunBudget.new().max_model_calls(1))
+        let scope: Option<badk_core.ModelCallScope> = .Some(
+            badk_core.ModelCallScope.new().with_budget(move tracker),
+        )
+        let strat = badk_runner.SummarisationCompaction.new("gemini-3.5-flash-lite", 4)
+        let events: Vec<badk_core.Event> = []
+        let i: u64 = 0
+        while i < 10 {
+            events.push(make_text_event("e-${i}", "user", .User, repeat_str("message ${i} ", 10), i.to_i64()))
+            i += 1
+        }
+        let compacted = strat.compact_metered(mut scope, events.clone(), 4096)?
+        assert compacted.len() == 7
+        if scope is .Some(sc) {
+            if sc.budget is .Some(tr) {
+                let u = tr.usage()
+                assert u.total_tokens == 50
+                assert u.cost_micro_usd == 500
+                assert u.model_calls == 1
+            }
+        }
+        // Second call is refused by budget.model_calls.
+        let refused: Result<Vec<badk_core.Event>, badk_core.AdkError> = try {
+            .Ok(strat.compact_metered(mut scope, events, 4096)?)
+        } catch { e => .Err(e) }
+        match refused {
+            .Err(e) => assert e.code == "budget.model_calls"
+            .Ok(_) => assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Post-Run Compaction, Conversation History & E2E (compaction_tests.rs + e2e)
+// ---------------------------------------------------------------------------
+
+test "conversation_history_from_events_respects_compaction_and_e2e_inmemory_session" {
+    let base: i64 = 1700000000000
+    let evs: Vec<badk_core.Event> = [
+        make_text_event("o1", "user", .User, "Old message 1", base),
+        make_text_event("o2", "assistant", .Model, "Old response 1", base + 1000),
+        make_text_event("o3", "user", .User, "Old message 2", base + 2000),
+        make_text_event("o4", "assistant", .Model, "Old response 2", base + 3000),
+    ]
+    let comp = badk_core.Event.with_id("comp-1", "compaction")
+    comp.author = "system"
+    comp.timestamp_ms = base + 4000
+    comp.actions.compaction = .Some(badk_core.EventCompaction {
+        start_timestamp_ms: base
+        end_timestamp_ms: base + 3000
+        compacted_content: badk_core.Content.with_text(.Model, "Summary of old conversation")
+    })
+    evs.push(move comp)
+    evs.push(make_text_event("n1", "user", .User, "New message", base + 5000))
+    evs.push(make_text_event("n2", "assistant", .Model, "New response", base + 6000))
+
+    let hist = badk_runner.conversation_history_from_events(evs.view_of())
+    assert hist.len() == 3
+    assert hist[0] == badk_core.Content.with_text(.Model, "Summary of old conversation")
+    assert hist[1].role == .User
+    assert hist[2].role == .Model
+
+    // Without compaction, all events appear.
+    let plain: Vec<badk_core.Event> = [
+        make_text_event("p1", "user", .User, "Hello", 1),
+        make_text_event("p2", "assistant", .Model, "Hi there", 2),
+    ]
+    assert badk_runner.conversation_history_from_events(plain.view_of()).len() == 2
+
+    // Post-run compaction at interval + E2E persistence in InMemorySessionService.
+    let sessions = badk_session.InMemorySessionService.new()
+    let _ = sessions.create(badk_session.CreateRequest.new("test_app", "user-1", .Some("sess-e2e")))?
+    sessions.append_event("sess-e2e", make_text_event("u1", "user", .User, repeat_str("Hello detail ", 15), 100))?
+    sessions.append_event("sess-e2e", make_text_event("m1", "test_agent", .Model, repeat_str("Agent response ", 15), 200))?
+
+    let sum_st = MockSummarizerState.fixed("")
+    sum_st.dynamic_count_text = true
+    let sum_m = std.sync.Shared.new_mutex(sum_st)
+    defer std.sync.Shared.release_mutex(move sum_m)
+    let cfg = badk_runner.EventsCompactionConfig.new(2, 0)
+    provide { MockSummarizerLayer(sum_m) } {
+        let snap1 = sessions.get(badk_session.GetRequest.new("test_app", "user-1", "sess-e2e"))?
+        // Invocation 1 does not trigger (interval = 2).
+        assert badk_runner.maybe_compact_post_run(cfg, 1, snap1.events.view_of())?.is_none()
+        // Invocation 2 triggers and persists compaction event.
+        let comp_ev = badk_runner.maybe_compact_post_run(cfg, 2, snap1.events.view_of())?
+        assert comp_ev.is_some()
+        if comp_ev is .Some(ce) {
+            sessions.append_event("sess-e2e", move ce)?
+        }
+    }
+    let final_snap = sessions.get(badk_session.GetRequest.new("test_app", "user-1", "sess-e2e"))?
+    let comp_count: u64 = 0
+    for ev in final_snap.events {
+        if ev.actions.compaction.is_some() { comp_count += 1 }
+    }
+    assert comp_count == 1
+    assert sum_m.with_mutex { mut s => s.call_count } == 1
+
+    // Longer summary than history is NOT persisted.
+    let long_sum_m = std.sync.Shared.new_mutex(MockSummarizerState.fixed(repeat_str("A very detailed summary. ", 20)))
+    defer std.sync.Shared.release_mutex(move long_sum_m)
+    provide { MockSummarizerLayer(long_sum_m) } {
+        let short_evs: Vec<badk_core.Event> = [
+            make_text_event("s1", "user", .User, "Hello", 1),
+            make_text_event("s2", "test_agent", .Model, "Short answer", 2),
+        ]
+        assert badk_runner.maybe_compact_post_run(badk_runner.EventsCompactionConfig.new(1, 0), 1, short_evs.view_of())?.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. IntraInvocationCompactor, session_cut, Native, Background & Backoff
+// ---------------------------------------------------------------------------
+
+test "intra_compactor_held_call_balanced_cut_non_shrinking_and_session_cut" {
+    let sum_m = std.sync.Shared.new_mutex(MockSummarizerState.fixed("summary"))
+    defer std.sync.Shared.release_mutex(move sum_m)
+    provide { MockSummarizerLayer(sum_m) } {
+        // Held call and everything after it stay out of summary.
+        let events = make_events_with_held_call(6, 0)
+        let i: u64 = 0
+        while i < 6 {
+            events[i].set_content(badk_core.Content.with_text(.User, repeat_str("message ${i} ", 40)))
+            i += 1
+        }
+        let cfg = badk_core.IntraCompactionConfig.at_tokens(1).with_overlap_event_count(0)
+        let comp = badk_runner.IntraInvocationCompactor.new(cfg)
+        let out = comp.maybe_compact(events.view_of())
+        assert out.is_some()
+        if out is .Some(res) {
+            assert res.len() == 4
+            assert badk_core.held_tool_calls(res.view_of(), "ops", "").len() == 1
+        }
+
+        // Kept events never start on a FunctionResponse whose FunctionCall was summarized.
+        let ev2: Vec<badk_core.Event> = [make_text_event("bg", "user", .User, repeat_str("background ", 80), 1)]
+        let (c1, r1) = call_and_result_events("c1", badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_bool(true)]), 2)
+        ev2.push(c1)
+        ev2.push(r1)
+        ev2.push(make_text_event("a1", "desk", .Model, "a1", 4))
+        ev2.push(make_text_event("q2", "user", .User, "q2", 5))
+        let comp2 = badk_runner.IntraInvocationCompactor.new(badk_core.IntraCompactionConfig.at_tokens(1).with_overlap_event_count(3))
+        let out2 = comp2.maybe_compact(ev2.view_of())
+        assert out2.is_some()
+        if out2 is .Some(res) {
+            assert res.len() == 5
+            assert res[1].id == ev2[1].id
+        }
+
+        // Summary not smaller than replaced events is discarded.
+        let tiny: Vec<badk_core.Event> = [
+            make_text_event("t0", "user", .User, "q", 1),
+            make_text_event("t1", "desk", .Model, "a", 2),
+            make_text_event("t2", "user", .User, "q2", 3),
+        ]
+        let cfg3 = badk_core.IntraCompactionConfig { token_threshold: .Some(0), overlap_event_count: 1, chars_per_token: 1, ..badk_core.IntraCompactionConfig.default() }
+        assert badk_runner.IntraInvocationCompactor.new(cfg3).maybe_compact(tiny.view_of()).is_none()
+    }
+
+    // session_cut placement & millisecond uniqueness.
+    let call_c = badk_core.Content {
+        role: .Model
+        parts: [.FunctionCall { name: "lookup", args: badk_core.JsonValue.empty_object(), id: .Some("c1"), thought_signature: .None }]
+    }
+    let resp_c = badk_core.Content {
+        role: .Tool
+        parts: [.FunctionResponse { function_response: badk_core.FunctionResponseData.new("lookup", badk_core.JsonValue.null()), id: .Some("c1"), annotations: .None }]
+    }
+    let call_c2 = badk_core.Content {
+        role: .Model
+        parts: [.FunctionCall { name: "lookup", args: badk_core.JsonValue.empty_object(), id: .Some("c2"), thought_signature: .None }]
+    }
+    let resp_c2 = badk_core.Content {
+        role: .Tool
+        parts: [.FunctionResponse { function_response: badk_core.FunctionResponseData.new("lookup", badk_core.JsonValue.null()), id: .Some("c2"), annotations: .None }]
+    }
+    let history: Vec<badk_core.Content> = [
+        badk_core.Content.with_text(.User, "find A1"),
+        call_c.clone(),
+        resp_c.clone(),
+        call_c2.clone(),
+        resp_c2.clone(),
+    ]
+    let rec_evs: Vec<badk_core.Event> = [
+        make_text_event("r0", "user", .User, "find A1", 1000),
+        badk_core.Event.with_id("r1", "inv-1"),
+        badk_core.Event.with_id("r2", "inv-1"),
+        badk_core.Event.with_id("r3", "inv-1"),
+        badk_core.Event.with_id("r4", "inv-1"),
+    ]
+    rec_evs[1].author = "desk"; rec_evs[1].timestamp_ms = 1010; rec_evs[1].set_content(call_c)
+    rec_evs[2].author = "desk"; rec_evs[2].timestamp_ms = 1020; rec_evs[2].set_content(resp_c)
+    rec_evs[3].author = "desk"; rec_evs[3].timestamp_ms = 1030; rec_evs[3].set_content(call_c2)
+    rec_evs[4].author = "desk"; rec_evs[4].timestamp_ms = 1040; rec_evs[4].set_content(resp_c2)
+
+    let sc = badk_runner.session_cut(rec_evs.view_of(), history.view_of(), 3)
+    assert sc.is_some()
+    if sc is .Some(placed) {
+        assert placed.cut == 3
+        assert placed.span.start_timestamp_ms == 1000
+        assert placed.span.end_timestamp_ms == 1020
+    }
+    // Same timestamp collision in ms prevents placement.
+    rec_evs[3].timestamp_ms = 1020
+    assert badk_runner.session_cut(rec_evs.view_of(), history.view_of(), 3).is_none()
+}
+
+test "native_compaction_metering_freeze_and_held_call_exclusion" {
+    let ctx = make_exec_ctx("assistant", "s-native")?
+    let model_info = badk_runner.ModelCompactionInfo.basic("native-model")
+        .with_native_compaction(badk_core.NativeCompaction.new("native-vendor").keeping_thinking())
+
+    let st = ScriptedLlmState.new("the user said hello", .Stop)
+    st.model = "native-model"
+    st.provider = .Some("native-vendor")
+    st.priced_tokens = 500
+    st.priced_cost = .Some(0.002)
+    st.native_reply = true
+    let llm_m = std.sync.Shared.new_mutex(st)
+    defer std.sync.Shared.release_mutex(move llm_m)
+
+    let history: Vec<badk_core.Content> = [
+        badk_core.Content.with_text(.User, repeat_str("hello there, ", 40)),
+        badk_core.Content.with_text(.Model, "hello back"),
+        badk_core.Content.with_text(.User, "what did I say?"),
+    ]
+    let tools = badk_core.ToolDeclarations.new()
+    tools.insert("lookup", badk_core.JsonValue.from_entries(["description"], [badk_core.JsonValue.from_str("reads a page")]))
+
+    let cfg = badk_core.IntraCompactionConfig.at_tokens(1).with_overlap_event_count(1)
+    let comp = badk_runner.IntraInvocationCompactor.with_model_summary(cfg)
+    let tracker = badk_core.BudgetTracker.new(badk_core.RunBudget.new())
+    let ledger = badk_core.InMemorySpendLedger.default()
+    let scope: Option<badk_core.ModelCallScope> = .Some(
+        badk_core.ModelCallScope.new()
+            .with_budget(move tracker)
+            .with_spend_ledger(move ledger, "acme")
+            .with_agent("urn:adk:agent:acme/assistant"),
+    )
+
+    provide { ScriptedLlmLayer(llm_m), badk_runner.NoopEventsSummarizerLayer } {
+        let req = badk_core.HistoryCompactionRequest.new(history.clone(), .BeforeModelCall)
+            .with_tools(tools.clone())
+        let out = comp.compact_history(ctx, model_info, req, .None, mut scope)
+        match out {
+            .Compacted { result } => {
+                assert badk_core.is_native_compaction(result.history[0])
+                assert result.history.len() == 2
+                assert result.history[1] == history[2]
+            }
+            _ => assert false
+        }
+    }
+    let reqs = llm_m.with_mutex { mut s => s.requests.clone() }
+    assert reqs.len() == 1
+    assert badk_core.NativeCompactionRequest.of(reqs[0]).is_some()
+    assert reqs[0].tools.contains("lookup")
+    if scope is .Some(sc) {
+        if sc.budget is .Some(tr) {
+            let u = tr.usage()
+            assert u.model_calls == 1
+            assert u.total_tokens == 500
+            assert u.cost_micro_usd == 2000
+        }
+        if sc.spend_ledger is .Some(led) {
+            let key = badk_core.SpendKey.org("acme").with_agent("urn:adk:agent:acme/assistant").with_vendor("native-vendor")
+            assert led.spent(key, .Lifetime) == 2000
+        }
+    }
+
+    // Frozen governance kill switch sends no compaction call.
+    let frozen_st = ScriptedLlmState.new("summary", .Stop)
+    frozen_st.native_reply = true
+    let frozen_m = std.sync.Shared.new_mutex(frozen_st)
+    defer std.sync.Shared.release_mutex(move frozen_m)
+    let gov = badk_core.GovernanceControl.new()
+    gov.freeze("incident review")
+    let frozen_scope: Option<badk_core.ModelCallScope> = .Some(
+        badk_core.ModelCallScope.new().with_governance(move gov),
+    )
+    provide { ScriptedLlmLayer(frozen_m), badk_runner.NoopEventsSummarizerLayer } {
+        let req = badk_core.HistoryCompactionRequest.new(history.clone(), .BeforeModelCall)
+        let out = comp.compact_history(ctx, model_info, req, .None, mut frozen_scope)
+        assert out == .Kept
+    }
+    assert frozen_m.with_mutex { mut s => s.requests.len() } == 0
+
+    // Held call stays out of native summary.
+    let held_st = ScriptedLlmState.new("summary", .Stop)
+    held_st.native_reply = true
+    let held_m = std.sync.Shared.new_mutex(held_st)
+    defer std.sync.Shared.release_mutex(move held_m)
+    let held_call = badk_core.Content {
+        role: .Model
+        parts: [.FunctionCall { name: "transfer", args: badk_core.JsonValue.empty_object(), id: .Some("call-hold"), thought_signature: .None }]
+    }
+    let pending = badk_core.Content {
+        role: .Tool
+        parts: [.FunctionResponse {
+            function_response: badk_core.FunctionResponseData.new("transfer", badk_core.confirmation_pending_response("waiting")),
+            id: .Some("call-hold"),
+            annotations: .None,
+        }]
+    }
+    let held_hist: Vec<badk_core.Content> = [
+        badk_core.Content.with_text(.User, repeat_str("background, ", 60)),
+        held_call.clone(),
+        pending.clone(),
+        badk_core.Content.with_text(.User, "is it done?"),
+    ]
+    provide { ScriptedLlmLayer(held_m), badk_runner.NoopEventsSummarizerLayer } {
+        let none_scope: Option<badk_core.ModelCallScope> = .None
+        let req = badk_core.HistoryCompactionRequest.new(held_hist.clone(), .BeforeModelCall)
+        let out = comp.compact_history(ctx, model_info, req, .None, mut none_scope)
+        match out {
+            .Compacted { result } => {
+                assert result.history.len() == 4
+                assert result.history[1] == held_call
+                assert result.history[2] == pending
+            }
+            _ => assert false
+        }
+    }
+    assert held_m.with_mutex { mut s => s.requests[0].contents.len() } == 1
+}
+
+test "background_compaction_swap_in_wait_discard_and_exponential_backoff" {
+    let ctx = make_exec_ctx("assistant", "s-bg")?
+    let model_info = badk_runner.ModelCompactionInfo.basic("native-model")
+        .with_native_compaction(badk_core.NativeCompaction.new("native-vendor"))
+
+    let st = ScriptedLlmState.new("compact", .Stop)
+    st.model = "native-model"
+    st.native_reply = true
+    let llm_m = std.sync.Shared.new_mutex(st)
+    defer std.sync.Shared.release_mutex(move llm_m)
+
+    let cfg = badk_core.IntraCompactionConfig.at_tokens(1000)
+        .with_overlap_event_count(1)
+        .in_background(0.4)
+    let rc = badk_runner.RunCompactor.new(badk_runner.IntraInvocationCompactor.with_model_summary(cfg))
+        .with_background(badk_runner.BackgroundCompactions.new())
+
+    let history: Vec<badk_core.Content> = [
+        badk_core.Content.with_text(.User, repeat_str("x", 2360)),
+        badk_core.Content.with_text(.Model, "noted"),
+        badk_core.Content.with_text(.User, "what next?"),
+    ]
+
+    provide { ScriptedLlmLayer(llm_m), badk_runner.NoopEventsSummarizerLayer } {
+        let sc: Option<badk_core.ModelCallScope> = .None
+        // At 600 tokens (> 400 bg threshold, < 1000 main threshold): starts background compaction, does not wait.
+        let r1 = rc.compact_at(
+            ctx,
+            model_info,
+            badk_core.HistoryCompactionRequest.new(history.clone(), .BeforeModelCall),
+            .None,
+            mut sc,
+            1000,
+            20,
+        )
+        assert r1.is_none()
+
+        // After latency elapses (t=1025) and history grows, swaps in the ready summary!
+        history.push(badk_core.Content.with_text(.Model, "next step"))
+        history.push(badk_core.Content.with_text(.User, "and then?"))
+        let r2 = rc.compact_at(
+            ctx,
+            model_info,
+            badk_core.HistoryCompactionRequest.new(history.clone(), .BeforeModelCall),
+            .None,
+            mut sc,
+            1025,
+            20,
+        )
+        assert r2.is_some()
+        if r2 is .Some(compacted) {
+            assert badk_core.is_native_compaction(compacted.history[0])
+            assert compacted.history.len() == 4
+        }
+
+        // History changed while background summary was pending -> stale summary is discarded & new one starts.
+        let fresh: Vec<badk_core.Content> = [
+            badk_core.Content.with_text(.User, repeat_str("x", 2360)),
+            badk_core.Content.with_text(.Model, "noted"),
+            badk_core.Content.with_text(.User, "what next?"),
+        ]
+        assert rc.compact_at(ctx, model_info, badk_core.HistoryCompactionRequest.new(fresh.clone(), .BeforeModelCall), .None, mut sc, 2000, 10).is_none()
+        let rewritten = fresh.clone()
+        rewritten[0] = badk_core.Content.with_text(.User, repeat_str("z", 2360))
+        assert rc.compact_at(ctx, model_info, badk_core.HistoryCompactionRequest.new(rewritten, .BeforeModelCall), .None, mut sc, 2020, 10).is_none()
+    }
+    assert llm_m.with_mutex { mut s => s.requests.len() } == 3
+
+    // Exponential backoff when summarizer keeps returning None: [10, 11, 13, 17, 25, 33, ...].
+    let fail_sum = MockSummarizerState.fixed("__ALWAYS_NONE__")
+    let fail_m = std.sync.Shared.new_mutex(fail_sum)
+    defer std.sync.Shared.release_mutex(move fail_m)
+    let backoff_cfg = badk_core.IntraCompactionConfig.at_tokens(100).with_overlap_event_count(1)
+    let backoff_rc = badk_runner.RunCompactor.new(badk_runner.IntraInvocationCompactor.new(backoff_cfg))
+    provide { ScriptedLlmLayer(llm_m), MockSummarizerLayer(fail_m) } {
+        let sc: Option<badk_core.ModelCallScope> = .None
+        let len: u64 = 10
+        while len < 60 {
+            let h: Vec<badk_core.Content> = Vec.with_capacity(len)
+            let j: u64 = 0
+            while j < len {
+                h.push(badk_core.Content.with_text(.User, repeat_str("entry ${j} ", 20)))
+                j += 1
+            }
+            let _ = backoff_rc.compact_at(ctx, model_info, badk_core.HistoryCompactionRequest.new(move h, .BeforeModelCall), .None, mut sc, len.to_i64() * 10, 0)
+            len += 1
+        }
+    }
+    let attempts = fail_m.with_mutex { mut s => s.attempts.clone() }
+    assert attempts.len() >= 6
+    assert attempts[0] == 10
+    assert attempts[1] == 11
+    assert attempts[2] == 13
+    assert attempts[3] == 17
+    assert attempts[4] == 25
+    assert attempts[5] == 33
+
+    // Recovery ends the backoff pause: summarizer starts working at length 20 -> [10, 11, 13, 17, 25, 26, 27].
+    let rec_sum = MockSummarizerState.fixed("summary")
+    rec_sum.works_from = .Some(20)
+    let rec_m = std.sync.Shared.new_mutex(rec_sum)
+    defer std.sync.Shared.release_mutex(move rec_m)
+    let rec_rc = badk_runner.RunCompactor.new(badk_runner.IntraInvocationCompactor.new(backoff_cfg))
+    provide { ScriptedLlmLayer(llm_m), MockSummarizerLayer(rec_m) } {
+        let sc: Option<badk_core.ModelCallScope> = .None
+        let len: u64 = 10
+        while len < 30 {
+            let h: Vec<badk_core.Content> = Vec.with_capacity(len)
+            let j: u64 = 0
+            while j < len {
+                h.push(badk_core.Content.with_text(.User, repeat_str("entry ${j} ", 20)))
+                j += 1
+            }
+            let _ = rec_rc.compact_at(ctx, model_info, badk_core.HistoryCompactionRequest.new(move h, .BeforeModelCall), .None, mut sc, len.to_i64() * 10, 0)
+            len += 1
+        }
+    }
+    let rec_att = rec_m.with_mutex { mut s => s.attempts.clone() }
+    assert rec_att[0] == 10
+    assert rec_att[1] == 11
+    assert rec_att[2] == 13
+    assert rec_att[3] == 17
+    assert rec_att[4] == 25
+    assert rec_att[5] == 26
+    assert rec_att[6] == 27
+}
+
+// ---------------------------------------------------------------------------
+// 5. Property Tests (Properties 6, 12, 13, 14, 15 + failing summarizer)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn next_lcg(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "compaction_properties_token_estimator_threshold_overlap_cycle_and_truncation" {
+    let rng: u64 = 0x9e3779b97f4a7c15u64
+    let sum_st = MockSummarizerState.fixed("Summary")
+    let sum_m = std.sync.Shared.new_mutex(sum_st)
+    defer std.sync.Shared.release_mutex(move sum_m)
+
+    provide { MockSummarizerLayer(sum_m) } {
+        let case_idx: u64 = 0
+        while case_idx < 100 {
+            rng = next_lcg(rng)
+            let num_events: u64 = 3 + (rng % 12)
+            rng = next_lcg(rng)
+            let chars_per_token: u32 = (1 + (rng % 16)).to_u32()
+            rng = next_lcg(rng)
+            let overlap: u64 = 1 + (rng % 4)
+            let effective_overlap = std.num.min(overlap, num_events)
+
+            let events: Vec<badk_core.Event> = Vec.with_capacity(num_events)
+            let total_chars: u64 = 0
+            let i: u64 = 0
+            while i < num_events {
+                rng = next_lcg(rng)
+                let pad_len = 25 + (rng % 40)
+                let text = repeat_str("a", pad_len)
+                total_chars += text.len()
+                events.push(make_text_event("p-${case_idx}-${i}", if i == 0 { "system" } else { "user" }, .User, text, i.to_i64()))
+                i += 1
+            }
+
+            // Property 12: Token estimator correctness.
+            assert badk_core.estimate_tokens(events.view_of(), chars_per_token) == total_chars / chars_per_token.to_u64()
+
+            // Property 13, 14, 15: Threshold trigger, overlap preservation, at-most-once per cycle.
+            let cfg = badk_core.IntraCompactionConfig {
+                token_threshold: .Some(1)
+                overlap_event_count: effective_overlap
+                chars_per_token: 4
+                ..badk_core.IntraCompactionConfig.default()
+            }
+            let comp = badk_runner.IntraInvocationCompactor.new(cfg)
+            let first = comp.maybe_compact(events.view_of())
+            if effective_overlap < num_events {
+                assert first.is_some()
+                if first is .Some(res) {
+                    assert res[0].author == "system"
+                    let k: u64 = 0
+                    while k < effective_overlap {
+                        assert res[res.len() - effective_overlap + k].id == events[num_events - effective_overlap + k].id
+                        k += 1
+                    }
+                }
+                // Second call in same cycle returns None.
+                assert comp.maybe_compact(events.view_of()).is_none()
+                // After reset_cycle, triggers again.
+                comp.reset_cycle()
+                assert comp.maybe_compact(events.view_of()).is_some()
+            } else {
+                assert first.is_none()
+            }
+
+            // Property 6: TruncationCompaction token reduction.
+            let preserve_recent: u64 = 1 + (case_idx % 4)
+            let tokens_before = badk_runner.estimate_event_tokens(events.view_of())
+            let truncated = (badk_runner.TruncationCompaction { preserve_recent }).compact(events.clone(), 4096)
+            let tokens_after = badk_runner.estimate_event_tokens(truncated.view_of())
+            assert truncated.len() <= preserve_recent + 1
+            if num_events > preserve_recent + 1 {
+                assert tokens_after < tokens_before
+            } else {
+                assert tokens_after <= tokens_before
+            }
+
+            case_idx += 1
+        }
+    }
+
+    // Summarizer error returns None (uncompacted history).
+    let failing = MockSummarizerState.fixed("")
+    failing.fail_mode = true
+    let fail_m = std.sync.Shared.new_mutex(failing)
+    defer std.sync.Shared.release_mutex(move fail_m)
+    provide { MockSummarizerLayer(fail_m) } {
+        let evs: Vec<badk_core.Event> = []
+        let i: u64 = 0
+        while i < 5 {
+            evs.push(make_text_event("fe-${i}", "user", .User, repeat_str("exceed threshold ", 10), i.to_i64()))
+            i += 1
+        }
+        let comp = badk_runner.IntraInvocationCompactor.new(badk_core.IntraCompactionConfig.at_tokens(1).with_overlap_event_count(1))
+        assert comp.maybe_compact(evs.view_of()).is_none()
+    }
+}

@@ -1,0 +1,863 @@
+/// Governed tool execution pipeline for `LlmAgent`: dispatch batching (`Sequential`, `Parallel`,
+/// `Auto`, `ParallelDelegations`), ordered `BatchGroup` halting, circuit breaker, retry budgets,
+/// confirmation & fingerprint binding, `ToolGuardrailSet`, `EnhancedPlugin`, `InvocationHooks`,
+/// callbacks, `on_tool_error`, post-conditions, and terminal output guardrails (`src/llm_agent.rs`).
+namespace badk_agent
+
+/// Resolved dispatch mode for a model turn's tool calls.
+@derive(Copy, Eq, Hash)
+pub enum ToolDispatchMode {
+    Sequential
+    Parallel
+    ParallelDelegations
+    Auto
+}
+
+/// Resolves the effective dispatch mode (`parallelize_agent_delegations` takes precedence).
+pub fn ToolDispatchMode.resolve(
+    strategy: badk_core.ToolExecutionStrategy,
+    parallelize_agent_delegations: bool,
+) -> ToolDispatchMode {
+    if parallelize_agent_delegations {
+        return .ParallelDelegations
+    }
+    match strategy {
+        .Sequential => .Sequential
+        .Parallel => .Parallel
+        .Auto => .Auto
+    }
+}
+
+/// Result of executing one tool call within a turn.
+@derive(Eq)
+pub struct ToolExecutionResult {
+    pub index: u64
+    pub content: badk_core.Content
+    pub actions: badk_core.EventActions
+    pub escalate_or_skip: bool
+    pub pending: Option<badk_core.ToolConfirmationRequest>
+    pub executed: bool
+    pub warnings: GuardrailWarnings
+}
+
+/// Whether `result` ran and completed cleanly (not held, refused, skipped, failed, unknown, or withheld).
+pub fn tool_result_completed(result: ToolExecutionResult) -> bool {
+    if result.pending.is_some() { return false }
+    for part in result.content.parts {
+        if part.tool_result_status() is .Some(st) {
+            if st != .Succeeded { return false }
+        }
+    }
+    true
+}
+
+/// Screens the function responses of a terminal tool result (one ending the turn via
+/// `skip_summarization`) with output guardrails.
+pub fn screen_terminal_tool_output(
+    guardrails: GuardrailSet,
+    move content: badk_core.Content,
+) -> ScreenedContent needs { AgentGuardrailService } fails { badk_core.AdkError } {
+    if guardrails.is_empty() {
+        return ScreenedContent.unscreened(move content)
+    }
+    let warnings = GuardrailWarnings.empty()
+    let i: u64 = 0
+    while i < content.parts.len() {
+        if content.parts[i] is .FunctionResponse { function_response, id, annotations } {
+            let orig_text = function_response.response.encode()
+            let screened = enforce_guardrails(
+                guardrails,
+                badk_core.Content.with_text(.Model, orig_text),
+                .Output,
+            )?
+            let new_text = content_text(screened.content, "")
+            if new_text != orig_text {
+                let parsed = try {
+                    badk_core.JsonValue.parse(new_text)?
+                } catch {
+                    std.json.Bad { .. } => badk_core.JsonValue.from_entries(["result"], [badk_core.JsonValue.from_str(new_text)])
+                }
+                let updated_fr = badk_core.FunctionResponseData {
+                    name: function_response.name.clone()
+                    response: parsed
+                    inline_data: function_response.inline_data.clone()
+                    file_data: function_response.file_data.clone()
+                }
+                content.parts[i] = .FunctionResponse {
+                    function_response: move updated_fr
+                    id: id.clone()
+                    annotations: annotations.clone()
+                }
+            }
+            warnings.extend(move screened.warnings)
+        }
+        i += 1
+    }
+    ScreenedContent { content, warnings, shown_reasoning: [] }
+}
+
+/// Converts a tool callback's substitute `Content` into a single `FunctionResponse` addressed to
+/// `(name, id)`, wrapping plain text when no `FunctionResponse` part was returned.
+pub fn callback_tool_response(
+    content: badk_core.Content,
+    name: view str,
+    id: Option<str>,
+    wrap_key: view str,
+    text_status: Option<badk_core.ToolResultStatus>,
+) -> badk_core.Content {
+    let text: str = ""
+    let found: Option<badk_core.Part> = .None
+    for part in content.parts {
+        match part {
+            .FunctionResponse { function_response, annotations, .. } => {
+                if found.is_none() {
+                    let fr = function_response.clone()
+                    fr.name = name.to_owned()
+                    found = .Some(.FunctionResponse {
+                        function_response: move fr
+                        id: id.clone()
+                        annotations: annotations.clone()
+                    })
+                }
+            }
+            other => {
+                if other.text_view() is .Some(t) { text.push(t) }
+            }
+        }
+    }
+    let final_part: badk_core.Part = match found {
+        .Some(p) => p
+        .None => {
+            let payload = badk_core.JsonValue.from_entries([wrap_key.to_owned()], [badk_core.JsonValue.from_str(text)])
+            let p: badk_core.Part = .FunctionResponse {
+                function_response: badk_core.FunctionResponseData.new(name, move payload)
+                id: id.clone()
+                annotations: .None
+            }
+            if text_status is .Some(st) {
+                p.set_tool_result_status(st, .None)
+            }
+            p
+        }
+    }
+    badk_core.Content { role: .Tool, parts: [final_part] }
+}
+
+/// Mutable per-run state carried across tool call dispatches inside `LlmAgent`.
+@derive(Eq)
+pub struct LlmToolRunState {
+    pub circuit_breaker: Option<LlmCircuitBreakerState>
+    pub unconfirmed_calls: Set<str>
+    pub pending_calls: u64
+    pub short_circuit_audit: Vec<(str, str, str)>
+}
+
+/// Creates a fresh `LlmToolRunState` for one agent invocation.
+pub fn LlmToolRunState.new(cb_threshold: Option<u32>) -> LlmToolRunState {
+    let cb: Option<LlmCircuitBreakerState> = match cb_threshold {
+        .Some(t) => .Some(LlmCircuitBreakerState.new(t))
+        .None => .None
+    }
+    LlmToolRunState {
+        circuit_breaker: cb
+        unconfirmed_calls: Set.new()
+        pending_calls: 0
+        short_circuit_audit: []
+    }
+}
+
+priv fn llm_make_status_result(
+    index: u64,
+    tool_name: view str,
+    call_id: Option<str>,
+    move payload: badk_core.JsonValue,
+    status: Option<badk_core.ToolResultStatus>,
+    cause: Option<badk_core.AdkError>,
+    executed: bool,
+) -> ToolExecutionResult {
+    let part: badk_core.Part = .FunctionResponse {
+        function_response: badk_core.FunctionResponseData.new(tool_name, move payload)
+        id: call_id.clone()
+        annotations: .None
+    }
+    if status is .Some(st) {
+        part.set_tool_result_status(st, cause)
+    }
+    ToolExecutionResult {
+        index
+        content: badk_core.Content { role: .Tool, parts: [part] }
+        actions: badk_core.EventActions.empty()
+        escalate_or_skip: false
+        pending: .None
+        executed
+        warnings: GuardrailWarnings.empty()
+    }
+}
+
+priv fn llm_validate_transfer_target(
+    agent: LlmAgent,
+    run_config: badk_core.RunConfig,
+    target: view str,
+) -> Option<str> {
+    if target.trim().is_empty() {
+        return .Some("transfer_to_agent requires a non-empty `agent_name`")
+    }
+    if agent.disallow_transfer_to_parent {
+        if run_config.parent_agent is .Some(p) {
+            if p == target {
+                return .Some("transfer from '${agent.name}' to parent '${target}' is disallowed")
+            }
+        }
+    }
+    let is_sub = false
+    for pair in agent.sub_agent_descriptions {
+        let (sname, _) = pair
+        if sname == target { is_sub = true }
+    }
+    let is_parent = match run_config.parent_agent {
+        .Some(p) => p == target
+        .None => false
+    }
+    if agent.disallow_transfer_to_peers && !is_sub && !is_parent {
+        return .Some("transfer from '${agent.name}' to peer '${target}' is disallowed")
+    }
+    if !is_sub && !is_parent {
+        let in_targets = false
+        for t in run_config.transfer_targets {
+            if t == target { in_targets = true }
+        }
+        if !in_targets {
+            return .Some("unknown transfer target '${target}'")
+        }
+    }
+    .None
+}
+
+priv fn llm_resolve_confirmation_decision(
+    run_config: badk_core.RunConfig,
+    call: LlmPendingToolCall,
+    req: badk_core.ToolConfirmationRequest,
+) -> Option<badk_core.ToolConfirmationDecision> {
+    let expected_fp = req.fingerprint()
+    let keys: Vec<str> = [call.function_call_id.clone(), call.name.clone()]
+    for key in keys {
+        if run_config.tool_confirmation_decisions.get_cloned(key.clone()) is .Some(dec) {
+            if run_config.tool_confirmation_fingerprints.get_view(key.clone()) is .Some(bound_fp) {
+                if bound_fp != expected_fp {
+                    return .None
+                }
+            }
+            return .Some(dec)
+        }
+    }
+    .None
+}
+
+/// Executes one tool call through the complete governed pipeline (plugins, hooks, callbacks,
+/// tool guardrails, confirmation/approval binding, circuit breaker, retry budget, `ToolRegistry`,
+/// `on_tool_error`, after-tool callbacks, result screening, pending marking, and post-condition).
+pub fn execute_tool_call_governed(
+    agent: LlmAgent,
+    descriptors: Map<str, badk_core.ToolDescriptor>,
+    ctx: badk_core.ExecutionContext,
+    run_config: badk_core.RunConfig,
+    call: LlmPendingToolCall,
+    mut run_state: LlmToolRunState,
+    mut batch_tracker: badk_core.BatchGroupTracker,
+    mut budget: Option<badk_core.BudgetTracker>,
+) -> ToolExecutionResult needs {
+    badk_core.ToolRegistry,
+    badk_core.InvocationHooks,
+    AgentCallbacksService,
+    AgentGuardrailService,
+    LlmAgentExtraService,
+    badk_plugin.EnhancedPluginHandler,
+    badk_plugin.PluginHook,
+} fails { badk_core.AdkError } {
+    let cid = call.function_call_id.clone()
+    let opt_cid: Option<str> = .Some(cid.clone())
+    let desc_opt = descriptors.get_cloned(call.name)
+
+    // 0. Ordered batch-group halt check
+    if desc_opt is .Some(d) {
+        if batch_tracker.halt_reason(d.batch_group) is .Some(halt_text) {
+            let res = llm_make_status_result(
+                call.index,
+                call.name,
+                opt_cid,
+                badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str(halt_text)]),
+                .Some(.NotRun),
+                .None,
+                false,
+            )
+            return res
+        }
+    }
+
+    // 1. Transfer tool
+    if call.name == "transfer_to_agent" {
+        let target = json_str_field(call.args, "agent_name") ?? ""
+        if llm_validate_transfer_target(agent, run_config, target) is .Some(reason) {
+            return llm_make_status_result(
+                call.index,
+                call.name,
+                opt_cid,
+                badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str(reason)]),
+                .Some(.Refused),
+                .None,
+                false,
+            )
+        }
+        let res = llm_make_status_result(
+            call.index,
+            call.name,
+            opt_cid,
+            badk_core.JsonValue.from_entries(["transferred_to"], [badk_core.JsonValue.from_str(target)]),
+            .Some(.Succeeded),
+            .None,
+            true,
+        )
+        res.actions.transfer_to_agent = .Some(target)
+        res.escalate_or_skip = true
+        return res
+    }
+
+    // 2. Provider-executed approval request (`x-adk-provider-approval`)
+    if is_provider_approval_request(call.args) {
+        let req = badk_core.ToolConfirmationRequest {
+            agent_id: agent.name.clone()
+            tool_name: call.name.clone()
+            function_call_id: opt_cid.clone()
+            args: call.args.clone()
+            origin: .None
+            evidence: []
+        }
+        let dec_opt = llm_resolve_confirmation_decision(run_config, call, req)
+        match dec_opt {
+            .Some(.Approve) => {
+                return llm_make_status_result(
+                    call.index,
+                    call.name,
+                    opt_cid,
+                    provider_approval_answer(),
+                    .Some(.Succeeded),
+                    .None,
+                    true,
+                )
+            }
+            .Some(.Deny) => {
+                return llm_make_status_result(
+                    call.index,
+                    call.name,
+                    opt_cid,
+                    badk_core.JsonValue.from_entries(["approve"], [badk_core.JsonValue.from_bool(false)]),
+                    .Some(.Refused),
+                    .None,
+                    false,
+                )
+            }
+            .None => {
+                let held_res = llm_make_status_result(
+                    call.index,
+                    call.name,
+                    opt_cid,
+                    badk_core.JsonValue.from_entries(["status"], [badk_core.JsonValue.from_str("confirmation_pending")]),
+                    .Some(.Held),
+                    .None,
+                    false,
+                )
+                held_res.pending = .Some(req)
+                return held_res
+            }
+        }
+    }
+
+    // 3. Circuit breaker open check
+    if run_state.circuit_breaker is .Some(cb) {
+        if cb.is_open(call.name) {
+            return llm_make_status_result(
+                call.index,
+                call.name,
+                opt_cid,
+                badk_core.JsonValue.from_entries(
+                    ["error"],
+                    [badk_core.JsonValue.from_str("tool '${call.name}' temporarily disabled by circuit breaker")],
+                ),
+                .Some(.NotRun),
+                .None,
+                false,
+            )
+        }
+    }
+
+    // 4. EnhancedPlugin before_tool_call
+    let effective_args = call.args.clone()
+    let plugin_mgr = badk_plugin.EnhancedPluginManager.new(agent.enhanced_plugins.clone())
+    if !agent.enhanced_plugins.is_empty() {
+        match plugin_mgr.run_before_tool_call(call.name, effective_args.clone(), ctx)? {
+            .Continue { args: updated } => { effective_args = move updated }
+            .ShortCircuit { result } => {
+                run_state.short_circuit_audit.push((SHORT_CIRCUIT_ACTION.clone(), SHORT_CIRCUIT_BY_ENHANCED_PLUGIN.clone(), call.name.clone()))
+                let sc_res = llm_make_status_result(call.index, call.name, opt_cid, move result, .Some(.Succeeded), .None, false)
+                let (screened_c, _) = screen_tool_result(agent.tool_guardrails, call.name, effective_args, false, move sc_res.content)?
+                sc_res.content = screened_c
+                return sc_res
+            }
+        }
+    }
+
+    // 5. InvocationHooks.before_tool + agent before_tool_callbacks
+    let tctx = ctx.with_tool_call(call.name, cid)
+    let cb_ctx = badk_core.ToolCallbackContext.new(tctx.clone(), call.name, effective_args.clone())
+    if badk_core.InvocationHooks.before_tool(cb_ctx)? is .Some(sub_c) {
+        run_state.short_circuit_audit.push((SHORT_CIRCUIT_ACTION.clone(), SHORT_CIRCUIT_BY_INVOCATION_HOOK.clone(), call.name.clone()))
+        let mapped = callback_tool_response(sub_c, call.name, opt_cid, "result", .Some(.NotRun))
+        let (screened_c, _) = screen_tool_result(agent.tool_guardrails, call.name, effective_args, false, move mapped)?
+        return ToolExecutionResult {
+            index: call.index
+            content: screened_c
+            actions: badk_core.EventActions.empty()
+            escalate_or_skip: false
+            pending: .None
+            executed: false
+            warnings: GuardrailWarnings.empty()
+        }
+    }
+    for cb_key in agent.before_tool_callbacks {
+        if AgentCallbacksService.before_tool(cb_key, cb_ctx)? is .Some(sub_c) {
+            run_state.short_circuit_audit.push((SHORT_CIRCUIT_ACTION.clone(), SHORT_CIRCUIT_BY_BEFORE_TOOL_CALLBACK.clone(), call.name.clone()))
+            let mapped = callback_tool_response(sub_c, call.name, opt_cid, "result", .Some(.NotRun))
+            let (screened_c, _) = screen_tool_result(agent.tool_guardrails, call.name, effective_args, false, move mapped)?
+            return ToolExecutionResult {
+                index: call.index
+                content: screened_c
+                actions: badk_core.EventActions.empty()
+                escalate_or_skip: false
+                pending: .None
+                executed: false
+                warnings: GuardrailWarnings.empty()
+            }
+        }
+    }
+
+    // 6. ToolGuardrailSet pre-call argument screening
+    match screen_tool_call(agent.tool_guardrails, call.name, effective_args)? {
+        .Allow { args: next_args } => { effective_args = move next_args }
+        .Deny { reason } => {
+            if desc_opt is .Some(d) {
+                batch_tracker.record_status(d.batch_group, .Some(.Refused))
+            }
+            return llm_make_status_result(
+                call.index,
+                call.name,
+                opt_cid,
+                badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str(reason)]),
+                .Some(.Refused),
+                .None,
+                false,
+            )
+        }
+    }
+
+    // 7. Confirmation policy + unconfirmed repeat + approval decision + fingerprint binding
+    let origin: Option<badk_core.ToolOrigin> = match desc_opt { .Some(d) => d.origin.clone(), .None => .None }
+    let confirm_req = badk_core.ToolConfirmationRequest {
+        agent_id: agent.name.clone()
+        tool_name: call.name.clone()
+        function_call_id: opt_cid.clone()
+        args: effective_args.clone()
+        origin
+        evidence: []
+    }
+    let fp = confirm_req.fingerprint()
+    let needs_confirm = agent.tool_confirmation_policy.requires_confirmation(call.name)
+        || run_state.unconfirmed_calls.contains(fp)
+    if needs_confirm {
+        match llm_resolve_confirmation_decision(run_config, call, confirm_req) {
+            .Some(.Approve) => {
+                let _ = run_state.unconfirmed_calls.remove(fp)
+            }
+            .Some(.Deny) => {
+                if desc_opt is .Some(d) {
+                    batch_tracker.record_status(d.batch_group, .Some(.Refused))
+                }
+                return llm_make_status_result(
+                    call.index,
+                    call.name,
+                    opt_cid,
+                    badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str("Tool call '${call.name}' denied by user confirmation")]),
+                    .Some(.Refused),
+                    .None,
+                    false,
+                )
+            }
+            .None => {
+                if desc_opt is .Some(d) {
+                    batch_tracker.record_status(d.batch_group, .Some(.Held))
+                }
+                let held_res = llm_make_status_result(
+                    call.index,
+                    call.name,
+                    opt_cid,
+                    badk_core.JsonValue.from_entries(["status"], [badk_core.JsonValue.from_str("confirmation_pending")]),
+                    .Some(.Held),
+                    .None,
+                    false,
+                )
+                held_res.pending = .Some(confirm_req)
+                return held_res
+            }
+        }
+    }
+
+    // 8. Long-running max pending cap
+    let is_long_running = agent.long_running_tools.contains(call.name)
+    if is_long_running && run_state.pending_calls >= agent.max_pending_tool_calls {
+        return llm_make_status_result(
+            call.index,
+            call.name,
+            opt_cid,
+            badk_core.JsonValue.from_entries(
+                ["error"],
+                [badk_core.JsonValue.from_str("cannot start long-running tool '${call.name}': max_pending_tool_calls (${agent.max_pending_tool_calls}) reached")],
+            ),
+            .Some(.NotRun),
+            .None,
+            false,
+        )
+    }
+
+    // 9. Budget check for tool call
+    if budget is .Some(bt) {
+        let bcopy = bt.clone()
+        let res: Result<(), badk_core.BudgetExceeded> = try { bcopy.begin_tool_calls(1)?; .Ok(()) } catch { err => .Err(err) }
+        budget = .Some(move bcopy)
+        if res is .Err(b_err) {
+            fail b_err.to_adk_error()
+        }
+    }
+
+    // 10. Execute tool with optional retry budget (only for ReadOnly / Idempotent effects)
+    let retry_budget: Option<badk_core.RetryBudget> = match agent.tool_retry_budgets.get_cloned(call.name) {
+        .Some(rb) => .Some(rb)
+        .None => agent.default_retry_budget
+    }
+    let effect: badk_core.ToolEffect = match desc_opt { .Some(d) => d.effect, .None => .NonIdempotent }
+    let max_attempts: u32 = match retry_budget {
+        .Some(rb) => if effect.is_read_only() || effect == .Idempotent { 1 + rb.max_retries } else { 1 }
+        .None => 1
+    }
+    let attempt: u32 = 0
+    let final_outcome: badk_core.ToolOutcome = .Failed { error: badk_core.AdkError.new(.Tool, .Internal, "tool.not_run", "not executed") }
+    while attempt < max_attempts {
+        attempt += 1
+        let exec_res: Result<badk_core.ToolOutcome, badk_core.AdkError> = try {
+            .Ok(badk_core.ToolRegistry.execute_tool(tctx, call.name, effective_args)?)
+        } catch {
+            err => .Err(err)
+        }
+        match exec_res {
+            .Ok(out) => {
+                final_outcome = out.clone()
+                match out {
+                    .Failed { error } => {
+                        let retryable = error.retry.should_retry
+                        if !retryable || attempt >= max_attempts { break }
+                    }
+                    _ => break
+                }
+            }
+            .Err(err) => {
+                final_outcome = .Failed { error: err.clone() }
+                if !err.retry.should_retry || attempt >= max_attempts { break }
+            }
+        }
+    }
+
+    // Record circuit breaker outcome
+    let succeeded = match final_outcome { .Ok { .. } => true, _ => false }
+    if run_state.circuit_breaker is .Some(cb) {
+        let cb2 = cb.clone()
+        cb2.record(call.name, succeeded)
+        run_state.circuit_breaker = .Some(move cb2)
+    }
+
+    // Convert outcome into ToolExecutionResult (handling on_tool_error, expose_tool_error_messages)
+    let result: ToolExecutionResult = match final_outcome {
+        .Ok { value } => {
+            let val = value
+            // After-tool callbacks + after_tool_callbacks_full + EnhancedPlugin.after_tool_call
+            let after_ctx = cb_ctx.clone().with_outcome(.Ok { value: val.clone() })
+            let replaced_content: Option<badk_core.Content> = .None
+            if badk_core.InvocationHooks.after_tool(after_ctx)? is .Some(c) {
+                replaced_content = .Some(move c)
+            }
+            if replaced_content.is_none() {
+                for cb_key in agent.after_tool_callbacks {
+                    if AgentCallbacksService.after_tool(cb_key, after_ctx)? is .Some(c) {
+                        replaced_content = .Some(move c)
+                        break
+                    }
+                }
+            }
+            let content = match replaced_content {
+                .Some(rc) => callback_tool_response(rc, call.name, opt_cid, "result", .Some(.Succeeded))
+                .None => {
+                    let cur_val = val
+                    for fk in agent.after_tool_callbacks_full {
+                        if LlmAgentExtraService.after_tool_full(fk, after_ctx, call.name, effective_args, cur_val)? is .Some(nv) {
+                            cur_val = move nv
+                        }
+                    }
+                    if !agent.enhanced_plugins.is_empty() {
+                        match plugin_mgr.run_after_tool_call(call.name, effective_args, cur_val.clone(), ctx)? {
+                            .Continue { result: nv } => { cur_val = move nv }
+                        }
+                    }
+                    let p: badk_core.Part = .FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(call.name, move cur_val)
+                        id: opt_cid.clone()
+                        annotations: .None
+                    }
+                    p.set_tool_result_status(.Succeeded, .None)
+                    badk_core.Content { role: .Tool, parts: [p] }
+                }
+            }
+            ToolExecutionResult {
+                index: call.index
+                content
+                actions: badk_core.EventActions.empty()
+                escalate_or_skip: false
+                pending: .None
+                executed: true
+                warnings: GuardrailWarnings.empty()
+            }
+        }
+        .Failed { error } => {
+            let err_ctx = cb_ctx.clone().with_outcome(.Failed { error: error.clone() })
+            let fallback: Option<badk_core.JsonValue> = badk_core.InvocationHooks.on_tool_error(
+                err_ctx,
+                call.name,
+                effective_args,
+                error.message,
+            )?
+            if fallback.is_none() {
+                for ek in agent.on_tool_error_callbacks {
+                    if AgentCallbacksService.on_tool_error(ek, err_ctx, call.name, effective_args, error.message)? is .Some(fb) {
+                        fallback = .Some(move fb)
+                        break
+                    }
+                }
+            }
+            match fallback {
+                .Some(fb) => llm_make_status_result(call.index, call.name, opt_cid, move fb, .Some(.Succeeded), .None, true)
+                .None => {
+                    let st = badk_core.ToolResultStatus.from_tool_error(error)
+                    let payload = badk_core.tool_error_response(call.name, error, agent.expose_tool_error_messages)
+                    llm_make_status_result(call.index, call.name, opt_cid, move payload, .Some(st), .Some(error), true)
+                }
+            }
+        }
+        .OutcomeUnknown { call_id: _, reason } => {
+            llm_make_status_result(
+                call.index,
+                call.name,
+                opt_cid,
+                badk_core.outcome_unknown_response(reason),
+                .Some(.OutcomeUnknown),
+                .None,
+                true,
+            )
+        }
+        .Held { request } => {
+            let hr = llm_make_status_result(
+                call.index,
+                call.name,
+                opt_cid,
+                badk_core.JsonValue.from_entries(["status"], [badk_core.JsonValue.from_str("confirmation_pending")]),
+                .Some(.Held),
+                .None,
+                false,
+            )
+            hr.pending = .Some(request)
+            hr
+        }
+    }
+
+    // 11. Screen tool result with ToolGuardrailSet
+    let (screened_c, _) = screen_tool_result(
+        agent.tool_guardrails,
+        call.name,
+        effective_args.clone(),
+        result.executed,
+        move result.content,
+    )?
+    result.content = screened_c
+
+    // 12. Mark pending long-running responses
+    if is_long_running && mark_pending(mut result.content) {
+        run_state.pending_calls += 1
+    }
+
+    // 13. Post-condition verification
+    if result.executed && tool_result_completed(result) {
+        if agent.post_condition_key is .Some(pc_key) {
+            let resp_val = match result.content.parts.get_cloned(0) {
+                .Some(.FunctionResponse { function_response, .. }) => function_response.response
+                _ => badk_core.JsonValue.null()
+            }
+            if LlmAgentExtraService.check_post_condition(pc_key, ctx, call.name, effective_args, resp_val)? is .Some(unmet) {
+                if !effect.is_read_only() {
+                    let _ = run_state.unconfirmed_calls.insert(fp)
+                }
+                let note_val = badk_core.JsonValue.from_entries(["status", "unconfirmed"], [badk_core.JsonValue.from_str("unconfirmed"), badk_core.JsonValue.from_str(unmet)])
+                let p: badk_core.Part = .FunctionResponse {
+                    function_response: badk_core.FunctionResponseData.new(call.name, move note_val)
+                    id: opt_cid
+                    annotations: .None
+                }
+                p.set_tool_result_status(.Unmade, .None)
+                result.content = badk_core.Content { role: .Tool, parts: [p] }
+            }
+        }
+    }
+
+    // 14. Update BatchGroupTracker
+    if desc_opt is .Some(d) {
+        let st: Option<badk_core.ToolResultStatus> = match result.content.parts.get_view(0) {
+            .Some(p) => p.tool_result_status()
+            .None => .None
+        }
+        batch_tracker.record_status(d.batch_group, st)
+    }
+
+    result
+}
+
+/// Dispatches a turn's `calls` honoring `ToolDispatchMode` (Sequential, Parallel, Auto adjacent
+/// read-only safe batching, ParallelDelegations, and `BatchGroup` sequential enforcement).
+pub fn dispatch_tool_calls(
+    agent: LlmAgent,
+    descriptors: Map<str, badk_core.ToolDescriptor>,
+    ctx: badk_core.ExecutionContext,
+    run_config: badk_core.RunConfig,
+    calls: Vec<LlmPendingToolCall>,
+    mut run_state: LlmToolRunState,
+    mut budget: Option<badk_core.BudgetTracker>,
+) -> Vec<ToolExecutionResult> needs {
+    badk_core.ToolRegistry,
+    badk_core.InvocationHooks,
+    AgentCallbacksService,
+    AgentGuardrailService,
+    LlmAgentExtraService,
+    badk_plugin.EnhancedPluginHandler,
+    badk_plugin.PluginHook,
+    std.tasks.Tasks,
+} fails { badk_core.AdkError } {
+    if calls.is_empty() { return [] }
+    let has_batch_group = false
+    for c in calls {
+        if descriptors.get_view(c.name) is .Some(d) {
+            if d.batch_group.is_some() { has_batch_group = true }
+        }
+    }
+    let strategy = agent.tool_execution_strategy ?? .Sequential
+    let mode = ToolDispatchMode.resolve(strategy, agent.parallelize_agent_delegations)
+    if mode == .Parallel && has_batch_group {
+        mode = .Sequential
+    }
+
+    let scheduled: Vec<badk_core.ScheduledToolCall> = Vec.with_capacity(calls.len())
+    for c in calls {
+        let (eff, safe, bg): (badk_core.ToolEffect, bool, Option<badk_core.BatchGroup>) = match descriptors.get_cloned(c.name) {
+            .Some(d) => (d.effect, d.concurrency_safe, d.batch_group.clone())
+            .None => (.NonIdempotent, false, .None)
+        }
+        let overlap_eff: badk_core.ToolEffect = if mode == .ParallelDelegations && agent.delegation_tools.contains(c.name) {
+            .ReadOnly
+        } else {
+            eff
+        }
+        let overlap_safe = if mode == .ParallelDelegations {
+            agent.delegation_tools.contains(c.name)
+        } else {
+            safe
+        }
+        scheduled.push(badk_core.ScheduledToolCall.new(
+            c.index,
+            c.id.clone(),
+            c.name,
+            overlap_eff,
+            overlap_safe,
+            move bg,
+        ))
+    }
+    let effective_strat: badk_core.ToolExecutionStrategy = match mode {
+        .Sequential => .Sequential
+        .Parallel => .Parallel
+        .Auto => .Auto
+        .ParallelDelegations => .Auto
+    }
+    let batches = badk_core.partition_tool_calls(effective_strat, scheduled.view_of())
+    let batch_tracker = badk_core.BatchGroupTracker.new()
+    let all_results: Vec<ToolExecutionResult> = Vec.with_capacity(calls.len())
+
+    for batch in batches {
+        match batch {
+            .Single { call_index } => {
+                let res = execute_tool_call_governed(
+                    agent,
+                    descriptors,
+                    ctx,
+                    run_config,
+                    calls[call_index].clone(),
+                    mut run_state,
+                    mut batch_tracker,
+                    mut budget,
+                )?
+                all_results.push(move res)
+            }
+            .Concurrent { call_indices } => {
+                let batch_calls: Vec<LlmPendingToolCall> = Vec.with_capacity(call_indices.len())
+                for ci in call_indices { batch_calls.push(calls[ci].clone()) }
+                let snap_state = run_state.clone()
+                let snap_tracker = batch_tracker.clone()
+                let snap_budget = budget.clone()
+                let par_out: Vec<Result<ToolExecutionResult, badk_core.AdkError>> = scope {
+                    std.tasks.par_map(batch_calls, { call =>
+                        let local_state = snap_state.clone()
+                        let local_tracker = snap_tracker.clone()
+                        let local_budget = snap_budget.clone()
+                        try {
+                            .Ok(execute_tool_call_governed(
+                                agent.clone(),
+                                descriptors.clone(),
+                                ctx.clone(),
+                                run_config.clone(),
+                                call,
+                                mut local_state,
+                                mut local_tracker,
+                                mut local_budget,
+                            )?)
+                        } catch {
+                            err => .Err(err)
+                        }
+                    })
+                }
+                for item in par_out {
+                    let r = (item.clone())?
+                    if r.executed && !tool_result_completed(r) {
+                        if run_state.circuit_breaker is .Some(cb) {
+                            let cb2 = cb.clone()
+                            let name = calls[r.index].name.clone()
+                            cb2.record(name, false)
+                            run_state.circuit_breaker = .Some(move cb2)
+                        }
+                    }
+                    all_results.push(move r)
+                }
+            }
+        }
+    }
+    all_results
+}

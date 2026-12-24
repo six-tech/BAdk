@@ -1,0 +1,337 @@
+/// JWKS (JSON Web Key Set) parsing, caching, cooldown, staleness, and `OidcHttpTransport` seam.
+///
+/// Security caveat: Blood 0.0.19 `pkg/jwt` and `std.crypto` are pre-alpha and unaudited.
+/// Bind production JWKS HTTP fetching through `OidcHttpTransport` and production RSA/ECDSA
+/// signature verification through `JwtSignatureVerifier`.
+namespace badk_auth
+
+/// HTTP GET response returned by `OidcHttpTransport`.
+@derive(Eq)
+pub struct OidcHttpResponse {
+    pub status: u16
+    pub body: str
+}
+
+/// Swappable HTTP GET transport seam for JWKS fetching and OIDC discovery (`caps: []` pure).
+pub shareable service OidcHttpTransport {
+    fn get(url: str) -> OidcHttpResponse fails { TokenError }
+}
+
+/// Parsed individual JSON Web Key (RFC 7517).
+@derive(Eq)
+pub struct JwkKey {
+    pub kty: str
+    pub kid: Option<str>
+    pub alg: Option<str>
+    pub key_use: Option<str>
+    pub n: Option<str>
+    pub e: Option<str>
+    pub x: Option<str>
+    pub y: Option<str>
+    pub crv: Option<str>
+}
+
+/// Validates that `key` has the required key material for its `kty` (`"RSA"` or `"EC"`).
+pub fn JwkKey.validate_material(key: JwkKey) -> () fails { TokenError } {
+    match key.kty {
+        "RSA" => {
+            let .Some(n) = key.n else {
+                fail TokenError.jwks_parse_error("Missing 'n' in RSA key")
+            }
+            let .Some(e) = key.e else {
+                fail TokenError.jwks_parse_error("Missing 'e' in RSA key")
+            }
+            let _ = try {
+                std.enc.base64_decode_vec(std.bytes.of_str(n).view_of(), .UrlNoPad)?
+            } catch {
+                std.Malformed { .. } => fail TokenError.jwks_parse_error("Invalid base64url 'n' in RSA key")
+            }
+            let _ = try {
+                std.enc.base64_decode_vec(std.bytes.of_str(e).view_of(), .UrlNoPad)?
+            } catch {
+                std.Malformed { .. } => fail TokenError.jwks_parse_error("Invalid base64url 'e' in RSA key")
+            }
+        }
+        "EC" => {
+            let .Some(x) = key.x else {
+                fail TokenError.jwks_parse_error("Missing 'x' in EC key")
+            }
+            let .Some(y) = key.y else {
+                fail TokenError.jwks_parse_error("Missing 'y' in EC key")
+            }
+            let _ = try {
+                std.enc.base64_decode_vec(std.bytes.of_str(x).view_of(), .UrlNoPad)?
+            } catch {
+                std.Malformed { .. } => fail TokenError.jwks_parse_error("Invalid base64url 'x' in EC key")
+            }
+            let _ = try {
+                std.enc.base64_decode_vec(std.bytes.of_str(y).view_of(), .UrlNoPad)?
+            } catch {
+                std.Malformed { .. } => fail TokenError.jwks_parse_error("Invalid base64url 'y' in EC key")
+            }
+        }
+        other => fail TokenError.unsupported_algorithm(other)
+    }
+}
+
+priv fn sso_jwk_opt_str(v: badk_core.JsonValue, field: view str) -> Option<str> {
+    match v.get_cloned(field) {
+        .Some(fv) => fv.as_str()
+        .None => .None
+    }
+}
+
+/// Parses one `JwkKey` from a `badk_core.JsonValue` object.
+pub fn JwkKey.from_json_value(v: badk_core.JsonValue) -> JwkKey fails { TokenError } {
+    if !v.is_object() {
+        fail TokenError.jwks_parse_error("JWK entry must be a JSON object")
+    }
+    let .Some(kty_v) = v.get_cloned("kty") else {
+        fail TokenError.jwks_parse_error("Missing 'kty' in JWK")
+    }
+    let .Some(kty) = kty_v.as_str() else {
+        fail TokenError.jwks_parse_error("Invalid 'kty' in JWK")
+    }
+    JwkKey {
+        kty
+        kid: sso_jwk_opt_str(v, "kid")
+        alg: sso_jwk_opt_str(v, "alg")
+        key_use: sso_jwk_opt_str(v, "use")
+        n: sso_jwk_opt_str(v, "n")
+        e: sso_jwk_opt_str(v, "e")
+        x: sso_jwk_opt_str(v, "x")
+        y: sso_jwk_opt_str(v, "y")
+        crv: sso_jwk_opt_str(v, "crv")
+    }
+}
+
+/// Parses a JWKS JSON document (`{"keys": [...]}`) into a list of `JwkKey`s.
+pub fn parse_jwks_json(body: view str) -> Vec<JwkKey> fails { TokenError } {
+    let parsed = try {
+        badk_core.JsonValue.parse(body)?
+    } catch {
+        _ => fail TokenError.jwks_parse_error("invalid JWKS JSON")
+    }
+    let .Some(keys_v) = parsed.get_cloned("keys") else {
+        fail TokenError.jwks_parse_error("missing 'keys' array in JWKS")
+    }
+    if !keys_v.is_array() {
+        fail TokenError.jwks_parse_error("'keys' in JWKS must be an array")
+    }
+    let n = keys_v.len()
+    let out: Vec<JwkKey> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if keys_v.at_cloned(i) is .Some(elem) {
+            out.push(JwkKey.from_json_value(elem)?)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Default JWKS HTTP request timeout in seconds (10 seconds).
+pub const JWKS_DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 10
+
+/// Default shortest time between two refreshes of a loaded JWKS cache (30 seconds).
+pub const JWKS_REFRESH_COOLDOWN_SECS: u64 = 30
+
+/// Default JWKS refresh interval (1 hour = 3600 seconds).
+pub const JWKS_DEFAULT_REFRESH_INTERVAL_SECS: u64 = 3600
+
+/// Default maximum number of cached keys from a JWKS response.
+pub const JWKS_DEFAULT_MAX_KEYS: u64 = 100
+
+/// Cached JWKS keys for JWT validation with staleness, cooldown, and outage fallback.
+@derive(Eq)
+pub struct JwksCache {
+    priv keys: Map<str, JwkKey>
+    priv jwks_uri: str
+    priv last_refresh_secs: i64
+    priv last_attempt_secs: i64
+    priv cooldown_secs: u64
+    priv refresh_interval_secs: u64
+    priv max_keys: u64
+}
+
+/// Creates a new `JwksCache` targeting `jwks_uri`.
+pub fn JwksCache.new(jwks_uri: view str) -> JwksCache {
+    JwksCache {
+        keys: Map.new()
+        jwks_uri: jwks_uri.to_owned()
+        last_refresh_secs: 0
+        last_attempt_secs: 0
+        cooldown_secs: JWKS_REFRESH_COOLDOWN_SECS
+        refresh_interval_secs: JWKS_DEFAULT_REFRESH_INTERVAL_SECS
+        max_keys: JWKS_DEFAULT_MAX_KEYS
+    }
+}
+
+/// Returns the configured JWKS URI.
+pub fn JwksCache.jwks_uri(cache: JwksCache) -> view str {
+    cache.jwks_uri
+}
+
+/// Sets a custom refresh interval in seconds.
+pub fn JwksCache.with_refresh_interval_secs(move cache: JwksCache, interval_secs: u64) -> JwksCache {
+    JwksCache { refresh_interval_secs: interval_secs, ..cache }
+}
+
+/// Sets a custom maximum number of cached keys (clamped to at least 1).
+pub fn JwksCache.with_max_keys(move cache: JwksCache, max_keys: u64) -> JwksCache {
+    let capped = if max_keys < 1 { 1 } else { max_keys }
+    JwksCache { max_keys: capped, ..cache }
+}
+
+/// Sets a custom refresh cooldown in seconds.
+pub fn JwksCache.with_cooldown_secs(move cache: JwksCache, cooldown_secs: u64) -> JwksCache {
+    JwksCache { cooldown_secs, ..cache }
+}
+
+/// Returns the number of cached keys.
+pub fn JwksCache.len(cache: JwksCache) -> u64 {
+    cache.keys.len()
+}
+
+/// Returns true if the cache currently holds no keys.
+pub fn JwksCache.is_empty(cache: JwksCache) -> bool {
+    cache.keys.len() == 0
+}
+
+/// Inserts a key directly into the cache (useful for preloaded or offline test caches).
+pub fn JwksCache.insert_key(mut cache: JwksCache, move key: JwkKey, now_secs: i64) {
+    if key.kid is .Some(kid) {
+        cache.keys.insert(kid.clone(), move key)
+        if cache.last_refresh_secs == 0 {
+            cache.last_refresh_secs = if now_secs > 0 { now_secs } else { 1 }
+            cache.last_attempt_secs = cache.last_refresh_secs
+        }
+    }
+}
+
+/// Parses and loads a JWKS JSON document directly into the cache at `now_secs`.
+pub fn JwksCache.load_jwks_json(
+    mut cache: JwksCache,
+    body: view str,
+    now_secs: i64,
+) -> () fails { TokenError } {
+    let parsed = parse_jwks_json(body)?
+    cache.keys = Map.new()
+    let limit = std.num.min(parsed.len(), cache.max_keys)
+    let i: u64 = 0
+    while i < limit {
+        let key = parsed[i].clone()
+        if key.kid is .Some(kid) {
+            let err_opt: Option<TokenError> = try {
+                key.validate_material()?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            if err_opt.is_none() {
+                cache.keys.insert(kid.clone(), move key)
+            }
+        }
+        i += 1
+    }
+    cache.last_refresh_secs = if now_secs > 0 { now_secs } else { 1 }
+    cache.last_attempt_secs = cache.last_refresh_secs
+}
+
+/// Ages the cache timestamps backward by `age_secs` relative to `now_secs` (for deterministic testing).
+pub fn JwksCache.set_age_at(mut cache: JwksCache, now_secs: i64, age_secs: u64) {
+    let then = now_secs - age_secs.to_i64()
+    cache.last_refresh_secs = if then > 0 { then } else { 1 }
+    cache.last_attempt_secs = cache.last_refresh_secs
+}
+
+priv fn saturating_elapsed_secs(now_secs: i64, then_secs: i64) -> u64 {
+    if now_secs <= then_secs {
+        0
+    } else {
+        (now_secs - then_secs).to_u64()
+    }
+}
+
+/// Returns true if the refresh interval has elapsed since the last successful fetch.
+pub fn JwksCache.is_stale(cache: JwksCache, now_secs: i64) -> bool {
+    if cache.last_refresh_secs == 0 {
+        return true
+    }
+    let age = saturating_elapsed_secs(now_secs, cache.last_refresh_secs)
+    age >= cache.refresh_interval_secs
+}
+
+/// Returns true if a loaded cache was refreshed too recently to refresh again.
+///
+/// A cache that never loaded (`last_refresh_secs == 0`) is never cooling down, so a failed
+/// initial fetch is reported and retried on the next call.
+pub fn JwksCache.cooling_down(cache: JwksCache, now_secs: i64) -> bool {
+    let effective_cooldown = std.num.min(cache.cooldown_secs, cache.refresh_interval_secs / 2)
+    cache.last_refresh_secs > 0
+        && saturating_elapsed_secs(now_secs, cache.last_attempt_secs) < effective_cooldown
+}
+
+/// Pure lookup in the already-loaded cache without performing network I/O.
+pub fn JwksCache.get_cached_key(cache: JwksCache, kid: view str) -> Option<JwkKey> {
+    cache.keys.get_cloned(kid.to_owned())
+}
+
+/// Refreshes the JWKS cache via `OidcHttpTransport`, unless the cache is cooling down.
+pub fn JwksCache.refresh(
+    mut cache: JwksCache,
+    now_secs: i64,
+) -> () needs { OidcHttpTransport } fails { TokenError } {
+    if cache.cooling_down(now_secs) {
+        return
+    }
+    let fetch_res: Option<TokenError> = try {
+        let resp = OidcHttpTransport.get(cache.jwks_uri)?
+        if resp.status < 200 || resp.status >= 300 {
+            fail TokenError.jwks_fetch_error("HTTP ${resp.status} fetching JWKS from ${cache.jwks_uri}")
+        }
+        cache.load_jwks_json(resp.body, now_secs)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    cache.last_attempt_secs = if now_secs > 0 { now_secs } else { 1 }
+    if fetch_res is .Some(e) {
+        fail e
+    }
+}
+
+/// Retrieves a key by `kid`, refreshing via `OidcHttpTransport` on cache miss or staleness.
+///
+/// On a stale refresh failure, existing cached keys are preserved and cooldown engages so
+/// issuer outages do not block every token.
+pub fn JwksCache.get_key(
+    mut cache: JwksCache,
+    kid: view str,
+    now_secs: i64,
+) -> JwkKey needs { OidcHttpTransport } fails { TokenError } {
+    let cached = cache.keys.get_cloned(kid.to_owned())
+    match cached {
+        .Some(key) => {
+            if !cache.is_stale(now_secs) {
+                return key
+            }
+            let refresh_err: Option<TokenError> = try {
+                cache.refresh(now_secs)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            if refresh_err.is_some() {
+                return key
+            }
+        }
+        .None => {
+            cache.refresh(now_secs)?
+        }
+    }
+    match cache.keys.get_cloned(kid.to_owned()) {
+        .Some(k) => k
+        .None => fail TokenError.key_not_found(kid)
+    }
+}

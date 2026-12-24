@@ -1,0 +1,214 @@
+/// Tests for SubgraphNode (channel mapping, compile-time mismatch checks, isolated mode,
+/// checkpoint/interrupt bubbling, goto_parent) and ChildInvoker (replay ledger, run_id, pruning, retry).
+/// Ports: subgraph_tests, subgraph_resume_tests, child_invocation_tests, trio_composition_tests.
+namespace badk_graph_subgraph_child_tests
+
+layer SubClock: badk_core.ClockService {
+    fn now() -> badk_core.UtcTimestamp { badk_core.UtcTimestamp { millis: 1700000200000 } }
+}
+
+layer SubLlm: badk_core.LlmService {
+    fn model_name() -> str { "sub" }
+    fn generate(_req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        let r = badk_core.LlmResponse.empty()
+        r.content = .Some(badk_core.Content.with_text(.Model, "ok"))
+        r.turn_complete = true
+        r
+    }
+    fn generate_stream(_req: badk_core.LlmRequest, _sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        let r = badk_core.LlmResponse.empty()
+        r.content = .Some(badk_core.Content.with_text(.Model, "ok"))
+        r.turn_complete = true
+        r
+    }
+}
+
+layer SubNodes: badk_graph.PregelNodeService {
+    fn execute_node(node_key: str, ctx: badk_graph.NodeContext) -> badk_graph.GraphNodeOutput fails { badk_graph.GraphError } {
+        if node_key == "measure" {
+            let text = match ctx.get("text") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            return badk_graph.GraphNodeOutput.new()
+                .with_update("length", badk_core.JsonValue.from_u64(text.len()))
+        }
+        if node_key == "inner_pause" {
+            match ctx.resume_value() {
+                .Some(ans) => return badk_graph.GraphNodeOutput.new().with_update("result", ans)
+                .None => return badk_graph.GraphNodeOutput.interrupt("need inner approval")
+            }
+        }
+        if node_key == "escape" {
+            return badk_graph.GraphNodeOutput.new()
+                .with_update("status", badk_core.JsonValue.from_str("escalated"))
+                .with_goto_parent(["parent_handler"])
+        }
+        if node_key == "parent_handler" {
+            return badk_graph.GraphNodeOutput.new()
+                .with_update("handled", badk_core.JsonValue.from_bool(true))
+        }
+        badk_graph.GraphNodeOutput.new()
+    }
+
+    fn handle_error(
+        _handler_key: str,
+        _node: str,
+        err: badk_graph.GraphError,
+        _state: Map<str, badk_core.JsonValue>,
+    ) -> badk_graph.GraphNodeOutput fails { badk_graph.GraphError } {
+        fail err.clone()
+    }
+}
+
+test "subgraph maps channels, validates schema mismatches at compile time, and supports isolated mode" {
+    let inner = badk_graph.GraphBuilder.with_channels("inner", ["text", "length"])
+        .add_node_fn("measure")
+        .add_edge(badk_graph.START, "measure")
+        .add_edge("measure", badk_graph.END)
+        .compile()?
+
+    // Mismatch on parent side fails at compile time
+    let bad_parent = match (try {
+        badk_graph.GraphBuilder.with_channels("outer_bad", ["size"])
+            .add_subgraph(badk_graph.SubgraphNode.new("m", inner.clone()).with_input("missing_doc", "text").with_output("length", "size"))
+            .add_edge(badk_graph.START, "m")
+            .add_edge("m", badk_graph.END)
+            .compile()?
+    }) {
+        .Err(badk_graph.GraphError.SubgraphChannelMismatch { channel, side, .. }) => channel == "missing_doc" && side == "parent"
+        _ => false
+    }
+    assert bad_parent
+
+    // Valid mapping executes cleanly
+    let outer = badk_graph.GraphBuilder.with_channels("outer", ["document", "size"])
+        .add_subgraph(
+            badk_graph.SubgraphNode.new("measure_doc", inner)
+                .isolated()
+                .with_input("document", "text")
+                .with_output("length", "size"),
+        )
+        .add_edge(badk_graph.START, "measure_doc")
+        .add_edge("measure_doc", badk_graph.END)
+        .compile()?
+
+    let store = std.sync.Shared.new_mutex(badk_graph.MemoryCheckpointer.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let input: Map<str, badk_core.JsonValue> = Map.new()
+    input.insert("document", badk_core.JsonValue.from_str("hello world"))
+    let out = provide {
+        SubNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, badk_graph.LlmGraphDecision, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), SubLlm, SubClock,
+    } {
+        outer.invoke(move input, badk_graph.ExecutionConfig.new("t-sub"))?
+    }
+    assert (out.get_cloned("size").map { move v => v.as_u64() ?? 0 } ?? 0) == 11
+}
+
+test "subgraph interrupt bubbles up to parent and resumes cleanly; goto_parent routes parent" {
+    let store = std.sync.Shared.new_mutex(badk_graph.MemoryCheckpointer.new())
+    defer std.sync.Shared.release_mutex(move store)
+
+    // 1. Subgraph pause + resume
+    let inner_p = badk_graph.GraphBuilder.with_channels("inner_p", ["result"])
+        .add_node_fn("inner_pause")
+        .add_edge(badk_graph.START, "inner_pause")
+        .add_edge("inner_pause", badk_graph.END)
+        .compile()?
+        .with_checkpointer()
+
+    let outer_p = badk_graph.GraphBuilder.with_channels("outer_p", ["result"])
+        .add_subgraph(badk_graph.SubgraphNode.new("sub", inner_p))
+        .add_edge(badk_graph.START, "sub")
+        .add_edge("sub", badk_graph.END)
+        .compile()?
+        .with_checkpointer()
+
+    let bubbled = provide {
+        SubNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, badk_graph.LlmGraphDecision, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), SubLlm, SubClock,
+    } {
+        match (try { outer_p.invoke(Map.new(), badk_graph.ExecutionConfig.new("t-sub-intr"))? }) {
+            .Err(badk_graph.GraphError.Interrupted { execution }) => execution.interrupt.to_str()
+            _ => ""
+        }
+    }
+    assert bubbled.contains("sub: need inner approval")
+
+    let resumed = provide {
+        SubNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, badk_graph.LlmGraphDecision, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), SubLlm, SubClock,
+    } {
+        let cfg = badk_graph.ExecutionConfig.new("t-sub-intr")
+            .with_resume_value("sub", badk_core.JsonValue.from_str("approved_val"))
+        outer_p.invoke(Map.new(), move cfg)?
+    }
+    assert (resumed.get_cloned("result").map { move v => v.as_str() ?? "" } ?? "") == "approved_val"
+
+    // 2. goto_parent escapes subgraph directly into parent_handler
+    let inner_esc = badk_graph.GraphBuilder.with_channels("inner_esc", ["status"])
+        .add_node_fn("escape")
+        .add_edge(badk_graph.START, "escape")
+        .add_edge("escape", badk_graph.END)
+        .compile()?
+
+    let outer_esc = badk_graph.GraphBuilder.with_channels("outer_esc", ["status", "handled"])
+        .add_subgraph(badk_graph.SubgraphNode.new("sub_esc", inner_esc))
+        .add_node_fn("parent_handler")
+        .add_edge(badk_graph.START, "sub_esc")
+        .add_edge("sub_esc", badk_graph.END)
+        .add_edge("parent_handler", badk_graph.END)
+        .compile()?
+
+    let esc_out = provide {
+        SubNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, badk_graph.LlmGraphDecision, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), SubLlm, SubClock,
+    } {
+        outer_esc.invoke(Map.new(), badk_graph.ExecutionConfig.new("t-sub-esc"))?
+    }
+    assert (esc_out.get_cloned("status").map { move v => v.as_str() ?? "" } ?? "") == "escalated"
+    assert (esc_out.get_cloned("handled").map { move v => v.as_bool() ?? false } ?? false)
+}
+
+test "ChildInvoker replays recorded child outputs on retry, respects explicit run_id, and prunes activation" {
+    let invoker = badk_graph.ChildInvoker.new("supervisor", 2, Map.new(), Map.new())
+    let parent_ctx = badk_graph.NodeContext.new(Map.new(), badk_graph.ExecutionConfig.new("t-child"), 2)
+    let calls = std.cell.Cell.new(0u64)
+
+    // Attempt 1: invokes child "worker" once
+    let r1 = invoker.invoke_with(
+        "worker",
+        badk_core.JsonValue.from_entries(["n"], [badk_core.JsonValue.from_i64(7)]),
+        badk_graph.RunNodeOptions.with_run_id("job-1"),
+        parent_ctx.clone(),
+    ) { _child, cctx =>
+        calls.set(calls.get() + 1)
+        let n = cctx.get("n").map { move v => v.as_i64() ?? 0 } ?? 0
+        .Ok(badk_graph.GraphNodeOutput.new().with_update("doubled", badk_core.JsonValue.from_i64(n * 2)))
+    }?
+    assert calls.get() == 1
+    assert (r1.get_cloned("doubled").map { move v => v.as_i64() ?? 0 } ?? 0) == 14
+
+    // Replay on resumed parent: returns recorded output without re-running child!
+    invoker.begin_attempt()
+    let r2 = invoker.invoke_with(
+        "worker",
+        badk_core.JsonValue.from_entries(["n"], [badk_core.JsonValue.from_i64(7)]),
+        badk_graph.RunNodeOptions.with_run_id("job-1"),
+        parent_ctx,
+    ) { _child, _cctx =>
+        calls.set(calls.get() + 1)
+        .Ok(badk_graph.GraphNodeOutput.new())
+    }?
+    assert calls.get() == 1
+    assert r2 == r1
+
+    // Activation pruning drops entries for supervisor@2/
+    badk_graph.prune_child_ledger_for_activation(mut invoker.ledger, "supervisor", 2)
+    assert invoker.ledger.len() == 0
+}

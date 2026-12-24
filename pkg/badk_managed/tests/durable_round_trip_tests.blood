@@ -1,0 +1,474 @@
+/// Port of `tests/durable_round_trip_tests.rs`.
+///
+/// Covers #753 regressions and durable parking across restarts, multi-replica wakeups,
+/// expiry via durable run store clock advancement, and `SharedApprovalService` inbox routing.
+namespace badk_managed_tests
+
+priv layer DurableTestResolver: badk_managed.ModelResolverService {
+    fn resolve(model_ref: badk_managed.ModelRef) -> badk_managed.ResolvedModel fails { badk_managed.ResolverError } {
+        let _ = model_ref
+        badk_managed.ResolvedModel {
+            provider: .Openai
+            model_name: "recording"
+            base_url: .None
+            api_key: .None
+            speed: .None
+        }
+    }
+}
+
+priv fn deploy_agent_def() -> badk_managed.ManagedAgentDef {
+    badk_managed.ManagedAgentDef.new("deployer", badk_managed.ModelRef.shorthand("gpt-5.4-mini"))
+        .with_system("Deploy when asked.")
+        .with_tools([
+            .Custom {
+                name: "deploy"
+                description: .Some("Deploy the application")
+                input_schema: badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("object")])
+            },
+        ])
+}
+
+priv fn guarded_bash_agent_def() -> badk_managed.ManagedAgentDef {
+    let pmap: Map<str, badk_managed.PermissionMode> = Map.new()
+    pmap.insert("bash", .Prompt)
+    badk_managed.ManagedAgentDef.new("operator", badk_managed.ModelRef.shorthand("gpt-5.4-mini"))
+        .with_tools([.Bash])
+        .with_permission_policy(badk_managed.PermissionPolicy { default: .AutoApprove, tools: pmap })
+}
+
+priv fn ops_owner() -> badk_managed.ManagedOwner fails { badk_managed.RuntimeError } {
+    badk_managed.ManagedOwner.new("ops-console", "user-7")?
+}
+
+priv fn fast_durable(worker_id: view str) -> badk_managed.DurableConfig {
+    badk_managed.DurableConfig.default(worker_id)
+        .with_poll_interval_ms(25)
+        .with_lease_ttl_ms(5000)
+}
+
+priv fn deploy_result_event() -> badk_managed.UserEvent {
+    .CustomToolResult {
+        custom_tool_use_id: "call_deploy"
+        content: [badk_managed.ContentBlock.text("deployed v2.1.0")]
+    }
+}
+
+priv fn event_kinds(events: Vec<badk_managed.SessionEvent>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(events.len())
+    for ev in events {
+        out.push(ev.event_type_view().to_owned())
+    }
+    out
+}
+
+priv fn last_stop_reason(events: Vec<badk_managed.SessionEvent>) -> Option<badk_managed.StopReason> {
+    let res: Option<badk_managed.StopReason> = .None
+    for ev in events {
+        if ev is .StatusIdle { stop_reason, .. } {
+            res = stop_reason.clone()
+        }
+    }
+    res
+}
+
+priv fn require_action_ids(stop: Option<badk_managed.StopReason>) -> Vec<str> {
+    match stop {
+        .Some(.RequiresAction { event_ids }) => event_ids.clone()
+        _ => []
+    }
+}
+
+test "a_custom_tool_result_reaches_the_model" {
+    let llm = badk_managed.SharedScriptedLlm.new("recording", [
+        badk_managed.ScriptedTurn.call_tool(
+            "deploy",
+            .Some("call_deploy"),
+            badk_core.JsonValue.from_entries(["target"], [badk_core.JsonValue.from_str("prod")]),
+        ),
+        badk_managed.ScriptedTurn.say("Deployed."),
+    ])
+    defer badk_managed.SharedScriptedLlm.release(move llm)
+    let convs = badk_managed.SharedConversationStore.new()
+    defer badk_managed.SharedConversationStore.release(move convs)
+
+    provide {
+        DurableTestResolver,
+        ScriptedTransportLayer(llm),
+        badk_managed.AgentResolverService.Passthrough,
+        badk_managed.ManagedBuiltinExecutor.Simulated,
+        badk_managed.ManagedToolPolicyService.AllowAll,
+        badk_managed.ManagedMcpExecutor.Simulated,
+    } {
+        let rt = badk_managed.DefaultManagedAgentRuntime.new(convs.share())
+            .with_durable_config(fast_durable("w1"))
+            .with_builtin_tools(badk_managed.BuiltinTools.unsafe_unconfined_host())
+        defer badk_managed.DefaultManagedAgentRuntime.release(move rt)
+        let agent = rt.create(deploy_agent_def())?
+        let session = rt.start_session(agent, ops_owner()?, .None)?
+        let sub = rt.subscribe(session)?
+
+        rt.send_event(session, badk_managed.UserEvent.text_message("Deploy to prod"))?
+        let evs1 = rt.drain_subscriber(session, sub)?
+        assert event_kinds(evs1) == ["status.running", "agent.custom_tool_use", "status.idle"]
+        assert require_action_ids(last_stop_reason(evs1)) == ["call_deploy"]
+        assert llm.calls() == 1
+
+        rt.send_event(session, deploy_result_event())?
+        let evs2 = rt.drain_subscriber(session, sub)?
+        assert event_kinds(evs2) == ["status.running", "agent.message", "status.idle"]
+        assert last_stop_reason(evs2) == .Some(.EndTurn)
+
+        let resps = llm.last_responses()
+        assert resps.len() == 1
+        let (cid, val) = resps[0].clone()
+        assert cid == .Some("call_deploy")
+        assert (val.get_cloned("result") ?? badk_core.JsonValue.null()).as_str() == .Some("deployed v2.1.0")
+    }
+}
+
+test "an_unknown_or_repeated_answer_is_refused" {
+    let llm = badk_managed.SharedScriptedLlm.new("recording", [
+        badk_managed.ScriptedTurn.call_tool("deploy", .Some("call_deploy"), badk_core.JsonValue.empty_object()),
+        badk_managed.ScriptedTurn.say("Done."),
+    ])
+    defer badk_managed.SharedScriptedLlm.release(move llm)
+    let convs = badk_managed.SharedConversationStore.new()
+    defer badk_managed.SharedConversationStore.release(move convs)
+
+    provide {
+        DurableTestResolver,
+        ScriptedTransportLayer(llm),
+        badk_managed.AgentResolverService.Passthrough,
+        badk_managed.ManagedBuiltinExecutor.Simulated,
+        badk_managed.ManagedToolPolicyService.AllowAll,
+        badk_managed.ManagedMcpExecutor.Simulated,
+    } {
+        let rt = badk_managed.DefaultManagedAgentRuntime.new(convs.share())
+            .with_durable_config(fast_durable("w1"))
+        defer badk_managed.DefaultManagedAgentRuntime.release(move rt)
+        let agent = rt.create(deploy_agent_def())?
+        let session = rt.start_session(agent, ops_owner()?, .None)?
+        rt.send_event(session, badk_managed.UserEvent.text_message("Deploy"))?
+
+        let msg_res: Result<(), badk_managed.RuntimeError> = try rt.send_event(session, badk_managed.UserEvent.text_message("and again"))
+        assert msg_res is .Err(.Conflict { .. })
+
+        let unk_res: Result<(), badk_managed.RuntimeError> = try rt.send_event(session, .CustomToolResult { custom_tool_use_id: "call_other", content: [] })
+        assert unk_res is .Err(.InvalidRequest { .. })
+
+        rt.send_event(session, deploy_result_event())?
+        let rep_res: Result<(), badk_managed.RuntimeError> = try rt.send_event(session, deploy_result_event())
+        assert rep_res is .Err(.InvalidRequest { .. })
+    }
+}
+
+test "an_allowed_confirmation_runs_the_held_call_and_denied_reports_reason" {
+    let llm_ok = badk_managed.SharedScriptedLlm.new("recording", [
+        badk_managed.ScriptedTurn.call_tool(
+            "bash",
+            .Some("call_bash"),
+            badk_core.JsonValue.from_entries(["command"], [badk_core.JsonValue.from_str("echo approved-run")]),
+        ),
+        badk_managed.ScriptedTurn.say("It ran."),
+    ])
+    defer badk_managed.SharedScriptedLlm.release(move llm_ok)
+    let convs1 = badk_managed.SharedConversationStore.new()
+    defer badk_managed.SharedConversationStore.release(move convs1)
+    provide {
+        DurableTestResolver,
+        ScriptedTransportLayer(llm_ok),
+        badk_managed.AgentResolverService.Passthrough,
+        badk_managed.ManagedBuiltinExecutor.Simulated,
+        badk_managed.ManagedToolPolicyService.AllowAll,
+        badk_managed.ManagedMcpExecutor.Simulated,
+    } {
+        let rt = badk_managed.DefaultManagedAgentRuntime.new(convs1.share())
+            .with_durable_config(fast_durable("w1"))
+            .with_builtin_tools(badk_managed.BuiltinTools.unsafe_unconfined_host())
+        defer badk_managed.DefaultManagedAgentRuntime.release(move rt)
+        let agent = rt.create(guarded_bash_agent_def())?
+        let session = rt.start_session(agent, ops_owner()?, .None)?
+        let sub = rt.subscribe(session)?
+
+        rt.send_event(session, badk_managed.UserEvent.text_message("run it"))?
+        let evs1 = rt.drain_subscriber(session, sub)?
+        assert event_kinds(evs1) == ["status.running", "agent.tool_use", "status.idle"]
+        assert require_action_ids(last_stop_reason(evs1)) == ["call_bash"]
+        assert llm_ok.calls() == 1
+
+        rt.send_event(session, .ToolConfirmation { tool_use_id: "call_bash", result: .Allow, deny_message: .None })?
+        let evs2 = rt.drain_subscriber(session, sub)?
+        assert event_kinds(evs2) == ["status.running", "agent.message", "status.idle"]
+
+        let resps = llm_ok.last_responses()
+        assert resps.len() == 1
+        let (cid, val) = resps[0].clone()
+        assert cid == .Some("call_bash")
+        let stdout = (val.get_cloned("stdout") ?? badk_core.JsonValue.null()).as_str() ?? ""
+        assert stdout.contains("approved-run")
+    }
+
+    let llm_deny = badk_managed.SharedScriptedLlm.new("recording", [
+        badk_managed.ScriptedTurn.call_tool(
+            "bash",
+            .Some("call_bash"),
+            badk_core.JsonValue.from_entries(["command"], [badk_core.JsonValue.from_str("echo should-not-run")]),
+        ),
+        badk_managed.ScriptedTurn.say("Understood."),
+    ])
+    defer badk_managed.SharedScriptedLlm.release(move llm_deny)
+    let convs2 = badk_managed.SharedConversationStore.new()
+    defer badk_managed.SharedConversationStore.release(move convs2)
+    provide {
+        DurableTestResolver,
+        ScriptedTransportLayer(llm_deny),
+        badk_managed.AgentResolverService.Passthrough,
+        badk_managed.ManagedBuiltinExecutor.Simulated,
+        badk_managed.ManagedToolPolicyService.AllowAll,
+        badk_managed.ManagedMcpExecutor.Simulated,
+    } {
+        let rt = badk_managed.DefaultManagedAgentRuntime.new(convs2.share())
+            .with_durable_config(fast_durable("w1"))
+            .with_builtin_tools(badk_managed.BuiltinTools.unsafe_unconfined_host())
+        defer badk_managed.DefaultManagedAgentRuntime.release(move rt)
+        let agent = rt.create(guarded_bash_agent_def())?
+        let session = rt.start_session(agent, ops_owner()?, .None)?
+        rt.send_event(session, badk_managed.UserEvent.text_message("run it"))?
+        rt.send_event(session, .ToolConfirmation {
+            tool_use_id: "call_bash"
+            result: .Deny
+            deny_message: .Some("not on a Friday")
+        })?
+        let resps = llm_deny.last_responses()
+        assert resps.len() == 1
+        let (_, val) = resps[0].clone()
+        let encoded = val.encode()
+        assert encoded.contains("not on a Friday")
+        assert !encoded.contains("should-not-run")
+    }
+}
+
+test "a_parked_call_survives_a_restart_and_replays_events" {
+    let llm = badk_managed.SharedScriptedLlm.new("recording", [
+        badk_managed.ScriptedTurn.call_tool(
+            "deploy",
+            .Some("call_deploy"),
+            badk_core.JsonValue.from_entries(["target"], [badk_core.JsonValue.from_str("prod")]),
+        ),
+        badk_managed.ScriptedTurn.say("Deployed after the restart."),
+    ])
+    defer badk_managed.SharedScriptedLlm.release(move llm)
+    let convs = badk_managed.SharedConversationStore.new()
+    defer badk_managed.SharedConversationStore.release(move convs)
+    let stores = badk_managed.ManagedStores.durable_in_memory()
+    defer badk_managed.ManagedStores.release(move stores)
+
+    provide {
+        DurableTestResolver,
+        ScriptedTransportLayer(llm),
+        badk_managed.AgentResolverService.Passthrough,
+        badk_managed.ManagedBuiltinExecutor.Simulated,
+        badk_managed.ManagedToolPolicyService.AllowAll,
+        badk_managed.ManagedMcpExecutor.Simulated,
+    } {
+        let first = badk_managed.DefaultManagedAgentRuntime.new(convs.share())
+            .with_stores(stores.share())
+            .with_durable_config(fast_durable("first"))
+        defer badk_managed.DefaultManagedAgentRuntime.release(move first)
+        assert first.durability() == .CrashDurable
+        let agent = first.create(deploy_agent_def())?
+        let session = first.start_session(agent, ops_owner()?, .None)?
+        let sub1 = first.subscribe(session)?
+        first.send_event(session, badk_managed.UserEvent.text_message("Deploy to prod"))?
+        let evs1 = first.drain_subscriber(session, sub1)?
+        assert require_action_ids(last_stop_reason(evs1)) == ["call_deploy"]
+
+        let second = badk_managed.DefaultManagedAgentRuntime.new(convs.share())
+            .with_stores(stores.share())
+            .with_durable_config(fast_durable("second"))
+        defer badk_managed.DefaultManagedAgentRuntime.release(move second)
+        let sub2 = second.subscribe(session)?
+        second.send_event(session, deploy_result_event())?
+        let evs2 = second.drain_subscriber(session, sub2)?
+        assert event_kinds(evs2) == ["status.running", "agent.message", "status.idle"]
+        assert last_stop_reason(evs2) == .Some(.EndTurn)
+        assert llm.calls() == 2
+
+        let resps = llm.last_responses()
+        assert resps.len() == 1
+        let (cid, val) = resps[0].clone()
+        assert cid == .Some("call_deploy")
+        assert (val.get_cloned("result") ?? badk_core.JsonValue.null()).as_str() == .Some("deployed v2.1.0")
+
+        let replay = second.stream_events(session, .Some(0))?
+        let replayed = replay.collect()
+        assert !replayed.is_empty()
+        match replayed[0] {
+            .CustomToolUse { seq, .. } => assert seq == 1
+            _ => assert false
+        }
+    }
+}
+
+test "a_result_sent_to_another_replica_wakes_the_run_exactly_once" {
+    let llm = badk_managed.SharedScriptedLlm.new("recording", [
+        badk_managed.ScriptedTurn.call_tool(
+            "deploy",
+            .Some("call_deploy"),
+            badk_core.JsonValue.from_entries(["target"], [badk_core.JsonValue.from_str("prod")]),
+        ),
+        badk_managed.ScriptedTurn.say("Deployed via the other replica."),
+    ])
+    defer badk_managed.SharedScriptedLlm.release(move llm)
+    let convs = badk_managed.SharedConversationStore.new()
+    defer badk_managed.SharedConversationStore.release(move convs)
+    let stores = badk_managed.ManagedStores.durable_in_memory()
+    defer badk_managed.ManagedStores.release(move stores)
+
+    provide {
+        DurableTestResolver,
+        ScriptedTransportLayer(llm),
+        badk_managed.AgentResolverService.Passthrough,
+        badk_managed.ManagedBuiltinExecutor.Simulated,
+        badk_managed.ManagedToolPolicyService.AllowAll,
+        badk_managed.ManagedMcpExecutor.Simulated,
+    } {
+        let replica_a = badk_managed.DefaultManagedAgentRuntime.new(convs.share())
+            .with_stores(stores.share())
+            .with_durable_config(fast_durable("replica-a"))
+        defer badk_managed.DefaultManagedAgentRuntime.release(move replica_a)
+        let replica_b = badk_managed.DefaultManagedAgentRuntime.new(convs.share())
+            .with_stores(stores.share())
+            .with_durable_config(fast_durable("replica-b"))
+        defer badk_managed.DefaultManagedAgentRuntime.release(move replica_b)
+
+        let agent = replica_a.create(deploy_agent_def())?
+        let session = replica_a.start_session(agent, ops_owner()?, .None)?
+        replica_a.send_event(session, badk_managed.UserEvent.text_message("Deploy to prod"))?
+
+        replica_b.send_event(session, deploy_result_event())?
+        replica_a.poll_session(session)?
+
+        assert llm.calls() == 2
+        let .Some(st) = stores.state.load(session.id) else {
+            assert false
+            return
+        }
+        assert st.durable_run_id.is_none()
+        assert st.pending.is_empty()
+    }
+}
+
+test "an_unanswered_call_expires_and_late_answer_is_refused" {
+    let llm = badk_managed.SharedScriptedLlm.new("recording", [
+        badk_managed.ScriptedTurn.call_tool("deploy", .Some("call_deploy"), badk_core.JsonValue.empty_object()),
+        badk_managed.ScriptedTurn.say("It timed out."),
+    ])
+    defer badk_managed.SharedScriptedLlm.release(move llm)
+    let convs = badk_managed.SharedConversationStore.new()
+    defer badk_managed.SharedConversationStore.release(move convs)
+    let stores = badk_managed.ManagedStores.in_memory()
+    defer badk_managed.ManagedStores.release(move stores)
+
+    provide {
+        DurableTestResolver,
+        ScriptedTransportLayer(llm),
+        badk_managed.AgentResolverService.Passthrough,
+        badk_managed.ManagedBuiltinExecutor.Simulated,
+        badk_managed.ManagedToolPolicyService.AllowAll,
+        badk_managed.ManagedMcpExecutor.Simulated,
+    } {
+        let cfg = fast_durable("w-exp").with_pending_expiry_ms(.Some(200))
+        let rt = badk_managed.DefaultManagedAgentRuntime.new(convs.share())
+            .with_stores(stores.share())
+            .with_durable_config(cfg)
+        defer badk_managed.DefaultManagedAgentRuntime.release(move rt)
+        let agent = rt.create(deploy_agent_def())?
+        let session = rt.start_session(agent, ops_owner()?, .None)?
+        let sub = rt.subscribe(session)?
+
+        rt.send_event(session, badk_managed.UserEvent.text_message("Deploy"))?
+        let _ = rt.drain_subscriber(session, sub)?
+
+        rt.advance_clock_ms(250)
+        rt.poll_session(session)?
+        let evs2 = rt.drain_subscriber(session, sub)?
+        assert event_kinds(evs2) == ["status.running", "agent.message", "status.idle"]
+
+        let resps = llm.last_responses()
+        assert resps.len() == 1
+        let (_, val) = resps[0].clone()
+        assert (val.get_cloned("status") ?? badk_core.JsonValue.null()).as_str() == .Some("expired")
+
+        let late_res: Result<(), badk_managed.RuntimeError> = try rt.send_event(session, deploy_result_event())
+        assert late_res is .Err(.InvalidRequest { .. })
+    }
+}
+
+test "an_approval_service_decision_wakes_the_run" {
+    let llm = badk_managed.SharedScriptedLlm.new("recording", [
+        badk_managed.ScriptedTurn.call_tool(
+            "bash",
+            .Some("call_bash"),
+            badk_core.JsonValue.from_entries(["command"], [badk_core.JsonValue.from_str("echo approved-by-ops")]),
+        ),
+        badk_managed.ScriptedTurn.say("Ran after approval."),
+    ])
+    defer badk_managed.SharedScriptedLlm.release(move llm)
+    let convs = badk_managed.SharedConversationStore.new()
+    defer badk_managed.SharedConversationStore.release(move convs)
+    let base_stores = badk_managed.ManagedStores.in_memory()
+    let policy = badk_core.ApprovalPolicy.new([badk_core.ApproverSelector.group("ops")])
+    let svc = badk_managed.SharedApprovalService.new(
+        badk_core.StoreApprovalService.new(),
+        move policy,
+    ).with_run_store(base_stores.runs.share())
+    defer badk_managed.SharedApprovalService.release(move svc)
+    let stores = base_stores.with_approval_service(svc.share())
+    defer badk_managed.ManagedStores.release(move stores)
+
+    provide {
+        DurableTestResolver,
+        ScriptedTransportLayer(llm),
+        badk_managed.AgentResolverService.Passthrough,
+        badk_managed.ManagedBuiltinExecutor.Simulated,
+        badk_managed.ManagedToolPolicyService.AllowAll,
+        badk_managed.ManagedMcpExecutor.Simulated,
+    } {
+        let rt = badk_managed.DefaultManagedAgentRuntime.new(convs.share())
+            .with_stores(stores.share())
+            .with_durable_config(fast_durable("w-ap"))
+            .with_builtin_tools(badk_managed.BuiltinTools.unsafe_unconfined_host())
+        defer badk_managed.DefaultManagedAgentRuntime.release(move rt)
+        let agent = rt.create(guarded_bash_agent_def())?
+        let session = rt.start_session(agent, ops_owner()?, .None)?
+        let sub = rt.subscribe(session)?
+
+        rt.send_event(session, badk_managed.UserEvent.text_message("run it"))?
+        let evs1 = rt.drain_subscriber(session, sub)?
+        assert require_action_ids(last_stop_reason(evs1)) == ["call_bash"]
+
+        let direct_res: Result<(), badk_managed.RuntimeError> = try rt.send_event(session, .ToolConfirmation { tool_use_id: "call_bash", result: .Allow, deny_message: .None })
+        assert direct_res is .Err(.InvalidRequest { .. })
+
+        let now_ms = stores.now_ms()
+        let inbox = svc.inbox(badk_core.InboxQuery.for_group("ops"), now_ms)
+        assert inbox.items.len() == 1
+        let req = inbox.items[0].clone()
+        assert req.run_id.is_some()
+        let decision = badk_core.ApprovalDecision.approve(badk_core.SubjectRef.human("ana"))
+            .with_groups(["ops"])
+        let _ = svc.decide(req.id, req.version, decision, now_ms)?
+
+        rt.poll_session(session)?
+        let evs2 = rt.drain_subscriber(session, sub)?
+        assert event_kinds(evs2) == ["status.running", "agent.message", "status.idle"]
+
+        let resps = llm.last_responses()
+        assert resps.len() == 1
+        let (_, val) = resps[0].clone()
+        let stdout = (val.get_cloned("stdout") ?? badk_core.JsonValue.null()).as_str() ?? ""
+        assert stdout.contains("approved-by-ops")
+    }
+}

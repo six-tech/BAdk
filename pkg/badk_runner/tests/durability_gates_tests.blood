@@ -1,0 +1,701 @@
+/// Comprehensive Phase-2 durability gate tests (`adk-durability-gates/tests/gates.rs` parity):
+/// crash_mid_payment, stalled_worker, one_firing_per_schedule, kill_switch,
+/// TurnJournal crash-replay, BudgetLedger whole-vs-ranged sum proofs, GateRole CLI,
+/// and concurrent PoolTasks fenced-claim / CAS-advance contention tests.
+namespace badk_runner_durability_gates_tests
+
+priv const GATE_START_MS: i64 = 1767225600000
+priv const PAYMENT_LEASE_MS: u64 = 2000
+
+priv fn enqueue_run(mut st: badk_runner.GateStores, move run: badk_core.NewRun) -> badk_core.RunRecord fails { badk_core.AdkError } {
+    match st.runs.enqueue(move run)? {
+        .Created { record } => record
+        .Existing { record } => record
+        .Rejected { blocking_run_id } => fail badk_core.AdkError.conflict(.Agent, "gate.rejected", "rejected by ${blocking_run_id}")
+    }
+}
+
+priv fn assert_charged_once(st: badk_runner.GateStores, run_id: view str, session_id: view str) -> () fails { badk_core.AdkError } {
+    let .Some(finished) = st.runs.get(run_id) else {
+        assert false
+        return
+    }
+    assert finished.state == .Completed
+    assert finished.attempt == 2
+    let text = match finished.result {
+        .Some(res) => match res.get_raw_view("text") {
+            .Some(tv) => tv.as_str() ?? ""
+            .None => ""
+        }
+        .None => ""
+    }
+    assert text == "charge status: outcome_unknown"
+    assert st.bus.charges() == 1
+    let responses = badk_runner.session_charge_responses(st, session_id)?
+    assert responses.len() == 1
+    assert badk_core.is_outcome_unknown(responses[0])
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1: crash_mid_payment
+// ---------------------------------------------------------------------------
+
+test "durability_gate_crash_mid_payment_recovers_after_lease_without_double_charge" {
+    let st = badk_runner.GateStores.new_at(badk_core.UtcTimestamp.from_millis(GATE_START_MS))
+    let queue = "payments-gate-1"
+    let session_id = "order-gate-1"
+    let run = enqueue_run(
+        mut st,
+        badk_core.NewRun.new(
+            queue,
+            badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "billing"),
+            badk_core.JsonValue.from_str("charge my card"),
+        ).with_session_id(session_id),
+    )?
+
+    // Worker A claims, checkpoints, charges card, then crashes (Hang) before completing ledger/run.
+    let att_a = badk_runner.start_payment_worker_attempt(
+        mut st,
+        "process-a",
+        queue,
+        PAYMENT_LEASE_MS,
+        .Hang,
+        badk_runner.PaymentAttemptOptions.default(),
+    )?
+    assert att_a.is_some()
+    assert st.bus.charges() == 1
+
+    let .Some(stopped) = st.runs.get(run.run_id) else { assert false; return }
+    assert stopped.state == .Running
+    assert stopped.checkpoint is .Some(.Session { .. })
+    let .Some(expires) = stopped.lease_expires_at else { assert false; return }
+
+    // Before lease expiry, Worker B CANNOT steal the run.
+    st.advance_ms(PAYMENT_LEASE_MS - 100)
+    let early = badk_runner.start_payment_worker_attempt(
+        mut st,
+        "process-b",
+        queue,
+        PAYMENT_LEASE_MS,
+        .Return,
+        badk_runner.PaymentAttemptOptions.default(),
+    )?
+    assert early.is_none()
+
+    // Once lease expires, Worker B claims at epoch + 1, sees begun-without-outcome in ActionLedger,
+    // charges nothing, and completes with "charge status: outcome_unknown".
+    st.advance_ms(200)
+    let att_b = badk_runner.start_payment_worker_attempt(
+        mut st,
+        "process-b",
+        queue,
+        PAYMENT_LEASE_MS,
+        .Return,
+        badk_runner.PaymentAttemptOptions.default(),
+    )?
+    assert att_b.is_some()
+    assert_charged_once(st, run.run_id, session_id)?
+
+    let b_writes = st.bus.writes_for("process-b")
+    let claim_found = false
+    for w in b_writes {
+        if w.op == "claim" {
+            claim_found = true
+            assert w.epoch == stopped.lease_epoch + 1
+            assert w.at_ms >= expires.millis
+        }
+    }
+    assert claim_found
+}
+
+// ---------------------------------------------------------------------------
+// Gate 2: stalled_worker
+// ---------------------------------------------------------------------------
+
+test "durability_gate_stalled_worker_stale_epoch_writes_refused_and_no_double_charge" {
+    let st = badk_runner.GateStores.new_at(badk_core.UtcTimestamp.from_millis(GATE_START_MS))
+    let queue = "payments-gate-2"
+    let session_id = "order-gate-2"
+    let run = enqueue_run(
+        mut st,
+        badk_core.NewRun.new(
+            queue,
+            badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "billing"),
+            badk_core.JsonValue.from_str("charge my card"),
+        ).with_session_id(session_id),
+    )?
+
+    // Process A claims, charges, and stalls at its first heartbeat (zero polls while holding run).
+    let .Some(att_a) = badk_runner.start_payment_worker_attempt(
+        mut st,
+        "process-a",
+        queue,
+        PAYMENT_LEASE_MS,
+        .Hang,
+        badk_runner.PaymentAttemptOptions.stall_at_heartbeat(),
+    )? else {
+        assert false
+        return
+    }
+    assert att_a.stalled_at_heartbeat
+    let a_writes_initial = st.bus.writes_for("process-a")
+    let saw_claim = false
+    for w in a_writes_initial {
+        if w.op == "claim" { saw_claim = true }
+        if saw_claim { assert w.op != "poll" }
+    }
+    let stalled_epoch = att_a.epoch
+
+    // Lease expires while Process A is paused (SIGSTOP).
+    st.advance_ms(PAYMENT_LEASE_MS + 200)
+
+    // Process B recovers the run at epoch + 1 and holds it open.
+    let .Some(att_b) = badk_runner.start_payment_worker_attempt(
+        mut st,
+        "process-b",
+        queue,
+        PAYMENT_LEASE_MS,
+        .Return,
+        badk_runner.PaymentAttemptOptions.hold_before_finish(),
+    )? else {
+        assert false
+        return
+    }
+    assert att_b.holding_before_finish
+    let .Some(recovered) = st.runs.get(run.run_id) else { assert false; return }
+    assert recovered.lease_owner == .Some("process-b")
+    assert recovered.lease_epoch == stalled_epoch + 1
+
+    // Process A resumes (SIGCONT) and attempts stale heartbeat, checkpoint, and finish.
+    let before_resume = st.bus.writes_for("process-a").len()
+    let hb_res = badk_runner.recording_heartbeat(mut st, "process-a", run.run_id, stalled_epoch, PAYMENT_LEASE_MS)
+    assert hb_res.is_err()
+    let ck_res = badk_runner.recording_set_checkpoint(
+        mut st,
+        "process-a",
+        run.run_id,
+        stalled_epoch,
+        .Session { session_id: session_id.clone(), invocation_id: .Some("stale") },
+    )
+    assert ck_res.is_err()
+    let fin_res = badk_runner.recording_finish(
+        mut st,
+        "process-a",
+        run.run_id,
+        stalled_epoch,
+        .Completed { result: badk_core.JsonValue.from_str("stale") },
+    )
+    assert fin_res.is_err()
+
+    let a_after = st.bus.writes_for("process-a")
+    let stale_refused = false
+    let i = before_resume
+    while i < a_after.len() {
+        assert a_after[i].outcome != "ok"
+        if a_after[i].epoch == stalled_epoch && a_after[i].outcome == badk_core.RUN_STALE_EPOCH_CODE {
+            stale_refused = true
+        }
+        i += 1
+    }
+    assert stale_refused
+
+    // Owner is still Process B, and still exactly 1 charge.
+    let .Some(owner) = st.runs.get(run.run_id) else { assert false; return }
+    assert owner.state == .Running
+    assert owner.lease_owner == .Some("process-b")
+    assert owner.lease_epoch == stalled_epoch + 1
+    assert st.bus.charges() == 1
+
+    // Release Process B -> completes cleanly at epoch + 1.
+    let done_b = badk_runner.complete_held_payment_attempt(mut st, mut att_b)
+    assert done_b.is_ok()
+    assert_charged_once(st, run.run_id, session_id)?
+
+    // Even after B finishes, any further write from A is refused.
+    let late_fin = badk_runner.recording_finish(
+        mut st,
+        "process-a",
+        run.run_id,
+        stalled_epoch,
+        .Cancelled,
+    )
+    assert late_fin.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Gate 3: one_firing_per_schedule
+// ---------------------------------------------------------------------------
+
+test "durability_gate_one_firing_per_schedule_across_three_racing_schedulers" {
+    let start = badk_core.UtcTimestamp.from_millis(GATE_START_MS)
+    let st = badk_runner.GateStores.new_at(start)
+    let _ = st.delete_gate_schedules()?
+
+    let first_fire = start.add_millis_saturating(500)
+    let schedules: Vec<badk_core.Schedule> = []
+
+    let every_id = "gate-every-1"
+    schedules.push(
+        badk_core.Schedule.new(
+            every_id,
+            .Every { interval_ms: 250 },
+            badk_core.NewRun.new(
+                "fired/${every_id}",
+                badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "probe"),
+                badk_core.JsonValue.from_entries(["id"], [badk_core.JsonValue.from_str(every_id)]),
+            ),
+            .CatchUp { count: 1000 },
+        ).with_next_fire_at(first_fire),
+    )
+
+    let cron_id = "gate-cron-1"
+    let cron_spec: badk_core.ScheduleSpec = .Cron { expr: "* * * * * *", timezone: "UTC" }
+    let .Some(first_sec) = cron_spec.next_after(first_fire)? else { assert false; return }
+    schedules.push(
+        badk_core.Schedule.new(
+            cron_id,
+            cron_spec,
+            badk_core.NewRun.new(
+                "fired/${cron_id}",
+                badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "probe"),
+                badk_core.JsonValue.from_entries(["id"], [badk_core.JsonValue.from_str(cron_id)]),
+            ),
+            .CatchUp { count: 1000 },
+        ).with_next_fire_at(first_sec),
+    )
+
+    let k: u64 = 0
+    while k < 5 {
+        let oid = "gate-at-${k}"
+        let at = first_fire.add_millis_saturating(300 * k)
+        schedules.push(
+            badk_core.Schedule.new(
+                oid,
+                .At { at },
+                badk_core.NewRun.new(
+                    "fired/${oid}",
+                    badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "probe"),
+                    badk_core.JsonValue.from_entries(["id"], [badk_core.JsonValue.from_str(oid)]),
+                ),
+                .FireOnce,
+            ).with_next_fire_at(at),
+        )
+        k += 1
+    }
+
+    for sched in schedules {
+        let _ = st.schedules.upsert(sched.clone())?
+    }
+
+    // 3 scheduler replicas advance interleaved over 4,500ms in 50ms steps (90 steps).
+    let stats0 = badk_runner.SchedulerTickStats.zero()
+    let stats1 = badk_runner.SchedulerTickStats.zero()
+    let stats2 = badk_runner.SchedulerTickStats.zero()
+    let step: u64 = 0
+    while step < 90 {
+        st.advance_ms(50)
+        // Rotate which scheduler ticks first so every scheduler wins firings.
+        let turn = step % 3
+        if turn == 0 {
+            stats0.add_assign(badk_runner.gate_scheduler_tick(mut st, .None, 32)?)
+            stats1.add_assign(badk_runner.gate_scheduler_tick(mut st, .None, 32)?)
+            stats2.add_assign(badk_runner.gate_scheduler_tick(mut st, .None, 32)?)
+        } else if turn == 1 {
+            stats1.add_assign(badk_runner.gate_scheduler_tick(mut st, .None, 32)?)
+            stats2.add_assign(badk_runner.gate_scheduler_tick(mut st, .None, 32)?)
+            stats0.add_assign(badk_runner.gate_scheduler_tick(mut st, .None, 32)?)
+        } else {
+            stats2.add_assign(badk_runner.gate_scheduler_tick(mut st, .None, 32)?)
+            stats0.add_assign(badk_runner.gate_scheduler_tick(mut st, .None, 32)?)
+            stats1.add_assign(badk_runner.gate_scheduler_tick(mut st, .None, 32)?)
+        }
+        step += 1
+    }
+
+    let stopped_at = st.now()
+    let total_runs: u64 = 0
+    for sched in schedules {
+        let .Some(stored) = st.schedules.get(sched.id) else { assert false; return }
+        let .Some(first) = sched.next_fire_at else { assert false; return }
+        let grid = badk_runner.schedule_occurrences(sched.spec, first, stopped_at)?
+        let fired = st.runs.list(badk_core.RunFilter.default().queue("fired/${sched.id}"))
+        let distinct: Set<str> = Set.new()
+        for r in fired {
+            let .Some(ik) = r.idempotency_key else { assert false; return }
+            assert distinct.insert(ik.clone())
+        }
+        assert distinct.len() == fired.len()
+
+        let on_grid: Set<str> = Set.new()
+        for at in grid {
+            let _ = on_grid.insert(badk_core.firing_idempotency_key(sched.id, at))
+        }
+        for r in fired {
+            let .Some(ik) = r.idempotency_key else { assert false; return }
+            assert on_grid.contains(ik)
+        }
+
+        // Every occurrence strictly before the cursor fired.
+        for at in grid {
+            let before_cursor = match stored.next_fire_at {
+                .Some(cur) => at.millis < cur.millis
+                .None => true
+            }
+            if before_cursor {
+                assert distinct.contains(badk_core.firing_idempotency_key(sched.id, at))
+            }
+        }
+
+        if sched.spec is .At { .. } {
+            assert stored.next_fire_at.is_none()
+            assert fired.len() == 1
+        }
+        total_runs += fired.len()
+    }
+
+    let every_runs = st.runs.list(badk_core.RunFilter.default().queue("fired/${every_id}"))
+    let cron_runs = st.runs.list(badk_core.RunFilter.default().queue("fired/${cron_id}"))
+    assert every_runs.len() >= 12
+    assert cron_runs.len() >= 3
+
+    // Sum of enqueued across all 3 schedulers equals exact total runs created, and each took part.
+    assert stats0.enqueued >= 1
+    assert stats1.enqueued >= 1
+    assert stats2.enqueued >= 1
+    assert stats0.enqueued + stats1.enqueued + stats2.enqueued == total_runs
+    assert st.delete_gate_schedules()? == 7
+}
+
+// ---------------------------------------------------------------------------
+// Gate 4: kill_switch (3 replicas, replicated freeze, unfreeze, partition staleness)
+// ---------------------------------------------------------------------------
+
+test "durability_gate_kill_switch_replication_unfreeze_and_partition_staleness" {
+    let poll_ms: u64 = 100
+    let staleness_ms: u64 = 1000
+    let freeze_bound_ms: i64 = 300
+    let st = badk_runner.GateStores.new_at(badk_core.UtcTimestamp.from_millis(GATE_START_MS))
+    let tenant = "tenant-ks-1"
+    let queue = "replicas-ks-1"
+
+    let r0 = badk_runner.GateReplicaState.new(0, queue, tenant, poll_ms, staleness_ms)
+    let r1 = badk_runner.GateReplicaState.new(1, queue, tenant, poll_ms, staleness_ms)
+    let r2 = badk_runner.GateReplicaState.new(2, queue, tenant, poll_ms, staleness_ms)
+
+    // Initial poll -> all 3 replicas report "ok".
+    assert badk_runner.step_gate_replica(mut st, mut r0, 2000, false)? == "ok"
+    assert badk_runner.step_gate_replica(mut st, mut r1, 2000, false)? == "ok"
+    assert badk_runner.step_gate_replica(mut st, mut r2, 2000, false)? == "ok"
+
+    // Enqueue one looping run per replica and run 3 iterations each.
+    let loop0 = enqueue_run(mut st, badk_core.NewRun.new("${queue}/0", badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "looper"), badk_core.JsonValue.from_str(badk_runner.GATE_LOOP_INPUT)))?
+    let loop1 = enqueue_run(mut st, badk_core.NewRun.new("${queue}/1", badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "looper"), badk_core.JsonValue.from_str(badk_runner.GATE_LOOP_INPUT)))?
+    let loop2 = enqueue_run(mut st, badk_core.NewRun.new("${queue}/2", badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "looper"), badk_core.JsonValue.from_str(badk_runner.GATE_LOOP_INPUT)))?
+    let iter: u64 = 0
+    while iter < 3 {
+        st.advance_ms(50)
+        let _ = badk_runner.step_gate_replica(mut st, mut r0, 2000, false)?
+        let _ = badk_runner.step_gate_replica(mut st, mut r1, 2000, false)?
+        let _ = badk_runner.step_gate_replica(mut st, mut r2, 2000, false)?
+        iter += 1
+    }
+    assert st.bus.calls_for("replica-0").len() >= 6
+    assert st.bus.calls_for("replica-1").len() >= 6
+    assert st.bus.calls_for("replica-2").len() >= 6
+
+    // 1. Write replicated freeze on Tenant(tenant); reaches all 3 replicas within 3*poll_ms.
+    let written = st.now_ms()
+    let _ = st.governance.set(.Tenant { tenant: tenant.clone() }, 0, true, .Some("durability gate"), .None, written)?
+    st.advance_ms(poll_ms)
+    assert badk_runner.step_gate_replica(mut st, mut r0, 2000, false)? == "frozen"
+    assert badk_runner.step_gate_replica(mut st, mut r1, 2000, false)? == "frozen"
+    assert badk_runner.step_gate_replica(mut st, mut r2, 2000, false)? == "frozen"
+
+    let .Some(f0) = st.bus.first_status_since("replica-0", "frozen", written) else { assert false; return }
+    let .Some(f1) = st.bus.first_status_since("replica-1", "frozen", written) else { assert false; return }
+    let .Some(f2) = st.bus.first_status_since("replica-2", "frozen", written) else { assert false; return }
+    assert f0 - written <= freeze_bound_ms
+    assert f1 - written <= freeze_bound_ms
+    assert f2 - written <= freeze_bound_ms
+
+    // 2. While frozen: no model/tool call starts, looping runs are not Running, quick runs stay unstarted
+    // (including one claimed across the freeze and handed back unstarted), and schedule does not fire or advance.
+    let fired_queue = "${queue}/fired"
+    let sched_id = "gate-frozen-1"
+    let stored_sched = st.schedules.upsert(
+        badk_core.Schedule.new(
+            sched_id,
+            .Every { interval_ms: 3600000 },
+            badk_core.NewRun.new(fired_queue, badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "probe"), badk_core.JsonValue.empty_object()),
+            .FireOnce,
+        ).with_next_fire_at(st.now()),
+    )?
+    let q0 = enqueue_run(mut st, badk_core.NewRun.new("${queue}/0", badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "looper"), badk_core.JsonValue.from_str("quick")))?
+    let q1 = enqueue_run(mut st, badk_core.NewRun.new("${queue}/1", badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "looper"), badk_core.JsonValue.from_str("quick")))?
+    let q2 = enqueue_run(mut st, badk_core.NewRun.new("${queue}/2", badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "looper"), badk_core.JsonValue.from_str("quick")))?
+
+    st.advance_ms(200)
+    // replica-0 tests the claim-across-freeze race hand-back; r1 & r2 stay queued.
+    let _ = badk_runner.step_gate_replica(mut st, mut r0, 2000, true)?
+    let _ = badk_runner.step_gate_replica(mut st, mut r1, 2000, false)?
+    let _ = badk_runner.step_gate_replica(mut st, mut r2, 2000, false)?
+
+    for (_, at) in st.bus.calls_for("replica-0") { assert at <= f0 }
+    for (_, at) in st.bus.calls_for("replica-1") { assert at <= f1 }
+    for (_, at) in st.bus.calls_for("replica-2") { assert at <= f2 }
+
+    assert (st.runs.get(loop0.run_id) ?? loop0.clone()).state != .Running
+    assert (st.runs.get(loop1.run_id) ?? loop1.clone()).state != .Running
+    assert (st.runs.get(loop2.run_id) ?? loop2.clone()).state != .Running
+
+    assert badk_runner.is_run_unstarted(st.runs.get(q0.run_id) ?? q0.clone())
+    assert badk_runner.is_run_unstarted(st.runs.get(q1.run_id) ?? q1.clone())
+    assert badk_runner.is_run_unstarted(st.runs.get(q2.run_id) ?? q2.clone())
+    assert st.runs.list(badk_core.RunFilter.default().queue(fired_queue)).is_empty()
+    let .Some(untouched) = st.schedules.get(sched_id) else { assert false; return }
+    assert untouched.next_fire_at == stored_sched.next_fire_at
+    assert untouched.revision == stored_sched.revision
+
+    // 3. Unfreeze: cancel looping runs, lift freeze -> quick runs complete and schedule fires once.
+    st.runs.request_cancel(loop0.run_id)?
+    st.runs.request_cancel(loop1.run_id)?
+    st.runs.request_cancel(loop2.run_id)?
+    let unfrozen = st.now_ms()
+    let _ = st.governance.set(.Tenant { tenant: tenant.clone() }, 1, false, .None, .None, unfrozen)?
+    st.advance_ms(poll_ms)
+    assert badk_runner.step_gate_replica(mut st, mut r0, 2000, false)? == "ok"
+    assert badk_runner.step_gate_replica(mut st, mut r1, 2000, false)? == "ok"
+    assert badk_runner.step_gate_replica(mut st, mut r2, 2000, false)? == "ok"
+
+    assert (st.runs.get(q0.run_id) ?? q0.clone()).state == .Completed
+    assert (st.runs.get(q1.run_id) ?? q1.clone()).state == .Completed
+    assert (st.runs.get(q2.run_id) ?? q2.clone()).state == .Completed
+    assert st.runs.list(badk_core.RunFilter.default().queue(fired_queue)).len() == 1
+
+    // 4. Partition replica-2 past staleness_ms -> goes stale and refuses runs while replica-0 keeps working.
+    st.bus.partition_replica("replica-2")
+    let cut = st.now_ms()
+    st.advance_ms(staleness_ms + 50)
+    assert badk_runner.step_gate_replica(mut st, mut r0, 2000, false)? == "ok"
+    assert badk_runner.step_gate_replica(mut st, mut r1, 2000, false)? == "ok"
+    assert badk_runner.step_gate_replica(mut st, mut r2, 2000, false)? == "stale"
+
+    let .Some(stale_at) = st.bus.first_status_since("replica-2", "stale", cut) else { assert false; return }
+    assert stale_at - cut >= staleness_ms.to_i64()
+
+    let refused = enqueue_run(mut st, badk_core.NewRun.new("${queue}/2", badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "looper"), badk_core.JsonValue.from_str("quick")))?
+    let served = enqueue_run(mut st, badk_core.NewRun.new("${queue}/0", badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "looper"), badk_core.JsonValue.from_str("quick")))?
+    st.advance_ms(poll_ms)
+    let _ = badk_runner.step_gate_replica(mut st, mut r0, 2000, false)?
+    let _ = badk_runner.step_gate_replica(mut st, mut r2, 2000, false)?
+
+    assert (st.runs.get(served.run_id) ?? served.clone()).state == .Completed
+    assert badk_runner.is_run_unstarted(st.runs.get(refused.run_id) ?? refused.clone())
+    assert st.bus.first_status_since("replica-0", "stale", 0).is_none()
+    assert st.bus.first_status_since("replica-1", "stale", 0).is_none()
+
+    // Heal partition -> replica-2 recovers "ok" and completes the refused run.
+    st.bus.heal_replica("replica-2")
+    let healed = st.now_ms()
+    st.advance_ms(poll_ms)
+    assert badk_runner.step_gate_replica(mut st, mut r2, 2000, false)? == "ok"
+    assert st.bus.first_status_since("replica-2", "ok", healed).is_some()
+    assert (st.runs.get(refused.run_id) ?? refused.clone()).state == .Completed
+}
+
+// ---------------------------------------------------------------------------
+// 5. TurnJournal Replay, BudgetLedger Subtree Proof, GateRole CLI & PoolTasks Concurrency
+// ---------------------------------------------------------------------------
+
+test "durability_turn_journal_replay_uncertain_and_budget_ledger_subtree_proof" {
+    // TurnJournal: fresh -> uncertain -> release -> fresh -> completed -> replay + digest mismatch.
+    let journal = badk_core.InMemoryTurnJournal.new()
+    let key = badk_core.TurnKey.new("run-1", "turn-1", "sha256:aaa")
+    assert journal.claim(key, 1000) == .Fresh
+    assert journal.claim(key, 1050) == .InFlight { since_ms: 1000 }
+    journal.mark_uncertain(key, 1100)?
+    assert journal.claim(key, 1150) == .Uncertain { since_ms: 1100 }
+    journal.release(key)?
+    assert journal.claim(key, 1200) == .Fresh
+    let rec = badk_core.TurnRecord.answered(badk_core.JsonValue.from_str("ok"), [], 1250)
+    journal.complete(key, rec.clone())?
+    assert journal.claim(key, 1300) == .Completed { record: rec }
+
+    let wrong_digest = badk_core.TurnKey.new("run-1", "turn-1", "sha256:bbb")
+    assert journal.claim(wrong_digest, 1350) == .DigestMismatch
+
+    // BudgetLedger whole-vs-ranged subtree sum proof across sibling & nested paths.
+    let p_root = badk_core.BudgetPath.new(["org"])?
+    let p_a = p_root.child("alpha")?
+    let p_a1 = p_a.child("slot-1")?
+    let p_ab = p_root.child("alpha-beta")?
+    let holds: Vec<badk_session.BudgetSumHold> = [
+        badk_session.BudgetSumHold { path: p_a.clone(), state: "charged", amount: 500, expires_at: 0, charged: .Some(400), charged_at: .Some(100) },
+        badk_session.BudgetSumHold { path: p_a1.clone(), state: "held", amount: 300, expires_at: 2000, charged: .None, charged_at: .None },
+        badk_session.BudgetSumHold { path: p_a1, state: "uncertain", amount: 150, expires_at: 10, charged: .None, charged_at: .None },
+        badk_session.BudgetSumHold { path: p_ab, state: "charged", amount: 900, expires_at: 0, charged: .Some(900), charged_at: .Some(100) },
+    ]
+    let whole_a = badk_session.eval_budget_usage_whole(holds.view_of(), p_a, 50, 1000)
+    let ranged_a = badk_session.eval_budget_usage_ranged(holds.view_of(), p_a, 50, 1000)
+    assert whole_a == ranged_a
+    assert ranged_a == (400, 450)
+
+    let whole_root = badk_session.eval_budget_usage_whole(holds.view_of(), p_root, 50, 1000)
+    let ranged_root = badk_session.eval_budget_usage_ranged(holds.view_of(), p_root, 50, 1000)
+    assert whole_root == ranged_root
+    assert ranged_root == (1300, 450)
+}
+
+test "durability_gate_cli_env_parsing_reports_and_service_seams" {
+    let env: Map<str, str> = Map.new()
+    env.insert("ADK_GATE_ROLE", "payment-worker")
+    let backend = badk_runner.GateBackend.in_memory("gate-mem")
+    backend.apply_to_env(mut env)
+    env.insert("ADK_GATE_QUEUE", "payments")
+    env.insert("ADK_GATE_RUN", "run-7")
+    env.insert("ADK_GATE_WORKER", "w-1")
+    env.insert("ADK_GATE_AFTER_CHARGE", "wait:sig-go")
+    env.insert("ADK_GATE_LEASE_MS", "2500")
+    env.insert("ADK_GATE_STALL_REACHED", "r")
+    env.insert("ADK_GATE_STALL_RESUME", "s")
+
+    let parsed = badk_runner.parse_gate_process_env(env)?
+    assert parsed.role == .PaymentWorker
+    assert parsed.backend.kind == .InMemory
+    assert parsed.after_charge == .WaitFor { signal_key: "sig-go" }
+    assert parsed.lease_ms == 2500
+    assert parsed.stall_at_heartbeat
+
+    provide { badk_runner.InMemoryGateWorkerLayer } {
+        let rep = badk_runner.dispatch_gate_role(parsed)?
+        assert rep.exit_code == 0
+        assert rep.role == .PaymentWorker
+        assert rep.summary == "payment-worker:w-1:payments"
+    }
+
+    // WriteRecord line roundtrip & scheduler report codec.
+    let wr = badk_runner.GateWriteRecord { at_ms: 12345, op: "heartbeat", epoch: 2, outcome: badk_core.RUN_STALE_EPOCH_CODE.clone() }
+    assert badk_runner.GateWriteRecord.parse_line(wr.format_line())? == wr
+
+    let sched_line = badk_runner.format_scheduler_report(badk_runner.SchedulerTickStats { ticks: 10, enqueued: 4, existing: 1, lost_race: 2 })
+    let sched_map = badk_runner.parse_scheduler_report(sched_line)?
+    assert sched_map.get_cloned("ticks") == .Some(10)
+    assert sched_map.get_cloned("enqueued") == .Some(4)
+    assert sched_map.get_cloned("existing") == .Some(1)
+    assert sched_map.get_cloned("lost") == .Some(2)
+
+    // DurabilityGateBackendService in-memory layer roundtrip.
+    let stores_m = std.sync.Shared.new_mutex(badk_runner.GateStores.new_at(badk_core.UtcTimestamp.from_millis(GATE_START_MS)))
+    defer std.sync.Shared.release_mutex(move stores_m)
+    provide { badk_runner.DurabilityGateBackendService.InMemory(stores_m) } {
+        assert badk_runner.DurabilityGateBackendService.backend_kind() == .InMemory
+        let enq = badk_runner.DurabilityGateBackendService.enqueue_run(
+            badk_core.NewRun.new(
+                "q-svc",
+                badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "billing"),
+                badk_core.JsonValue.from_str("hi"),
+            ),
+        )?
+        let .Some(rec) = enq.record() else { assert false; return }
+        let .Some(claimed) = badk_runner.DurabilityGateBackendService.claim_run("q-svc", "w-svc", 2000)? else { assert false; return }
+        assert claimed.record.run_id == rec.run_id
+        assert claimed.epoch == 1
+        let done = badk_runner.DurabilityGateBackendService.finish_run(rec.run_id, 1, .Completed { result: badk_core.JsonValue.from_str("ok") })?
+        assert done.state == .Completed
+    }
+}
+
+priv fn try_claim_shared(
+    runs_m: std.sync.Shared<std.sync.Mutex<badk_core.InMemoryRunStore>>,
+    wname: str,
+) -> bool {
+    let res: Result<Option<badk_core.ClaimedRun>, badk_core.AdkError> = runs_m.with_mutex { mut r =>
+        try r.claim("race-q", wname, 2000)
+    }
+    match res {
+        .Ok(.Some(_)) => true
+        _ => false
+    }
+}
+
+priv fn try_advance_shared(
+    scheds_m: std.sync.Shared<std.sync.Mutex<badk_core.InMemoryScheduleStore>>,
+    rev: u64,
+) -> bool {
+    let res: Result<bool, badk_core.AdkError> = scheds_m.with_mutex { mut s =>
+        try s.advance("gate-race-1", rev, .None)
+    }
+    match res {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+test "durability_concurrent_pool_tasks_fenced_claim_and_schedule_cas_single_winner" {
+    let start = badk_core.UtcTimestamp.from_millis(GATE_START_MS)
+    let runs_init = badk_core.InMemoryRunStore.at(start)
+    let _ = runs_init.enqueue(
+        badk_core.NewRun.new(
+            "race-q",
+            badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "billing"),
+            badk_core.JsonValue.from_str("pay"),
+        ),
+    )?
+    let runs_sh = std.sync.Shared.new_mutex(move runs_init)
+    defer std.sync.Shared.release_mutex(move runs_sh)
+
+    let scheds_init = badk_core.InMemoryScheduleStore.new()
+    let sched = badk_core.Schedule.new(
+        "gate-race-1",
+        .At { at: start },
+        badk_core.NewRun.new(
+            "fired/gate-race-1",
+            badk_core.RunTarget.new(badk_runner.GATE_APP, badk_runner.GATE_USER, "probe"),
+            badk_core.JsonValue.empty_object(),
+        ),
+        .FireOnce,
+    ).with_next_fire_at(start)
+    let stored = scheds_init.upsert(move sched)?
+    let scheds_sh = std.sync.Shared.new_mutex(move scheds_init)
+    defer std.sync.Shared.release_mutex(move scheds_sh)
+
+    let wins = std.sync.Atomic.new(0u64)
+    let sched_wins = std.sync.Atomic.new(0u64)
+    let job_ch: std.sync.Channel<(str, u64)> = std.sync.Channel.new(8)
+    let j: u64 = 0
+    while j < 8 {
+        let _ = job_ch.try_send(("worker-${j}", stored.revision))
+        j += 1
+    }
+
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            let i: u64 = 0
+            while i < 8 {
+                let t = fork {
+                    let r_handle = runs_sh.share()
+                    let s_handle = scheds_sh.share()
+                    if (try job_ch.recv()).ok() is .Some(job) {
+                        let (wname, rev) = job
+                        if try_claim_shared(r_handle, wname) {
+                            let _ = wins.fetch_add(1, .SeqCst)
+                        }
+                        if try_advance_shared(s_handle, rev) {
+                            let _ = sched_wins.fetch_add(1, .SeqCst)
+                        }
+                    }
+                    std.sync.Shared.release_mutex(move r_handle)
+                    std.sync.Shared.release_mutex(move s_handle)
+                }
+                tasks.push_linear(move t)
+                i += 1
+            }
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+    }
+
+    job_ch.release()
+    assert wins.load(.SeqCst) == 1
+    assert sched_wins.load(.SeqCst) == 1
+}

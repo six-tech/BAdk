@@ -1,0 +1,946 @@
+/// Managed session state stores, durability guarantees, file store, and session-service store (`caps: []`).
+namespace badk_managed
+
+/// What a store guarantees about state after the writing process ends.
+@derive(Copy, Eq, Hash)
+pub enum Durability {
+    /// State lives only in this process; a crash loses everything the store held.
+    ProcessLocal
+    /// State is written to a backing store before the write is acknowledged.
+    CrashDurable
+}
+
+/// Returns `true` if state written to this store outlives the process that wrote it.
+pub fn Durability.survives_process_loss(me: Durability) -> bool {
+    me == .CrashDurable
+}
+
+/// Who a session belongs to and the agent it runs, stored for rebuilding the session.
+///
+/// The API key of an OpenAI-compatible model reference is cleared on creation so secrets
+/// are never written to disk or session stores.
+@derive(Eq)
+pub struct SessionRecord {
+    /// The app the session belongs to.
+    pub app_name: str
+    /// The user the session belongs to.
+    pub user_id: str
+    /// The agent definition, with compatible API keys cleared.
+    pub agent: ManagedAgentDef
+}
+
+/// Records `agent` for `app_name` / `user_id`, clearing any `ModelConfig.Compatible.api_key`.
+pub fn SessionRecord.new(app_name: view str, user_id: view str, move agent: ManagedAgentDef) -> SessionRecord {
+    let sanitized_model: ModelRef = match agent.model {
+        .Structured { provider, model: .Compatible { model, base_url, .. }, speed } => {
+            .Structured { provider, model: .Compatible { model, base_url, api_key: "" }, speed }
+        }
+        other => other
+    }
+    agent.model = sanitized_model
+    SessionRecord {
+        app_name: app_name.to_owned()
+        user_id: user_id.to_owned()
+        agent
+    }
+}
+
+/// Encodes `SessionRecord` into wire JSON.
+pub fn SessionRecord.to_json_value(me: SessionRecord) -> badk_core.JsonValue {
+    badk_core.JsonValue.from_entries(
+        ["app_name", "user_id", "agent"],
+        [
+            badk_core.JsonValue.from_str(me.app_name),
+            badk_core.JsonValue.from_str(me.user_id),
+            me.agent.to_json_value(),
+        ],
+    )
+}
+
+/// Decodes `SessionRecord` from wire JSON.
+pub fn SessionRecord.from_json_value(v: badk_core.JsonValue) -> SessionRecord fails { RuntimeError } {
+    let .Some(av) = v.get_cloned("app_name") else { fail RuntimeError.invalid_request("SessionRecord missing 'app_name'") }
+    let .Some(uv) = v.get_cloned("user_id") else { fail RuntimeError.invalid_request("SessionRecord missing 'user_id'") }
+    let .Some(agv) = v.get_cloned("agent") else { fail RuntimeError.invalid_request("SessionRecord missing 'agent'") }
+    let .Some(app_name) = av.as_str() else { fail RuntimeError.invalid_request("SessionRecord 'app_name' must be string") }
+    let .Some(user_id) = uv.as_str() else { fail RuntimeError.invalid_request("SessionRecord 'user_id' must be string") }
+    let agent = ManagedAgentDef.from_json_value(agv)?
+    SessionRecord { app_name, user_id, agent }
+}
+
+/// What a `StoredPendingAction` waits for.
+@derive(Copy, Eq, Hash)
+pub enum PendingKind {
+    /// The client executes a custom tool and sends `user.custom_tool_result`.
+    CustomTool
+    /// The client allows or denies a tool call with `user.tool_confirmation`.
+    Confirmation
+}
+
+/// Returns the snake_case wire string for `PendingKind`.
+pub fn PendingKind.as_str_view(me: PendingKind) -> view str {
+    match me {
+        .CustomTool => "custom_tool"
+        .Confirmation => "confirmation"
+    }
+}
+
+/// Parses a snake_case wire string into `PendingKind`.
+pub fn PendingKind.from_str(raw: view str) -> Option<PendingKind> {
+    match raw {
+        "custom_tool" => .Some(.CustomTool)
+        "confirmation" => .Some(.Confirmation)
+        _ => .None
+    }
+}
+
+/// A tool call the session waits on the client for, persisted in `ManagedSessionState`.
+@derive(Eq)
+pub struct StoredPendingAction {
+    /// The ID the client answers with: `custom_tool_use_id` or `tool_use_id`.
+    pub id: str
+    /// What the action waits for.
+    pub kind: PendingKind
+    /// The tool called.
+    pub tool_name: str
+    /// The model's call ID, when assigned.
+    pub function_call_id: Option<str>
+    /// The key the client's answer is recorded under in the decision store.
+    pub decision_key: str
+    /// The call's arguments.
+    pub input: badk_core.JsonValue
+    /// When the action expires (Unix ms); `None` waits until answered.
+    pub expires_at_ms: Option<i64>
+    /// A custom tool result already taken from the decision store, held until all actions complete.
+    pub resolution: Option<badk_core.JsonValue>
+}
+
+/// Encodes `StoredPendingAction` into wire JSON.
+pub fn StoredPendingAction.to_json_value(me: StoredPendingAction) -> badk_core.JsonValue {
+    let keys: Vec<str> = ["id", "kind", "tool_name"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(me.id),
+        badk_core.JsonValue.from_str(me.kind.as_str_view()),
+        badk_core.JsonValue.from_str(me.tool_name),
+    ]
+    if me.function_call_id is .Some(fcid) {
+        keys.push("function_call_id")
+        vals.push(badk_core.JsonValue.from_str(fcid))
+    }
+    keys.push("decision_key")
+    vals.push(badk_core.JsonValue.from_str(me.decision_key))
+    keys.push("input")
+    vals.push(me.input.clone())
+    if me.expires_at_ms is .Some(exp) {
+        keys.push("expires_at_ms")
+        vals.push(badk_core.JsonValue.from_i64(exp))
+    }
+    if me.resolution is .Some(res) {
+        keys.push("resolution")
+        vals.push(res.clone())
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes `StoredPendingAction` from wire JSON.
+pub fn StoredPendingAction.from_json_value(v: badk_core.JsonValue) -> StoredPendingAction fails { RuntimeError } {
+    let .Some(idv) = v.get_cloned("id") else { fail RuntimeError.invalid_request("StoredPendingAction missing 'id'") }
+    let .Some(kv) = v.get_cloned("kind") else { fail RuntimeError.invalid_request("StoredPendingAction missing 'kind'") }
+    let .Some(tnv) = v.get_cloned("tool_name") else { fail RuntimeError.invalid_request("StoredPendingAction missing 'tool_name'") }
+    let .Some(dkv) = v.get_cloned("decision_key") else { fail RuntimeError.invalid_request("StoredPendingAction missing 'decision_key'") }
+    let .Some(id) = idv.as_str() else { fail RuntimeError.invalid_request("StoredPendingAction 'id' must be string") }
+    let .Some(kraw) = kv.as_str_view() else { fail RuntimeError.invalid_request("StoredPendingAction 'kind' must be string") }
+    let .Some(kind) = PendingKind.from_str(kraw) else { fail RuntimeError.invalid_request("unknown PendingKind '${kraw}'") }
+    let .Some(tool_name) = tnv.as_str() else { fail RuntimeError.invalid_request("StoredPendingAction 'tool_name' must be string") }
+    let .Some(decision_key) = dkv.as_str() else { fail RuntimeError.invalid_request("StoredPendingAction 'decision_key' must be string") }
+    let function_call_id: Option<str> = match v.get_cloned("function_call_id") {
+        .Some(fv) => if fv.is_null() { .None } else { fv.as_str() }
+        .None => .None
+    }
+    let input = v.get_cloned("input") ?? badk_core.JsonValue.null()
+    let expires_at_ms: Option<i64> = match v.get_cloned("expires_at_ms") {
+        .Some(ev) => if ev.is_null() { .None } else { ev.as_i64() }
+        .None => .None
+    }
+    let resolution: Option<badk_core.JsonValue> = match v.get_cloned("resolution") {
+        .Some(rv) => if rv.is_null() { .None } else { .Some(rv) }
+        .None => .None
+    }
+    StoredPendingAction { id, kind, tool_name, function_call_id, decision_key, input, expires_at_ms, resolution }
+}
+
+/// A snapshot of one managed session's state.
+@derive(Eq)
+pub struct ManagedSessionState {
+    /// Events recorded for the session, in order.
+    pub events: Vec<SessionEvent>
+    /// Sequence position, parked tool calls, and lifecycle status.
+    pub run_state: RunState
+    /// The owner and agent definition another process rebuilds the session from.
+    pub record: Option<SessionRecord>
+    /// Tool calls waiting on the client: custom tool results and confirmations.
+    pub pending: Vec<StoredPendingAction>
+    /// The durable run parked on `pending`, if any.
+    pub durable_run_id: Option<str>
+}
+
+/// Creates a snapshot with `events` and `run_state` and nothing else.
+pub fn ManagedSessionState.new(move events: Vec<SessionEvent>, move run_state: RunState) -> ManagedSessionState {
+    ManagedSessionState {
+        events
+        run_state
+        record: .None
+        pending: []
+        durable_run_id: .None
+    }
+}
+
+/// Encodes `ManagedSessionState` into wire JSON.
+pub fn ManagedSessionState.to_json_value(me: ManagedSessionState) -> badk_core.JsonValue {
+    let ev_arr: Vec<badk_core.JsonValue> = Vec.with_capacity(me.events.len())
+    for ev in me.events {
+        ev_arr.push(ev.to_json_value())
+    }
+    let keys: Vec<str> = ["events", "run_state"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_list(move ev_arr),
+        me.run_state.to_json_value(),
+    ]
+    if me.record is .Some(rec) {
+        keys.push("record")
+        vals.push(rec.to_json_value())
+    }
+    if !me.pending.is_empty() {
+        let p_arr: Vec<badk_core.JsonValue> = Vec.with_capacity(me.pending.len())
+        for p in me.pending {
+            p_arr.push(p.to_json_value())
+        }
+        keys.push("pending")
+        vals.push(badk_core.JsonValue.from_list(move p_arr))
+    }
+    if me.durable_run_id is .Some(rid) {
+        keys.push("durable_run_id")
+        vals.push(badk_core.JsonValue.from_str(rid))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+/// Decodes `ManagedSessionState` from wire JSON.
+pub fn ManagedSessionState.from_json_value(v: badk_core.JsonValue) -> ManagedSessionState fails { RuntimeError } {
+    let events: Vec<SessionEvent> = []
+    if v.get_cloned("events") is .Some(evv) {
+        if evv.is_array() {
+            let i: u64 = 0
+            while i < evv.len() {
+                if evv.at_cloned(i) is .Some(item) {
+                    events.push(SessionEvent.from_json_value(item)?)
+                }
+                i += 1
+            }
+        }
+    }
+    let .Some(rsv) = v.get_cloned("run_state") else {
+        fail RuntimeError.invalid_request("ManagedSessionState missing 'run_state'")
+    }
+    let run_state = RunState.from_json_value(rsv)?
+    let record: Option<SessionRecord> = match v.get_cloned("record") {
+        .Some(rv) => if rv.is_null() { .None } else { .Some(SessionRecord.from_json_value(rv)?) }
+        .None => .None
+    }
+    let pending: Vec<StoredPendingAction> = []
+    if v.get_cloned("pending") is .Some(pv) {
+        if pv.is_array() {
+            let i: u64 = 0
+            while i < pv.len() {
+                if pv.at_cloned(i) is .Some(item) {
+                    pending.push(StoredPendingAction.from_json_value(item)?)
+                }
+                i += 1
+            }
+        }
+    }
+    let durable_run_id: Option<str> = match v.get_cloned("durable_run_id") {
+        .Some(dv) => if dv.is_null() { .None } else { dv.as_str() }
+        .None => .None
+    }
+    ManagedSessionState { events, run_state, record, pending, durable_run_id }
+}
+
+/// Encodes `ManagedSessionState` to compact JSON text.
+pub fn ManagedSessionState.to_json_str(me: ManagedSessionState) -> str {
+    me.to_json_value().encode()
+}
+
+/// Decodes `ManagedSessionState` from compact JSON text.
+pub fn ManagedSessionState.from_json_str(text: view str) -> ManagedSessionState fails { RuntimeError } {
+    let v = try { badk_core.JsonValue.parse(text)? } catch { std.json.Bad { .. } => fail RuntimeError.checkpoint_failed("could not decode session state: invalid JSON") }
+    try {
+        ManagedSessionState.from_json_value(v)?
+    } catch {
+        err => fail RuntimeError.checkpoint_failed("could not decode session state: ${err.to_str()}")
+    }
+}
+
+// ─── Service Seams (pure caps: []) ──────────────────────────────────────────
+
+/// Swappable storage seam for managed session state.
+pub shareable service ManagedStateStoreService {
+    fn durability() -> Durability
+    fn save(session_id: str, state: ManagedSessionState) fails { RuntimeError }
+    fn load(session_id: str) -> Option<ManagedSessionState> fails { RuntimeError }
+    fn delete(session_id: str) fails { RuntimeError }
+    fn session_ids() -> Vec<str> fails { RuntimeError }
+}
+
+/// Swappable filesystem seam keeping `FileManagedStateStore` and `BuiltinTools` pure (`caps: []`).
+pub shareable service ManagedFsService {
+    fn create_dir_all(path: str) fails { RuntimeError }
+    fn write_text_atomic(target_path: str, tmp_path: str, content: str) fails { RuntimeError }
+    fn read_text(path: str) -> Option<str> fails { RuntimeError }
+    fn remove_file(path: str) fails { RuntimeError }
+    fn list_dir_names(dir_path: str) -> Vec<str> fails { RuntimeError }
+}
+
+// ─── InMemoryManagedStateStore ──────────────────────────────────────────────
+
+/// Process-local in-memory managed state store.
+@derive(Eq)
+pub struct InMemoryManagedStateStore {
+    priv sessions: Map<str, ManagedSessionState>
+}
+
+/// Creates an empty `InMemoryManagedStateStore`.
+pub fn InMemoryManagedStateStore.new() -> InMemoryManagedStateStore {
+    InMemoryManagedStateStore { sessions: Map.new() }
+}
+
+/// Reports `Durability.ProcessLocal`.
+pub fn InMemoryManagedStateStore.durability(me: InMemoryManagedStateStore) -> Durability {
+    let _ = me
+    .ProcessLocal
+}
+
+/// Saves `state` for `session_id`, replacing any previous snapshot.
+pub fn InMemoryManagedStateStore.save(mut me: InMemoryManagedStateStore, session_id: view str, move state: ManagedSessionState) {
+    me.sessions.insert(session_id.to_owned(), move state)
+}
+
+/// Loads the recorded state for `session_id`, or `None`.
+pub fn InMemoryManagedStateStore.load(me: InMemoryManagedStateStore, session_id: view str) -> Option<ManagedSessionState> {
+    me.sessions.get_cloned(session_id.to_owned())
+}
+
+/// Deletes `session_id` idempotently.
+pub fn InMemoryManagedStateStore.delete(mut me: InMemoryManagedStateStore, session_id: view str) {
+    let _ = me.sessions.remove(session_id.to_owned())
+}
+
+/// Returns sorted session IDs stored in memory.
+pub fn InMemoryManagedStateStore.session_ids(me: InMemoryManagedStateStore) -> Vec<str> {
+    let out: Vec<str> = []
+    let ks = me.sessions.keys_view()
+    let i: u64 = 0
+    while i < ks.len {
+        out.push(ks[i].clone())
+        i += 1
+    }
+    out.sort_by { a, b => cmp_str_managed(a, b) }
+    out
+}
+
+/// Shared handle to an `InMemoryManagedStateStore` usable across runtime instances / replicas.
+pub linear struct SharedManagedStateStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<InMemoryManagedStateStore>>
+    priv durability_kind: Durability
+}
+
+/// Creates a new shared in-memory state store (`Durability.ProcessLocal`).
+pub fn SharedManagedStateStore.new() -> SharedManagedStateStore {
+    SharedManagedStateStore {
+        inner: std.sync.Shared.new_mutex(InMemoryManagedStateStore.new())
+        durability_kind: .ProcessLocal
+    }
+}
+
+/// Creates a shared state store with an explicit durability declaration (e.g. simulating durable storage).
+pub fn SharedManagedStateStore.with_durability(durability: Durability) -> SharedManagedStateStore {
+    SharedManagedStateStore {
+        inner: std.sync.Shared.new_mutex(InMemoryManagedStateStore.new())
+        durability_kind: durability
+    }
+}
+
+/// Clones the shared handle so multiple runtime instances share the same state store.
+pub fn SharedManagedStateStore.share(me: SharedManagedStateStore) -> SharedManagedStateStore {
+    SharedManagedStateStore {
+        inner: me.inner.share()
+        durability_kind: me.durability_kind
+    }
+}
+
+/// Reports the store's durability guarantee.
+pub fn SharedManagedStateStore.durability(me: SharedManagedStateStore) -> Durability {
+    me.durability_kind
+}
+
+/// Saves `state` for `session_id`.
+pub fn SharedManagedStateStore.save(me: SharedManagedStateStore, session_id: view str, state: ManagedSessionState) {
+    let sid = session_id.to_owned()
+    let st = state.clone()
+    me.inner.with_mutex { mut s =>
+        s.save(sid, st.clone())
+    }
+}
+
+/// Loads `session_id`, or `None`.
+pub fn SharedManagedStateStore.load(me: SharedManagedStateStore, session_id: view str) -> Option<ManagedSessionState> {
+    let sid = session_id.to_owned()
+    me.inner.with_mutex { mut s =>
+        s.load(sid)
+    }
+}
+
+/// Deletes `session_id` idempotently.
+pub fn SharedManagedStateStore.delete(me: SharedManagedStateStore, session_id: view str) {
+    let sid = session_id.to_owned()
+    me.inner.with_mutex { mut s =>
+        s.delete(sid)
+    }
+}
+
+/// Lists all stored session IDs in sorted order.
+pub fn SharedManagedStateStore.session_ids(me: SharedManagedStateStore) -> Vec<str> {
+    me.inner.with_mutex { mut s =>
+        s.session_ids()
+    }
+}
+
+/// Releases this shared state store handle.
+pub fn SharedManagedStateStore.release(move me: SharedManagedStateStore) {
+    let SharedManagedStateStore { inner, .. } = me
+    std.sync.Shared.release_mutex(move inner)
+}
+
+// ─── FileManagedStateStore ──────────────────────────────────────────────────
+
+/// Records each session as one atomic JSON file under a root directory (`Durability.CrashDurable`).
+///
+/// Uses `ManagedFsService` so `badk_managed` remains `caps: []` pure while supporting real
+/// OS filesystem persistence in host layers and tests.
+@derive(Eq)
+pub struct FileManagedStateStore {
+    pub root: str
+}
+
+/// Creates a `FileManagedStateStore` rooted at `root`.
+pub fn FileManagedStateStore.new(root: view str) -> FileManagedStateStore {
+    FileManagedStateStore { root: root.to_owned() }
+}
+
+/// Reports `Durability.CrashDurable`.
+pub fn FileManagedStateStore.durability(me: FileManagedStateStore) -> Durability {
+    let _ = me
+    .CrashDurable
+}
+
+/// Escapes `session_id` so path separators or `..` can never escape the store root.
+pub fn FileManagedStateStore.safe_filename(session_id: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(session_id.len() + 5)
+    let i: u64 = 0
+    while i < session_id.len() {
+        let b = session_id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+        i += 1
+    }
+    out.push_str(".json")
+    out.to_str() ?? "session.json"
+}
+
+/// Computes the target `.json` path for `session_id` inside `root`.
+pub fn FileManagedStateStore.path_for(me: FileManagedStateStore, session_id: view str) -> str {
+    std.path.join(me.root, FileManagedStateStore.safe_filename(session_id))
+}
+
+/// Computes the `.json.tmp` staging path for atomic rename writes.
+pub fn FileManagedStateStore.tmp_path_for(me: FileManagedStateStore, session_id: view str) -> str {
+    "${me.path_for(session_id)}.tmp"
+}
+
+/// Atomically writes `state` for `session_id` via `ManagedFsService`.
+pub fn FileManagedStateStore.save(
+    me: FileManagedStateStore,
+    session_id: view str,
+    state: ManagedSessionState,
+) -> () needs { ManagedFsService } fails { RuntimeError } {
+    ManagedFsService.create_dir_all(me.root)?
+    let target = me.path_for(session_id)
+    let tmp = me.tmp_path_for(session_id)
+    let text = state.to_json_str()
+    ManagedFsService.write_text_atomic(target, tmp, text)?
+}
+
+/// Loads `session_id` via `ManagedFsService`, returning `None` if absent.
+pub fn FileManagedStateStore.load(
+    me: FileManagedStateStore,
+    session_id: view str,
+) -> Option<ManagedSessionState> needs { ManagedFsService } fails { RuntimeError } {
+    let target = me.path_for(session_id)
+    match ManagedFsService.read_text(target)? {
+        .Some(text) => .Some(ManagedSessionState.from_json_str(text)?)
+        .None => .None
+    }
+}
+
+/// Deletes `session_id` idempotently via `ManagedFsService`.
+pub fn FileManagedStateStore.delete(
+    me: FileManagedStateStore,
+    session_id: view str,
+) -> () needs { ManagedFsService } fails { RuntimeError } {
+    ManagedFsService.remove_file(me.path_for(session_id))?
+}
+
+/// Lists all `.json` session IDs (ignoring `.json.tmp`) in sorted order.
+pub fn FileManagedStateStore.session_ids(
+    me: FileManagedStateStore,
+) -> Vec<str> needs { ManagedFsService } fails { RuntimeError } {
+    let names = ManagedFsService.list_dir_names(me.root)?
+    let ids: Vec<str> = []
+    for name in names {
+        if name.ends_with(".json") {
+            let cut = name.len() - 5
+            let base: view str = name[0..cut]
+            ids.push(base.to_owned())
+        }
+    }
+    ids.sort_by { a, b => cmp_str_managed(a, b) }
+    ids
+}
+
+// ─── Conversation Store & SessionServiceStateStore ──────────────────────────
+
+/// Default app name companion sessions are created under in `SessionServiceStateStore`.
+pub const DEFAULT_STATE_APP_NAME: str = "adk-managed"
+/// Default user ID companion sessions are created under in `SessionServiceStateStore`.
+pub const DEFAULT_STATE_USER_ID: str = "managed-state"
+/// State key holding everything in a snapshot except its events.
+priv const SNAPSHOT_KEY: str = "managed_snapshot"
+/// Prefix of state keys holding one session event each, by zero-padded position.
+priv const EVENT_KEY_PREFIX: str = "managed_event_"
+
+/// One conversation session stored in `ManagedConversationStore`.
+@derive(Eq)
+pub struct ConversationSession {
+    pub app_name: str
+    pub user_id: str
+    pub session_id: str
+    pub state: Map<str, badk_core.JsonValue>
+    pub events: Vec<ConversationEvent>
+}
+
+/// A persisted conversation event (user message, model response, tool result, or state delta).
+@derive(Eq)
+pub struct ConversationEvent {
+    pub id: str
+    pub invocation_id: str
+    pub author: str
+    pub content: Option<badk_core.Content>
+    pub state_delta: Map<str, badk_core.JsonValue>
+}
+
+/// Pure in-memory conversation store implementing scoped `(app_name, user_id, session_id)` storage.
+@derive(Eq)
+pub struct ManagedConversationStore {
+    priv sessions: Map<str, ConversationSession>
+}
+
+/// Creates an empty `ManagedConversationStore`.
+pub fn ManagedConversationStore.new() -> ManagedConversationStore {
+    ManagedConversationStore { sessions: Map.new() }
+}
+
+priv fn conv_key(app_name: view str, user_id: view str, session_id: view str) -> str {
+    "${app_name}\u{001f}${user_id}\u{001f}${session_id}"
+}
+
+/// Creates a new conversation session; fails with `Conflict` if it already exists.
+pub fn ManagedConversationStore.create(
+    mut me: ManagedConversationStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    move initial_state: Map<str, badk_core.JsonValue>,
+) -> ConversationSession fails { RuntimeError } {
+    let key = conv_key(app_name, user_id, session_id)
+    if me.sessions.contains(key.clone()) {
+        fail RuntimeError.conflict("session '${session_id}' already exists")
+    }
+    let sess = ConversationSession {
+        app_name: app_name.to_owned()
+        user_id: user_id.to_owned()
+        session_id: session_id.to_owned()
+        state: initial_state
+        events: []
+    }
+    me.sessions.insert(move key, sess.clone())
+    sess
+}
+
+/// Gets a conversation session under `(app_name, user_id, session_id)`, or `None`.
+pub fn ManagedConversationStore.get(
+    me: ManagedConversationStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+) -> Option<ConversationSession> {
+    me.sessions.get_cloned(conv_key(app_name, user_id, session_id))
+}
+
+/// Appends `event` and merges `event.state_delta` into the session's state map.
+pub fn ManagedConversationStore.append_event(
+    mut me: ManagedConversationStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    move event: ConversationEvent,
+) -> () fails { RuntimeError } {
+    let key = conv_key(app_name, user_id, session_id)
+    let sess = match me.sessions.remove(key.clone()) {
+        .Some(s) => s
+        .None => fail RuntimeError.not_found(session_id)
+    }
+    let ks = event.state_delta.keys_view()
+    let i: u64 = 0
+    while i < ks.len {
+        let dk = ks[i]
+        if event.state_delta.get_cloned(dk) is .Some(dv) {
+            sess.state.insert(dk.clone(), move dv)
+        }
+        i += 1
+    }
+    sess.events.push(move event)
+    me.sessions.insert(move key, move sess)
+}
+
+/// Deletes a conversation session under `(app_name, user_id, session_id)`; fails `NotFound` if absent.
+pub fn ManagedConversationStore.delete(
+    mut me: ManagedConversationStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+) -> () fails { RuntimeError } {
+    let key = conv_key(app_name, user_id, session_id)
+    if me.sessions.remove(key).is_none() {
+        fail RuntimeError.not_found(session_id)
+    }
+}
+
+/// Lists all session IDs under `(app_name, user_id)` in sorted order.
+pub fn ManagedConversationStore.list_ids(
+    me: ManagedConversationStore,
+    app_name: view str,
+    user_id: view str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let ks = me.sessions.keys_view()
+    let i: u64 = 0
+    while i < ks.len {
+        if me.sessions.get_view(ks[i]) is .Some(sess) {
+            if sess.app_name == app_name && sess.user_id == user_id {
+                out.push(sess.session_id.clone())
+            }
+        }
+        i += 1
+    }
+    out.sort_by { a, b => cmp_str_managed(a, b) }
+    out
+}
+
+/// Shared handle to a `ManagedConversationStore` usable across runtime instances.
+pub linear struct SharedConversationStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<ManagedConversationStore>>
+}
+
+/// Creates a new shared conversation store.
+pub fn SharedConversationStore.new() -> SharedConversationStore {
+    SharedConversationStore { inner: std.sync.Shared.new_mutex(ManagedConversationStore.new()) }
+}
+
+/// Clones the shared conversation store handle.
+pub fn SharedConversationStore.share(me: SharedConversationStore) -> SharedConversationStore {
+    SharedConversationStore { inner: me.inner.share() }
+}
+
+/// Creates a conversation session.
+pub fn SharedConversationStore.create(
+    me: SharedConversationStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    initial_state: Map<str, badk_core.JsonValue>,
+) -> ConversationSession fails { RuntimeError } {
+    let a = app_name.to_owned()
+    let u = user_id.to_owned()
+    let s = session_id.to_owned()
+    let st = initial_state.clone()
+    let res: Result<ConversationSession, RuntimeError> = me.inner.with_mutex { mut store =>
+        try store.create(a, u, s, st.clone())
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Gets a conversation session, or `None`.
+pub fn SharedConversationStore.get(
+    me: SharedConversationStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+) -> Option<ConversationSession> {
+    let a = app_name.to_owned()
+    let u = user_id.to_owned()
+    let s = session_id.to_owned()
+    me.inner.with_mutex { mut store =>
+        store.get(a, u, s)
+    }
+}
+
+/// Appends an event and merges its state delta.
+pub fn SharedConversationStore.append_event(
+    me: SharedConversationStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+    event: ConversationEvent,
+) -> () fails { RuntimeError } {
+    let a = app_name.to_owned()
+    let u = user_id.to_owned()
+    let s = session_id.to_owned()
+    let ev = event.clone()
+    let res: Result<(), RuntimeError> = me.inner.with_mutex { mut store =>
+        try store.append_event(a, u, s, ev.clone())
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Deletes a conversation session.
+pub fn SharedConversationStore.delete(
+    me: SharedConversationStore,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+) -> () fails { RuntimeError } {
+    let a = app_name.to_owned()
+    let u = user_id.to_owned()
+    let s = session_id.to_owned()
+    let res: Result<(), RuntimeError> = me.inner.with_mutex { mut store =>
+        try store.delete(a, u, s)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Lists session IDs under `(app_name, user_id)` in sorted order.
+pub fn SharedConversationStore.list_ids(
+    me: SharedConversationStore,
+    app_name: view str,
+    user_id: view str,
+) -> Vec<str> {
+    let a = app_name.to_owned()
+    let u = user_id.to_owned()
+    me.inner.with_mutex { mut store =>
+        store.list_ids(a, u)
+    }
+}
+
+/// Releases this shared conversation store handle.
+pub fn SharedConversationStore.release(move me: SharedConversationStore) {
+    let SharedConversationStore { inner } = me
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn format_event_key(index: u64) -> str {
+    let raw = "${index}"
+    let out = std.bytes.Bytes.with_capacity(EVENT_KEY_PREFIX.len() + 12)
+    out.push_str(EVENT_KEY_PREFIX)
+    let pad = if raw.len() < 12 { 12 - raw.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_str(raw)
+    out.to_str() ?? "${EVENT_KEY_PREFIX}${raw}"
+}
+
+/// Records managed session state in a `SharedConversationStore` using incremental event deltas.
+///
+/// Each save appends only the events added since the previous save (`managed_event_000000000000`, ...)
+/// plus the control snapshot (`managed_snapshot`), keeping write amplification O(delta) instead of O(N^2).
+pub linear struct SessionServiceStateStore {
+    priv service: SharedConversationStore
+    priv durability_kind: Durability
+    priv app_name: str
+    priv user_id: str
+    priv written: Map<str, u64>
+    priv seq_counter: u64
+}
+
+/// Creates a `SessionServiceStateStore` over `service` with declared `durability`.
+pub fn SessionServiceStateStore.new(move service: SharedConversationStore, durability: Durability) -> SessionServiceStateStore {
+    SessionServiceStateStore {
+        service
+        durability_kind: durability
+        app_name: DEFAULT_STATE_APP_NAME
+        user_id: DEFAULT_STATE_USER_ID
+        written: Map.new()
+        seq_counter: 0
+    }
+}
+
+/// Overrides the companion session namespace (`app_name` / `user_id`).
+pub fn SessionServiceStateStore.with_namespace(
+    move me: SessionServiceStateStore,
+    app_name: view str,
+    user_id: view str,
+) -> SessionServiceStateStore {
+    me.app_name = app_name.to_owned()
+    me.user_id = user_id.to_owned()
+    me
+}
+
+/// Reports the durability guarantee supplied at construction.
+pub fn SessionServiceStateStore.durability(me: SessionServiceStateStore) -> Durability {
+    me.durability_kind
+}
+
+/// Saves `state` for `session_id`, writing only new events incrementally.
+pub fn SessionServiceStateStore.save(
+    mut me: SessionServiceStateStore,
+    session_id: view str,
+    move state: ManagedSessionState,
+) -> () fails { RuntimeError } {
+    let sid = session_id.to_owned()
+    let already: u64 = match me.written.get_cloned(sid.clone()) {
+        .Some(c) => c
+        .None => match me.service.get(me.app_name, me.user_id, session_id) {
+            .Some(sess) => {
+                let cnt: u64 = 0
+                let ks = sess.state.keys_view()
+                let i: u64 = 0
+                while i < ks.len {
+                    if ks[i].starts_with(EVENT_KEY_PREFIX) {
+                        cnt += 1
+                    }
+                    i += 1
+                }
+                cnt
+            }
+            .None => {
+                let _ = try {
+                    let _ = me.service.create(me.app_name, me.user_id, session_id, Map.new())?
+                    true
+                } catch {
+                    RuntimeError.Conflict { .. } => false
+                    other => fail RuntimeError.checkpoint_failed("could not create companion session: ${other.to_str()}")
+                }
+                0
+            }
+        }
+    }
+
+    let total = state.events.len()
+    let delta: Map<str, badk_core.JsonValue> = Map.new()
+    let i: u64 = already
+    while i < total {
+        let ev_json = state.events[i].to_json_value()
+        delta.insert(format_event_key(i), move ev_json)
+        i += 1
+    }
+    let header_snap = ManagedSessionState {
+        events: []
+        run_state: state.run_state
+        record: state.record
+        pending: state.pending
+        durable_run_id: state.durable_run_id
+    }
+    delta.insert(SNAPSHOT_KEY.clone(), header_snap.to_json_value())
+    me.seq_counter += 1
+    let ev = ConversationEvent {
+        id: "managed-state-${me.seq_counter}"
+        invocation_id: "managed-state-${me.seq_counter}"
+        author: "adk-managed"
+        content: .None
+        state_delta: delta
+    }
+    me.service.append_event(me.app_name, me.user_id, session_id, ev)?
+    let next_written = if total > already { total } else { already }
+    me.written.insert(move sid, next_written)
+}
+
+/// Loads `session_id`, reconstructing the ordered event log from incremental delta keys.
+pub fn SessionServiceStateStore.load(
+    mut me: SessionServiceStateStore,
+    session_id: view str,
+) -> Option<ManagedSessionState> fails { RuntimeError } {
+    let .Some(sess) = me.service.get(me.app_name, me.user_id, session_id) else {
+        return .None
+    }
+    let .Some(snap_json) = sess.state.get_cloned(SNAPSHOT_KEY) else {
+        return .None
+    }
+    let loaded = ManagedSessionState.from_json_value(snap_json)?
+    let event_keys: Vec<str> = []
+    let ks = sess.state.keys_view()
+    let i: u64 = 0
+    while i < ks.len {
+        if ks[i].starts_with(EVENT_KEY_PREFIX) {
+            event_keys.push(ks[i].clone())
+        }
+        i += 1
+    }
+    event_keys.sort_by { a, b => cmp_str_managed(a, b) }
+    let events: Vec<SessionEvent> = Vec.with_capacity(event_keys.len())
+    for ek in event_keys {
+        if sess.state.get_cloned(ek) is .Some(ev_val) {
+            events.push(SessionEvent.from_json_value(ev_val)?)
+        }
+    }
+    let count = events.len()
+    loaded.events = events
+    me.written.insert(session_id.to_owned(), count)
+    .Some(loaded)
+}
+
+/// Deletes `session_id` idempotently.
+pub fn SessionServiceStateStore.delete(
+    mut me: SessionServiceStateStore,
+    session_id: view str,
+) -> () fails { RuntimeError } {
+    let _ = me.written.remove(session_id.to_owned())
+    if me.service.get(me.app_name, me.user_id, session_id).is_some() {
+        me.service.delete(me.app_name, me.user_id, session_id)?
+    }
+}
+
+/// Lists all companion session IDs in sorted order.
+pub fn SessionServiceStateStore.session_ids(me: SessionServiceStateStore) -> Vec<str> {
+    me.service.list_ids(me.app_name, me.user_id)
+}
+
+/// Releases the underlying shared conversation store handle.
+pub fn SessionServiceStateStore.release(move me: SessionServiceStateStore) {
+    let SessionServiceStateStore { service, .. } = me
+    service.release()
+}

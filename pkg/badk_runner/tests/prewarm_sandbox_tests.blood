@@ -1,0 +1,654 @@
+/// Comprehensive tests for `badk_runner` prewarming, archived-session enforcement,
+/// sandbox tool binding/execution, and `SandboxRunner` lifecycle & error-precedence contracts.
+namespace badk_runner_prewarm_sandbox_tests
+
+// ---------------------------------------------------------------------------
+// Prewarm & Archive Helpers
+// ---------------------------------------------------------------------------
+
+priv struct CountingPrewarmState {
+    priv calls: Vec<str>
+    priv step_ms: u64
+}
+
+priv fn counting_prewarm(st_m: std.sync.Shared<std.sync.Mutex<CountingPrewarmState>>, agent_name: str) -> u64 {
+    st_m.with_mutex { mut st =>
+        st.calls.push(agent_name.clone())
+        st.step_ms
+    }
+}
+
+layer CountingPrewarmLayer(st_m: std.sync.Shared<std.sync.Mutex<CountingPrewarmState>>): badk_runner.PrewarmAgentService {
+    fn prewarm_agent(agent_name: str) -> u64 fails { badk_core.AdkError } {
+        counting_prewarm(st_m, agent_name)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Archive & Prewarm Tests (archive_prewarm_tests.rs parity)
+// ---------------------------------------------------------------------------
+
+test "archived_session_takes_no_turn_or_recovery_until_unarchived" {
+    let sessions = badk_session.InMemorySessionService.new()
+    let _ = sessions.create(badk_session.CreateRequest.new("app", "ana", .Some("trip")))?
+    let id = badk_core.AdkIdentity.from_parts("app", "ana", "trip")?
+
+    // Turn 1 succeeds on active session.
+    let ev1 = badk_core.Event.with_id("turn-1", "inv-1")
+    ev1.author = "counting"
+    ev1.set_content(badk_core.Content.with_text(.Model, "done"))
+    sessions.append_event("trip", move ev1)?
+    let before = sessions.get(badk_session.GetRequest.new("app", "ana", "trip"))?.events_len()
+    assert before == 1
+
+    // Archive the session -> writes marker event (before + 1).
+    let _ = sessions.archive(id, .Some("done"))?
+    let sess_m = std.sync.Shared.new_mutex(sessions)
+    defer std.sync.Shared.release_mutex(move sess_m)
+    provide { badk_runner.PrewarmArchiveReader.InMemory(sess_m) } {
+        // Turn is refused with session.archived (Conflict).
+        let turn_res: Result<badk_session.SessionSnapshot, badk_core.AdkError> = try {
+            .Ok(badk_runner.guard_turn_for_archive(id)?)
+        } catch { e => .Err(e) }
+        match turn_res {
+            .Err(e) => {
+                assert e.code == "session.archived"
+                assert e.category == .Conflict
+            }
+            .Ok(_) => assert false
+        }
+
+        // Recovery of unanswered calls is also refused with session.archived.
+        let spec = badk_runner.CancelAuditSpec {
+            invocation_id: "inv-rec"
+            branch: ""
+            author: "counting"
+            reason: "recover"
+        }
+        let rec_res: Result<(u64, badk_core.HistoryLog), badk_core.AdkError> = try {
+            .Ok(badk_runner.recover_unanswered_calls_guarded(id, spec, 100)?)
+        } catch { e => .Err(e) }
+        match rec_res {
+            .Err(e) => assert e.code == "session.archived"
+            .Ok(_) => assert false
+        }
+    }
+
+    // Only the archive marker event was added, not a user turn.
+    let after_res: Result<u64, badk_core.AdkError> = sess_m.with_mutex { mut s =>
+        try { .Ok(s.get(badk_session.GetRequest.new("app", "ana", "trip"))?.events_len()) } catch { e => .Err(e) }
+    }
+    let after = match after_res {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+    assert after == before + 1
+
+    // Unarchive restores writability.
+    let unarch_res: Result<(), badk_core.AdkError> = sess_m.with_mutex { mut s =>
+        try { s.unarchive(id)?; .Ok(()) } catch { e => .Err(e) }
+    }
+    match unarch_res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+    provide { badk_runner.PrewarmArchiveReader.InMemory(sess_m) } {
+        let snap = badk_runner.guard_turn_for_archive(id)?
+        assert snap.id_view() == "trip"
+    }
+}
+
+test "prewarm_readies_agent_tree_reads_session_and_refuses_missing_or_archived" {
+    let sessions = badk_session.InMemorySessionService.new()
+    let _ = sessions.create(badk_session.CreateRequest.new("app", "ana", .Some("trip")))?
+    let sess_m = std.sync.Shared.new_mutex(sessions)
+    defer std.sync.Shared.release_mutex(move sess_m)
+    let pw_m = std.sync.Shared.new_mutex(CountingPrewarmState { calls: [], step_ms: 5 })
+    defer std.sync.Shared.release_mutex(move pw_m)
+
+    let app = try { badk_core.AppName.from_str("app")? } catch { e => fail e.to_adk_error() }
+    let uid = try { badk_core.UserId.from_str("ana")? } catch { e => fail e.to_adk_error() }
+    let sid = try { badk_core.SessionId.from_str("trip")? } catch { e => fail e.to_adk_error() }
+    let bad_sid = try { badk_core.SessionId.from_str("nope")? } catch { e => fail e.to_adk_error() }
+    let agents: Vec<str> = ["root", "child"]
+    let gov = badk_core.GovernanceControl.new()
+    let now = badk_core.UtcTimestamp.from_millis(1700000000000)
+
+    provide { CountingPrewarmLayer(pw_m), badk_runner.PrewarmArchiveReader.InMemory(sess_m) } {
+        let r1 = badk_runner.prewarm_runner(app, agents.view_of(), gov, badk_runner.Prewarm.new(), now)?
+        assert !r1.session_read
+        assert r1.agents_prewarmed == 2
+        assert r1.elapsed_ms == 10
+        assert r1.warm_until.millis == now.millis + 10 + badk_runner.WARM_FOR_MS.to_i64()
+
+        let r2 = badk_runner.prewarm_runner(
+            app,
+            agents.view_of(),
+            gov,
+            badk_runner.Prewarm.new().session(uid.clone(), sid.clone()),
+            now,
+        )?
+        assert r2.session_read
+        assert r2.warm_until.millis > now.millis
+
+        // Missing session fails with NotFound.
+        let missing: Result<badk_runner.PrewarmReport, badk_core.AdkError> = try {
+            .Ok(badk_runner.prewarm_runner(
+                app,
+                agents.view_of(),
+                gov,
+                badk_runner.Prewarm.new().session(uid.clone(), move bad_sid),
+                now,
+            )?)
+        } catch { e => .Err(e) }
+        match missing {
+            .Err(e) => assert e.category == .NotFound
+            .Ok(_) => assert false
+        }
+    }
+
+    // Zero events appended by prewarm.
+    let ev_len_res: Result<u64, badk_core.AdkError> = sess_m.with_mutex { mut s =>
+        try { .Ok(s.get(badk_session.GetRequest.new("app", "ana", "trip"))?.events_len()) } catch { e => .Err(e) }
+    }
+    let ev_len = match ev_len_res {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+    assert ev_len == 0
+    assert pw_m.with_mutex { mut s => s.calls.len() } == 6
+
+    // Archived session is refused by prewarm.
+    let id = badk_core.AdkIdentity.from_parts("app", "ana", "trip")?
+    let arch_res: Result<(), badk_core.AdkError> = sess_m.with_mutex { mut s =>
+        try { let _ = s.archive(id, .None)?; .Ok(()) } catch { e => .Err(e) }
+    }
+    match arch_res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+    provide { badk_runner.InstantPrewarmAgentLayer, badk_runner.PrewarmArchiveReader.InMemory(sess_m) } {
+        let archived: Result<badk_runner.PrewarmReport, badk_core.AdkError> = try {
+            .Ok(badk_runner.prewarm_runner(
+                app,
+                agents.view_of(),
+                gov,
+                badk_runner.Prewarm.new().session(move uid, move sid),
+                now,
+            )?)
+        } catch { e => .Err(e) }
+        match archived {
+            .Err(e) => assert e.code == "session.archived"
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "prewarm_respects_kill_switch_and_budget_timeout" {
+    let sessions = badk_session.InMemorySessionService.new()
+    let sess_m = std.sync.Shared.new_mutex(sessions)
+    defer std.sync.Shared.release_mutex(move sess_m)
+    let app = try { badk_core.AppName.from_str("app")? } catch { e => fail e.to_adk_error() }
+    let agents: Vec<str> = ["counting"]
+    let now = badk_core.UtcTimestamp.from_millis(1700000000000)
+
+    let frozen_gov = badk_core.GovernanceControl.new()
+    frozen_gov.freeze("incident 7")
+    provide { badk_runner.InstantPrewarmAgentLayer, badk_runner.PrewarmArchiveReader.InMemory(sess_m) } {
+        let res: Result<badk_runner.PrewarmReport, badk_core.AdkError> = try {
+            .Ok(badk_runner.prewarm_runner(app, agents.view_of(), frozen_gov, badk_runner.Prewarm.new(), now)?)
+        } catch { e => .Err(e) }
+        match res {
+            .Err(e) => assert e.code == badk_core.GOVERNANCE_FROZEN_CODE
+            .Ok(_) => assert false
+        }
+    }
+
+    let ok_gov = badk_core.GovernanceControl.new()
+    provide { badk_runner.SlowPrewarmAgentLayer, badk_runner.PrewarmArchiveReader.InMemory(sess_m) } {
+        let res: Result<badk_runner.PrewarmReport, badk_core.AdkError> = try {
+            .Ok(badk_runner.prewarm_runner(app, agents.view_of(), ok_gov, badk_runner.Prewarm.new().budget_ms(50), now)?)
+        } catch { e => .Err(e) }
+        match res {
+            .Err(e) => {
+                assert e.code == "runner.prewarm.timeout"
+                assert e.category == .Timeout
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Sandbox Tool Binding & Tool Execution (binding.rs + tools.rs parity)
+// ---------------------------------------------------------------------------
+
+test "sandbox_tool_binding_counts_and_schemas" {
+    let handle = badk_runner.SandboxSessionHandle.new("h1")
+    let empty_caps: Set<badk_runner.SandboxCapability> = Set.new()
+    assert badk_runner.bind_sandbox_tools(handle, empty_caps, 120000).is_empty()
+
+    let shell_caps: Set<badk_runner.SandboxCapability> = Set.new()
+    let _ = shell_caps.insert(.Shell)
+    let shell_tools = badk_runner.bind_sandbox_tools(handle, shell_caps, 120000)
+    assert shell_tools.len() == 1
+    assert shell_tools[0].name_view() == "exec_command"
+    assert !shell_tools[0].descriptor().concurrency_safe
+
+    let fs_caps: Set<badk_runner.SandboxCapability> = Set.new()
+    let _ = fs_caps.insert(.Filesystem)
+    let fs_tools = badk_runner.bind_sandbox_tools(handle, fs_caps, 120000)
+    assert fs_tools.len() == 4
+    assert fs_tools[0].name_view() == "read_file"
+    assert fs_tools[0].descriptor().concurrency_safe
+    assert fs_tools[1].name_view() == "write_file"
+    assert fs_tools[2].name_view() == "list_dir"
+    assert fs_tools[3].name_view() == "apply_patch"
+
+    let both_caps: Set<badk_runner.SandboxCapability> = Set.new()
+    let _ = both_caps.insert(.Shell)
+    let _ = both_caps.insert(.Filesystem)
+    assert badk_runner.bind_sandbox_tools(handle, both_caps, 120000).len() == 5
+}
+
+test "sandbox_tools_execute_and_return_json_errors_for_llm_self_correction" {
+    let sb_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(badk_runner.SandboxFailureInjection.none()))
+    defer std.sync.Shared.release_mutex(move sb_m)
+    let handle = badk_runner.SandboxSessionHandle.new("s1")
+    let both_caps: Set<badk_runner.SandboxCapability> = Set.new()
+    let _ = both_caps.insert(.Shell)
+    let _ = both_caps.insert(.Filesystem)
+    let tools = badk_runner.bind_sandbox_tools(handle, both_caps, 5000)
+
+    provide { badk_runner.SandboxWorkspaceService.InMemory(sb_m) } {
+        // 0: exec_command
+        let exec_ok = tools[0].execute(badk_core.JsonValue.from_entries(["command"], [badk_core.JsonValue.from_str("ls -la")]))
+        assert (exec_ok.get_raw_view("exit_code") ?? std.json.Value.Null).as_i64() == .Some(0)
+        assert (exec_ok.get_raw_view("timed_out") ?? std.json.Value.Null).as_bool() == .Some(false)
+        let exec_missing = tools[0].execute(badk_core.JsonValue.empty_object())
+        assert (exec_missing.get_raw_view("error") ?? std.json.Value.Null).as_str() == .Some("invalid_arguments")
+
+        // 2: write_file + 1: read_file + 3: list_dir
+        let w_ok = tools[2].execute(badk_core.JsonValue.from_entries(
+            ["path", "content"],
+            [badk_core.JsonValue.from_str("src/hello.txt"), badk_core.JsonValue.from_str("world")],
+        ))
+        assert (w_ok.get_raw_view("success") ?? std.json.Value.Null).as_bool() == .Some(true)
+
+        let r_ok = tools[1].execute(badk_core.JsonValue.from_entries(["path"], [badk_core.JsonValue.from_str("src/hello.txt")]))
+        assert (r_ok.get_raw_view("content") ?? std.json.Value.Null).as_str() == .Some("world")
+
+        let r_missing = tools[1].execute(badk_core.JsonValue.from_entries(["path"], [badk_core.JsonValue.from_str("nope.txt")]))
+        assert (r_missing.get_raw_view("error") ?? std.json.Value.Null).as_str() == .Some("not_found")
+
+        let r_trav = tools[1].execute(badk_core.JsonValue.from_entries(["path"], [badk_core.JsonValue.from_str("../secret.txt")]))
+        assert (r_trav.get_raw_view("error") ?? std.json.Value.Null).as_str() == .Some("path_traversal")
+
+        let ls_ok = tools[3].execute(badk_core.JsonValue.from_entries(["path"], [badk_core.JsonValue.from_str("src")]))
+        assert ls_ok.is_array()
+        assert ls_ok.len() == 1
+
+        // 4: apply_patch
+        let p_ok = tools[4].execute(badk_core.JsonValue.from_entries(["patch"], [badk_core.JsonValue.from_str("--- a/f\n+++ b/f")]))
+        assert (p_ok.get_raw_view("success") ?? std.json.Value.Null).as_bool() == .Some(true)
+        let p_trav = tools[4].execute(badk_core.JsonValue.from_entries(["patch"], [badk_core.JsonValue.from_str("--- a/../etc")]))
+        assert (p_trav.get_raw_view("error") ?? std.json.Value.Null).as_str() == .Some("path_traversal")
+    }
+
+    // Timeout returns JSON timed_out=true, exit_code=-1.
+    let to_inj = badk_runner.SandboxFailureInjection { command_timeout: true, ..badk_runner.SandboxFailureInjection.none() }
+    let to_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(to_inj))
+    defer std.sync.Shared.release_mutex(move to_m)
+    provide { badk_runner.SandboxWorkspaceService.InMemory(to_m) } {
+        let res = tools[0].execute(badk_core.JsonValue.from_entries(["command"], [badk_core.JsonValue.from_str("sleep 99")]))
+        assert (res.get_raw_view("timed_out") ?? std.json.Value.Null).as_bool() == .Some(true)
+        assert (res.get_raw_view("exit_code") ?? std.json.Value.Null).as_i64() == .Some(-1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. SandboxRunner Lifecycle Contract Tests (sandbox_runner_tests.rs parity)
+// ---------------------------------------------------------------------------
+
+priv struct CountingSessState {
+    priv inner: badk_session.InMemorySessionStore
+    priv creates: u64
+    priv fail_get: bool
+}
+
+priv fn cs_create(m: std.sync.Shared<std.sync.Mutex<CountingSessState>>, id: badk_core.AdkIdentity, init: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+    let res: Result<badk_core.SessionRecord, badk_core.AdkError> = m.with_mutex { mut st =>
+        st.creates += 1
+        try st.inner.create(id.clone(), init.clone())
+    }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn cs_get(m: std.sync.Shared<std.sync.Mutex<CountingSessState>>, id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+    let res: Result<badk_core.SessionRecord, badk_core.AdkError> = m.with_mutex { mut st =>
+        if st.fail_get {
+            .Err(badk_core.AdkError.session("session backend unavailable"))
+        } else {
+            try st.inner.get(id.clone())
+        }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn cs_append(m: std.sync.Shared<std.sync.Mutex<CountingSessState>>, id: badk_core.AdkIdentity, ev: badk_core.Event) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = m.with_mutex { mut st =>
+        try st.inner.append_event(id.clone(), ev.clone())
+    }
+    match res { .Ok(_) => (), .Err(e) => fail e }
+}
+
+layer CountingSessionLayer(m: std.sync.Shared<std.sync.Mutex<CountingSessState>>): badk_core.SessionService {
+    fn create(id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        cs_create(m, id, initial_state)?
+    }
+    fn get(id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        cs_get(m, id)?
+    }
+    fn list(_app: badk_core.AppName, _user: badk_core.UserId) -> Vec<badk_core.SessionSummary> fails { badk_core.AdkError } { [] }
+    fn delete(_id: badk_core.AdkIdentity) fails { badk_core.AdkError } {}
+    fn append_event(id: badk_core.AdkIdentity, move ev: badk_core.Event) fails { badk_core.AdkError } {
+        cs_append(m, id, ev)?
+    }
+}
+
+priv struct SandboxAgentLlmState {
+    priv fail_agent: bool
+    priv sb_calls: std.sync.Mutex<badk_runner.InMemorySandboxState>
+}
+
+priv fn sb_llm_gen(fail_agent: bool) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    if fail_agent {
+        fail badk_core.AdkError.agent("agent execution failed")
+    }
+    badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, "done"))
+}
+
+layer SandboxOkLlm: badk_core.LlmService {
+    fn model_name() -> str { "sb-ok" }
+    fn generate(_req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        sb_llm_gen(false)?
+    }
+    fn generate_stream(_req: badk_core.LlmRequest, _sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        sb_llm_gen(false)?
+    }
+}
+
+layer SandboxFailLlm: badk_core.LlmService {
+    fn model_name() -> str { "sb-fail" }
+    fn generate(_req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        sb_llm_gen(true)?
+    }
+    fn generate_stream(_req: badk_core.LlmRequest, _sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        sb_llm_gen(true)?
+    }
+}
+
+layer SandboxNoopTools: badk_core.ToolRegistry {
+    fn list_descriptors(_ctx: badk_core.ExecutionContext) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError } { [] }
+    fn execute_tool(_ctx: badk_core.ExecutionContext, _name: str, _args: badk_core.JsonValue) -> badk_core.ToolOutcome fails { badk_core.AdkError } {
+        .Ok { value: badk_core.JsonValue.null() }
+    }
+}
+
+priv fn make_sandbox_runner() -> badk_runner.SandboxRunner fails { badk_core.AdkError } {
+    let arena = badk_agent.AgentArena.new()
+    let _ = arena.insert(.Llm { config: badk_agent.LlmAgentConfig.new("sandbox_test_agent", "m1") })
+    let id = try { badk_core.AdkIdentity.from_parts("sandbox-runner-test", "user-1", "session-1")? } catch { e => fail e.to_adk_error() }
+    badk_runner.SandboxRunner.new(badk_runner.Runner.new(move id, move arena, "sandbox_test_agent", badk_runner.RunConfig.default()))
+}
+
+priv fn make_sandbox_config(snapshot_on_stop: bool, session_timeout_ms: u64) -> badk_runner.SandboxConfig {
+    let caps: Set<badk_runner.SandboxCapability> = Set.new()
+    let _ = caps.insert(.Shell)
+    let _ = caps.insert(.Filesystem)
+    let cfg = badk_runner.SandboxConfig.new(badk_runner.SandboxManifest.new([]), move caps)
+    cfg.command_timeout_ms = 5000
+    cfg.session_timeout_ms = session_timeout_ms
+    cfg.snapshot_on_stop = snapshot_on_stop
+    cfg
+}
+
+priv fn cleanup_stages(err: badk_core.AdkError) -> Vec<str> {
+    let out: Vec<str> = []
+    if err.details.metadata.get_cloned(badk_runner.SANDBOX_CLEANUP_ERRORS_KEY.clone()) is .Some(arr) {
+        let n = arr.len()
+        let i: u64 = 0
+        while i < n {
+            if arr.at_cloned(i) is .Some(item) {
+                if item.get_raw_view("stage") is .Some(sv) {
+                    if sv.as_str() is .Some(s) { out.push(s) }
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+test "sandbox_runner_invalid_identity_and_lookup_failure_have_no_side_effects" {
+    let sr = make_sandbox_runner()?
+    let sb_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(badk_runner.SandboxFailureInjection.none()))
+    defer std.sync.Shared.release_mutex(move sb_m)
+    let sess_m = std.sync.Shared.new_mutex(CountingSessState { inner: badk_session.InMemorySessionStore.new(), creates: 0, fail_get: false })
+    defer std.sync.Shared.release_mutex(move sess_m)
+
+    provide {
+        badk_runner.SandboxWorkspaceService.InMemory(sb_m)
+        SandboxOkLlm
+        SandboxNoopTools
+        badk_agent.NoCustomAgents
+        CountingSessionLayer(sess_m)
+        std.tasks.PoolTasks
+    } {
+        let r1: Result<badk_runner.SandboxRunResult, badk_core.AdkError> = try {
+            .Ok(sr.run(make_sandbox_config(false, 1000), "", "session-1", badk_core.Content.with_text(.User, "go"), 10)?)
+        } catch { e => .Err(e) }
+        match r1 {
+            .Err(e) => assert e.category == .InvalidInput
+            .Ok(_) => assert false
+        }
+    }
+    assert sb_m.with_mutex { mut s => s.calls.is_empty() }
+    assert sess_m.with_mutex { mut s => s.creates } == 0
+
+    let fail_sess_m = std.sync.Shared.new_mutex(CountingSessState { inner: badk_session.InMemorySessionStore.new(), creates: 0, fail_get: true })
+    defer std.sync.Shared.release_mutex(move fail_sess_m)
+    provide {
+        badk_runner.SandboxWorkspaceService.InMemory(sb_m)
+        SandboxOkLlm
+        SandboxNoopTools
+        badk_agent.NoCustomAgents
+        CountingSessionLayer(fail_sess_m)
+        std.tasks.PoolTasks
+    } {
+        let r2: Result<badk_runner.SandboxRunResult, badk_core.AdkError> = try {
+            .Ok(sr.run(make_sandbox_config(false, 1000), "user-1", "session-1", badk_core.Content.with_text(.User, "go"), 10)?)
+        } catch { e => .Err(e) }
+        match r2 {
+            .Err(e) => assert e.message == "session backend unavailable"
+            .Ok(_) => assert false
+        }
+    }
+    assert sb_m.with_mutex { mut s => s.calls.is_empty() }
+    assert fail_sess_m.with_mutex { mut s => s.creates } == 0
+}
+
+test "sandbox_runner_provision_and_start_failure_cleanup_contracts" {
+    let sr = make_sandbox_runner()?
+    let prov_inj = badk_runner.SandboxFailureInjection { fail_provision: true, ..badk_runner.SandboxFailureInjection.none() }
+    let prov_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(prov_inj))
+    defer std.sync.Shared.release_mutex(move prov_m)
+    let sess_m = std.sync.Shared.new_mutex(CountingSessState { inner: badk_session.InMemorySessionStore.new(), creates: 0, fail_get: false })
+    defer std.sync.Shared.release_mutex(move sess_m)
+
+    provide {
+        badk_runner.SandboxWorkspaceService.InMemory(prov_m)
+        SandboxOkLlm
+        SandboxNoopTools
+        badk_agent.NoCustomAgents
+        CountingSessionLayer(sess_m)
+        std.tasks.PoolTasks
+    } {
+        let r: Result<badk_runner.SandboxRunResult, badk_core.AdkError> = try {
+            .Ok(sr.run(make_sandbox_config(false, 1000), "user-1", "session-1", badk_core.Content.with_text(.User, "go"), 10)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(e) => assert e.message.contains("provision failed")
+            .Ok(_) => assert false
+        }
+    }
+    assert prov_m.with_mutex { mut s => s.calls.clone() } == ["provision"]
+    assert sess_m.with_mutex { mut s => s.creates } == 0
+
+    // Start error precedes stop cleanup error; stop still runs and is attached to metadata.
+    let start_inj = badk_runner.SandboxFailureInjection { fail_start: true, fail_stop: true, ..badk_runner.SandboxFailureInjection.none() }
+    let start_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(start_inj))
+    defer std.sync.Shared.release_mutex(move start_m)
+    provide {
+        badk_runner.SandboxWorkspaceService.InMemory(start_m)
+        SandboxOkLlm
+        SandboxNoopTools
+        badk_agent.NoCustomAgents
+        CountingSessionLayer(sess_m)
+        std.tasks.PoolTasks
+    } {
+        let r: Result<badk_runner.SandboxRunResult, badk_core.AdkError> = try {
+            .Ok(sr.run(make_sandbox_config(true, 1000), "user-1", "session-1", badk_core.Content.with_text(.User, "go"), 10)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(e) => {
+                assert e.message.contains("start failed")
+                assert cleanup_stages(e) == ["stop"]
+            }
+            .Ok(_) => assert false
+        }
+    }
+    assert start_m.with_mutex { mut s => s.calls.clone() } == ["provision", "start", "stop"]
+    assert sess_m.with_mutex { mut s => s.creates } == 0
+}
+
+test "sandbox_runner_success_existing_session_precedence_and_timeout_contracts" {
+    let sr = make_sandbox_runner()?
+    let ok_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(badk_runner.SandboxFailureInjection.none()))
+    defer std.sync.Shared.release_mutex(move ok_m)
+    let sess_m = std.sync.Shared.new_mutex(CountingSessState { inner: badk_session.InMemorySessionStore.new(), creates: 0, fail_get: false })
+    defer std.sync.Shared.release_mutex(move sess_m)
+
+    // Successful run buffers events, binds 5 tools, snapshots before stop, creates session once.
+    provide {
+        badk_runner.SandboxWorkspaceService.InMemory(ok_m)
+        SandboxOkLlm
+        SandboxNoopTools
+        badk_agent.NoCustomAgents
+        CountingSessionLayer(sess_m)
+        std.tasks.PoolTasks
+    } {
+        let res = sr.run(make_sandbox_config(true, 1000), "user-1", "session-1", badk_core.Content.with_text(.User, "go"), 10)?
+        assert res.events.len() >= 1
+        assert res.snapshot_id == .Some(badk_runner.SandboxSnapshotId.new("fake-snapshot"))
+        assert res.bound_tool_count == 5
+
+        // Second run on existing session does NOT create it again.
+        let _ = sr.run(make_sandbox_config(false, 1000), "user-1", "session-1", badk_core.Content.with_text(.User, "again"), 20)?
+    }
+    assert ok_m.with_mutex { mut s => s.calls.clone() } == ["provision", "start", "snapshot", "stop", "provision", "start", "stop"]
+    assert sess_m.with_mutex { mut s => s.creates } == 1
+
+    // Execution error precedes snapshot and stop errors, attaching both cleanup stages.
+    let exec_inj = badk_runner.SandboxFailureInjection { fail_snapshot: true, fail_stop: true, ..badk_runner.SandboxFailureInjection.none() }
+    let exec_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(exec_inj))
+    defer std.sync.Shared.release_mutex(move exec_m)
+    provide {
+        badk_runner.SandboxWorkspaceService.InMemory(exec_m)
+        SandboxFailLlm
+        SandboxNoopTools
+        badk_agent.NoCustomAgents
+        CountingSessionLayer(sess_m)
+        std.tasks.PoolTasks
+    } {
+        let r: Result<badk_runner.SandboxRunResult, badk_core.AdkError> = try {
+            .Ok(sr.run(make_sandbox_config(true, 1000), "user-1", "session-1", badk_core.Content.with_text(.User, "fail"), 30)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(e) => {
+                assert e.message == "agent execution failed"
+                assert cleanup_stages(e) == ["snapshot", "stop"]
+            }
+            .Ok(_) => assert false
+        }
+    }
+    assert exec_m.with_mutex { mut s => s.calls.clone() } == ["provision", "start", "snapshot", "stop"]
+
+    // Snapshot error is returned and stop still runs.
+    let snap_inj = badk_runner.SandboxFailureInjection { fail_snapshot: true, ..badk_runner.SandboxFailureInjection.none() }
+    let snap_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(snap_inj))
+    defer std.sync.Shared.release_mutex(move snap_m)
+    provide {
+        badk_runner.SandboxWorkspaceService.InMemory(snap_m)
+        SandboxOkLlm
+        SandboxNoopTools
+        badk_agent.NoCustomAgents
+        CountingSessionLayer(sess_m)
+        std.tasks.PoolTasks
+    } {
+        let r: Result<badk_runner.SandboxRunResult, badk_core.AdkError> = try {
+            .Ok(sr.run(make_sandbox_config(true, 1000), "user-1", "session-1", badk_core.Content.with_text(.User, "snap"), 40)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(e) => {
+                assert e.message.contains("snapshot failed")
+                assert cleanup_stages(e).is_empty()
+            }
+            .Ok(_) => assert false
+        }
+    }
+    assert snap_m.with_mutex { mut s => s.calls.clone() } == ["provision", "start", "snapshot", "stop"]
+
+    // Stop error is returned after successful execution.
+    let stop_inj = badk_runner.SandboxFailureInjection { fail_stop: true, ..badk_runner.SandboxFailureInjection.none() }
+    let stop_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(stop_inj))
+    defer std.sync.Shared.release_mutex(move stop_m)
+    provide {
+        badk_runner.SandboxWorkspaceService.InMemory(stop_m)
+        SandboxOkLlm
+        SandboxNoopTools
+        badk_agent.NoCustomAgents
+        CountingSessionLayer(sess_m)
+        std.tasks.PoolTasks
+    } {
+        let r: Result<badk_runner.SandboxRunResult, badk_core.AdkError> = try {
+            .Ok(sr.run(make_sandbox_config(false, 1000), "user-1", "session-1", badk_core.Content.with_text(.User, "stop"), 50)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(e) => assert e.message.contains("stop failed")
+            .Ok(_) => assert false
+        }
+    }
+    assert stop_m.with_mutex { mut s => s.calls.clone() } == ["provision", "start", "stop"]
+
+    // Session timeout still snapshots and stops.
+    let to_m = std.sync.Shared.new_mutex(badk_runner.InMemorySandboxState.new(badk_runner.SandboxFailureInjection.none()))
+    defer std.sync.Shared.release_mutex(move to_m)
+    provide {
+        badk_runner.SandboxWorkspaceService.InMemory(to_m)
+        SandboxOkLlm
+        SandboxNoopTools
+        badk_agent.NoCustomAgents
+        CountingSessionLayer(sess_m)
+        std.tasks.PoolTasks
+    } {
+        let r: Result<badk_runner.SandboxRunResult, badk_core.AdkError> = try {
+            .Ok(sr.run_with_duration(make_sandbox_config(true, 20), "user-1", "session-1", badk_core.Content.with_text(.User, "slow"), 60, 200)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(e) => assert e.category == .Timeout
+            .Ok(_) => assert false
+        }
+    }
+    assert to_m.with_mutex { mut s => s.calls.clone() } == ["provision", "start", "snapshot", "stop"]
+}

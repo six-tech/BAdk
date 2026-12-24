@@ -1,0 +1,797 @@
+/// Integration and unit tests for `badk_auth` SSO claims, mapper, JWKS cache, JWT validator,
+/// OIDC/Google/AzureAD/Okta/Auth0 providers, and `SsoAccessControl` fail-closed auditing.
+namespace badk_auth_tests
+
+// =============================================================================
+// Mock helpers for JWKS / OIDC HTTP transport and AuditSink
+// =============================================================================
+
+priv struct MockJwksServerState {
+    priv kids: Vec<str>
+    priv fail_timeout: bool
+    priv fetch_count: u64
+    priv discovery_body: Option<str>
+}
+
+priv fn mock_oidc_get(
+    state: std.sync.Shared<std.sync.Mutex<MockJwksServerState>>,
+    url: str,
+) -> badk_auth.OidcHttpResponse fails { badk_auth.TokenError } {
+    let _ = url
+    let res: Result<badk_auth.OidcHttpResponse, badk_auth.TokenError> = state.with_mutex { mut s =>
+        s.fetch_count += 1
+        if s.fail_timeout {
+            .Err(badk_auth.TokenError.jwks_fetch_error("request timed out"))
+        } else if s.discovery_body is .Some(body) {
+            .Ok(badk_auth.OidcHttpResponse { status: 200, body: body.clone() })
+        } else if s.kids.is_empty() {
+            .Ok(badk_auth.OidcHttpResponse { status: 500, body: "Down" })
+        } else {
+            let items: Vec<badk_core.JsonValue> = Vec.with_capacity(s.kids.len())
+            let i: u64 = 0
+            while i < s.kids.len() {
+                let k = s.kids[i]
+                items.push(badk_core.JsonValue.from_entries(
+                    ["kty", "kid", "n", "e"],
+                    [
+                        badk_core.JsonValue.from_str("RSA"),
+                        badk_core.JsonValue.from_str(k),
+                        badk_core.JsonValue.from_str("AQAB"),
+                        badk_core.JsonValue.from_str("AQAB"),
+                    ],
+                ))
+                i += 1
+            }
+            let body = badk_core.JsonValue.from_entries(
+                ["keys"],
+                [badk_core.JsonValue.from_list(move items)],
+            ).encode()
+            .Ok(badk_auth.OidcHttpResponse { status: 200, body })
+        }
+    }
+    match res {
+        .Ok(resp) => resp
+        .Err(e) => fail e
+    }
+}
+
+priv fn set_mock_jwks_kids(
+    state: std.sync.Shared<std.sync.Mutex<MockJwksServerState>>,
+    move kids: Vec<str>,
+) {
+    let ch = std.sync.Channel.new<Vec<str>>(1)
+    let _ = ch.try_send(move kids)
+    state.with_mutex { mut s =>
+        if ch.try_recv() is .Ok(ks) {
+            s.kids = ks
+        }
+    }
+    std.sync.Channel.release(move ch)
+}
+
+priv fn clear_mock_jwks_kids(state: std.sync.Shared<std.sync.Mutex<MockJwksServerState>>) {
+    state.with_mutex { mut s =>
+        s.kids = []
+    }
+}
+
+priv layer MockOidcTransport(
+    state: std.sync.Shared<std.sync.Mutex<MockJwksServerState>>,
+): badk_auth.OidcHttpTransport {
+    fn get(url: str) -> badk_auth.OidcHttpResponse fails { badk_auth.TokenError } {
+        mock_oidc_get(state, url)?
+    }
+}
+
+@derive(Copy)
+priv struct DummyValidator {}
+
+impl badk_auth.TokenValidator for DummyValidator {
+    fn validate(me: DummyValidator, token: view str, now_secs: i64) -> badk_auth.TokenClaims fails { badk_auth.TokenError } {
+        let _ = me
+        let _ = token
+        let _ = now_secs
+        fail badk_auth.TokenError.validation_error("not used in unit test")
+    }
+
+    fn issuer(me: DummyValidator) -> view str {
+        let _ = me
+        "test-issuer"
+    }
+}
+
+@derive(Copy)
+priv struct AcceptingValidator {}
+
+impl badk_auth.TokenValidator for AcceptingValidator {
+    fn validate(me: AcceptingValidator, token: view str, now_secs: i64) -> badk_auth.TokenClaims fails { badk_auth.TokenError } {
+        let _ = me
+        let _ = token
+        let _ = now_secs
+        let c = badk_auth.TokenClaims.default()
+        c.sub = "alice"
+        c.groups = ["Engineering"]
+        c
+    }
+
+    fn issuer(me: AcceptingValidator) -> view str {
+        let _ = me
+        "test-issuer"
+    }
+}
+
+@derive(Copy)
+priv struct FailingAuditSink {}
+
+impl badk_auth.AuditSink for FailingAuditSink {
+    fn log(mut me: FailingAuditSink, move event: badk_auth.AuditEvent) -> () fails { badk_auth.AuthError } {
+        let _ = me
+        let _ = event
+        fail badk_auth.AuthError.audit_error("audit store unavailable")
+    }
+
+    fn log_batch(mut me: FailingAuditSink, move events: Vec<badk_auth.AuditEvent>) -> () fails { badk_auth.AuthError } {
+        let _ = me
+        let _ = events
+        fail badk_auth.AuthError.audit_error("audit store unavailable")
+    }
+
+    fn query(me: FailingAuditSink, filter: badk_auth.AuditFilter) -> Vec<badk_auth.AuditEvent> fails { badk_auth.AuthError } {
+        let _ = me
+        let _ = filter
+        []
+    }
+
+    fn purge_before(mut me: FailingAuditSink, cutoff: badk_core.UtcTimestamp) -> u64 fails { badk_auth.AuthError } {
+        let _ = me
+        let _ = cutoff
+        0
+    }
+
+    fn flush(mut me: FailingAuditSink) -> () fails { badk_auth.AuthError } {
+        let _ = me
+    }
+}
+
+priv fn build_engineers_sso(mode: badk_core.AuditFailureMode) -> badk_auth.SsoAccessControl<AcceptingValidator> fails { badk_auth.AuthError, badk_auth.SsoBuilderError } {
+    let ac = badk_auth.AccessControl.builder()
+        .role(badk_auth.Role.new("engineer").with_allow(badk_auth.Permission.tool("deploy")))
+        .build()?
+    let mapper = badk_auth.ClaimsMapper.builder()
+        .map_group("Engineering", "engineer")
+        .build()
+    badk_auth.SsoAccessControl.builder<AcceptingValidator>()
+        .validator(AcceptingValidator {})
+        .mapper(move mapper)
+        .access_control(move ac)
+        .audit_failure_mode(mode)
+        .build()?
+}
+
+// =============================================================================
+// TokenClaims Tests
+// =============================================================================
+
+test "test_token_claims_defaults" {
+    let claims = badk_auth.TokenClaims.default()
+    assert claims.sub.is_empty()
+    assert claims.email.is_none()
+    assert claims.groups.is_empty()
+}
+
+test "test_token_claims_user_id" {
+    let claims = badk_auth.TokenClaims.default()
+    claims.sub = "user-123"
+    claims.email = .Some("alice@example.com")
+    claims.email_verified = .Some(true)
+    assert claims.user_id() == "alice@example.com"
+
+    let claims_no_email = badk_auth.TokenClaims.default()
+    claims_no_email.sub = "user-123"
+    assert claims_no_email.user_id() == "user-123"
+}
+
+test "test_token_claims_unverified_email_falls_back_to_sub" {
+    let claims = badk_auth.TokenClaims.default()
+    claims.sub = "user-123"
+    claims.email = .Some("alice@example.com")
+    claims.email_verified = .Some(false)
+    assert claims.user_id() == "user-123"
+    assert claims.verified_email().is_none()
+}
+
+test "test_token_claims_all_groups" {
+    let claims = badk_auth.TokenClaims.default()
+    claims.groups = ["group1", "group2"]
+    claims.roles = ["role1"]
+    let all = claims.all_groups()
+    assert all.len() == 3
+    assert all.contains("group1")
+    assert all.contains("group2")
+    assert all.contains("role1")
+}
+
+test "test_token_claims_expiry" {
+    let now: u64 = badk_auth.SSO_TEST_NOW_SECS.to_u64()
+    let expired = badk_auth.TokenClaims.default()
+    expired.exp = 0
+    assert expired.is_expired_at(now)
+
+    let future = badk_auth.TokenClaims.default()
+    future.exp = std.u64.MAX
+    assert !future.is_expired_at(now)
+}
+
+test "test_token_claims_scopes_from_scope_and_scp" {
+    let claims = badk_auth.TokenClaims.default()
+    claims.custom.insert("scope", badk_core.JsonValue.from_str("read write"))
+    claims.custom.insert(
+        "scp",
+        badk_core.JsonValue.from_list([
+            badk_core.JsonValue.from_str("write"),
+            badk_core.JsonValue.from_str("admin"),
+        ]),
+    )
+    let scopes = claims.scopes()
+    assert scopes.len() == 3
+    assert scopes[0] == "read"
+    assert scopes[1] == "write"
+    assert scopes[2] == "admin"
+}
+
+test "test_audience_contains" {
+    let single = badk_auth.Audience.single("client-1")
+    assert single.contains("client-1")
+    assert !single.contains("client-2")
+
+    let multi = badk_auth.Audience.multiple(["client-1", "client-2"])
+    assert multi.contains("client-1")
+    assert multi.contains("client-2")
+    assert !multi.contains("client-3")
+}
+
+// =============================================================================
+// ClaimsMapper Tests
+// =============================================================================
+
+test "test_claims_mapper_group_to_role" {
+    let mapper = badk_auth.ClaimsMapper.builder()
+        .map_group("AdminGroup", "admin")
+        .map_group("Users", "user")
+        .build()
+    let claims = badk_auth.TokenClaims.default()
+    claims.groups = ["AdminGroup"]
+    let roles = mapper.map_to_roles(claims)
+    assert roles.len() == 1
+    assert roles[0] == "admin"
+}
+
+test "test_claims_mapper_multiple_groups" {
+    let mapper = badk_auth.ClaimsMapper.builder()
+        .map_group("Group1", "role1")
+        .map_group("Group2", "role2")
+        .build()
+    let claims = badk_auth.TokenClaims.default()
+    claims.groups = ["Group1", "Group2"]
+    let roles = mapper.map_to_roles(claims)
+    assert roles.contains("role1")
+    assert roles.contains("role2")
+}
+
+test "test_claims_mapper_default_role" {
+    let mapper = badk_auth.ClaimsMapper.builder()
+        .map_group("Admin", "admin")
+        .default_role("guest")
+        .build()
+    let claims = badk_auth.TokenClaims.default()
+    claims.groups = ["Unknown"]
+    let roles = mapper.map_to_roles(claims)
+    assert roles.len() == 1
+    assert roles[0] == "guest"
+}
+
+test "test_claims_mapper_user_id_modes" {
+    let claims = badk_auth.TokenClaims.default()
+    claims.sub = "user-123"
+    claims.email = .Some("alice@example.com")
+    claims.email_verified = .Some(true)
+    claims.preferred_username = .Some("alice")
+    claims.custom.insert("employee_id", badk_core.JsonValue.from_str("emp-42"))
+
+    assert badk_auth.ClaimsMapper.builder().user_id_from_email().build().get_user_id(claims) == "alice@example.com"
+    assert badk_auth.ClaimsMapper.builder().user_id_from_sub().build().get_user_id(claims) == "user-123"
+    assert badk_auth.ClaimsMapper.builder().user_id_from_preferred_username().build().get_user_id(claims) == "alice"
+    assert badk_auth.ClaimsMapper.builder().user_id_from_claim("employee_id").build().get_user_id(claims) == "emp-42"
+
+    let unverified = badk_auth.TokenClaims.default()
+    unverified.sub = "user-123"
+    unverified.email = .Some("alice@example.com")
+    unverified.email_verified = .Some(false)
+    assert badk_auth.ClaimsMapper.builder().user_id_from_email().build().get_user_id(unverified) == "user-123"
+}
+
+// =============================================================================
+// JWKS Cache Tests (from src/sso/jwks.rs)
+// =============================================================================
+
+test "a_jwks_endpoint_that_never_answers_fails_the_refresh" {
+    let state = std.sync.Shared.new_mutex(MockJwksServerState {
+        kids: []
+        fail_timeout: true
+        fetch_count: 0
+        discovery_body: .None
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    let cache = badk_auth.JwksCache.new("https://hung.local/jwks")
+    provide { MockOidcTransport(state) } {
+        let err_opt: Option<badk_auth.TokenError> = try {
+            cache.refresh(badk_auth.SSO_TEST_NOW_SECS)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err_opt is .Some(.JwksFetchError { .. })
+    }
+}
+
+test "a_withdrawn_key_is_refused_once_the_refresh_interval_passes" {
+    let now = badk_auth.SSO_TEST_NOW_SECS
+    let state = std.sync.Shared.new_mutex(MockJwksServerState {
+        kids: ["old"]
+        fail_timeout: false
+        fetch_count: 0
+        discovery_body: .None
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    let cache = badk_auth.JwksCache.new("https://issuer.local/jwks")
+    provide { MockOidcTransport(state) } {
+        let k_old = cache.get_key("old", now)?
+        assert k_old.kid == .Some("old")
+
+        set_mock_jwks_kids(state, ["new"])
+        // Fresh keys are served from cache without refetching.
+        let k_cached = cache.get_key("old", now)?
+        assert k_cached.kid == .Some("old")
+
+        // After 1 hour (3600s) refresh interval passes, withdrawn key is refused.
+        cache.set_age_at(now, 3600)
+        let err_opt: Option<badk_auth.TokenError> = try {
+            let _ = cache.get_key("old", now)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err_opt is .Some(.KeyNotFound { .. })
+        let k_new = cache.get_key("new", now)?
+        assert k_new.kid == .Some("new")
+    }
+}
+
+test "a_rotated_key_is_fetched_after_the_cooldown_not_half_the_interval" {
+    let now = badk_auth.SSO_TEST_NOW_SECS
+    let state = std.sync.Shared.new_mutex(MockJwksServerState {
+        kids: ["old"]
+        fail_timeout: false
+        fetch_count: 0
+        discovery_body: .None
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    let cache = badk_auth.JwksCache.new("https://issuer.local/jwks")
+    provide { MockOidcTransport(state) } {
+        let _ = cache.get_key("old", now)?
+        set_mock_jwks_kids(state, ["old", "new"])
+
+        // Immediately after fetch, cooldown prevents re-fetching on unknown kid.
+        let err_opt: Option<badk_auth.TokenError> = try {
+            let _ = cache.get_key("new", now)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err_opt is .Some(.KeyNotFound { .. })
+
+        // After REFRESH_COOLDOWN_SECS (30s), the rotated key is fetched.
+        cache.set_age_at(now, badk_auth.JWKS_REFRESH_COOLDOWN_SECS)
+        let k_new = cache.get_key("new", now)?
+        assert k_new.kid == .Some("new")
+    }
+}
+
+test "an_issuer_outage_keeps_the_cached_keys" {
+    let now = badk_auth.SSO_TEST_NOW_SECS
+    let state = std.sync.Shared.new_mutex(MockJwksServerState {
+        kids: ["old"]
+        fail_timeout: false
+        fetch_count: 0
+        discovery_body: .None
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    let cache = badk_auth.JwksCache.new("https://issuer.local/jwks")
+    provide { MockOidcTransport(state) } {
+        let _ = cache.get_key("old", now)?
+        clear_mock_jwks_kids(state)
+
+        cache.set_age_at(now, 7200)
+        let still_ok = cache.get_key("old", now)?
+        assert still_ok.kid == .Some("old")
+        assert cache.cooling_down(now)
+
+        // A cache that never loaded reports the fetch error instead of KeyNotFound.
+        let empty = badk_auth.JwksCache.new("https://issuer.local/jwks")
+        let err_opt: Option<badk_auth.TokenError> = try {
+            let _ = empty.get_key("old", now)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err_opt is .Some(.JwksFetchError { .. })
+    }
+}
+
+// =============================================================================
+// JwtValidator Tests (from src/sso/validator.rs)
+// =============================================================================
+
+test "build_requires_an_audience" {
+    let ti = badk_auth.SsoTestIssuer.default()
+    let msg = try {
+        let _ = badk_auth.JwtValidator.builder()
+            .issuer("https://issuer.example.com")
+            .jwks_uri(ti.jwks_uri())
+            .build()?
+        ""
+    } catch {
+        e => e.message()
+    }
+    assert msg.contains("audience is required")
+}
+
+test "a_pinned_audience_requires_the_iss_and_aud_claims" {
+    let ti = badk_auth.SsoTestIssuer.default()
+    let now = badk_auth.SSO_TEST_NOW_SECS
+    let iss = "https://issuer.example.com"
+    let aud = "https://api.example.com"
+    let validator = badk_auth.JwtValidator.builder()
+        .issuer(iss)
+        .audience(aud)
+        .jwks_cache(ti.jwks_cache())
+        .build()?
+    assert badk_auth.assert_requires_iss_and_aud(ti, validator, iss, aud, now)
+    assert badk_auth.assert_refuses_forged_and_stale_tokens(ti, validator, iss, aud, now)
+
+    let other_iss = ti.token(.Some("https://evil.example"), .Some(aud), now)
+    let err_opt: Option<badk_auth.TokenError> = try {
+        let _ = validator.validate(other_iss, now)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert err_opt is .Some(.ValidationError { .. })
+}
+
+test "without_audience_refuses_any_aud_and_still_requires_iss" {
+    let ti = badk_auth.SsoTestIssuer.default()
+    let now = badk_auth.SSO_TEST_NOW_SECS
+    let iss = "https://issuer.example.com"
+    let aud = "https://api.example.com"
+    let validator = badk_auth.JwtValidator.builder()
+        .issuer(iss)
+        .without_audience()
+        .jwks_cache(ti.jwks_cache())
+        .build()?
+
+    let accepted = validator.validate(ti.token(.Some(iss.clone()), .None, now), now)?
+    assert accepted.sub == "alice"
+
+    let with_aud_err: Option<badk_auth.TokenError> = try {
+        let _ = validator.validate(ti.token(.Some(iss.clone()), .Some(aud), now), now)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert with_aud_err is .Some(.ValidationError { .. })
+
+    let no_iss_err: Option<badk_auth.TokenError> = try {
+        let _ = validator.validate(ti.token(.None, .None, now), now)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let no_iss_ok = match no_iss_err {
+        .Some(.MissingClaim { claim }) => claim == "iss"
+        _ => false
+    }
+    assert no_iss_ok
+}
+
+test "every_configured_algorithm_is_accepted_not_only_the_first" {
+    let ti = badk_auth.SsoTestIssuer.default()
+    let now = badk_auth.SSO_TEST_NOW_SECS
+    let iss = "https://issuer.example.com"
+    let aud = "https://api.example.com"
+    let validator = badk_auth.JwtValidator.builder()
+        .issuer(iss)
+        .audience(aud)
+        .jwks_cache(ti.jwks_cache())
+        .algorithm(.ES256)
+        .algorithm(.RS256)
+        .build()?
+    let accepted = validator.validate(ti.token(.Some(iss), .Some(aud), now), now)?
+    assert accepted.sub == "alice"
+}
+
+test "a_token_signed_with_an_algorithm_that_was_not_configured_is_refused" {
+    let ti = badk_auth.SsoTestIssuer.default()
+    let now = badk_auth.SSO_TEST_NOW_SECS
+    let iss = "https://issuer.example.com"
+    let aud = "https://api.example.com"
+    let validator = badk_auth.JwtValidator.builder()
+        .issuer(iss)
+        .audience(aud)
+        .jwks_cache(ti.jwks_cache())
+        .algorithm(.ES256)
+        .build()?
+    let err_opt: Option<badk_auth.TokenError> = try {
+        let _ = validator.validate(ti.token(.Some(iss), .Some(aud), now), now)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert err_opt is .Some(.DecodingError { .. })
+}
+
+test "a_mixed_allow_list_refuses_forged_and_stale_tokens" {
+    let ti = badk_auth.SsoTestIssuer.default()
+    let now = badk_auth.SSO_TEST_NOW_SECS
+    let iss = "https://issuer.example.com"
+    let aud = "https://api.example.com"
+    let validator = badk_auth.JwtValidator.builder()
+        .issuer(iss)
+        .audience(aud)
+        .jwks_cache(ti.jwks_cache())
+        .algorithm(.ES256)
+        .algorithm(.RS256)
+        .build()?
+    assert badk_auth.assert_refuses_forged_and_stale_tokens(ti, validator, iss, aud, now)
+}
+
+test "audience_and_without_audience_are_mutually_exclusive" {
+    let ti = badk_auth.SsoTestIssuer.default()
+    let msg = try {
+        let _ = badk_auth.JwtValidator.builder()
+            .issuer("https://issuer.example.com")
+            .audience("https://api.example.com")
+            .without_audience()
+            .jwks_uri(ti.jwks_uri())
+            .build()?
+        ""
+    } catch {
+        e => e.message()
+    }
+    assert msg.contains("mutually exclusive")
+}
+
+// =============================================================================
+// Provider Tests (OIDC, Google, Azure AD, Okta, Auth0)
+// =============================================================================
+
+test "test_provider_construction_and_discovery" {
+    let google = badk_auth.GoogleProvider.new("test-client-id")
+    assert google.client_id() == "test-client-id"
+    assert google.issuer() == "https://accounts.google.com"
+
+    let oidc = badk_auth.OidcProvider.new(
+        "https://accounts.google.com",
+        "test-client-id",
+        "https://www.googleapis.com/oauth2/v3/certs",
+    )
+    assert oidc.client_id() == "test-client-id"
+
+    let state = std.sync.Shared.new_mutex(MockJwksServerState {
+        kids: []
+        fail_timeout: false
+        fetch_count: 0
+        discovery_body: .Some("{\"issuer\":\"https://accounts.google.com\",\"jwks_uri\":\"https://www.googleapis.com/oauth2/v3/certs\"}")
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { MockOidcTransport(state) } {
+        let discovered = badk_auth.OidcProvider.from_discovery("https://accounts.google.com", "test-client-id")?
+        assert discovered.issuer() == "https://accounts.google.com"
+        assert discovered.jwks_uri() == "https://www.googleapis.com/oauth2/v3/certs"
+    }
+
+    // Discovery issuer matching
+    badk_auth.ensure_discovery_issuer("https://issuer.example.com", "https://issuer.example.com/")?
+    let err_opt: Option<badk_auth.TokenError> = try {
+        badk_auth.ensure_discovery_issuer("https://issuer.example.com", "https://other.example.com")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert err_opt is .Some(.InvalidIssuer { .. })
+}
+
+test "oidc_google_okta_auth0_providers_require_iss_aud_and_refuse_forged_tokens" {
+    let ti = badk_auth.SsoTestIssuer.default()
+    let now = badk_auth.SSO_TEST_NOW_SECS
+
+    let oidc = badk_auth.OidcProvider.new("https://issuer.example.com", "client-id", ti.jwks_uri())
+        .with_jwks_cache(ti.jwks_cache())
+    assert badk_auth.assert_requires_iss_and_aud(ti, oidc, "https://issuer.example.com", "client-id", now)
+    assert badk_auth.assert_refuses_forged_and_stale_tokens(ti, oidc, "https://issuer.example.com", "client-id", now)
+
+    let google = badk_auth.GoogleProvider.new("client-id").with_jwks_cache(ti.jwks_cache())
+    assert badk_auth.assert_requires_iss_and_aud(ti, google, "https://accounts.google.com", "client-id", now)
+    assert badk_auth.assert_refuses_forged_and_stale_tokens(ti, google, "https://accounts.google.com", "client-id", now)
+
+    let okta = badk_auth.OktaProvider.new("dev-1.okta.com", "client-id").with_jwks_cache(ti.jwks_cache())
+    assert okta.domain() == "dev-1.okta.com"
+    assert badk_auth.assert_requires_iss_and_aud(ti, okta, "https://dev-1.okta.com/oauth2/default", "client-id", now)
+    assert badk_auth.assert_refuses_forged_and_stale_tokens(ti, okta, "https://dev-1.okta.com/oauth2/default", "client-id", now)
+
+    let auth0 = badk_auth.Auth0Provider.new("tenant.auth0.com", "https://api.example.com").with_jwks_cache(ti.jwks_cache())
+    assert auth0.domain() == "tenant.auth0.com"
+    assert auth0.audience() == "https://api.example.com"
+    assert badk_auth.assert_requires_iss_and_aud(ti, auth0, "https://tenant.auth0.com/", "https://api.example.com", now)
+    assert badk_auth.assert_refuses_forged_and_stale_tokens(ti, auth0, "https://tenant.auth0.com/", "https://api.example.com", now)
+}
+
+test "azure_single_and_multi_tenant_validation_and_allowlist" {
+    let ti = badk_auth.SsoTestIssuer.default()
+    let now = badk_auth.SSO_TEST_NOW_SECS
+
+    let single = badk_auth.AzureADProvider.new("tenant-1", "client-id").with_jwks_cache(ti.jwks_cache())
+    let tenant_issuer = "https://login.microsoftonline.com/tenant-1/v2.0"
+    assert badk_auth.assert_requires_iss_and_aud(ti, single, tenant_issuer, "client-id", now)
+    assert badk_auth.assert_refuses_forged_and_stale_tokens(ti, single, tenant_issuer, "client-id", now)
+
+    let multi = badk_auth.AzureADProvider.multi_tenant("client-id").with_jwks_cache(ti.jwks_cache())
+    let other_tenant = "https://login.microsoftonline.com/tenant-9/v2.0"
+    assert badk_auth.assert_requires_iss_and_aud(ti, multi, other_tenant, "client-id", now)
+    let any_iss = ti.token(.Some("https://elsewhere.example"), .Some("client-id"), now)
+    let accepted = multi.validate(any_iss, now)?
+    assert accepted.sub == "alice"
+
+    let restricted = badk_auth.AzureADProvider.multi_tenant("client-id")
+        .with_allowed_tenants(["tenant-a", "tenant-b"])
+    let ok_claims = badk_auth.TokenClaims.default()
+    ok_claims.tid = .Some("tenant-a")
+    restricted.validate_multi_tenant_claims(ok_claims)?
+
+    let bad_claims = badk_auth.TokenClaims.default()
+    bad_claims.tid = .Some("tenant-c")
+    let err_opt: Option<badk_auth.TokenError> = try {
+        restricted.validate_multi_tenant_claims(bad_claims)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert err_opt is .Some(.ValidationError { .. })
+}
+
+// =============================================================================
+// SsoAccessControl Tests (from tests/sso_integration.rs & src/sso/sso_access.rs)
+// =============================================================================
+
+test "test_sso_access_control_builder_and_missing_fields" {
+    let role = badk_auth.Role.new("user").with_allow(badk_auth.Permission.tool("search"))
+    let ac = badk_auth.AccessControl.builder().role(move role).build()?
+    let mapper = badk_auth.ClaimsMapper.builder().map_group("Users", "user").default_role("guest").build()
+    let provider = badk_auth.GoogleProvider.new("test-client-id")
+
+    let sso = badk_auth.SsoAccessControl.builder<badk_auth.GoogleProvider>()
+        .validator(move provider)
+        .mapper(move mapper)
+        .access_control(ac.clone())
+        .build()?
+    assert sso.access_control().role_names().contains("user")
+
+    let missing_v = try {
+        let _ = badk_auth.SsoAccessControl.builder<badk_auth.GoogleProvider>()
+            .access_control(move ac)
+            .build()?
+        false
+    } catch {
+        badk_auth.SsoBuilderError { reason } => reason == "validator is required"
+    }
+    assert missing_v
+
+    let missing_ac = try {
+        let _ = badk_auth.SsoAccessControl.builder<badk_auth.GoogleProvider>()
+            .validator(badk_auth.GoogleProvider.new("test-client-id"))
+            .build()?
+        false
+    } catch {
+        badk_auth.SsoBuilderError { reason } => reason == "access_control is required"
+    }
+    assert missing_ac
+}
+
+test "test_complete_sso_flow_setup" {
+    let admin = badk_auth.Role.new("admin").with_allow(.AllTools)
+    let analyst = badk_auth.Role.new("analyst")
+        .with_allow(badk_auth.Permission.tool("search"))
+        .with_deny(badk_auth.Permission.tool("admin"))
+    let viewer = badk_auth.Role.new("viewer").with_allow(badk_auth.Permission.tool("view"))
+    let ac = badk_auth.AccessControl.builder()
+        .role(move admin)
+        .role(move analyst)
+        .role(move viewer)
+        .build()?
+    let mapper = badk_auth.ClaimsMapper.builder()
+        .map_group("AdminGroup", "admin")
+        .map_group("Analysts", "analyst")
+        .map_group("Everyone", "viewer")
+        .default_role("viewer")
+        .user_id_from_email()
+        .build()
+    let sso = badk_auth.SsoAccessControl.builder<badk_auth.GoogleProvider>()
+        .validator(badk_auth.GoogleProvider.new("client-id"))
+        .mapper(move mapper)
+        .access_control(move ac)
+        .build()?
+    let names = sso.access_control().role_names()
+    assert names.contains("admin")
+    assert names.contains("analyst")
+    assert names.contains("viewer")
+}
+
+test "test_check_with_roles_honors_deny_precedence" {
+    let ac = badk_auth.AccessControl.builder()
+        .role(badk_auth.Role.new("editor").with_allow(.AllTools))
+        .role(badk_auth.Role.new("restricted").with_deny(badk_auth.Permission.tool("code_exec")))
+        .build()?
+    let sso = badk_auth.SsoAccessControl.builder<DummyValidator>()
+        .validator(DummyValidator {})
+        .access_control(move ac)
+        .build()?
+
+    let roles1: [str; 2] = ["editor", "restricted"]
+    let roles2: [str; 2] = ["restricted", "editor"]
+    let e1: Option<badk_auth.SsoError> = try { sso.check_with_roles("bob", roles1, badk_auth.Permission.tool("code_exec"))?; .None } catch { e => .Some(e) }
+    let e2: Option<badk_auth.SsoError> = try { sso.check_with_roles("bob", roles2, badk_auth.Permission.tool("code_exec"))?; .None } catch { e => .Some(e) }
+    assert e1 is .Some(.AccessDenied { .. })
+    assert e2 is .Some(.AccessDenied { .. })
+    sso.check_with_roles("bob", roles1, badk_auth.Permission.tool("search"))?
+}
+
+test "sso_access_audit_failure_modes_and_recorded_grant" {
+    let now = badk_core.UtcTimestamp.from_secs(badk_auth.SSO_TEST_NOW_SECS)
+
+    // Block mode (default) refuses grant when sink fails
+    let sso_block = build_engineers_sso(.Block)?
+    let sink_fail1 = FailingAuditSink {}
+    let audit_err: Option<badk_auth.SsoError> = try {
+        let _ = sso_block.check_token_with_sink("token", badk_auth.Permission.tool("deploy"), mut sink_fail1, now)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let audit_blocked = match audit_err {
+        .Some(.AuditFailed { user, permission, .. }) => user == "alice" && permission == "tool:deploy"
+        _ => false
+    }
+    assert audit_blocked
+
+    // Warn mode grants access even when sink fails
+    let sso_warn = build_engineers_sso(.Warn)?
+    let sink_fail2 = FailingAuditSink {}
+    let granted = sso_warn.check_token_with_sink("token", badk_auth.Permission.tool("deploy"), mut sink_fail2, now)?
+    assert granted.sub == "alice"
+
+    // Denial stays AccessDenied even when sink fails
+    let sink_fail3 = FailingAuditSink {}
+    let denial_err: Option<badk_auth.SsoError> = try {
+        let _ = sso_block.check_token_with_sink("token", badk_auth.Permission.tool("drop_database"), mut sink_fail3, now)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert denial_err is .Some(.AccessDenied { .. })
+
+    // Recorded grant succeeds and writes 1 audit event
+    let mem_sink = badk_auth.InMemoryAuditSink.new()
+    let claims = sso_block.check_token_with_sink("token", badk_auth.Permission.tool("deploy"), mut mem_sink, now)?
+    assert claims.sub == "alice"
+    assert mem_sink.len() == 1
+}

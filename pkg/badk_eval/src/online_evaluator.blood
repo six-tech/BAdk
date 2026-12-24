@@ -1,0 +1,873 @@
+/// Online evaluator: sampling hooks, bounded queue with backpressure, reference-free scoring,
+/// kill-switch & budget/spend-ledger enforcement, and `gen_ai.evaluation.result` telemetry.
+namespace badk_eval
+
+/// The agent name online evaluation's judge calls are attributed to in spend ledgers.
+pub const ONLINE_EVAL_AGENT_NAME: str = "online-eval"
+
+/// Default maximum judge model calls for an `OnlineEvalConfig`.
+pub const DEFAULT_ONLINE_EVAL_MAX_MODEL_CALLS: u64 = 1000
+
+priv const ONLINE_MAX_TOOL_RESULT_CHARS: u64 = 2000
+
+/// What online evaluation samples, how it scores a run, and what it may spend.
+@derive(Eq)
+pub struct OnlineEvalConfig {
+    pub sampling: SamplingPolicy
+    pub criteria: EvaluationCriteria
+    pub min_trajectory_efficiency: Option<f64>
+    pub thread: Option<ConversationScorerConfig>
+    pub budget: badk_core.RunBudget
+    pub queue_capacity: u64
+    pub max_events_per_run: u64
+}
+
+/// Creates an `OnlineEvalConfig` sampling with `sampling`, default budget (`1,000` calls),
+/// queue capacity `64`, and max events per run `1,024`.
+pub fn OnlineEvalConfig.new(move sampling: SamplingPolicy) -> OnlineEvalConfig {
+    OnlineEvalConfig {
+        sampling
+        criteria: EvaluationCriteria.default()
+        min_trajectory_efficiency: .None
+        thread: .None
+        budget: badk_core.RunBudget.new().max_model_calls(DEFAULT_ONLINE_EVAL_MAX_MODEL_CALLS)
+        queue_capacity: 64
+        max_events_per_run: 1024
+    }
+}
+
+/// Sets reference-free LLM-judged criteria (`rubric_quality_score`, `safety_score`, `hallucination_score`).
+pub fn OnlineEvalConfig.with_criteria(move me: OnlineEvalConfig, move criteria: EvaluationCriteria) -> OnlineEvalConfig {
+    me.criteria = criteria
+    me
+}
+
+/// Fails a run whose tool-call efficiency is below `min` in `[0.0, 1.0]`.
+pub fn OnlineEvalConfig.with_min_trajectory_efficiency(move me: OnlineEvalConfig, min: f64) -> OnlineEvalConfig {
+    me.min_trajectory_efficiency = .Some(min)
+    me
+}
+
+/// Scores the whole session after each sampled run against `thresholds`.
+pub fn OnlineEvalConfig.with_thread(move me: OnlineEvalConfig, thresholds: ConversationScorerConfig) -> OnlineEvalConfig {
+    me.thread = .Some(thresholds)
+    me
+}
+
+/// Sets the judge's lifetime budget.
+pub fn OnlineEvalConfig.with_budget(move me: OnlineEvalConfig, move budget: badk_core.RunBudget) -> OnlineEvalConfig {
+    me.budget = budget
+    me
+}
+
+/// Sets the bounded queue capacity for pending traces.
+pub fn OnlineEvalConfig.with_queue_capacity(move me: OnlineEvalConfig, capacity: u64) -> OnlineEvalConfig {
+    me.queue_capacity = capacity
+    me
+}
+
+/// Sets the maximum events buffered per sampled run.
+pub fn OnlineEvalConfig.with_max_events_per_run(move me: OnlineEvalConfig, max: u64) -> OnlineEvalConfig {
+    me.max_events_per_run = max
+    me
+}
+
+/// Returns true if any per-run LLM-judged criterion is enabled.
+pub fn OnlineEvalConfig.judged_per_run(me: OnlineEvalConfig) -> bool {
+    me.criteria.rubric_quality_score.is_some()
+        || me.criteria.safety_score.is_some()
+        || me.criteria.hallucination_score.is_some()
+}
+
+/// Returns true if the configuration requires an LLM judge.
+pub fn OnlineEvalConfig.needs_judge(me: OnlineEvalConfig) -> bool {
+    me.judged_per_run() || me.thread.is_some()
+}
+
+/// Validates `OnlineEvalConfig` given whether a judge model is configured.
+pub fn OnlineEvalConfig.validate(me: OnlineEvalConfig, has_judge: bool) -> () fails { EvalError } {
+    let referenced: Vec<str> = []
+    if me.criteria.tool_trajectory_score.is_some() { referenced.push("tool_trajectory_score") }
+    if me.criteria.response_similarity.is_some() { referenced.push("response_similarity") }
+    if me.criteria.semantic_match_score.is_some() { referenced.push("semantic_match_score") }
+    if !referenced.is_empty() {
+        let joined = std.text.join(referenced, ", ")
+        fail .ConfigError {
+            message: "${joined} compare a run with an expected answer, which production runs do not have; use rubric_quality_score, safety_score, hallucination_score, min_trajectory_efficiency or thread-level criteria"
+        }
+    }
+    if !me.criteria.custom.is_empty() {
+        fail .ConfigError { message: "custom criteria are not scored; remove them" }
+    }
+    if me.criteria.rubric_quality_score.is_some() {
+        let empty = match me.criteria.rubric_config {
+            .Some(rc) => rc.rubrics.is_empty()
+            .None => true
+        }
+        if empty {
+            fail .ConfigError {
+                message: "rubric_quality_score needs rubrics; add them with EvaluationCriteria.with_rubrics"
+            }
+        }
+    }
+    if !me.needs_judge() && me.min_trajectory_efficiency.is_none() {
+        fail .ConfigError {
+            message: "no online criterion is configured, so no run could fail; set a judged criterion, min_trajectory_efficiency or thread-level criteria"
+        }
+    }
+    if me.min_trajectory_efficiency is .Some(min) {
+        if !(min >= 0.0 && min <= 1.0) {
+            fail .ConfigError {
+                message: "min_trajectory_efficiency must be between 0.0 and 1.0, got ${min}"
+            }
+        }
+    }
+    if me.needs_judge() && !has_judge {
+        fail .ConfigError {
+            message: "the configured criteria need an LLM judge; call OnlineEvaluatorBuilder.judge"
+        }
+    }
+    if me.needs_judge() && me.budget.is_unlimited() {
+        fail .ConfigError {
+            message: "online evaluation needs a judge budget; set max_model_calls or max_cost_usd with OnlineEvalConfig.with_budget"
+        }
+    }
+    if me.queue_capacity == 0 || me.max_events_per_run == 0 {
+        fail .ConfigError { message: "queue_capacity and max_events_per_run must be at least 1" }
+    }
+}
+
+/// Why a selected run was not queued.
+@derive(Copy, Eq, Hash)
+pub enum DropReason {
+    QueueFull
+    Frozen
+    BudgetSpent
+    TooManyInFlight
+    Stopped
+}
+
+/// What happened to a run handed to the online evaluator.
+@derive(Copy, Eq)
+pub enum Submission {
+    Queued
+    NotSampled
+    Dropped { reason: DropReason }
+}
+
+/// Counters of an online evaluator since it started.
+@derive(Eq)
+pub struct OnlineEvalStats {
+    pub observed: u64
+    pub sampled: u64
+    pub queued: u64
+    pub dropped: u64
+    pub evaluated: u64
+    pub passed: u64
+    pub failed: u64
+    pub refused: u64
+    pub errors: u64
+}
+
+/// Zero-initialized `OnlineEvalStats`.
+pub fn OnlineEvalStats.default() -> OnlineEvalStats {
+    OnlineEvalStats {
+        observed: 0, sampled: 0, queued: 0, dropped: 0,
+        evaluated: 0, passed: 0, failed: 0, refused: 0, errors: 0
+    }
+}
+
+/// Structured OpenTelemetry GenAI evaluation event emitted once per scored criterion.
+@derive(Eq)
+pub struct OnlineEvalTelemetryEvent {
+    pub event_name: str
+    pub agent_name: str
+    pub invocation_id: str
+    pub conversation_id: str
+    pub outcome: RunOutcome
+    pub passed: bool
+    pub criterion_name: str
+    pub score_value: f64
+    pub score_label: str
+    pub explanation: str
+}
+
+/// Converts a telemetry event to its OpenTelemetry attribute map.
+pub fn OnlineEvalTelemetryEvent.attributes(me: OnlineEvalTelemetryEvent) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("message", me.event_name.clone())
+    m.insert(GEN_AI_EVALUATION_NAME.clone(), me.criterion_name.clone())
+    m.insert(GEN_AI_EVALUATION_SCORE_VALUE.clone(), std.text.show(me.score_value))
+    m.insert(GEN_AI_EVALUATION_SCORE_LABEL.clone(), me.score_label.clone())
+    m.insert(GEN_AI_EVALUATION_EXPLANATION.clone(), me.explanation.clone())
+    m
+}
+
+/// Internal metered gate enforced before every judge model call during online evaluation.
+priv struct OnlineJudgeGate {
+    priv tracker: badk_core.BudgetTracker
+    priv controls: Vec<badk_core.GovernanceControl>
+    priv spend_org: Option<str>
+    priv spend_ledger: Option<badk_core.InMemorySpendLedger>
+    priv spend_per_call_micro_usd: u64
+    priv active_controls: Vec<badk_core.GovernanceControl>
+}
+
+priv fn online_gate_check_and_bill(
+    gate: std.sync.Mutex<OnlineJudgeGate>,
+    model: view str,
+    estimated_cost: u64,
+) -> () fails { badk_core.AdkError } {
+    let err_out: Option<badk_core.AdkError> = .None
+    let model_owned = model.to_owned()
+    let req: std.sync.Channel<str> = std.sync.Channel.new(1)
+    let _ = req.send(move model_owned)
+    let resp: std.sync.Channel<Option<badk_core.AdkError>> = std.sync.Channel.new(1)
+    gate.with { mut g =>
+        let m = (try req.recv()).ok() ?? "judge"
+        let failed: Option<badk_core.AdkError> = .None
+        for c in g.controls {
+            if failed.is_none() {
+                let r = try c.check()
+                if r is .Err(e) { failed = .Some(e) }
+            }
+        }
+        if failed.is_none() {
+            for c in g.active_controls {
+                if failed.is_none() {
+                    let r = try c.check()
+                    if r is .Err(e) { failed = .Some(e) }
+                }
+            }
+        }
+        if failed.is_none() {
+            let bres = try g.tracker.begin_model_call(m)
+            if bres is .Err(ex) {
+                failed = .Some(ex.to_adk_error())
+            }
+        }
+        if failed.is_none() {
+            if g.spend_org is .Some(org) {
+                let led_opt = std.mem.replace(mut g.spend_ledger, .None)
+                if led_opt is .Some(ledger) {
+                    let key = badk_core.SpendKey.org(org).with_agent("urn:adk:agent:${org}/${ONLINE_EVAL_AGENT_NAME}")
+                    let amt = if estimated_cost > 0 { estimated_cost } else { g.spend_per_call_micro_usd }
+                    let rres = try ledger.reserve(key, amt)
+                    match rres {
+                        .Ok(rid) => {
+                            let cres = try ledger.commit(rid, amt)
+                            if cres is .Err(ce) {
+                                failed = .Some(ce)
+                            }
+                        }
+                        .Err(se) => {
+                            failed = .Some(se)
+                        }
+                    }
+                    g.spend_ledger = .Some(ledger)
+                }
+            }
+        }
+        let _ = resp.send(failed)
+    }
+    err_out = (try resp.recv()).ok() ?? .None
+    req.release()
+    resp.release()
+    if err_out is .Some(e) {
+        fail e
+    }
+}
+
+priv layer MeteredOnlineJudgeLlm(gate: std.sync.Mutex<OnlineJudgeGate>): badk_core.LlmService needs { badk_core.LlmService } {
+    fn model_name() -> str {
+        badk_core.LlmService.model_name()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        online_gate_check_and_bill(gate, req.model, 0u64)?
+        badk_core.LlmService.generate(req)?
+    }
+    fn generate_stream(
+        req: badk_core.LlmRequest,
+        sink: std.sync.Sink<badk_core.StreamDelta>,
+    ) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        online_gate_check_and_bill(gate, req.model, 0u64)?
+        badk_core.LlmService.generate_stream(req, sink)?
+    }
+}
+
+/// Buffered in-flight run captured via lifecycle hooks (`begin_run` / `record_event` / `finish_run`).
+@derive(Eq)
+priv struct InFlightRun {
+    priv metadata: Map<str, str>
+    priv events: Vec<badk_core.Event>
+}
+
+/// Builder for `OnlineEvaluator`.
+pub struct OnlineEvaluatorBuilder {
+    pub config: OnlineEvalConfig
+    pub judge_model: Option<str>
+    pub store_capacity: u64
+    pub spend_org: Option<str>
+    pub spend_ledger: Option<badk_core.InMemorySpendLedger>
+    pub spend_per_call_micro_usd: u64
+    pub governance: Vec<badk_core.GovernanceControl>
+}
+
+/// Attaches a judge model name for LLM-judged and thread-level criteria.
+pub fn OnlineEvaluatorBuilder.judge(move me: OnlineEvaluatorBuilder, model_name: view str) -> OnlineEvaluatorBuilder {
+    me.judge_model = .Some(model_name.to_owned())
+    me
+}
+
+/// Configures the capacity of the default in-memory store (default `1,000`).
+pub fn OnlineEvaluatorBuilder.store_capacity(move me: OnlineEvaluatorBuilder, capacity: u64) -> OnlineEvaluatorBuilder {
+    me.store_capacity = capacity
+    me
+}
+
+/// Attaches a spend ledger attributing judge spend to `org` and `ONLINE_EVAL_AGENT_NAME`.
+pub fn OnlineEvaluatorBuilder.spend_ledger(
+    move me: OnlineEvaluatorBuilder,
+    move ledger: badk_core.InMemorySpendLedger,
+    org: view str,
+) -> OnlineEvaluatorBuilder {
+    me.spend_ledger = .Some(ledger)
+    me.spend_org = .Some(org.to_owned())
+    me
+}
+
+/// Attaches a kill switch stopping sampling and judging while frozen (repeatable).
+pub fn OnlineEvaluatorBuilder.governance(
+    move me: OnlineEvaluatorBuilder,
+    move control: badk_core.GovernanceControl,
+) -> OnlineEvaluatorBuilder {
+    me.governance.push(move control)
+    me
+}
+
+/// Validates the configuration and constructs a ready `OnlineEvaluator`.
+pub fn OnlineEvaluatorBuilder.start(move me: OnlineEvaluatorBuilder) -> OnlineEvaluator fails { EvalError } {
+    me.config.validate(me.judge_model.is_some())?
+    let eval_cfg = EvaluationConfig.with_criteria(me.config.criteria.clone())
+    let scorer = match me.judge_model {
+        .Some(ref_m) => Evaluator.with_llm_judge(move eval_cfg, ref_m)
+        .None => Evaluator.new(move eval_cfg)
+    }
+    let thread_scorer: Option<ConversationScorer> = match (me.config.thread, me.judge_model) {
+        (.Some(thresholds), .Some(jm)) => {
+            .Some(ConversationScorer.with_config(StructuredJudge.new(jm), false, thresholds))
+        }
+        _ => .None
+    }
+    let max_in_flight = if me.config.queue_capacity * 4 < 16 { 16 } else { me.config.queue_capacity * 4 }
+    let tracker = badk_core.BudgetTracker.new(me.config.budget.clone())
+    OnlineEvaluator {
+        config: me.config
+        scorer
+        thread_scorer
+        tracker
+        governance: me.governance
+        spend_org: me.spend_org
+        spend_ledger: me.spend_ledger
+        spend_per_call_micro_usd: me.spend_per_call_micro_usd
+        store: InMemoryOnlineEvalStore.new(me.store_capacity)
+        stats: OnlineEvalStats.default()
+        queue: []
+        in_flight: Map.new()
+        max_in_flight
+        stopped: false
+        next_record_seq: 1u64
+        telemetry_events: []
+    }
+}
+
+/// Samples finished runs, buffers events on the run path, and scores queued traces off-path
+/// with governance kill-switch and budget enforcement.
+pub struct OnlineEvaluator {
+    pub config: OnlineEvalConfig
+    priv scorer: Evaluator
+    priv thread_scorer: Option<ConversationScorer>
+    priv tracker: badk_core.BudgetTracker
+    priv governance: Vec<badk_core.GovernanceControl>
+    priv spend_org: Option<str>
+    priv spend_ledger: Option<badk_core.InMemorySpendLedger>
+    priv spend_per_call_micro_usd: u64
+    priv store: InMemoryOnlineEvalStore
+    priv stats: OnlineEvalStats
+    priv queue: Vec<RunTrace>
+    priv in_flight: Map<str, InFlightRun>
+    priv max_in_flight: u64
+    priv stopped: bool
+    priv next_record_seq: u64
+    priv telemetry_events: Vec<OnlineEvalTelemetryEvent>
+}
+
+/// Starts building an `OnlineEvaluator` with `config`.
+pub fn OnlineEvaluator.builder(move config: OnlineEvalConfig) -> OnlineEvaluatorBuilder {
+    OnlineEvaluatorBuilder {
+        config
+        judge_model: .None
+        store_capacity: 1000
+        spend_org: .None
+        spend_ledger: .None
+        spend_per_call_micro_usd: 1u64
+        governance: []
+    }
+}
+
+/// Returns current counters since the evaluator started.
+pub fn OnlineEvaluator.stats(me: OnlineEvaluator) -> OnlineEvalStats {
+    me.stats
+}
+
+/// Returns current judge budget usage snapshot.
+pub fn OnlineEvaluator.budget_usage(me: OnlineEvaluator) -> badk_core.BudgetUsage {
+    me.tracker.usage()
+}
+
+/// Returns committed spend recorded in the evaluator's spend ledger, if configured.
+pub fn OnlineEvaluator.ledger_spent(me: OnlineEvaluator, key: badk_core.SpendKey, period: badk_core.SpendPeriod) -> u64 {
+    match me.spend_ledger {
+        .Some(l) => l.spent(key, period)
+        .None => 0u64
+    }
+}
+
+/// Lists records from the evaluator's built-in in-memory store matching `query`, newest first.
+pub fn OnlineEvaluator.list_records(me: OnlineEvaluator, query: OnlineEvalQuery) -> Vec<OnlineEvalRecord> {
+    me.store.list(query)
+}
+
+/// Returns all `gen_ai.evaluation.result` telemetry events emitted so far.
+pub fn OnlineEvaluator.telemetry(me: OnlineEvaluator) -> Vec<OnlineEvalTelemetryEvent> {
+    me.telemetry_events.clone()
+}
+
+/// Freezes all evaluator-level governance controls (or adds a frozen control if none attached).
+pub fn OnlineEvaluator.freeze_governance(mut me: OnlineEvaluator, reason: view str) {
+    if me.governance.is_empty() {
+        let ctl = badk_core.GovernanceControl.new()
+        ctl.freeze(reason)
+        me.governance.push(move ctl)
+    } else {
+        let i: u64 = 0
+        while i < me.governance.len() {
+            me.governance[i].freeze(reason)
+            i += 1
+        }
+    }
+}
+
+/// Unfreezes all evaluator-level governance controls.
+pub fn OnlineEvaluator.unfreeze_governance(mut me: OnlineEvaluator) {
+    let i: u64 = 0
+    while i < me.governance.len() {
+        me.governance[i].unfreeze()
+        i += 1
+    }
+}
+
+priv fn evaluator_is_frozen(controls: [badk_core.GovernanceControl], run_controls: [badk_core.GovernanceControl]) -> bool {
+    let i: u64 = 0
+    while i < controls.len {
+        let r = try controls[i].check()
+        if r.is_err() { return true }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < run_controls.len {
+        let r = try run_controls[j].check()
+        if r.is_err() { return true }
+        j += 1
+    }
+    false
+}
+
+priv fn evaluator_budget_spent(needs_judge: bool, tracker: badk_core.BudgetTracker) -> bool {
+    if !needs_judge { return false }
+    let chk = try tracker.check()
+    if chk.is_err() { return true }
+    tracker.remaining().max_model_calls == .Some(0u64)
+}
+
+priv fn enqueue_trace(mut me: OnlineEvaluator, move trace: RunTrace) -> Submission {
+    me.stats.sampled += 1
+    if evaluator_is_frozen(me.governance.view_of(), trace.governance.view_of()) {
+        me.stats.dropped += 1
+        return .Dropped { reason: .Frozen }
+    }
+    if evaluator_budget_spent(me.config.needs_judge(), me.tracker) {
+        me.stats.dropped += 1
+        return .Dropped { reason: .BudgetSpent }
+    }
+    if me.stopped {
+        me.stats.dropped += 1
+        return .Dropped { reason: .Stopped }
+    }
+    if me.queue.len() >= me.config.queue_capacity {
+        me.stats.dropped += 1
+        return .Dropped { reason: .QueueFull }
+    }
+    me.queue.push(move trace)
+    me.stats.queued += 1
+    .Queued
+}
+
+/// Submits a finished `RunTrace` to the bounded evaluation queue without blocking.
+pub fn OnlineEvaluator.submit(mut me: OnlineEvaluator, move trace: RunTrace) -> Submission {
+    me.stats.observed += 1
+    if !me.config.sampling.admits(trace) {
+        return .NotSampled
+    }
+    enqueue_trace(mut me, move trace)
+}
+
+/// Run-path hook: decides whether to sample a starting run and reserves an in-flight buffer.
+pub fn OnlineEvaluator.begin_run(
+    mut me: OnlineEvaluator,
+    agent_name: view str,
+    metadata: Map<str, str>,
+    invocation_id: view str,
+) {
+    me.stats.observed += 1
+    if !me.config.sampling.admits_run(agent_name, metadata, invocation_id) {
+        return
+    }
+    if me.in_flight.len() >= me.max_in_flight {
+        me.stats.sampled += 1
+        me.stats.dropped += 1
+        return
+    }
+    me.in_flight.insert(invocation_id.to_owned(), InFlightRun { metadata: metadata.clone(), events: [] })
+}
+
+/// Run-path hook: buffers a complete (non-partial) event for a sampled in-flight run.
+pub fn OnlineEvaluator.record_event(mut me: OnlineEvaluator, invocation_id: view str, move event: badk_core.Event) {
+    if me.in_flight.len() == 0 || event.is_partial() {
+        return
+    }
+    let key = invocation_id.to_owned()
+    if me.in_flight.remove(key.clone()) is .Some(run) {
+        if run.events.len() < me.config.max_events_per_run {
+            run.events.push(move event)
+        }
+        me.in_flight.insert(move key, move run)
+    }
+}
+
+/// Run-path hook: finalizes an in-flight run, classifies its outcome, and queues it if admitted.
+pub fn OnlineEvaluator.finish_run(
+    mut me: OnlineEvaluator,
+    id: RunIdentity,
+    move user_content: badk_core.Content,
+    cancelled: bool,
+    move thread: Vec<badk_core.Content>,
+    move governance: Vec<badk_core.GovernanceControl>,
+) -> Submission needs { EvalClock } {
+    let .Some(run) = me.in_flight.remove(id.invocation_id.clone()) else {
+        return .NotSampled
+    }
+    let outcome = RunOutcome.of(run.events.view_of(), cancelled)
+    if !me.config.sampling.admits_outcome(outcome) {
+        return .NotSampled
+    }
+    let trace = RunTrace {
+        app_name: id.app_name.clone()
+        session_id: id.session_id.clone()
+        invocation_id: id.invocation_id.clone()
+        agent_name: id.agent_name.clone()
+        metadata: run.metadata
+        user_content
+        events: run.events
+        outcome
+        thread: if me.config.thread.is_some() { thread } else { [] }
+        governance
+        finished_at_ms: EvalClock.now_ms()
+    }
+    enqueue_trace(mut me, move trace)
+}
+
+/// Builds the judge context: user message followed by formatted tool results (truncated to 2,000 chars each).
+pub fn build_online_judge_context(user_text: view str, events: [badk_core.Event]) -> str {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < events.len {
+        if events[i].llm_response.content is .Some(c) {
+            for part in c.parts {
+                if part is .FunctionResponse { function_response, .. } {
+                    let raw = function_response.response.inner.encode()
+                    let shown = truncate_chars(raw, ONLINE_MAX_TOOL_RESULT_CHARS)
+                    lines.push("- ${function_response.name}: ${shown}")
+                }
+            }
+        }
+        i += 1
+    }
+    if lines.is_empty() {
+        return user_text.to_owned()
+    }
+    let joined = std.text.join(lines, "\n")
+    "${user_text}\n\nTool results the agent received:\n${joined}"
+}
+
+priv fn score_single_trace(
+    scorer: Evaluator,
+    judged_per_run: bool,
+    min_traj: Option<f64>,
+    thread_scorer: Option<ConversationScorer>,
+    trace: RunTrace,
+    record_id: str,
+    evaluated_at_ms: i64,
+) -> OnlineEvalRecord needs { badk_core.LlmService } fails { EvalError } {
+    let (actual_response, actual_tool_calls) = extract_response_and_tools_from_events(trace.events.view_of())
+    let user_text = extract_content_text(trace.user_content)
+    let scores: Map<str, f64> = Map.new()
+    let failures: Vec<Failure> = []
+
+    if judged_per_run {
+        let ctx_text = build_online_judge_context(user_text, trace.events.view_of())
+        let turn = Turn {
+            invocation_id: trace.invocation_id.clone()
+            user_content: ContentData.text(ctx_text)
+            final_response: .None
+            intermediate_data: .None
+            expected_vision: .None
+        }
+        let turn_result = TurnResult {
+            invocation_id: trace.invocation_id.clone()
+            actual_response: actual_response.clone()
+            expected_response: .None
+            actual_tool_calls
+            expected_tool_calls: []
+            actual_vision: .None
+            scores: Map.new()
+        }
+        let (t_scores, t_failures) = scorer.score_turn(turn, turn_result)?
+        t_scores.for_each { k, v => scores.insert(k.clone(), v) }
+        for f in t_failures { failures.push(f.clone()) }
+    }
+
+    let trace_analysis: Option<TraceAnalysis> = match min_traj {
+        .Some(min) => {
+            let analysis = TraceAnalyzer.new().analyze(trace.events.view_of())
+            scores.insert("trajectory_efficiency", analysis.efficiency_score)
+            if analysis.efficiency_score < min {
+                let descs: Vec<str> = []
+                for d in analysis.diagnostics { descs.push(d.description.clone()) }
+                let found = std.text.join(descs, "; ")
+                failures.push(
+                    Failure.new(
+                        "trajectory_efficiency"
+                        badk_core.JsonValue.from_f64(min)
+                        badk_core.JsonValue.from_f64(analysis.efficiency_score)
+                        analysis.efficiency_score
+                        min
+                    ).with_details("${analysis.useful_tool_calls} of ${analysis.total_tool_calls} tool calls were useful: ${found}")
+                )
+            }
+            .Some(analysis)
+        }
+        .None => .None
+    }
+
+    let thread_metrics: Option<ConversationMetrics> = match thread_scorer {
+        .Some(ts) => {
+            let conversation: Vec<badk_core.Content> = if trace.thread.is_empty() {
+                let turns: Vec<badk_core.Content> = [trace.user_content.clone()]
+                if actual_response is .Some(ans) {
+                    turns.push(badk_core.Content.with_text(.Model, ans))
+                }
+                turns
+            } else {
+                trace.thread.clone()
+            }
+            let goal = user_text.clone()
+            for c in conversation {
+                if c.role == .User {
+                    goal = extract_content_text(c)
+                    break
+                }
+            }
+            let metrics = ts.score(conversation.view_of(), goal)?
+            let cfg = ts.config
+            let checks: Vec<(str, f64, f64)> = [
+                ("thread_context_retention", metrics.context_retention, cfg.context_retention_threshold)
+                ("thread_goal_completion", metrics.goal_completion, cfg.goal_completion_threshold)
+                ("thread_coherence", metrics.coherence, cfg.coherence_threshold)
+                ("thread_topic_drift", metrics.topic_drift, cfg.topic_drift_threshold)
+            ]
+            for item in checks {
+                let (cname, sc, th) = item
+                scores.insert(cname.clone(), sc)
+                if sc < th {
+                    let sc_s = format_f64_fixed(sc, 2)
+                    let th_s = format_f64_fixed(th, 2)
+                    failures.push(
+                        Failure.new(cname, badk_core.JsonValue.from_f64(th), badk_core.JsonValue.from_f64(sc), sc, th)
+                            .with_details("the session scored ${sc_s} against a threshold of ${th_s}")
+                    )
+                }
+            }
+            .Some(metrics)
+        }
+        .None => .None
+    }
+
+    OnlineEvalRecord {
+        id: record_id.clone()
+        evaluated_at_ms
+        finished_at_ms: trace.finished_at_ms
+        app_name: trace.app_name.clone()
+        session_id: trace.session_id.clone()
+        invocation_id: trace.invocation_id.clone()
+        agent_name: trace.agent_name.clone()
+        outcome: trace.outcome
+        passed: failures.is_empty()
+        scores
+        failures
+        trace_analysis
+        thread: thread_metrics
+        judge_model_calls: 0u64
+    }
+}
+
+priv fn emit_online_telemetry(mut me: OnlineEvaluator, record: OnlineEvalRecord) {
+    let keys: Vec<str> = []
+    record.scores.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    for name in keys {
+        let score = record.scores.get_cloned(name) ?? 0.0
+        let found_fail: Option<Failure> = .None
+        for f in record.failures {
+            if f.criterion == name {
+                found_fail = .Some(f.clone())
+                break
+            }
+        }
+        let label = if found_fail.is_some() { "fail" } else { "pass" }
+        let explanation = match found_fail {
+            .Some(f) => f.details ?? ""
+            .None => ""
+        }
+        me.telemetry_events.push(OnlineEvalTelemetryEvent {
+            event_name: GEN_AI_EVALUATION_RESULT.clone()
+            agent_name: record.agent_name.clone()
+            invocation_id: record.invocation_id.clone()
+            conversation_id: record.session_id.clone()
+            outcome: record.outcome
+            passed: record.passed
+            criterion_name: name.clone()
+            score_value: score
+            score_label: label
+            explanation
+        })
+    }
+}
+
+priv fn run_metered_trace(
+    gate: std.sync.Mutex<OnlineJudgeGate>,
+    scorer: Evaluator,
+    judged_per_run: bool,
+    min_traj: Option<f64>,
+    thread_scorer: Option<ConversationScorer>,
+    trace: RunTrace,
+    rec_id: str,
+    now_ms: i64,
+) -> Result<OnlineEvalRecord, EvalError> needs { badk_core.LlmService } {
+    provide { MeteredOnlineJudgeLlm(gate) } {
+        try score_single_trace(
+            scorer
+            judged_per_run
+            min_traj
+            thread_scorer
+            trace
+            rec_id
+            now_ms
+        )
+    }
+}
+
+/// Evaluates all queued traces against `LlmService` and `EvalClock`, recording verdicts into
+/// the evaluator's store and telemetry buffer.
+pub fn OnlineEvaluator.flush(mut me: OnlineEvaluator) needs { badk_core.LlmService, EvalClock } {
+    let pending = std.mem.replace(mut me.queue, [])
+    for trace in pending {
+        if evaluator_is_frozen(me.governance.view_of(), trace.governance.view_of()) {
+            me.stats.refused += 1
+            continue
+        }
+        if evaluator_budget_spent(me.config.needs_judge(), me.tracker) {
+            me.stats.refused += 1
+            continue
+        }
+        let calls_before = me.tracker.usage().model_calls
+        let rec_id = "online-eval-${me.next_record_seq}"
+        me.next_record_seq += 1
+        let now_ms = EvalClock.now_ms()
+
+        let gate_mutex = std.sync.Mutex.new(OnlineJudgeGate {
+            tracker: me.tracker.clone()
+            controls: me.governance.clone()
+            spend_org: me.spend_org.clone()
+            spend_ledger: me.spend_ledger.clone()
+            spend_per_call_micro_usd: me.spend_per_call_micro_usd
+            active_controls: trace.governance.clone()
+        })
+
+        let res = run_metered_trace(
+            gate_mutex
+            me.scorer
+            me.config.judged_per_run()
+            me.config.min_trajectory_efficiency
+            me.thread_scorer
+            trace
+            rec_id
+            now_ms
+        )
+
+        // Sync updated tracker & spend ledger back out and consume the linear mutex.
+        let final_gate = std.sync.Mutex.into_inner(move gate_mutex)
+        me.tracker = final_gate.tracker
+        me.spend_ledger = final_gate.spend_ledger
+
+        match res {
+            .Ok(record) => {
+                let calls_after = me.tracker.usage().model_calls
+                record.judge_model_calls = if calls_after >= calls_before { calls_after - calls_before } else { 0u64 }
+                emit_online_telemetry(mut me, record)
+                me.stats.evaluated += 1
+                if record.passed { me.stats.passed += 1 } else { me.stats.failed += 1 }
+                me.store.append(move record)
+            }
+            .Err(err) => {
+                if err.is_refusal() {
+                    me.stats.refused += 1
+                } else {
+                    me.stats.errors += 1
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates all queued traces using an external `OnlineEvalStore` service layer in addition to telemetry.
+pub fn OnlineEvaluator.flush_to_store(mut me: OnlineEvaluator) needs { badk_core.LlmService, EvalClock, OnlineEvalStore } {
+    let before_count = me.store.len()
+    me.flush()
+    let all = me.store.list(OnlineEvalQuery.default())
+    let added = if all.len() > before_count { all.len() - before_count } else { 0u64 }
+    let i: u64 = 0
+    while i < added {
+        let r = try OnlineEvalStore.append(all[i].clone())
+        if r.is_err() {
+            me.stats.errors += 1
+        }
+        i += 1
+    }
+}
+
+/// Stops accepting new runs and flushes any already-queued runs.
+pub fn OnlineEvaluator.shutdown(mut me: OnlineEvaluator) needs { badk_core.LlmService, EvalClock } {
+    me.stopped = true
+    me.flush()
+}

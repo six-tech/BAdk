@@ -1,0 +1,525 @@
+/// Parity tests for `AmbientAgent` execution, concurrency, lifecycle, `RunnerTriggerConfig`,
+/// and `AgentInvoker` integration (upstream `runner_bridge.rs`, `ambient_execution_tests.rs`,
+/// and `ambient_invoker_tests.rs`).
+namespace badk_agent_ambient_exec_tests
+
+priv fn amb_burst_events(count: u64) -> Vec<badk_agent.TriggerEvent> {
+    let out: Vec<badk_agent.TriggerEvent> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let payload = badk_core.JsonValue.from_entries(["index"], [badk_core.JsonValue.from_u64(i)])
+        out.push(badk_agent.TriggerEvent.new("burst", move payload))
+        i += 1
+    }
+    out
+}
+
+priv fn amb_sample_event() -> badk_agent.TriggerEvent {
+    let payload = badk_core.JsonValue.from_entries(
+        ["tick"],
+        [badk_core.JsonValue.from_str("2026-08-22T13:45:00Z")],
+    )
+    badk_agent.TriggerEvent.new("cron:0 * * * * *", move payload)
+}
+
+priv fn amb_make_done_event(author: view str) -> badk_core.Event {
+    let resp = badk_core.LlmResponse.empty()
+    resp.content = .Some(badk_core.Content.with_text(.Model, "done"))
+    resp.turn_complete = true
+    badk_core.Event.new("ev-1", 100, "inv", "", author, move resp)
+}
+
+// ── Helper layers for execution tests ───────────────────────────────────
+
+priv fn amb_inc_atomic(counter: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    counter.with { a => a.fetch_add(1, .SeqCst) } + 1
+}
+
+priv fn amb_dec_atomic(counter: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = counter.with { a => a.fetch_sub(1, .SeqCst) }
+}
+
+priv fn amb_load_atomic(counter: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    counter.with { a => a.load(.SeqCst) }
+}
+
+priv fn amb_record_peak(peak: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
+    peak.with { a =>
+        loop () {
+            let cur = a.load(.SeqCst)
+            if val <= cur { break }
+            let (_, ok) = a.compare_exchange(cur, val, .SeqCst, .SeqCst)
+            if ok { break }
+        }
+    }
+}
+
+priv fn amb_wait_barrier(
+    arrived: std.sync.Shared<std.sync.Atomic<u64>>,
+    gate: std.sync.Shared<std.sync.WaitFlag>,
+    target: u64,
+) {
+    let n = amb_inc_atomic(arrived)
+    if n >= target {
+        gate.with { w => w.notify_all() }
+        return ()
+    }
+    loop () {
+        if amb_load_atomic(arrived) >= target {
+            break
+        }
+        let _ = gate.with { w => w.wait_timeout(10000000) }
+    }
+}
+
+priv layer AmbCountingHandler(invocations: std.sync.Shared<std.sync.Atomic<u64>>): badk_agent.TriggerHandler {
+    fn handle(_event: badk_agent.TriggerEvent, agent_name: str) -> Vec<badk_core.Event> fails { badk_core.AdkError } {
+        let _ = amb_inc_atomic(invocations)
+        [amb_make_done_event(agent_name)]
+    }
+}
+
+priv layer AmbFailingHandler: badk_agent.TriggerHandler {
+    fn handle(_event: badk_agent.TriggerEvent, _agent_name: str) -> Vec<badk_core.Event> fails { badk_core.AdkError } {
+        fail badk_core.AdkError.agent("handler exploded")
+    }
+}
+
+priv layer AmbBarrierHandler(
+    arrived: std.sync.Shared<std.sync.Atomic<u64>>,
+    gate: std.sync.Shared<std.sync.WaitFlag>,
+    target: u64,
+): badk_agent.TriggerHandler {
+    fn handle(_event: badk_agent.TriggerEvent, agent_name: str) -> Vec<badk_core.Event> fails { badk_core.AdkError } {
+        amb_wait_barrier(arrived, gate, target)
+        [amb_make_done_event(agent_name)]
+    }
+}
+
+priv layer AmbBoundedHandler(
+    in_flight: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak: std.sync.Shared<std.sync.Atomic<u64>>,
+): badk_agent.TriggerHandler {
+    fn handle(_event: badk_agent.TriggerEvent, agent_name: str) -> Vec<badk_core.Event> fails { badk_core.AdkError } {
+        let now = amb_inc_atomic(in_flight)
+        amb_record_peak(peak, now)
+        let spin: u64 = 0
+        while spin < 2000 {
+            spin += 1
+        }
+        amb_dec_atomic(in_flight)
+        [amb_make_done_event(agent_name)]
+    }
+}
+
+// ── Mock Runner/Session invoker for ambient_invoker_tests parity ────────
+
+priv struct AmbMockSessionStore {
+    priv sessions: Map<str, Vec<badk_core.Event>>
+    priv runs: u64
+}
+
+priv fn amb_mock_invoke_session(
+    st: std.sync.Shared<std.sync.Mutex<AmbMockSessionStore>>,
+    session_id: str,
+    user_content: badk_core.Content,
+) -> Vec<badk_core.Event> {
+    let sid = session_id.clone()
+    let uresp = badk_core.LlmResponse.empty()
+    uresp.content = .Some(user_content.clone())
+    let uev = badk_core.Event.new("u-${sid}", 1, "inv", "", "user", move uresp)
+    let aev = amb_make_done_event("recorder")
+    let out = aev.clone()
+    st.with_mutex { mut s =>
+        s.runs += 1
+        let list = s.sessions.lookup(sid.clone()) ?? []
+        list.push(uev.clone())
+        list.push(aev.clone())
+        s.sessions.insert(sid.clone(), move list)
+    }
+    [move out]
+}
+
+priv fn amb_mock_session_count(st: std.sync.Shared<std.sync.Mutex<AmbMockSessionStore>>) -> u64 {
+    st.with_mutex { s => s.sessions.len() }
+}
+
+priv fn amb_mock_session_events(st: std.sync.Shared<std.sync.Mutex<AmbMockSessionStore>>, sid: str) -> u64 {
+    let key = sid.clone()
+    st.with_mutex { s =>
+        match s.sessions.get_view(key) {
+            .Some(list) => list.len()
+            .None => 0
+        }
+    }
+}
+
+priv fn amb_mock_runs(st: std.sync.Shared<std.sync.Mutex<AmbMockSessionStore>>) -> u64 {
+    st.with_mutex { s => s.runs }
+}
+
+priv fn amb_mock_seed_session(st: std.sync.Shared<std.sync.Mutex<AmbMockSessionStore>>, sid: str) {
+    let key = sid.clone()
+    st.with_mutex { mut s =>
+        let empty: Vec<badk_core.Event> = []
+        s.sessions.insert(key.clone(), move empty)
+    }
+}
+
+priv layer AmbMockRunnerInvoker(st: std.sync.Shared<std.sync.Mutex<AmbMockSessionStore>>): badk_core.AgentInvoker {
+    fn agent_profile() -> Option<badk_core.AgentProfile> {
+        .Some(badk_core.AgentProfile.default())
+    }
+    fn invoke(_user_id: str, session_id: str, content: badk_core.Content) -> Vec<badk_core.Event> fails { badk_core.AdkError } {
+        amb_mock_invoke_session(st, session_id, content)
+    }
+}
+
+priv layer AmbSlowConcurrencyInvoker(
+    active: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_active: std.sync.Shared<std.sync.Atomic<u64>>,
+    barrier_arrived: std.sync.Shared<std.sync.Atomic<u64>>,
+    barrier_gate: std.sync.Shared<std.sync.WaitFlag>,
+    use_barrier: bool,
+): badk_core.AgentInvoker {
+    fn agent_profile() -> Option<badk_core.AgentProfile> {
+        .Some(badk_core.AgentProfile.default())
+    }
+    fn invoke(_user_id: str, _session_id: str, _content: badk_core.Content) -> Vec<badk_core.Event> fails { badk_core.AdkError } {
+        let cur = amb_inc_atomic(active)
+        amb_record_peak(max_active, cur)
+        if use_barrier {
+            amb_wait_barrier(barrier_arrived, barrier_gate, 2)
+        } else {
+            let spin: u64 = 0
+            while spin < 2000 {
+                spin += 1
+            }
+        }
+        amb_dec_atomic(active)
+        [amb_make_done_event("slow-recorder")]
+    }
+}
+
+// ── runner_bridge.rs unit tests ─────────────────────────────────────────
+
+test "per_trigger is the default session policy" {
+    let config = badk_agent.RunnerTriggerConfig.new("system")
+    assert config.session_policy() == .PerTrigger
+}
+
+test "per_trigger gives every event its own session" {
+    let config = badk_agent.RunnerTriggerConfig.new("system")
+    let first = config.session_id(amb_sample_event())
+    let second = config.session_id(amb_sample_event())
+    assert first != second
+    assert first.starts_with("cron:0 * * * * *-")
+}
+
+test "shared reuses one session across events" {
+    let config = badk_agent.RunnerTriggerConfig.new("system")
+        .with_session_policy(.Shared { session_id: "sweep" })
+    assert config.session_id(amb_sample_event()) == "sweep"
+    assert config.session_id(amb_sample_event()) == "sweep"
+}
+
+test "the default prompt names the source and payload" {
+    let rendered = badk_agent.default_trigger_prompt(amb_sample_event())
+    assert rendered.contains("cron:0 * * * * *")
+    assert rendered.contains("2026-08-22T13:45:00Z")
+}
+
+test "a custom prompt replaces the default" {
+    let config = badk_agent.RunnerTriggerConfig.new("system").with_prefix_prompt("go: ")
+    assert config.render_prompt(amb_sample_event()) == "go: cron:0 * * * * *"
+
+    let via_closure = config.render_prompt_with(amb_sample_event()) { ev => "inline: ${ev.source}" }
+    assert via_closure == "inline: cron:0 * * * * *"
+}
+
+test "user_id is reported" {
+    assert badk_agent.RunnerTriggerConfig.new("service-account").user_id() == "service-account"
+}
+
+// ── ambient_execution_tests.rs parity ───────────────────────────────────
+
+test "starting without a handler is refused" {
+    let ambient = badk_agent.AmbientAgent.new("noop", "burst")
+    let res = try ambient.start()
+    assert res is .Err(err) && err.message.contains("trigger handler")
+}
+
+test "ambient agent lifecycle transitions start pause resume stop" {
+    let ambient = badk_agent.AmbientAgent.new("noop", "burst").with_trigger_handler()
+    assert ambient.status() == .Stopped
+    assert (try ambient.stop()).is_err()
+    assert (try ambient.pause()).is_err()
+    assert (try ambient.resume()).is_err()
+
+    ambient.start()?
+    assert ambient.status() == .Running
+    assert (try ambient.start()).is_err()
+
+    ambient.pause()?
+    assert ambient.status() == .Paused
+    assert (try ambient.pause()).is_err()
+
+    ambient.resume()?
+    assert ambient.status() == .Running
+
+    ambient.stop()?
+    assert ambient.status() == .Stopped
+}
+
+test "produced events are delivered to the caller" {
+    provide { std.tasks.PoolTasks } {
+        let inv = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move inv)
+
+        provide { AmbCountingHandler(inv) } {
+            let ambient = badk_agent.AmbientAgent.new("noop", "burst").with_trigger_handler()
+            let (sink, out) = badk_agent.AmbientOutput.channel(8)
+            defer badk_agent.AmbientOutput.close(move out)
+
+            ambient.run_with_handler_sink(amb_burst_events(1), move sink)?
+            let delivered = out.recv()
+            assert delivered is .Some(.Ok(ev)) && ev.author == "noop"
+            assert amb_load_atomic(inv) == 1
+        }
+    }
+}
+
+test "a handler error is delivered rather than only logged" {
+    provide { std.tasks.PoolTasks } {
+        provide { AmbFailingHandler } {
+            let ambient = badk_agent.AmbientAgent.new("noop", "burst").with_trigger_handler()
+            let (sink, out) = badk_agent.AmbientOutput.channel(8)
+            defer badk_agent.AmbientOutput.close(move out)
+
+            ambient.run_with_handler_sink(amb_burst_events(1), move sink)?
+            let delivered = out.recv()
+            assert delivered is .Some(.Err(err)) && err.message.contains("handler exploded")
+        }
+    }
+}
+
+test "independent triggers do not block each other" {
+    provide { std.tasks.PoolTasks } {
+        let arrived = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move arrived)
+        let gate = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move gate)
+        provide { AmbBarrierHandler(arrived, gate, 3) } {
+            let ambient = badk_agent.AmbientAgent.new("noop", "burst")
+                .with_trigger_handler()
+                .with_max_concurrent_triggers(3)
+            let (sink, out) = badk_agent.AmbientOutput.channel(8)
+            defer badk_agent.AmbientOutput.close(move out)
+
+            ambient.run_with_handler_sink(amb_burst_events(3), move sink)?
+            let received: u64 = 0
+            while out.recv() is .Some(item) {
+                assert item.is_ok()
+                received += 1
+            }
+            assert received == 3
+        }
+    }
+}
+
+test "the concurrency bound is respected" {
+    provide { std.tasks.PoolTasks } {
+        let in_flight = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move in_flight)
+        let peak = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move peak)
+
+        provide { AmbBoundedHandler(in_flight, peak) } {
+            let ambient = badk_agent.AmbientAgent.new("noop", "burst")
+                .with_trigger_handler()
+                .with_max_concurrent_triggers(2)
+            let (sink, out) = badk_agent.AmbientOutput.channel(16)
+            defer badk_agent.AmbientOutput.close(move out)
+
+            ambient.run_with_handler_sink(amb_burst_events(6), move sink)?
+            let seen: u64 = 0
+            while out.recv() is .Some(_) {
+                seen += 1
+            }
+            assert seen == 6
+            assert amb_load_atomic(peak) <= 2
+        }
+    }
+}
+
+test "pump_handler_stream respects pause resume and stop lifecycle" {
+    provide { std.tasks.PoolTasks } {
+        let inv = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move inv)
+
+        provide { AmbCountingHandler(inv) } {
+            let ambient = badk_agent.AmbientAgent.new("noop", "stream").with_trigger_handler()
+            let (src_sink, src_stream) = badk_agent.TriggerStream.channel(8)
+            let (out_sink, out_rx) = badk_agent.AmbientOutput.channel(8)
+            defer badk_agent.AmbientOutput.close(move out_rx)
+            let life = badk_agent.AmbientLifecycle.new()
+            life.set_status(.Paused)
+            let life_st = life.state_handle()
+            defer std.sync.Shared.release_atomic(move life_st)
+            let life_wk = life.wake_handle()
+            defer std.sync.Shared.release(move life_wk)
+
+            let _ = src_sink.send(amb_sample_event())
+            let _ = src_sink.send(amb_sample_event())
+            std.sync.Sink.release(move src_sink)
+
+            scope {
+                let unpauser = fork {
+                    badk_agent.AmbientLifecycle.set_status_handles(life_st, life_wk, .Running)
+                }
+                let pump_res = try ambient.pump_handler_stream(move src_stream, move life, move out_sink)
+                std.tasks.Task.join_ok(move unpauser)
+                assert pump_res.is_ok()
+            }
+            let count: u64 = 0
+            while out_rx.recv() is .Some(item) {
+                assert item.is_ok()
+                count += 1
+            }
+            assert count == 2
+            assert amb_load_atomic(inv) == 2
+        }
+    }
+}
+
+// ── ambient_invoker_tests.rs parity ─────────────────────────────────────
+
+test "invoke creates a session that does not exist yet and reuses preexisting session" {
+    let st = std.sync.Shared.new_mutex(AmbMockSessionStore { sessions: Map.new(), runs: 0 })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { AmbMockRunnerInvoker(st) } {
+        let evs = badk_core.AgentInvoker.invoke("system", "fresh-session", badk_core.Content.with_text(.User, "go"))?
+        assert evs.len() == 1
+        assert amb_mock_runs(st) == 1
+        assert amb_mock_session_events(st, "fresh-session") == 2
+
+        amb_mock_seed_session(st, "preexisting")
+        let _ = badk_core.AgentInvoker.invoke("system", "preexisting", badk_core.Content.with_text(.User, "go"))?
+        let _ = badk_core.AgentInvoker.invoke("system", "preexisting", badk_core.Content.with_text(.User, "go"))?
+        assert amb_mock_runs(st) == 3
+        assert amb_mock_session_count(st) == 2
+        assert amb_mock_session_events(st, "preexisting") == 4
+    }
+}
+
+test "with_invoker drives the agent on every trigger and adopts executable agent name" {
+    let adopted = badk_agent.AmbientAgent.new("different-agent", "burst")
+        .with_invoker_agent(.Some("recorder"), badk_agent.RunnerTriggerConfig.new("system"))
+    let shown = std.text.show(adopted)
+    assert shown.contains("recorder")
+    assert !shown.contains("different-agent")
+
+    provide { std.tasks.PoolTasks } {
+        let st = std.sync.Shared.new_mutex(AmbMockSessionStore { sessions: Map.new(), runs: 0 })
+        defer std.sync.Shared.release_mutex(move st)
+
+        provide { AmbMockRunnerInvoker(st) } {
+            let ambient = badk_agent.AmbientAgent.new("recorder", "burst")
+                .with_invoker(badk_agent.RunnerTriggerConfig.new("system"))
+            let (sink, out) = badk_agent.AmbientOutput.channel(16)
+            defer badk_agent.AmbientOutput.close(move out)
+
+            ambient.run_with_invoker_sink(amb_burst_events(3), move sink)?
+            let count: u64 = 0
+            while out.recv() is .Some(item) {
+                assert item.is_ok()
+                count += 1
+            }
+            assert count == 3
+            assert amb_mock_runs(st) == 3
+            assert amb_mock_session_count(st) == 3
+        }
+    }
+}
+
+test "a shared session accumulates across triggers" {
+    provide { std.tasks.PoolTasks } {
+        let st = std.sync.Shared.new_mutex(AmbMockSessionStore { sessions: Map.new(), runs: 0 })
+        defer std.sync.Shared.release_mutex(move st)
+
+        provide { AmbMockRunnerInvoker(st) } {
+            let ambient = badk_agent.AmbientAgent.new("recorder", "burst")
+                .with_invoker(
+                    badk_agent.RunnerTriggerConfig.new("system")
+                        .with_session_policy(.Shared { session_id: "sweep" }),
+                )
+            let (sink, out) = badk_agent.AmbientOutput.channel(16)
+            defer badk_agent.AmbientOutput.close(move out)
+
+            ambient.run_with_invoker_sink(amb_burst_events(3), move sink)?
+            let count: u64 = 0
+            while out.recv() is .Some(item) {
+                assert item.is_ok()
+                count += 1
+            }
+            assert count == 3
+            assert amb_mock_session_count(st) == 1
+            assert amb_mock_session_events(st, "sweep") >= 6
+        }
+    }
+}
+
+test "shared session invocations are serialized while per_trigger sessions execute concurrently" {
+    provide { std.tasks.PoolTasks } {
+        // Shared session: serialized -> max_active == 1.
+        let active1 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move active1)
+        let max1 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move max1)
+        let arr1 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move arr1)
+        let gate1 = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move gate1)
+        provide { AmbSlowConcurrencyInvoker(active1, max1, arr1, gate1, false) } {
+            let ambient = badk_agent.AmbientAgent.new("slow-recorder", "burst")
+                .with_invoker(
+                    badk_agent.RunnerTriggerConfig.new("system")
+                        .with_session_policy(.Shared { session_id: "serialized" }),
+                )
+            let (sink, out) = badk_agent.AmbientOutput.channel(16)
+            defer badk_agent.AmbientOutput.close(move out)
+
+            ambient.run_with_invoker_sink(amb_burst_events(3), move sink)?
+            let c: u64 = 0
+            while out.recv() is .Some(_) { c += 1 }
+            assert c == 3
+            assert amb_load_atomic(max1) == 1
+        }
+
+        // PerTrigger sessions: concurrent -> max_active > 1 (verified via 2-way barrier).
+        let active2 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move active2)
+        let max2 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move max2)
+        let arr2 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move arr2)
+        let gate2 = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move gate2)
+        provide { AmbSlowConcurrencyInvoker(active2, max2, arr2, gate2, true) } {
+            let ambient = badk_agent.AmbientAgent.new("slow-recorder", "burst")
+                .with_invoker(
+                    badk_agent.RunnerTriggerConfig.new("system")
+                        .with_session_policy(.PerTrigger),
+                )
+            let (sink, out) = badk_agent.AmbientOutput.channel(16)
+            defer badk_agent.AmbientOutput.close(move out)
+
+            ambient.run_with_invoker_sink(amb_burst_events(3), move sink)?
+            let c: u64 = 0
+            while out.recv() is .Some(_) { c += 1 }
+            assert c == 3
+            assert amb_load_atomic(max2) > 1
+        }
+    }
+}

@@ -1,0 +1,1161 @@
+/// Multi-worker / multi-replica durability gates (`adk-durability-gates` parity):
+/// fenced lease stealing, crash-mid-payment idempotent `ActionLedger`, stalled worker epoch
+/// fencing, multi-scheduler CAS `ScheduleStore` contention, replicated `GovernanceStateStore`
+/// kill switch & staleness partitioning, `TurnJournal` replay, and `BudgetLedger` proofs.
+namespace badk_runner
+
+/// Environment variable naming the backend kind of a durability gate process.
+pub const GATE_BACKEND_ENV: str = "ADK_GATE_BACKEND"
+
+/// Environment variable carrying the backend location of a durability gate process.
+pub const GATE_LOCATION_ENV: str = "ADK_GATE_LOCATION"
+
+/// Application name used by all durability gate runs.
+pub const GATE_APP: str = "durability-gates"
+
+/// User name used by all durability gate runs.
+pub const GATE_USER: str = "customer-1"
+
+/// MongoDB database name used by durability gate backends.
+pub const GATE_MONGO_DATABASE: str = "adk_durability_gates"
+
+/// Function call ID of the non-idempotent charge in payment gates.
+pub const GATE_CHARGE_CALL_ID: str = "call-charge-1"
+
+/// Input string that makes the kill-switch looping agent call `tick` repeatedly.
+pub const GATE_LOOP_INPUT: str = "loop"
+
+/// Prefix identifying gate-owned schedules for clean setup/teardown.
+pub const GATE_SCHEDULE_PREFIX: str = "gate-"
+
+/// Error code emitted when a partitioned replica cannot reach `GovernanceStateStore`.
+pub const GATE_PARTITIONED_CODE: str = "gate.partitioned"
+
+/// Durable backend kind targeted by durability gates.
+@derive(Copy, Eq, Hash)
+pub enum GateBackendKind {
+    InMemory
+    Sqlite
+    Postgres
+    Redis
+    Mongodb
+    Neo4j
+    Firestore
+}
+
+/// Returns the canonical lowercase backend name used in env vars and reports.
+pub fn GateBackendKind.name_view(kind: GateBackendKind) -> view str {
+    match kind {
+        .InMemory => "inmemory"
+        .Sqlite => "sqlite"
+        .Postgres => "postgres"
+        .Redis => "redis"
+        .Mongodb => "mongodb"
+        .Neo4j => "neo4j"
+        .Firestore => "firestore"
+    }
+}
+
+/// Parses a backend name into a `GateBackendKind`.
+pub fn GateBackendKind.parse(name: view str) -> Option<GateBackendKind> {
+    match name {
+        "inmemory" => .Some(.InMemory)
+        "sqlite" => .Some(.Sqlite)
+        "postgres" => .Some(.Postgres)
+        "redis" => .Some(.Redis)
+        "mongodb" => .Some(.Mongodb)
+        "neo4j" => .Some(.Neo4j)
+        "firestore" => .Some(.Firestore)
+        _ => .None
+    }
+}
+
+/// Durable backend kind and location (directory, URL, project ID, or memory label).
+@derive(Eq)
+pub struct GateBackend {
+    pub kind: GateBackendKind
+    pub location: str
+}
+
+/// Constructs an in-memory `GateBackend`.
+pub fn GateBackend.in_memory(label: view str) -> GateBackend {
+    GateBackend { kind: .InMemory, location: label.to_owned() }
+}
+
+/// Constructs a SQLite `GateBackend` rooted at relative `dir`.
+pub fn GateBackend.sqlite(dir: view str) -> GateBackend {
+    GateBackend { kind: .Sqlite, location: dir.to_owned() }
+}
+
+/// Resolves a server `GateBackend` from an environment variable map with upstream defaults.
+pub fn GateBackend.from_env_map(kind: GateBackendKind, env: Map<str, str>) -> GateBackend fails { badk_core.AdkError } {
+    let loc: str = match kind {
+        .InMemory => env.get_cloned("ADK_GATE_LOCATION") ?? "memory"
+        .Sqlite => fail badk_core.AdkError.invalid_input(.Session, "gate.sqlite_needs_dir", "SQLite gates use an explicit directory")
+        .Postgres => env.get_cloned("DATABASE_URL") ?? "postgres://postgres@localhost:5432/postgres"
+        .Redis => env.get_cloned("REDIS_URL") ?? "redis://localhost:6379"
+        .Mongodb => env.get_cloned("MONGODB_URL") ?? "mongodb://localhost:27017/?directConnection=true"
+        .Neo4j => env.get_cloned("NEO4J_URI") ?? "bolt://localhost:7687"
+        .Firestore => env.get_cloned("FIRESTORE_PROJECT_ID") ?? "adk-durability-gates"
+    }
+    GateBackend { kind, location: loc }
+}
+
+/// Reads `ADK_GATE_BACKEND` and `ADK_GATE_LOCATION` from a process env map.
+pub fn GateBackend.from_process_env_map(env: Map<str, str>) -> GateBackend fails { badk_core.AdkError } {
+    let .Some(kind_raw) = env.get_view(GATE_BACKEND_ENV) else {
+        fail badk_core.AdkError.invalid_input(.Session, "gate.missing_backend", "ADK_GATE_BACKEND is not set")
+    }
+    let .Some(kind) = GateBackendKind.parse(kind_raw) else {
+        fail badk_core.AdkError.invalid_input(.Session, "gate.unknown_backend", "unknown backend '${kind_raw}'")
+    }
+    let .Some(location) = env.get_cloned(GATE_LOCATION_ENV) else {
+        fail badk_core.AdkError.invalid_input(.Session, "gate.missing_location", "ADK_GATE_LOCATION is not set")
+    }
+    GateBackend { kind, location }
+}
+
+/// Writes `ADK_GATE_BACKEND` and `ADK_GATE_LOCATION` into `env`.
+pub fn GateBackend.apply_to_env(b: GateBackend, mut env: Map<str, str>) {
+    env.insert(GATE_BACKEND_ENV.clone(), b.kind.name_view().to_owned())
+    env.insert(GATE_LOCATION_ENV.clone(), b.location.clone())
+}
+
+/// What the payment gate's `charge_card` tool does right after appending to the charge log.
+@derive(Eq)
+pub enum AfterCharge {
+    /// Returns `{"status": "charged"}` immediately.
+    Return
+    /// Simulates a crash / hang mid-charge before any outcome is recorded.
+    Hang
+    /// Waits for `signal_key` to be set before returning.
+    WaitFor { signal_key: str }
+}
+
+/// One fenced run-store write or claim recorded by `GateWriteLog`.
+@derive(Eq)
+pub struct GateWriteRecord {
+    pub at_ms: i64
+    pub op: str
+    pub epoch: u64
+    pub outcome: str
+}
+
+/// Encodes `rec` as a space-delimited line (`<at_ms> <op> <epoch> <outcome>`).
+pub fn GateWriteRecord.format_line(rec: GateWriteRecord) -> str {
+    "${rec.at_ms} ${rec.op} ${rec.epoch} ${rec.outcome}"
+}
+
+/// Decodes a space-delimited line into a `GateWriteRecord`.
+pub fn GateWriteRecord.parse_line(line: view str) -> GateWriteRecord fails { badk_core.AdkError } {
+    let parts = line.to_owned().split(" ")
+    if parts.len() != 4 {
+        fail badk_core.AdkError.invalid_input(.Session, "gate.malformed_write_record", "malformed write record: ${line}")
+    }
+    let at_ms = try {
+        std.num.parse_i64(parts[0].clone())?
+    } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Session, "gate.malformed_write_record", "bad timestamp in write record")
+    }
+    let epoch = try {
+        std.num.parse_u64(parts[2].clone())?
+    } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Session, "gate.malformed_write_record", "bad epoch in write record")
+    }
+    GateWriteRecord {
+        at_ms
+        op: parts[1].clone()
+        epoch
+        outcome: parts[3].clone()
+    }
+}
+
+/// Pure in-memory observation log and signal store replacing temp files across gate workers/replicas.
+@derive(Eq)
+pub struct GateObservationBus {
+    pub charge_lines: Vec<str>
+    pub signals: Set<str>
+    pub write_logs: Map<str, Vec<GateWriteRecord>>
+    pub status_logs: Map<str, Vec<(str, i64)>>
+    pub call_logs: Map<str, Vec<(str, i64)>>
+    pub partitions: Set<str>
+}
+
+/// Creates an empty `GateObservationBus`.
+pub fn GateObservationBus.new() -> GateObservationBus {
+    GateObservationBus {
+        charge_lines: []
+        signals: Set.new()
+        write_logs: Map.new()
+        status_logs: Map.new()
+        call_logs: Map.new()
+        partitions: Set.new()
+    }
+}
+
+/// Appends a charge record from `worker_name` to the shared charge log.
+pub fn GateObservationBus.record_charge(mut bus: GateObservationBus, worker_name: view str) {
+    bus.charge_lines.push("charged by ${worker_name}")
+}
+
+/// Returns total external charges recorded across every worker.
+pub fn GateObservationBus.charges(bus: GateObservationBus) -> u64 {
+    bus.charge_lines.len()
+}
+
+/// Sets a named synchronization signal.
+pub fn GateObservationBus.touch_signal(mut bus: GateObservationBus, key: view str) {
+    let _ = bus.signals.insert(key.to_owned())
+}
+
+/// Clears a named synchronization signal.
+pub fn GateObservationBus.clear_signal(mut bus: GateObservationBus, key: view str) {
+    let _ = bus.signals.remove(key.to_owned())
+}
+
+/// Returns true if signal `key` is set.
+pub fn GateObservationBus.has_signal(bus: GateObservationBus, key: view str) -> bool {
+    bus.signals.contains(key.to_owned())
+}
+
+/// Marks `replica_id` as network-partitioned from the governance store.
+pub fn GateObservationBus.partition_replica(mut bus: GateObservationBus, replica_id: view str) {
+    let _ = bus.partitions.insert(replica_id.to_owned())
+}
+
+/// Heals the network partition for `replica_id`.
+pub fn GateObservationBus.heal_replica(mut bus: GateObservationBus, replica_id: view str) {
+    let _ = bus.partitions.remove(replica_id.to_owned())
+}
+
+/// Returns true if `replica_id` is currently partitioned from the governance store.
+pub fn GateObservationBus.is_partitioned(bus: GateObservationBus, replica_id: view str) -> bool {
+    bus.partitions.contains(replica_id.to_owned())
+}
+
+/// Appends one `GateWriteRecord` to `worker_id`'s write log.
+pub fn GateObservationBus.record_write(
+    mut bus: GateObservationBus,
+    worker_id: view str,
+    move rec: GateWriteRecord,
+) {
+    let key = worker_id.to_owned()
+    let log = bus.write_logs.remove(key.clone()) ?? []
+    log.push(move rec)
+    bus.write_logs.insert(key, move log)
+}
+
+/// Returns all `GateWriteRecord` entries recorded for `worker_id`.
+pub fn GateObservationBus.writes_for(bus: GateObservationBus, worker_id: view str) -> Vec<GateWriteRecord> {
+    bus.write_logs.get_cloned(worker_id.to_owned()) ?? []
+}
+
+/// Appends a replica kill-switch status transition (`"ok"`, `"frozen"`, `"stale"`) at `at_ms`.
+pub fn GateObservationBus.record_status(
+    mut bus: GateObservationBus,
+    replica_id: view str,
+    state: view str,
+    at_ms: i64,
+) {
+    let key = replica_id.to_owned()
+    let log = bus.status_logs.remove(key.clone()) ?? []
+    let same_as_last = if log.is_empty() {
+        false
+    } else {
+        log[log.len() - 1].0 == state
+    }
+    if !same_as_last {
+        log.push((state.to_owned(), at_ms))
+    }
+    bus.status_logs.insert(key, move log)
+}
+
+/// Returns the first timestamp `>= since_ms` at which `replica_id` reported `state`.
+pub fn GateObservationBus.first_status_since(
+    bus: GateObservationBus,
+    replica_id: view str,
+    state: view str,
+    since_ms: i64,
+) -> Option<i64> {
+    let log = bus.status_logs.get_cloned(replica_id.to_owned()) ?? []
+    for entry in log {
+        let (st, at) = entry
+        if st == state && at >= since_ms {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+/// Records a model or tool call on `replica_id` at `at_ms`.
+pub fn GateObservationBus.record_call(
+    mut bus: GateObservationBus,
+    replica_id: view str,
+    kind: view str,
+    at_ms: i64,
+) {
+    let key = replica_id.to_owned()
+    let log = bus.call_logs.remove(key.clone()) ?? []
+    log.push((kind.to_owned(), at_ms))
+    bus.call_logs.insert(key, move log)
+}
+
+/// Returns all `(kind, at_ms)` call records for `replica_id`.
+pub fn GateObservationBus.calls_for(bus: GateObservationBus, replica_id: view str) -> Vec<(str, i64)> {
+    bus.call_logs.get_cloned(replica_id.to_owned()) ?? []
+}
+
+/// Every durable store opened on a single shared backend, plus deterministic clock and observation bus.
+pub struct GateStores {
+    pub runs: badk_core.InMemoryRunStore
+    pub sessions: badk_session.InMemorySessionService
+    pub ledger: badk_core.InMemoryActionLedger
+    pub schedules: badk_core.InMemoryScheduleStore
+    pub governance: badk_core.InMemoryGovernanceStateStore
+    pub turn_journal: badk_core.InMemoryTurnJournal
+    pub bus: GateObservationBus
+}
+
+/// Creates a fresh in-memory `GateStores` initialized at `start`.
+pub fn GateStores.new_at(start: badk_core.UtcTimestamp) -> GateStores {
+    GateStores {
+        runs: badk_core.InMemoryRunStore.at(start)
+        sessions: badk_session.InMemorySessionService.with_start_time(start)
+        ledger: badk_core.InMemoryActionLedger.new()
+        schedules: badk_core.InMemoryScheduleStore.new()
+        governance: badk_core.InMemoryGovernanceStateStore.new()
+        turn_journal: badk_core.InMemoryTurnJournal.new()
+        bus: GateObservationBus.new()
+    }
+}
+
+/// Returns the current deterministic timestamp in milliseconds.
+pub fn GateStores.now_ms(st: GateStores) -> i64 {
+    st.runs.now().millis
+}
+
+/// Returns the current deterministic `UtcTimestamp`.
+pub fn GateStores.now(st: GateStores) -> badk_core.UtcTimestamp {
+    st.runs.now()
+}
+
+/// Advances the shared deterministic clock by `delta_ms` milliseconds.
+pub fn GateStores.advance_ms(st: GateStores, delta_ms: u64) {
+    st.runs.advance_ms(delta_ms)
+}
+
+/// Deletes all schedules whose ID begins with `GATE_SCHEDULE_PREFIX`.
+pub fn GateStores.delete_gate_schedules(mut st: GateStores) -> u64 fails { badk_core.AdkError } {
+    let list = st.schedules.list()
+    let deleted: u64 = 0
+    for sched in list {
+        if sched.id.starts_with(GATE_SCHEDULE_PREFIX) {
+            st.schedules.delete(sched.id)?
+            deleted += 1
+        }
+    }
+    deleted
+}
+
+/// Swappable service seam abstracting durable gate backend operations (enabling in-memory
+/// deterministic layers or external SQLite/Postgres/Redis/Mongo/Neo4j/Firestore layers).
+pub shareable service DurabilityGateBackendService {
+    fn backend_kind() -> GateBackendKind
+    fn now_ms() -> i64
+    fn enqueue_run(run: badk_core.NewRun) -> badk_core.Enqueued fails { badk_core.AdkError }
+    fn claim_run(queue: str, worker: str, ttl_ms: u64) -> Option<badk_core.ClaimedRun> fails { badk_core.AdkError }
+    fn heartbeat_run(run_id: str, epoch: u64, ttl_ms: u64) -> bool fails { badk_core.AdkError }
+    fn set_run_checkpoint(run_id: str, epoch: u64, checkpoint: badk_core.RunCheckpointRef) -> () fails { badk_core.AdkError }
+    fn finish_run(run_id: str, epoch: u64, outcome: badk_core.RunOutcome) -> badk_core.RunRecord fails { badk_core.AdkError }
+    fn get_run(run_id: str) -> Option<badk_core.RunRecord> fails { badk_core.AdkError }
+}
+
+priv fn dg_now(stores: std.sync.Shared<std.sync.Mutex<GateStores>>) -> i64 {
+    stores.with_mutex { mut st => st.now_ms() }
+}
+
+priv fn dg_enqueue(
+    stores: std.sync.Shared<std.sync.Mutex<GateStores>>,
+    run: badk_core.NewRun,
+) -> badk_core.Enqueued fails { badk_core.AdkError } {
+    let res: Result<badk_core.Enqueued, badk_core.AdkError> = stores.with_mutex { mut st =>
+        try st.runs.enqueue(run.clone())
+    }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn dg_claim(
+    stores: std.sync.Shared<std.sync.Mutex<GateStores>>,
+    queue: str,
+    worker: str,
+    ttl_ms: u64,
+) -> Option<badk_core.ClaimedRun> fails { badk_core.AdkError } {
+    let res: Result<Option<badk_core.ClaimedRun>, badk_core.AdkError> = stores.with_mutex { mut st =>
+        try recording_claim(mut st, worker, queue, ttl_ms)
+    }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn dg_heartbeat(
+    stores: std.sync.Shared<std.sync.Mutex<GateStores>>,
+    run_id: str,
+    epoch: u64,
+    ttl_ms: u64,
+) -> bool fails { badk_core.AdkError } {
+    let res: Result<bool, badk_core.AdkError> = stores.with_mutex { mut st =>
+        try st.runs.heartbeat(run_id, epoch, ttl_ms)
+    }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn dg_set_checkpoint(
+    stores: std.sync.Shared<std.sync.Mutex<GateStores>>,
+    run_id: str,
+    epoch: u64,
+    checkpoint: badk_core.RunCheckpointRef,
+) -> () fails { badk_core.AdkError } {
+    let res: Result<(), badk_core.AdkError> = stores.with_mutex { mut st =>
+        try st.runs.set_checkpoint(run_id, epoch, checkpoint.clone())
+    }
+    match res { .Ok(_) => (), .Err(e) => fail e }
+}
+
+priv fn dg_finish(
+    stores: std.sync.Shared<std.sync.Mutex<GateStores>>,
+    run_id: str,
+    epoch: u64,
+    outcome: badk_core.RunOutcome,
+) -> badk_core.RunRecord fails { badk_core.AdkError } {
+    let res: Result<badk_core.RunRecord, badk_core.AdkError> = stores.with_mutex { mut st =>
+        try st.runs.finish(run_id, epoch, outcome.clone())
+    }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn dg_get(
+    stores: std.sync.Shared<std.sync.Mutex<GateStores>>,
+    run_id: str,
+) -> Option<badk_core.RunRecord> {
+    stores.with_mutex { mut st => st.runs.get(run_id) }
+}
+
+/// Deterministic in-memory `DurabilityGateBackendService` layer backed by `GateStores`.
+pub layer DurabilityGateBackendService.InMemory(
+    stores: std.sync.Shared<std.sync.Mutex<GateStores>>,
+): DurabilityGateBackendService {
+    fn backend_kind() -> GateBackendKind { .InMemory }
+    fn now_ms() -> i64 { dg_now(stores) }
+    fn enqueue_run(run: badk_core.NewRun) -> badk_core.Enqueued fails { badk_core.AdkError } {
+        dg_enqueue(stores, run)?
+    }
+    fn claim_run(queue: str, worker: str, ttl_ms: u64) -> Option<badk_core.ClaimedRun> fails { badk_core.AdkError } {
+        dg_claim(stores, queue, worker, ttl_ms)?
+    }
+    fn heartbeat_run(run_id: str, epoch: u64, ttl_ms: u64) -> bool fails { badk_core.AdkError } {
+        dg_heartbeat(stores, run_id, epoch, ttl_ms)?
+    }
+    fn set_run_checkpoint(run_id: str, epoch: u64, checkpoint: badk_core.RunCheckpointRef) -> () fails { badk_core.AdkError } {
+        dg_set_checkpoint(stores, run_id, epoch, checkpoint)?
+    }
+    fn finish_run(run_id: str, epoch: u64, outcome: badk_core.RunOutcome) -> badk_core.RunRecord fails { badk_core.AdkError } {
+        dg_finish(stores, run_id, epoch, outcome)?
+    }
+    fn get_run(run_id: str) -> Option<badk_core.RunRecord> fails { badk_core.AdkError } {
+        dg_get(stores, run_id)
+    }
+}
+
+/// Recording wrapper methods executing fenced run-store calls and appending `GateWriteRecord`s.
+pub fn recording_claim(
+    mut st: GateStores,
+    worker_id: view str,
+    queue: view str,
+    ttl_ms: u64,
+) -> Option<badk_core.ClaimedRun> fails { badk_core.AdkError } {
+    let started = st.now_ms()
+    let res: Result<Option<badk_core.ClaimedRun>, badk_core.AdkError> = try {
+        .Ok(st.runs.claim(queue, worker_id, ttl_ms)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(.Some(claimed)) => {
+            st.bus.record_write(
+                worker_id,
+                GateWriteRecord { at_ms: started, op: "claim", epoch: claimed.epoch, outcome: "ok" },
+            )
+            .Some(claimed)
+        }
+        .Ok(.None) => {
+            st.bus.record_write(
+                worker_id,
+                GateWriteRecord { at_ms: started, op: "poll", epoch: 0, outcome: "none" },
+            )
+            .None
+        }
+        .Err(err) => {
+            st.bus.record_write(
+                worker_id,
+                GateWriteRecord { at_ms: started, op: "poll", epoch: 0, outcome: err.code.clone() },
+            )
+            fail err
+        }
+    }
+}
+
+/// Records a fenced `heartbeat` call from `worker_id` at `epoch`.
+pub fn recording_heartbeat(
+    mut st: GateStores,
+    worker_id: view str,
+    run_id: view str,
+    epoch: u64,
+    ttl_ms: u64,
+) -> Result<bool, badk_core.AdkError> {
+    let started = st.now_ms()
+    let res: Result<bool, badk_core.AdkError> = try {
+        .Ok(st.runs.heartbeat(run_id, epoch, ttl_ms)?)
+    } catch {
+        e => .Err(e)
+    }
+    let outcome = match res {
+        .Ok(_) => "ok"
+        .Err(err) => err.code.clone()
+    }
+    st.bus.record_write(
+        worker_id,
+        GateWriteRecord { at_ms: started, op: "heartbeat", epoch, outcome },
+    )
+    res
+}
+
+/// Records a fenced `set_checkpoint` call from `worker_id` at `epoch`.
+pub fn recording_set_checkpoint(
+    mut st: GateStores,
+    worker_id: view str,
+    run_id: view str,
+    epoch: u64,
+    move checkpoint: badk_core.RunCheckpointRef,
+) -> Result<(), badk_core.AdkError> {
+    let started = st.now_ms()
+    let res: Result<(), badk_core.AdkError> = try {
+        st.runs.set_checkpoint(run_id, epoch, move checkpoint)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let outcome = match res {
+        .Ok(_) => "ok"
+        .Err(err) => err.code.clone()
+    }
+    st.bus.record_write(
+        worker_id,
+        GateWriteRecord { at_ms: started, op: "set_checkpoint", epoch, outcome },
+    )
+    res
+}
+
+/// Records a fenced `wait` call from `worker_id` at `epoch`.
+pub fn recording_wait(
+    mut st: GateStores,
+    worker_id: view str,
+    run_id: view str,
+    epoch: u64,
+    until: Option<badk_core.UtcTimestamp>,
+) -> Result<(), badk_core.AdkError> {
+    let started = st.now_ms()
+    let res: Result<(), badk_core.AdkError> = try {
+        st.runs.wait(run_id, epoch, until)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let outcome = match res {
+        .Ok(_) => "ok"
+        .Err(err) => err.code.clone()
+    }
+    st.bus.record_write(
+        worker_id,
+        GateWriteRecord { at_ms: started, op: "wait", epoch, outcome },
+    )
+    res
+}
+
+/// Records a fenced `finish` call from `worker_id` at `epoch`.
+pub fn recording_finish(
+    mut st: GateStores,
+    worker_id: view str,
+    run_id: view str,
+    epoch: u64,
+    move outcome_val: badk_core.RunOutcome,
+) -> Result<badk_core.RunRecord, badk_core.AdkError> {
+    let started = st.now_ms()
+    let res: Result<badk_core.RunRecord, badk_core.AdkError> = try {
+        .Ok(st.runs.finish(run_id, epoch, move outcome_val)?)
+    } catch {
+        e => .Err(e)
+    }
+    let outcome = match res {
+        .Ok(_) => "ok"
+        .Err(err) => err.code.clone()
+    }
+    st.bus.record_write(
+        worker_id,
+        GateWriteRecord { at_ms: started, op: "finish", epoch, outcome },
+    )
+    res
+}
+
+/// Reads a replica's mirrored governance state, failing with `GATE_PARTITIONED_CODE` while partitioned.
+pub fn refresh_replica_governance(
+    mut st: GateStores,
+    replica_id: view str,
+    mut control: badk_core.GovernanceControl,
+) -> Result<(), badk_core.AdkError> {
+    if st.bus.is_partitioned(replica_id) {
+        return .Err(badk_core.AdkError.new(
+            .Session,
+            .Unavailable,
+            GATE_PARTITIONED_CODE,
+            "the governance store is unreachable from this replica",
+        ))
+    }
+    control.refresh_from_in_memory(st.governance, st.now_ms())
+    .Ok(())
+}
+
+/// Evaluates `control.check_at(now_ms)` into `"ok"`, `"frozen"`, or `"stale"` and records transitions.
+pub fn probe_replica_status(
+    mut st: GateStores,
+    replica_id: view str,
+    control: badk_core.GovernanceControl,
+) -> str {
+    let now = st.now_ms()
+    let check_res: Result<(), badk_core.AdkError> = try { control.check_at(now)?; .Ok(()) } catch { e => .Err(e) }
+    let state: str = match check_res {
+        .Ok(_) => "ok"
+        .Err(err) => if err.code == badk_core.GOVERNANCE_FROZEN_CODE {
+            "frozen"
+        } else if err.code == badk_core.GOVERNANCE_STALE_CODE {
+            "stale"
+        } else {
+            "error:${err.code}"
+        }
+    }
+    st.bus.record_status(replica_id, state, now)
+    state
+}
+
+/// State of an in-flight payment worker attempt (supports crash/hang, heartbeat stall, and hold-before-finish).
+@derive(Eq)
+pub struct PaymentWorkerAttempt {
+    pub worker_id: str
+    pub run_id: str
+    pub session_id: str
+    pub epoch: u64
+    pub charge_status: Option<str>
+    pub stalled_at_heartbeat: bool
+    pub holding_before_finish: bool
+    pub finished: bool
+}
+
+/// Returns the deterministic `ActionLedger` key for `charge_card` in a payment gate session.
+pub fn payment_charge_ledger_key(app_name: view str, user_id: view str, session_id: view str) -> str {
+    "${app_name}/${user_id}/${session_id}/${GATE_CHARGE_CALL_ID}"
+}
+
+priv fn ensure_gate_session(
+    mut st: GateStores,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+) -> badk_core.AdkIdentity fails { badk_core.AdkError } {
+    let id = try {
+        badk_core.AdkIdentity.from_parts(app_name, user_id, session_id)?
+    } catch {
+        e => fail e.to_adk_error()
+    }
+    let exists = try {
+        let _ = st.sessions.get(badk_session.GetRequest.new(app_name, user_id, session_id))?
+        true
+    } catch {
+        badk_core.AdkError { .. } => false
+    }
+    if !exists {
+        let _ = st.sessions.create(
+            badk_session.CreateRequest.new(app_name, user_id, .Some(session_id.to_owned())),
+        )?
+    }
+    id
+}
+
+/// Fault-injection / hold options for one payment worker attempt.
+@derive(Copy, Eq)
+pub struct PaymentAttemptOptions {
+    pub stall_at_first_heartbeat: bool
+    pub hold_before_finish: bool
+}
+
+/// Default attempt options (no stall, no hold).
+pub fn PaymentAttemptOptions.default() -> PaymentAttemptOptions {
+    PaymentAttemptOptions { stall_at_first_heartbeat: false, hold_before_finish: false }
+}
+
+/// Attempt options simulating a worker stalling at its first heartbeat (SIGSTOP).
+pub fn PaymentAttemptOptions.stall_at_heartbeat() -> PaymentAttemptOptions {
+    PaymentAttemptOptions { stall_at_first_heartbeat: true, hold_before_finish: false }
+}
+
+/// Attempt options holding the lease open before calling `finish`.
+pub fn PaymentAttemptOptions.hold_before_finish() -> PaymentAttemptOptions {
+    PaymentAttemptOptions { stall_at_first_heartbeat: false, hold_before_finish: true }
+}
+
+/// Claims and advances one payment worker attempt on `queue`.
+/// - Sets a `RunCheckpointRef.Session` checkpoint before executing `charge_card`.
+/// - Guards `charge_card` with `badk_core.begin_ledgered_call` (`.NonIdempotent`):
+///   - If `after == .Hang`, records the external charge and halts without completing the ledger
+///     or finishing the run (modeling SIGKILL or heartbeat stall).
+///   - On recovery, sees the begun-without-outcome ledger record, never double-charges, appends
+///     an `outcome_unknown` function response event, and finishes with `"charge status: outcome_unknown"`.
+/// - When `options.hold_before_finish` is true, holds the lease after checkpoint + charge decision until
+///   `complete_held_payment_attempt` is called.
+pub fn start_payment_worker_attempt(
+    mut st: GateStores,
+    worker_id: view str,
+    queue: view str,
+    lease_ms: u64,
+    after: AfterCharge,
+    options: PaymentAttemptOptions,
+) -> Option<PaymentWorkerAttempt> fails { badk_core.AdkError } {
+    let .Some(claimed) = recording_claim(mut st, worker_id, queue, lease_ms)? else {
+        return .None
+    }
+    let run_id = claimed.record.run_id.clone()
+    let session_id = claimed.record.session_id.clone() ?? run_id.clone()
+    let epoch = claimed.epoch
+
+    let _ = ensure_gate_session(mut st, claimed.record.app_name, claimed.record.user_id, session_id)?
+    let ckpt = badk_core.RunCheckpointRef.Session {
+        session_id: session_id.clone()
+        invocation_id: .Some("inv-${claimed.record.attempt}")
+    }
+    match recording_set_checkpoint(mut st, worker_id, run_id, epoch, move ckpt) {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+
+    let charge_key = payment_charge_ledger_key(claimed.record.app_name, claimed.record.user_id, session_id)
+    let args = badk_core.JsonValue.from_entries(["amountCents"], [badk_core.JsonValue.from_i64(1999)])
+    let actor = badk_core.AuditActor.default()
+    let audit: Option<badk_core.AuditTrail> = .None
+    let begin_res = badk_core.begin_ledgered_call(
+        mut st.ledger,
+        mut audit,
+        actor,
+        session_id,
+        .NonIdempotent,
+        charge_key,
+        "charge_card",
+        args,
+        st.now_ms(),
+    )?
+
+    let status_text: str = match begin_res {
+        .Ok(.Some(call)) => {
+            // Append FunctionCall event before external side effect.
+            let call_resp = badk_core.LlmResponse.empty()
+            call_resp.content = .Some(badk_core.Content {
+                role: .Model
+                parts: [.FunctionCall {
+                    name: "charge_card"
+                    args
+                    id: .Some(GATE_CHARGE_CALL_ID.clone())
+                    thought_signature: .None
+                }]
+            })
+            let call_ev = badk_core.Event.new(
+                "call-${claimed.record.attempt}",
+                st.now_ms(),
+                "inv-${claimed.record.attempt}",
+                "",
+                "billing",
+                move call_resp,
+            )
+            st.sessions.append_event(session_id, move call_ev)?
+
+            // Perform external side effect (charge).
+            st.bus.record_charge(worker_id)
+
+            match after {
+                .Hang => {
+                    return .Some(PaymentWorkerAttempt {
+                        worker_id: worker_id.to_owned()
+                        run_id
+                        session_id
+                        epoch
+                        charge_status: .None
+                        stalled_at_heartbeat: options.stall_at_first_heartbeat
+                        holding_before_finish: false
+                        finished: false
+                    })
+                }
+                .WaitFor { signal_key } => {
+                    if !st.bus.has_signal(signal_key) {
+                        return .Some(PaymentWorkerAttempt {
+                            worker_id: worker_id.to_owned()
+                            run_id
+                            session_id
+                            epoch
+                            charge_status: .None
+                            stalled_at_heartbeat: options.stall_at_first_heartbeat
+                            holding_before_finish: false
+                            finished: false
+                        })
+                    }
+                    let resp_val = badk_core.JsonValue.from_entries(["status"], [badk_core.JsonValue.from_str("charged")])
+                    let _ = call.complete_in_memory(mut st.ledger, .Some(resp_val.clone()), "", st.now_ms())
+                    let fr_resp = badk_core.LlmResponse.empty()
+                    fr_resp.content = .Some(badk_core.Content {
+                        role: .Tool
+                        parts: [.FunctionResponse {
+                            function_response: badk_core.FunctionResponseData.new("charge_card", move resp_val)
+                            id: .Some(GATE_CHARGE_CALL_ID.clone())
+                            annotations: .None
+                        }]
+                    })
+                    let fr_ev = badk_core.Event.new("resp-${claimed.record.attempt}", st.now_ms(), "inv-${claimed.record.attempt}", "", "billing", move fr_resp)
+                    st.sessions.append_event(session_id, move fr_ev)?
+                    "charged"
+                }
+                .Return => {
+                    let resp_val = badk_core.JsonValue.from_entries(["status"], [badk_core.JsonValue.from_str("charged")])
+                    let _ = call.complete_in_memory(mut st.ledger, .Some(resp_val.clone()), "", st.now_ms())
+                    let fr_resp = badk_core.LlmResponse.empty()
+                    fr_resp.content = .Some(badk_core.Content {
+                        role: .Tool
+                        parts: [.FunctionResponse {
+                            function_response: badk_core.FunctionResponseData.new("charge_card", move resp_val)
+                            id: .Some(GATE_CHARGE_CALL_ID.clone())
+                            annotations: .None
+                        }]
+                    })
+                    let fr_ev = badk_core.Event.new("resp-${claimed.record.attempt}", st.now_ms(), "inv-${claimed.record.attempt}", "", "billing", move fr_resp)
+                    st.sessions.append_event(session_id, move fr_ev)?
+                    "charged"
+                }
+            }
+        }
+        .Err(answer) => {
+            // Replay/recovery of an already-begun charge: record the ledger answer (outcome_unknown) without charging again!
+            let status_s = match answer.response.get_raw_view("status") {
+                .Some(sv) => sv.as_str() ?? badk_core.OUTCOME_UNKNOWN_STATUS.clone()
+                .None => badk_core.OUTCOME_UNKNOWN_STATUS.clone()
+            }
+            let fr_resp = badk_core.LlmResponse.empty()
+            fr_resp.content = .Some(badk_core.Content {
+                role: .Tool
+                parts: [.FunctionResponse {
+                    function_response: badk_core.FunctionResponseData.new("charge_card", answer.response)
+                    id: .Some(GATE_CHARGE_CALL_ID.clone())
+                    annotations: .None
+                }]
+            })
+            let fr_ev = badk_core.Event.new("resp-${claimed.record.attempt}", st.now_ms(), "inv-${claimed.record.attempt}", "", "billing", move fr_resp)
+            st.sessions.append_event(session_id, move fr_ev)?
+            status_s
+        }
+        .Ok(.None) => "charged"
+    }
+
+    if options.hold_before_finish {
+        return .Some(PaymentWorkerAttempt {
+            worker_id: worker_id.to_owned()
+            run_id
+            session_id
+            epoch
+            charge_status: .Some(status_text)
+            stalled_at_heartbeat: false
+            holding_before_finish: true
+            finished: false
+        })
+    }
+
+    let result_json = badk_core.JsonValue.from_entries(
+        ["text"],
+        [badk_core.JsonValue.from_str("charge status: ${status_text}")],
+    )
+    match recording_finish(mut st, worker_id, run_id, epoch, .Completed { result: move result_json }) {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+
+    .Some(PaymentWorkerAttempt {
+        worker_id: worker_id.to_owned()
+        run_id
+        session_id
+        epoch
+        charge_status: .Some(status_text)
+        stalled_at_heartbeat: false
+        holding_before_finish: false
+        finished: true
+    })
+}
+
+/// Finishes a payment worker attempt that was held open with `hold_before_finish = true`.
+pub fn complete_held_payment_attempt(
+    mut st: GateStores,
+    mut attempt: PaymentWorkerAttempt,
+) -> Result<badk_core.RunRecord, badk_core.AdkError> {
+    let status_text = attempt.charge_status.clone() ?? badk_core.OUTCOME_UNKNOWN_STATUS.clone()
+    let result_json = badk_core.JsonValue.from_entries(
+        ["text"],
+        [badk_core.JsonValue.from_str("charge status: ${status_text}")],
+    )
+    let res = recording_finish(
+        mut st,
+        attempt.worker_id,
+        attempt.run_id,
+        attempt.epoch,
+        .Completed { result: move result_json },
+    )
+    if res.is_ok() {
+        attempt.holding_before_finish = false
+        attempt.finished = true
+    }
+    res
+}
+
+/// Extracts all `charge_card` function responses stored in `session_id`.
+pub fn session_charge_responses(
+    st: GateStores,
+    session_id: view str,
+) -> Vec<badk_core.JsonValue> fails { badk_core.AdkError } {
+    let snap = st.sessions.get(badk_session.GetRequest.new(GATE_APP, GATE_USER, session_id))?
+    let out: Vec<badk_core.JsonValue> = []
+    for ev in snap.events {
+        if ev.llm_response.content is .Some(c) {
+            for p in c.parts {
+                if p is .FunctionResponse { function_response, .. } {
+                    if function_response.name == "charge_card" {
+                        out.push(function_response.response.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Metrics returned by one tick of `gate_scheduler_tick`.
+@derive(Copy, Eq)
+pub struct SchedulerTickStats {
+    pub ticks: u64
+    pub enqueued: u64
+    pub existing: u64
+    pub lost_race: u64
+}
+
+/// Zero-initialized `SchedulerTickStats`.
+pub fn SchedulerTickStats.zero() -> SchedulerTickStats {
+    SchedulerTickStats { ticks: 0, enqueued: 0, existing: 0, lost_race: 0 }
+}
+
+/// Adds `other` counters into `me`.
+pub fn SchedulerTickStats.add_assign(mut me: SchedulerTickStats, other: SchedulerTickStats) {
+    me.ticks += other.ticks
+    me.enqueued += other.enqueued
+    me.existing += other.existing
+    me.lost_race += other.lost_race
+}
+
+/// Runs one scheduler tick over all due schedules (up to `limit`), honoring `governance` when set:
+/// - While frozen/stale, enqueues nothing and never advances any schedule.
+/// - For each due schedule, plans fires (`plan_fires`), enqueues each with `firing_idempotency_key`,
+///   and CAS-advances `(id, revision, plan.next_fire_at)`.
+pub fn gate_scheduler_tick(
+    mut st: GateStores,
+    governance: Option<badk_core.GovernanceControl>,
+    limit: u64,
+) -> SchedulerTickStats fails { badk_core.AdkError } {
+    let now = st.now()
+    if governance is .Some(ctrl) {
+        let allowed = try {
+            ctrl.check_at(now.millis)?
+            true
+        } catch {
+            badk_core.AdkError { .. } => false
+        }
+        if !allowed {
+            return SchedulerTickStats { ticks: 1, enqueued: 0, existing: 0, lost_race: 0 }
+        }
+    }
+
+    let due = st.schedules.due(now, limit)
+    let stats = SchedulerTickStats { ticks: 1, enqueued: 0, existing: 0, lost_race: 0 }
+    for sched in due {
+        let .Some(due_at) = sched.next_fire_at else {
+            continue
+        }
+        let plan = badk_core.plan_fires(
+            sched.spec,
+            sched.missed,
+            due_at,
+            now,
+            badk_core.DEFAULT_MISFIRE_GRACE_MS,
+        )?
+        let advanced = st.schedules.advance(sched.id, sched.revision, plan.next_fire_at)?
+        if !advanced {
+            stats.lost_race += 1
+            continue
+        }
+        for fire_time in plan.fire_times {
+            let run = sched.run_for(fire_time)
+            match st.runs.enqueue(move run)? {
+                .Created { .. } => stats.enqueued += 1
+                .Existing { .. } => stats.existing += 1
+                .Rejected { .. } => ()
+            }
+        }
+    }
+    stats
+}
+
+/// Returns true if `record` never executed any model or tool call:
+/// still `Queued` at `(attempt=0, lease_epoch=0)` or handed back `Waiting` at `(attempt=1, lease_epoch=1, checkpoint=.None)`.
+pub fn is_run_unstarted(record: badk_core.RunRecord) -> bool {
+    match record.state {
+        .Queued => record.attempt == 0 && record.lease_epoch == 0
+        .Waiting => record.attempt == 1 && record.lease_epoch == 1 && record.checkpoint.is_none()
+        _ => false
+    }
+}
+
+/// One replica in the replicated kill-switch gate, owning a mirrored `GovernanceControl`,
+/// its own queue (`<queue_prefix>/<index>`), and looping-run state.
+@derive(Eq)
+pub struct GateReplicaState {
+    pub index: u64
+    pub replica_id: str
+    pub queue: str
+    pub control: badk_core.GovernanceControl
+    pub active_loop_run_id: Option<str>
+    pub active_loop_epoch: u64
+}
+
+/// Constructs a `GateReplicaState` mirrored on `Tenant(tenant)`.
+pub fn GateReplicaState.new(
+    index: u64,
+    queue_prefix: view str,
+    tenant: view str,
+    poll_ms: u64,
+    staleness_ms: u64,
+) -> GateReplicaState {
+    let cfg = badk_core.GovernanceMirrorConfig.default()
+        .with_poll_interval_ms(poll_ms)
+        .with_max_staleness_ms(staleness_ms)
+        .with_scopes([.Tenant { tenant: tenant.to_owned() }])
+    GateReplicaState {
+        index
+        replica_id: "replica-${index}"
+        queue: "${queue_prefix}/${index}"
+        control: badk_core.GovernanceControl.mirrored(move cfg)
+        active_loop_run_id: .None
+        active_loop_epoch: 0
+    }
+}
+
+/// Polls governance state for `replica` (respecting partitions), updates its status log,
+/// and steps one unit of worker + scheduler activity under kill-switch enforcement.
+pub fn step_gate_replica(
+    mut st: GateStores,
+    mut replica: GateReplicaState,
+    lease_ms: u64,
+    claim_before_freeze_race: bool,
+) -> str fails { badk_core.AdkError } {
+    let _ = refresh_replica_governance(mut st, replica.replica_id, mut replica.control)
+    let status = probe_replica_status(mut st, replica.replica_id, replica.control)
+
+    // If an active looping run exists, check cancellation or freeze.
+    if replica.active_loop_run_id is .Some(rid) {
+        if st.runs.get(rid.clone()) is .Some(rec) {
+            if rec.cancel_requested {
+                let _ = recording_finish(mut st, replica.replica_id, rid, replica.active_loop_epoch, .Cancelled)
+                replica.active_loop_run_id = .None
+                replica.active_loop_epoch = 0
+                return status
+            }
+        }
+        if status != "ok" {
+            // Freeze stops the looping run by parking it cleanly so it is no longer Running.
+            let _ = recording_wait(mut st, replica.replica_id, rid, replica.active_loop_epoch, .None)
+            replica.active_loop_run_id = .None
+            replica.active_loop_epoch = 0
+            return status
+        }
+        // Still allowed: execute one model + tool call iteration.
+        let now = st.now_ms()
+        st.bus.record_call(replica.replica_id, "model", now)
+        st.bus.record_call(replica.replica_id, "tool", now)
+        let _ = recording_heartbeat(mut st, replica.replica_id, rid, replica.active_loop_epoch, lease_ms)
+        return status
+    }
+
+    // No active run: optionally simulate an in-flight claim that landed right as the replica froze.
+    if status != "ok" {
+        if claim_before_freeze_race {
+            if recording_claim(mut st, replica.replica_id, replica.queue, lease_ms)? is .Some(claimed) {
+                // Re-check kill switch before any model/tool call: hand back unstarted!
+                let _ = recording_wait(mut st, replica.replica_id, claimed.record.run_id, claimed.epoch, .Some(st.now()))
+            }
+        }
+        // Scheduler also checks governance and refuses to fire/advance.
+        let _ = gate_scheduler_tick(mut st, .Some(replica.control.clone()), 16)?
+        return status
+    }
+
+    // Allowed: step scheduler and claim at most one run on this replica's queue.
+    let _ = gate_scheduler_tick(mut st, .Some(replica.control.clone()), 16)?
+    if recording_claim(mut st, replica.replica_id, replica.queue, lease_ms)? is .Some(claimed) {
+        let input_str = claimed.record.input.as_str() ?? ""
+        if input_str == GATE_LOOP_INPUT {
+            let now = st.now_ms()
+            st.bus.record_call(replica.replica_id, "model", now)
+            st.bus.record_call(replica.replica_id, "tool", now)
+            replica.active_loop_run_id = .Some(claimed.record.run_id)
+            replica.active_loop_epoch = claimed.epoch
+        } else {
+            let now = st.now_ms()
+            st.bus.record_call(replica.replica_id, "model", now)
+            let result_json = badk_core.JsonValue.from_entries(["text"], [badk_core.JsonValue.from_str("done")])
+            let _ = recording_finish(
+                mut st,
+                replica.replica_id,
+                claimed.record.run_id,
+                claimed.epoch,
+                .Completed { result: move result_json },
+            )
+        }
+    }
+    status
+}
+
+/// Returns all schedule occurrence timestamps from `first` through `until` (inclusive).
+pub fn schedule_occurrences(
+    spec: badk_core.ScheduleSpec,
+    first: badk_core.UtcTimestamp,
+    until: badk_core.UtcTimestamp,
+) -> Vec<badk_core.UtcTimestamp> fails { badk_core.AdkError } {
+    let times: Vec<badk_core.UtcTimestamp> = [first]
+    let cur = first
+    loop () {
+        let .Some(next) = spec.next_after(cur)? else {
+            break
+        }
+        if next.millis > until.millis {
+            break
+        }
+        times.push(next)
+        cur = next
+    }
+    times
+}

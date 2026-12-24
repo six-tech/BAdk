@@ -1,0 +1,1210 @@
+/// `LlmAgent`, `LlmAgentBuilder`, generation/streaming helpers, payload tracing privacy,
+/// structured output extraction, circuit breaker, and extra hook seams (`src/llm_agent.rs`).
+namespace badk_agent
+
+/// Default maximum number of LLM round-trips (iterations) before the agent stops.
+pub const DEFAULT_MAX_ITERATIONS: u32 = 100
+
+/// Default tool execution timeout in milliseconds (5 minutes = 300,000 ms).
+pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 300_000
+
+/// Default maximum background pending long-running tool calls per run.
+pub const DEFAULT_MAX_PENDING_TOOL_CALLS: u64 = 4
+
+/// Placeholder recorded when `RunConfig.record_payloads` is disabled.
+pub const PAYLOAD_OMITTED: str = "[omitted: set RunConfig::record_payloads to record payloads]"
+
+/// Audit action recorded when a plugin, hook, or callback short-circuits a tool call.
+pub const SHORT_CIRCUIT_ACTION: str = "tool.short_circuit"
+
+/// `answeredBy` label for an enhanced plugin short-circuit.
+pub const SHORT_CIRCUIT_BY_ENHANCED_PLUGIN: str = "enhanced_plugin"
+
+/// `answeredBy` label for an `InvocationHooks.before_tool` short-circuit.
+pub const SHORT_CIRCUIT_BY_INVOCATION_HOOK: str = "invocation_hook"
+
+/// `answeredBy` label for an agent `before_tool_callback` short-circuit.
+pub const SHORT_CIRCUIT_BY_BEFORE_TOOL_CALLBACK: str = "before_tool_callback"
+
+/// User turn note sent when resuming without new user text and history ends on a model turn.
+pub const RESUMED_TURN_NOTE: str = "(No new message from the user. Continue from the tool results above.)"
+
+/// User turn note sent when continuing without new user text and history ends on this agent's answer.
+pub const CONTINUE_TURN_NOTE: str = "(No new message from the user. Continue from the conversation above.)"
+
+/// Bounded in-flight tool-progress event queue capacity.
+pub const TOOL_PROGRESS_CAPACITY: u64 = 256
+
+/// Maximum bytes of a single tool progress chunk (8 KiB).
+pub const TOOL_PROGRESS_MAX_CHUNK_BYTES: u64 = 8192
+
+/// Maximum cumulative tool progress bytes per tool call (1 MiB).
+pub const TOOL_PROGRESS_MAX_TOTAL_BYTES: u64 = 1_048_576
+
+/// Truncation marker emitted when tool progress exceeds `TOOL_PROGRESS_MAX_TOTAL_BYTES`.
+pub const TOOL_PROGRESS_TRUNCATION_MARKER: str = "[adk: tool progress truncated]"
+
+/// Progress stream name for forwarded sub-agent events.
+pub const FORWARDED_EVENTS_STREAM: str = "events"
+
+/// Marker emitted when forwarded sub-agent events were dropped under backpressure.
+pub const FORWARDED_EVENTS_DROPPED_MARKER: str = "[adk: forwarded events dropped]"
+
+/// Renders a JSON payload string for trace/event fields honoring `record_payloads` privacy
+/// and `max_bytes` truncation on a valid UTF-8 boundary.
+pub fn trace_json_payload(json_text: view str, record_payloads: bool, max_bytes: u64) -> str {
+    if !record_payloads {
+        return PAYLOAD_OMITTED.clone()
+    }
+    let limit = if max_bytes < 32 { 32 } else { max_bytes }
+    if json_text.len() <= limit {
+        return json_text.to_owned()
+    }
+    let owned = json_text.to_owned()
+    let end = owned.floor_char_boundary(limit)
+    let prefix: view str = owned[0..end]
+    let dropped = owned.len() - end
+    "${prefix}...[truncated ${dropped} bytes]"
+}
+
+/// Renders an error or denial message under `run_config`'s payload-recording privacy rule.
+pub fn traced_message(run_config: badk_core.RunConfig, message: view str) -> str {
+    let encoded = badk_core.JsonValue.from_str(message).encode()
+    trace_json_payload(encoded, run_config.record_payloads, run_config.trace_payload_max_bytes)
+}
+
+/// Truncates `text` to at most `max_bytes` on a UTF-8 character boundary.
+pub fn truncate_on_char_boundary(text: view str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.to_owned() }
+    let owned = text.to_owned()
+    let cut = owned.floor_char_boundary(max_bytes)
+    let head: view str = owned[0..cut]
+    head.to_owned()
+}
+
+/// One pending function call extracted from a model turn (named `LlmPendingToolCall` to stay
+/// disjoint from CodeAct checkpoints).
+@derive(Eq)
+pub struct LlmPendingToolCall {
+    pub index: u64
+    pub name: str
+    pub args: badk_core.JsonValue
+    pub id: Option<str>
+    pub function_call_id: str
+    pub resumes: Option<badk_core.ToolConfirmationRequest>
+    pub held_window_ms: Option<i64>
+}
+
+/// Layers `output_schema` and `cached_content` onto an optional base `GenerateContentConfig`.
+pub fn build_generation_config(
+    base: Option<badk_core.GenerateContentConfig>,
+    output_schema: Option<badk_core.JsonValue>,
+    cached_content: Option<str>,
+) -> Option<badk_core.GenerateContentConfig> {
+    if base.is_none() && output_schema.is_none() && cached_content.is_none() {
+        return .None
+    }
+    let cfg = match base {
+        .Some(c) => c.clone()
+        .None => badk_core.GenerateContentConfig.default()
+    }
+    if output_schema is .Some(sch) {
+        cfg.response_schema = .Some(sch.clone())
+    }
+    if cfg.cached_content.is_none() {
+        if cached_content is .Some(cc) {
+            cfg.cached_content = .Some(cc.clone())
+        }
+    }
+    .Some(cfg)
+}
+
+/// Appends streamed parts, coalescing consecutive text deltas and unsigned thinking deltas.
+pub fn append_streamed_parts(mut parts: Vec<badk_core.Part>, move incoming: Vec<badk_core.Part>) {
+    for part in move incoming {
+        let merged = false
+        if !parts.is_empty() {
+            let last_idx = parts.len() - 1
+            match (parts[last_idx].clone(), part.clone()) {
+                (.Text { text: existing }, .Text { text: delta }) => {
+                    let combined = existing
+                    combined.push(delta)
+                    parts[last_idx] = .Text { text: combined }
+                    merged = true
+                }
+                (.Thinking { thinking: existing, signature: .None }, .Thinking { thinking: delta, signature: dsig }) => {
+                    let combined = existing
+                    combined.push(delta)
+                    parts[last_idx] = .Thinking { thinking: combined, signature: dsig }
+                    merged = true
+                }
+                _ => ()
+            }
+        }
+        if !merged {
+            parts.push(move part)
+        }
+    }
+}
+
+/// Collects function calls from `content` in order, synthesizing deterministic fallback IDs
+/// (`"{invocation_id}_{name}_{index}"`) when a provider omits an ID.
+pub fn collect_function_calls(content: badk_core.Content, invocation_id: view str) -> Vec<LlmPendingToolCall> {
+    let calls: Vec<LlmPendingToolCall> = []
+    let idx: u64 = 0
+    for part in content.parts {
+        if part is .FunctionCall { name, args, id, .. } {
+            let fcid = match id {
+                .Some(cid) => cid.clone()
+                .None => "${invocation_id}_${name}_${idx}"
+            }
+            calls.push(LlmPendingToolCall {
+                index: idx
+                name: name.clone()
+                args: args.clone()
+                id: id.clone()
+                function_call_id: fcid
+                resumes: .None
+                held_window_ms: .None
+            })
+            idx += 1
+        }
+    }
+    calls
+}
+
+/// Collects IDs (or tool names when ID is absent) of long-running tool calls in `content`.
+pub fn collect_long_running_tool_ids(long_running_names: Set<str>, content: badk_core.Content) -> Vec<str> {
+    let ids: Vec<str> = []
+    for part in content.parts {
+        if part is .FunctionCall { name, id, .. } {
+            if long_running_names.contains(name) {
+                ids.push(id.clone() ?? name.clone())
+            }
+        }
+    }
+    ids
+}
+
+/// Builds one streamed model event. Large request/response payload snapshots are attached
+/// strictly on terminal (`!partial`) chunks to keep streaming `O(1)` per chunk.
+pub fn build_partial_llm_event(
+    event_id: view str,
+    invocation_id: view str,
+    agent_name: view str,
+    chunk: badk_core.LlmResponse,
+    request_debug: view str,
+    partial: bool,
+    move long_running_tool_ids: Vec<str>,
+) -> badk_core.Event {
+    let ev = badk_core.Event.with_id(event_id, invocation_id)
+    ev.author = agent_name.to_owned()
+    ev.active_agent = .Some(agent_name.to_owned())
+    ev.llm_response = chunk.clone()
+    ev.set_partial(partial)
+    if !partial {
+        ev.llm_request = .Some(request_debug.to_owned())
+        ev.event_metadata.insert("gcp.vertex.agent.llm_response", chunk.to_json_value().encode())
+    }
+    ev.long_running_tool_ids = long_running_tool_ids
+    ev
+}
+
+/// Builds the single committed model event for a non-streaming turn.
+pub fn build_final_llm_event(
+    event_id: view str,
+    invocation_id: view str,
+    agent_name: view str,
+    content: Option<badk_core.Content>,
+    request_debug: view str,
+    last_chunk: Option<badk_core.LlmResponse>,
+    move long_running_tool_ids: Vec<str>,
+) -> badk_core.Event {
+    let ev = badk_core.Event.with_id(event_id, invocation_id)
+    ev.author = agent_name.to_owned()
+    ev.active_agent = .Some(agent_name.to_owned())
+    ev.llm_request = .Some(request_debug.to_owned())
+    if last_chunk is .Some(lc) {
+        ev.llm_response = lc.clone()
+        ev.event_metadata.insert("gcp.vertex.agent.llm_response", lc.to_json_value().encode())
+    } else {
+        ev.llm_response.turn_complete = true
+    }
+    ev.llm_response.content = content.clone()
+    ev.set_partial(false)
+    ev.llm_response = ev.llm_response.normalized_turn_complete()
+    ev.long_running_tool_ids = long_running_tool_ids
+    ev
+}
+
+/// Generates the system transfer guidance naming available target agents and optional parent.
+pub fn transfer_instruction(targets: [(str, str)], parent: Option<str>) -> str {
+    let text: str = "You can transfer the conversation to these agents:\n"
+    let i: u64 = 0
+    while i < targets.len {
+        let (name, desc) = targets[i]
+        text.push("\nAgent name: ${name}\n")
+        if !desc.trim().is_empty() {
+            text.push("Agent description: ${desc}\n")
+        }
+        i += 1
+    }
+    text.push("\nIf you are the best agent to answer according to your own description, answer. If another agent fits the request better according to its description, call `transfer_to_agent` with its name, and write no text other than the function call.")
+    if parent is .Some(p) {
+        text.push("\n\nYour parent agent is ${p}. If neither you nor the other agents fit the request, transfer to ${p}.")
+    }
+    text
+}
+
+/// Extracts `conversation_history_parts` recorded inside `provider_metadata` (top-level or under `openai`).
+pub fn history_parts_from_provider_metadata(metadata: Option<badk_core.JsonValue>) -> Vec<badk_core.Part> {
+    let .Some(meta) = metadata else { return [] }
+    let arr_opt: Option<badk_core.JsonValue> = match meta.get_cloned("conversation_history_parts") {
+        .Some(v) => .Some(v)
+        .None => match meta.get_cloned("openai") {
+            .Some(oa) => oa.get_cloned("conversation_history_parts")
+            .None => .None
+        }
+    }
+    let .Some(arr) = arr_opt else { return [] }
+    let out: Vec<badk_core.Part> = []
+    for item in json_items(arr) {
+        let decoded: Option<badk_core.Part> = try { .Some(badk_core.Part.from_json_value(item)?) } catch { badk_core.AdkError { .. } => .None }
+        if decoded is .Some(p) { out.push(move p) }
+    }
+    out
+}
+
+/// Whether provider metadata requests continuing the turn (`continue_turn: true`).
+pub fn continues_turn(metadata: Option<badk_core.JsonValue>) -> bool {
+    match metadata {
+        .Some(m) => json_bool_field(m, "continue_turn") ?? false
+        .None => false
+    }
+}
+
+/// Augments `content` for session history with any `conversation_history_parts` and marks its
+/// `ProviderOrigin` so foreign native items are not replayed across providers.
+pub fn augment_content_for_history(
+    content: badk_core.Content,
+    metadata: Option<badk_core.JsonValue>,
+) -> badk_core.Content {
+    let augmented = content.clone()
+    for p in history_parts_from_provider_metadata(metadata) {
+        augmented.parts.push(p.clone())
+    }
+    let origin = badk_core.ProviderOrigin.from_response(metadata)
+    badk_core.mark_origin(mut augmented, origin)
+    augmented
+}
+
+priv fn llm_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Strips one outer Markdown code fence (e.g. ```json ... ```) wrapping `text`, or returns `text`.
+pub fn strip_json_code_fence(text: view str) -> str {
+    let trimmed = text.to_owned().trim()
+    if !trimmed.starts_with("```") || !trimmed.ends_with("```") || trimmed.len() < 6 {
+        return text.to_owned()
+    }
+    let inner_v: view str = trimmed[3..(trimmed.len() - 3)]
+    let inner = inner_v.to_owned()
+    let nl = inner.find("\n") ?? std.u64.MAX
+    let body: str = if nl != std.u64.MAX {
+        let lang_ok = true
+        let i: u64 = 0
+        while i < nl {
+            if !llm_is_ascii_alnum(inner.byte(i)) { lang_ok = false; break }
+            i += 1
+        }
+        if lang_ok {
+            let after_nl: view str = inner[(nl + 1)..inner.len()]
+            after_nl.to_owned()
+        } else {
+            let start: u64 = 0
+            while start < inner.len() && llm_is_ascii_alnum(inner.byte(start)) { start += 1 }
+            let rest: view str = inner[start..inner.len()]
+            rest.to_owned()
+        }
+    } else {
+        let start: u64 = 0
+        while start < inner.len() && llm_is_ascii_alnum(inner.byte(start)) { start += 1 }
+        let rest: view str = inner[start..inner.len()]
+        rest.to_owned()
+    }
+    if body.contains("```") {
+        return text.to_owned()
+    }
+    body.trim()
+}
+
+/// Validates JSON `text` (stripping an outer code fence) against `schema`.
+pub fn validate_output_against_schema(
+    text: view str,
+    schema: badk_core.JsonValue,
+) -> Result<badk_core.JsonValue, str> {
+    let stripped = strip_json_code_fence(text)
+    let parsed = try {
+        badk_core.JsonValue.parse(stripped)?
+    } catch {
+        std.json.Bad { .. } => return .Err("Response is not valid JSON")
+    }
+    let ok = try {
+        badk_core.validate_value_against_schema(schema, parsed)?
+    } catch {
+        err => return .Err("Invalid schema: ${err.message}")
+    }
+    if ok {
+        .Ok(parsed)
+    } else {
+        .Err("Response failed output_schema validation")
+    }
+}
+
+/// Rebuilds a chunk replaced by an after-model callback, preserving streaming/usage framing.
+pub fn replace_chunk(original: badk_core.LlmResponse, move replacement: badk_core.LlmResponse) -> badk_core.LlmResponse {
+    let out = replacement
+    out.turn_complete = out.turn_complete || original.turn_complete
+    if out.finish_reason.is_none() {
+        out.finish_reason = original.finish_reason
+    }
+    if out.usage_metadata.is_none() {
+        out.usage_metadata = original.usage_metadata.clone()
+    }
+    out
+}
+
+/// Whether `content` carries an answer (non-blank text, media, resource, or tool call/response).
+/// Thinking alone is not an answer.
+pub fn has_answer_content(content: badk_core.Content) -> bool {
+    for part in content.parts {
+        match part {
+            .Text { text } => if !text.trim().is_empty() { return true }
+            .Thinking { .. } => ()
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Builds the structured `model.empty_response` error when a model turn ends without an answer.
+pub fn empty_response_error(finish_reason: Option<badk_core.FinishReason>) -> badk_core.AdkError {
+    let reason_str = match finish_reason {
+        .Some(r) => r.to_wire_name().to_owned()
+        .None => "none"
+    }
+    let message = match finish_reason {
+        .Some(.MaxTokens) => "the model reached its output-token limit before it answered: the whole limit went to thinking (finish reason: MaxTokens); raise the model's maximum output tokens or lower its reasoning effort"
+        _ => "the model ended its turn without an answer: no text, data or tool call, only thinking or whitespace (finish reason: ${reason_str}); retry the run, or check the model's output limit and safety settings"
+    }
+    let err = badk_core.AdkError.new(.Model, .Internal, "model.empty_response", message)
+    match finish_reason {
+        .Some(r) => err.with_metadata("finish_reason", badk_core.JsonValue.from_str(r.to_wire_name()))
+        .None => err
+    }
+}
+
+/// Builds the structured error for `FinishReason.Refusal` or `FinishReason.MalformedToolCall`,
+/// or `.None` for any other finish reason.
+pub fn finish_error(
+    finish_reason: Option<badk_core.FinishReason>,
+    description: Option<str>,
+    provider_code: Option<str>,
+) -> Option<badk_core.AdkError> {
+    let .Some(reason) = finish_reason else { return .None }
+    let detail_suffix: str = match description {
+        .Some(raw) => {
+            let ex = badk_core.upstream_excerpt(raw)
+            let n = ex.len()
+            while n > 0 && ex.byte(n - 1) == '.' { n -= 1 }
+            let trimmed: view str = ex[0..n]
+            if trimmed.is_empty() { "" } else { ": ${trimmed}" }
+        }
+        .None => ""
+    }
+    let (cat, code, msg): (badk_core.ErrorCategory, str, str) = match reason {
+        .Refusal => (
+            .Forbidden,
+            "model.refusal",
+            "the model declined the request${detail_suffix}. Rephrase the request, or retry it on another model",
+        )
+        .MalformedToolCall => (
+            .Internal,
+            "model.malformed_tool_call",
+            "the model produced a tool call the provider reports as invalid${detail_suffix}. Retry the run; if it recurs, simplify the tool's parameter schema or offer fewer tools",
+        )
+        _ => return .None
+    }
+    let err = badk_core.AdkError.new(.Model, cat, code, msg)
+        .with_metadata("finish_reason", badk_core.JsonValue.from_str(reason.to_wire_name()))
+    if provider_code is .Some(pc) {
+        err = err.with_metadata("provider_error_code", badk_core.JsonValue.from_str(pc))
+    }
+    .Some(err)
+}
+
+/// Scans `events` in reverse for the last non-empty text response.
+pub fn extract_text_from_events(events: [badk_core.Event]) -> Option<str> {
+    let i = events.len
+    while i > 0 {
+        i -= 1
+        if events[i].llm_response.content is .Some(c) {
+            let txt = content_text(c, "")
+            if !txt.trim().is_empty() {
+                return .Some(txt)
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts and parses the last non-empty JSON payload from `events` (stripping code fences).
+pub fn extract_typed_json(events: [badk_core.Event]) -> badk_core.JsonValue fails { badk_core.AdkError } {
+    let .Some(text) = extract_text_from_events(events) else {
+        fail badk_core.AdkError.new(.Agent, .InvalidInput, "agent.extract_typed.empty", "no text content found in agent events")
+    }
+    let stripped = strip_json_code_fence(text)
+    try {
+        badk_core.JsonValue.parse(stripped)?
+    } catch {
+        std.json.Bad { .. } => fail badk_core.AdkError.invalid_input(.Agent, "agent.extract_typed.bad_json", "failed to parse agent output as JSON")
+    }
+}
+
+/// Text `output_key` stores for `content` (unwrapping code fences when `structured`).
+pub fn output_text(content: badk_core.Content, structured: bool) -> str {
+    let text = content_text(content, "")
+    if structured { strip_json_code_fence(text) } else { text }
+}
+
+/// Whether `error` is a guardrail or run-budget/spend-ledger refusal that no fallback may override.
+pub fn is_run_limit_refusal(error: badk_core.AdkError) -> bool {
+    error.component == .Guardrail || (error.component == .Agent && error.category == .ResourceExhausted)
+}
+
+/// Per-invocation tool circuit breaker tracking consecutive failures per tool name.
+@derive(Eq)
+pub struct LlmCircuitBreakerState {
+    pub threshold: u32
+    pub failures: Map<str, u32>
+}
+
+/// Creates a fresh `LlmCircuitBreakerState`.
+pub fn LlmCircuitBreakerState.new(threshold: u32) -> LlmCircuitBreakerState {
+    LlmCircuitBreakerState { threshold, failures: Map.new() }
+}
+
+/// Returns true when `tool_name` has reached or exceeded `threshold` consecutive failures.
+pub fn LlmCircuitBreakerState.is_open(cb: LlmCircuitBreakerState, tool_name: view str) -> bool {
+    (cb.failures.get_cloned(tool_name.to_owned()) ?? 0u32) >= cb.threshold
+}
+
+/// Records one tool call outcome (resets on success, increments on failure).
+pub fn LlmCircuitBreakerState.record(mut cb: LlmCircuitBreakerState, tool_name: view str, success: bool) {
+    let key = tool_name.to_owned()
+    if success {
+        let _ = cb.failures.remove(key)
+    } else {
+        let cur = cb.failures.get_cloned(key.clone()) ?? 0u32
+        cb.failures.insert(key, cur + 1)
+    }
+}
+
+/// Bounded progress collector for tool progress chunks and forwarded events.
+@derive(Eq)
+pub struct LlmProgressTracker {
+    pub total_bytes: u64
+    pub truncated: bool
+    pub dropped_events: bool
+    pub events: Vec<badk_core.Event>
+}
+
+/// Creates a fresh `LlmProgressTracker`.
+pub fn LlmProgressTracker.new() -> LlmProgressTracker {
+    LlmProgressTracker { total_bytes: 0, truncated: false, dropped_events: false, events: [] }
+}
+
+/// Records one tool progress chunk, enforcing `TOOL_PROGRESS_MAX_CHUNK_BYTES`,
+/// `TOOL_PROGRESS_MAX_TOTAL_BYTES`, and `TOOL_PROGRESS_CAPACITY`.
+pub fn LlmProgressTracker.emit_progress(
+    mut t: LlmProgressTracker,
+    chunk: badk_core.ToolProgressChunk,
+) {
+    if t.truncated { return }
+    let capped = truncate_on_char_boundary(chunk.chunk, TOOL_PROGRESS_MAX_CHUNK_BYTES)
+    if t.total_bytes + capped.len() > TOOL_PROGRESS_MAX_TOTAL_BYTES || t.events.len() >= TOOL_PROGRESS_CAPACITY {
+        t.truncated = true
+        t.events.push(badk_core.Event.tool_progress(badk_core.ToolProgressChunk {
+            invocation_id: chunk.invocation_id.clone()
+            author: chunk.author.clone()
+            function_call_id: chunk.function_call_id.clone()
+            stream: chunk.stream.clone()
+            chunk: TOOL_PROGRESS_TRUNCATION_MARKER.clone()
+        }))
+        return
+    }
+    t.total_bytes += capped.len()
+    t.events.push(badk_core.Event.tool_progress(badk_core.ToolProgressChunk {
+        invocation_id: chunk.invocation_id.clone()
+        author: chunk.author.clone()
+        function_call_id: chunk.function_call_id.clone()
+        stream: chunk.stream.clone()
+        chunk: capped
+    }))
+}
+
+/// Service seam for dynamic instruction providers, history processors, toolset resolution,
+/// rich after-tool callbacks, and post-condition verification.
+pub shareable service LlmAgentExtraService default LlmAgentExtraService.Noop {
+    fn provide_instruction(key: str, ctx: badk_core.ExecutionContext, state: Map<str, badk_core.JsonValue>) -> str fails { badk_core.AdkError }
+    fn process_history(key: str, ctx: badk_core.ExecutionContext, history: Vec<badk_core.Content>) -> Vec<badk_core.Content> fails { badk_core.AdkError }
+    fn resolve_toolset(key: str, ctx: badk_core.ExecutionContext) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError }
+    fn after_tool_full(
+        key: str,
+        ctx: badk_core.ToolCallbackContext,
+        tool_name: str,
+        args: badk_core.JsonValue,
+        response: badk_core.JsonValue,
+    ) -> Option<badk_core.JsonValue> fails { badk_core.AdkError }
+    fn check_post_condition(
+        key: str,
+        ctx: badk_core.ExecutionContext,
+        tool_name: str,
+        args: badk_core.JsonValue,
+        response: badk_core.JsonValue,
+    ) -> Option<str> fails { badk_core.AdkError }
+}
+
+/// Default pass-through `LlmAgentExtraService`.
+pub layer LlmAgentExtraService.Noop: LlmAgentExtraService {
+    fn provide_instruction(_key: str, _ctx: badk_core.ExecutionContext, _state: Map<str, badk_core.JsonValue>) -> str fails { badk_core.AdkError } { "" }
+    fn process_history(_key: str, _ctx: badk_core.ExecutionContext, history: Vec<badk_core.Content>) -> Vec<badk_core.Content> fails { badk_core.AdkError } { history.clone() }
+    fn resolve_toolset(_key: str, _ctx: badk_core.ExecutionContext) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError } { [] }
+    fn after_tool_full(
+        _key: str,
+        _ctx: badk_core.ToolCallbackContext,
+        _tool_name: str,
+        _args: badk_core.JsonValue,
+        _response: badk_core.JsonValue,
+    ) -> Option<badk_core.JsonValue> fails { badk_core.AdkError } { .None }
+    fn check_post_condition(
+        _key: str,
+        _ctx: badk_core.ExecutionContext,
+        _tool_name: str,
+        _args: badk_core.JsonValue,
+        _response: badk_core.JsonValue,
+    ) -> Option<str> fails { badk_core.AdkError } { .None }
+}
+
+/// Full-featured `LlmAgent` configuration matching upstream `adk-agent::LlmAgent`.
+@derive(Eq)
+pub struct LlmAgent {
+    pub name: str
+    pub description: str
+    pub model: str
+    pub instruction: Option<str>
+    pub instruction_provider_key: Option<str>
+    pub static_instruction: Option<str>
+    pub global_instruction: Option<str>
+    pub global_instruction_provider_key: Option<str>
+    pub skills_index: Option<badk_skill.SkillIndex>
+    pub skill_policy: badk_skill.SelectionPolicy
+    pub max_skill_chars: u64
+    pub input_schema: Option<badk_core.JsonValue>
+    pub output_schema: Option<badk_core.JsonValue>
+    pub output_max_retries: u64
+    pub disallow_transfer_to_parent: bool
+    pub disallow_transfer_to_peers: bool
+    pub include_contents: badk_core.IncludeContents
+    pub tools: Vec<badk_core.ToolDescriptor>
+    pub long_running_tools: Set<str>
+    pub delegation_tools: Set<str>
+    pub toolset_keys: Vec<str>
+    pub strict_toolsets: bool
+    pub sub_agents: Vec<AgentId>
+    pub sub_agent_descriptions: Vec<(str, str)>
+    pub output_key: Option<str>
+    pub generate_content_config: Option<badk_core.GenerateContentConfig>
+    pub max_iterations: u32
+    pub tool_timeout_ms: u64
+    pub expose_tool_error_messages: bool
+    pub before_callbacks: Vec<str>
+    pub after_callbacks: Vec<str>
+    pub history_transforms: Vec<HistoryTransform>
+    pub history_processor_keys: Vec<str>
+    pub before_model_callbacks: Vec<str>
+    pub after_model_callbacks: Vec<str>
+    pub before_tool_callbacks: Vec<str>
+    pub after_tool_callbacks: Vec<str>
+    pub after_tool_callbacks_full: Vec<str>
+    pub on_tool_error_callbacks: Vec<str>
+    pub default_retry_budget: Option<badk_core.RetryBudget>
+    pub tool_retry_budgets: Map<str, badk_core.RetryBudget>
+    pub circuit_breaker_threshold: Option<u32>
+    pub tool_confirmation_policy: badk_core.ToolConfirmationPolicy
+    pub tool_execution_strategy: Option<badk_core.ToolExecutionStrategy>
+    pub parallelize_agent_delegations: bool
+    pub input_guardrails: GuardrailSet
+    pub output_guardrails: GuardrailSet
+    pub tool_guardrails: ToolGuardrailSet
+    pub decision_gate: Option<badk_core.DecisionModelGate>
+    pub post_condition_key: Option<str>
+    pub max_pending_tool_calls: u64
+    pub enhanced_plugins: Vec<badk_plugin.EnhancedPlugin>
+    pub retry_reflect: Option<badk_retry_reflect.RetryReflectConfig>
+}
+
+/// Builder for `LlmAgent`.
+@derive(Eq)
+pub struct LlmAgentBuilder {
+    priv name: str
+    priv description: Option<str>
+    priv model: Option<str>
+    priv instruction: Option<str>
+    priv instruction_provider_key: Option<str>
+    priv static_instruction: Option<str>
+    priv global_instruction: Option<str>
+    priv global_instruction_provider_key: Option<str>
+    priv skills_index: Option<badk_skill.SkillIndex>
+    priv skill_policy: badk_skill.SelectionPolicy
+    priv max_skill_chars: u64
+    priv input_schema: Option<badk_core.JsonValue>
+    priv output_schema: Option<badk_core.JsonValue>
+    priv output_max_retries: u64
+    priv disallow_transfer_to_parent: bool
+    priv disallow_transfer_to_peers: bool
+    priv include_contents: badk_core.IncludeContents
+    priv tools: Vec<badk_core.ToolDescriptor>
+    priv long_running_tools: Set<str>
+    priv delegation_tools: Set<str>
+    priv toolset_keys: Vec<str>
+    priv strict_toolsets: bool
+    priv sub_agents: Vec<AgentId>
+    priv sub_agent_descriptions: Vec<(str, str)>
+    priv output_key: Option<str>
+    priv generate_content_config: Option<badk_core.GenerateContentConfig>
+    priv max_iterations: u32
+    priv tool_timeout_ms: u64
+    priv expose_tool_error_messages: bool
+    priv before_callbacks: Vec<str>
+    priv after_callbacks: Vec<str>
+    priv history_transforms: Vec<HistoryTransform>
+    priv history_processor_keys: Vec<str>
+    priv before_model_callbacks: Vec<str>
+    priv after_model_callbacks: Vec<str>
+    priv before_tool_callbacks: Vec<str>
+    priv after_tool_callbacks: Vec<str>
+    priv after_tool_callbacks_full: Vec<str>
+    priv on_tool_error_callbacks: Vec<str>
+    priv default_retry_budget: Option<badk_core.RetryBudget>
+    priv tool_retry_budgets: Map<str, badk_core.RetryBudget>
+    priv circuit_breaker_threshold: Option<u32>
+    priv tool_confirmation_policy: badk_core.ToolConfirmationPolicy
+    priv tool_execution_strategy: Option<badk_core.ToolExecutionStrategy>
+    priv parallelize_agent_delegations: bool
+    priv input_guardrails: GuardrailSet
+    priv output_guardrails: GuardrailSet
+    priv tool_guardrails: ToolGuardrailSet
+    priv decision_gate: Option<badk_core.DecisionModelGate>
+    priv post_condition_key: Option<str>
+    priv max_pending_tool_calls: u64
+    priv enhanced_plugins: Vec<badk_plugin.EnhancedPlugin>
+    priv retry_reflect: Option<badk_retry_reflect.RetryReflectConfig>
+}
+
+/// Starts a new `LlmAgentBuilder` for `name`.
+pub fn LlmAgentBuilder.new(name: view str) -> LlmAgentBuilder {
+    LlmAgentBuilder {
+        name: name.to_owned()
+        description: .None
+        model: .None
+        instruction: .None
+        instruction_provider_key: .None
+        static_instruction: .None
+        global_instruction: .None
+        global_instruction_provider_key: .None
+        skills_index: .None
+        skill_policy: badk_skill.SelectionPolicy.default()
+        max_skill_chars: 2000
+        input_schema: .None
+        output_schema: .None
+        output_max_retries: 3
+        disallow_transfer_to_parent: false
+        disallow_transfer_to_peers: false
+        include_contents: .Default
+        tools: []
+        long_running_tools: Set.new()
+        delegation_tools: Set.new()
+        toolset_keys: []
+        strict_toolsets: false
+        sub_agents: []
+        sub_agent_descriptions: []
+        output_key: .None
+        generate_content_config: .None
+        max_iterations: DEFAULT_MAX_ITERATIONS
+        tool_timeout_ms: DEFAULT_TOOL_TIMEOUT_MS
+        expose_tool_error_messages: false
+        before_callbacks: []
+        after_callbacks: []
+        history_transforms: []
+        history_processor_keys: []
+        before_model_callbacks: []
+        after_model_callbacks: []
+        before_tool_callbacks: []
+        after_tool_callbacks: []
+        after_tool_callbacks_full: []
+        on_tool_error_callbacks: []
+        default_retry_budget: .None
+        tool_retry_budgets: Map.new()
+        circuit_breaker_threshold: .None
+        tool_confirmation_policy: .Never
+        tool_execution_strategy: .None
+        parallelize_agent_delegations: false
+        input_guardrails: GuardrailSet.new()
+        output_guardrails: GuardrailSet.new()
+        tool_guardrails: ToolGuardrailSet.new()
+        decision_gate: .None
+        post_condition_key: .None
+        max_pending_tool_calls: DEFAULT_MAX_PENDING_TOOL_CALLS
+        enhanced_plugins: []
+        retry_reflect: .None
+    }
+}
+
+/// Sets the agent description.
+pub fn LlmAgentBuilder.description(move b: LlmAgentBuilder, desc: view str) -> LlmAgentBuilder {
+    let out = b; out.description = .Some(desc.to_owned()); out
+}
+
+/// Sets the model identifier.
+pub fn LlmAgentBuilder.model(move b: LlmAgentBuilder, model: view str) -> LlmAgentBuilder {
+    let out = b; out.model = .Some(model.to_owned()); out
+}
+
+/// Sets the dynamic instruction template (`{var}`, `{var?}`, `{artifact.name}`).
+pub fn LlmAgentBuilder.instruction(move b: LlmAgentBuilder, instruction: view str) -> LlmAgentBuilder {
+    let out = b; out.instruction = .Some(instruction.to_owned()); out
+}
+
+/// Sets a dynamic instruction provider key dispatched via `LlmAgentExtraService`.
+pub fn LlmAgentBuilder.instruction_provider(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.instruction_provider_key = .Some(key.to_owned()); out
+}
+
+/// Sets a literal static instruction (no template substitution).
+pub fn LlmAgentBuilder.static_instruction(move b: LlmAgentBuilder, instruction: view str) -> LlmAgentBuilder {
+    let out = b; out.static_instruction = .Some(instruction.to_owned()); out
+}
+
+/// Sets the global instruction template.
+pub fn LlmAgentBuilder.global_instruction(move b: LlmAgentBuilder, instruction: view str) -> LlmAgentBuilder {
+    let out = b; out.global_instruction = .Some(instruction.to_owned()); out
+}
+
+/// Sets a global instruction provider key dispatched via `LlmAgentExtraService`.
+pub fn LlmAgentBuilder.global_instruction_provider(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.global_instruction_provider_key = .Some(key.to_owned()); out
+}
+
+/// Attaches a preloaded `SkillIndex`.
+pub fn LlmAgentBuilder.with_skills(move b: LlmAgentBuilder, move index: badk_skill.SkillIndex) -> LlmAgentBuilder {
+    let out = b; out.skills_index = .Some(index); out
+}
+
+/// Sets the skill selection policy.
+pub fn LlmAgentBuilder.with_skill_policy(move b: LlmAgentBuilder, move policy: badk_skill.SelectionPolicy) -> LlmAgentBuilder {
+    let out = b; out.skill_policy = policy; out
+}
+
+/// Sets the skill injection character budget.
+pub fn LlmAgentBuilder.with_skill_budget(move b: LlmAgentBuilder, max_chars: u64) -> LlmAgentBuilder {
+    let out = b; out.max_skill_chars = max_chars; out
+}
+
+/// Sets the input JSON schema.
+pub fn LlmAgentBuilder.input_schema(move b: LlmAgentBuilder, move schema: badk_core.JsonValue) -> LlmAgentBuilder {
+    let out = b; out.input_schema = .Some(schema); out
+}
+
+/// Sets the output JSON schema.
+pub fn LlmAgentBuilder.output_schema(move b: LlmAgentBuilder, move schema: badk_core.JsonValue) -> LlmAgentBuilder {
+    let out = b; out.output_schema = .Some(schema); out
+}
+
+/// Sets maximum output schema correction retries (default 3).
+pub fn LlmAgentBuilder.output_max_retries(move b: LlmAgentBuilder, n: u64) -> LlmAgentBuilder {
+    let out = b; out.output_max_retries = n; out
+}
+
+/// Disallows transferring control to the parent agent.
+pub fn LlmAgentBuilder.disallow_transfer_to_parent(move b: LlmAgentBuilder, disallow: bool) -> LlmAgentBuilder {
+    let out = b; out.disallow_transfer_to_parent = disallow; out
+}
+
+/// Disallows transferring control to peer agents.
+pub fn LlmAgentBuilder.disallow_transfer_to_peers(move b: LlmAgentBuilder, disallow: bool) -> LlmAgentBuilder {
+    let out = b; out.disallow_transfer_to_peers = disallow; out
+}
+
+/// Controls whether prior conversation history is included (`Default` vs `None`).
+pub fn LlmAgentBuilder.include_contents(move b: LlmAgentBuilder, include: badk_core.IncludeContents) -> LlmAgentBuilder {
+    let out = b; out.include_contents = include; out
+}
+
+/// Sets the session state key where final output text is written.
+pub fn LlmAgentBuilder.output_key(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.output_key = .Some(key.to_owned()); out
+}
+
+/// Sets the base `GenerateContentConfig`.
+pub fn LlmAgentBuilder.generate_content_config(move b: LlmAgentBuilder, move config: badk_core.GenerateContentConfig) -> LlmAgentBuilder {
+    let out = b; out.generate_content_config = .Some(config); out
+}
+
+/// Shorthand setting `temperature` on `generate_content_config`.
+pub fn LlmAgentBuilder.temperature(move b: LlmAgentBuilder, temperature: f32) -> LlmAgentBuilder {
+    let out = b
+    let cfg = out.generate_content_config ?? badk_core.GenerateContentConfig.default()
+    cfg.temperature = .Some(temperature)
+    out.generate_content_config = .Some(cfg)
+    out
+}
+
+/// Shorthand setting `top_p` on `generate_content_config`.
+pub fn LlmAgentBuilder.top_p(move b: LlmAgentBuilder, top_p: f32) -> LlmAgentBuilder {
+    let out = b
+    let cfg = out.generate_content_config ?? badk_core.GenerateContentConfig.default()
+    cfg.top_p = .Some(top_p)
+    out.generate_content_config = .Some(cfg)
+    out
+}
+
+/// Shorthand setting `top_k` on `generate_content_config`.
+pub fn LlmAgentBuilder.top_k(move b: LlmAgentBuilder, top_k: i32) -> LlmAgentBuilder {
+    let out = b
+    let cfg = out.generate_content_config ?? badk_core.GenerateContentConfig.default()
+    cfg.top_k = .Some(top_k)
+    out.generate_content_config = .Some(cfg)
+    out
+}
+
+/// Shorthand setting `max_output_tokens` on `generate_content_config`.
+pub fn LlmAgentBuilder.max_output_tokens(move b: LlmAgentBuilder, max_tokens: i32) -> LlmAgentBuilder {
+    let out = b
+    let cfg = out.generate_content_config ?? badk_core.GenerateContentConfig.default()
+    cfg.max_output_tokens = .Some(max_tokens)
+    out.generate_content_config = .Some(cfg)
+    out
+}
+
+/// Sets maximum LLM round-trips per run.
+pub fn LlmAgentBuilder.max_iterations(move b: LlmAgentBuilder, max: u32) -> LlmAgentBuilder {
+    let out = b; out.max_iterations = max; out
+}
+
+/// Sets individual tool timeout in milliseconds.
+pub fn LlmAgentBuilder.tool_timeout_ms(move b: LlmAgentBuilder, timeout_ms: u64) -> LlmAgentBuilder {
+    let out = b; out.tool_timeout_ms = timeout_ms; out
+}
+
+/// Controls whether full tool error messages are exposed to the model.
+pub fn LlmAgentBuilder.expose_tool_error_messages(move b: LlmAgentBuilder, expose: bool) -> LlmAgentBuilder {
+    let out = b; out.expose_tool_error_messages = expose; out
+}
+
+/// Adds a static tool descriptor.
+pub fn LlmAgentBuilder.tool(move b: LlmAgentBuilder, move tool: badk_core.ToolDescriptor) -> LlmAgentBuilder {
+    let out = b; out.tools.push(move tool); out
+}
+
+/// Marks a tool name as long-running (async declaration + pending result handling).
+pub fn LlmAgentBuilder.mark_long_running_tool(move b: LlmAgentBuilder, tool_name: view str) -> LlmAgentBuilder {
+    let out = b; let _ = out.long_running_tools.insert(tool_name.to_owned()); out
+}
+
+/// Marks a tool name as an agent delegation tool (`parallelize_agent_delegations`).
+pub fn LlmAgentBuilder.mark_delegation_tool(move b: LlmAgentBuilder, tool_name: view str) -> LlmAgentBuilder {
+    let out = b; let _ = out.delegation_tools.insert(tool_name.to_owned()); out
+}
+
+/// Registers a dynamic toolset key resolved per invocation via `LlmAgentExtraService`.
+pub fn LlmAgentBuilder.toolset(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.toolset_keys.push(key.to_owned()); out
+}
+
+/// Fails the turn if any toolset fails to resolve.
+pub fn LlmAgentBuilder.strict_toolsets(move b: LlmAgentBuilder, strict: bool) -> LlmAgentBuilder {
+    let out = b; out.strict_toolsets = strict; out
+}
+
+/// Registers a sub-agent (with its name and description for transfer guidance).
+pub fn LlmAgentBuilder.sub_agent(move b: LlmAgentBuilder, id: AgentId, name: view str, desc: view str) -> LlmAgentBuilder {
+    let out = b
+    out.sub_agents.push(id)
+    out.sub_agent_descriptions.push((name.to_owned(), desc.to_owned()))
+    out
+}
+
+/// Appends a before-agent callback key.
+pub fn LlmAgentBuilder.before_callback(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.before_callbacks.push(key.to_owned()); out
+}
+
+/// Appends an after-agent callback key.
+pub fn LlmAgentBuilder.after_callback(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.after_callbacks.push(key.to_owned()); out
+}
+
+/// Appends a built-in `HistoryTransform`.
+pub fn LlmAgentBuilder.history_transform(move b: LlmAgentBuilder, transform: HistoryTransform) -> LlmAgentBuilder {
+    let out = b; out.history_transforms.push(transform); out
+}
+
+/// Appends a dynamic history processor key dispatched via `LlmAgentExtraService`.
+pub fn LlmAgentBuilder.history_processor(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.history_processor_keys.push(key.to_owned()); out
+}
+
+/// Appends a before-model callback key.
+pub fn LlmAgentBuilder.before_model_callback(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.before_model_callbacks.push(key.to_owned()); out
+}
+
+/// Appends an after-model callback key.
+pub fn LlmAgentBuilder.after_model_callback(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.after_model_callbacks.push(key.to_owned()); out
+}
+
+/// Appends a before-tool callback key.
+pub fn LlmAgentBuilder.before_tool_callback(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.before_tool_callbacks.push(key.to_owned()); out
+}
+
+/// Appends an after-tool callback key.
+pub fn LlmAgentBuilder.after_tool_callback(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.after_tool_callbacks.push(key.to_owned()); out
+}
+
+/// Appends a rich after-tool callback key.
+pub fn LlmAgentBuilder.after_tool_callback_full(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.after_tool_callbacks_full.push(key.to_owned()); out
+}
+
+/// Appends an `on_tool_error` fallback callback key.
+pub fn LlmAgentBuilder.on_tool_error(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.on_tool_error_callbacks.push(key.to_owned()); out
+}
+
+/// Sets the default tool retry budget.
+pub fn LlmAgentBuilder.default_retry_budget(move b: LlmAgentBuilder, budget: badk_core.RetryBudget) -> LlmAgentBuilder {
+    let out = b; out.default_retry_budget = .Some(budget); out
+}
+
+/// Sets a per-tool retry budget override.
+pub fn LlmAgentBuilder.tool_retry_budget(move b: LlmAgentBuilder, tool_name: view str, budget: badk_core.RetryBudget) -> LlmAgentBuilder {
+    let out = b; out.tool_retry_budgets.insert(tool_name.to_owned(), budget); out
+}
+
+/// Sets the per-invocation circuit breaker failure threshold.
+pub fn LlmAgentBuilder.circuit_breaker_threshold(move b: LlmAgentBuilder, threshold: u32) -> LlmAgentBuilder {
+    let out = b; out.circuit_breaker_threshold = .Some(threshold); out
+}
+
+/// Sets the tool confirmation policy.
+pub fn LlmAgentBuilder.tool_confirmation_policy(move b: LlmAgentBuilder, move policy: badk_core.ToolConfirmationPolicy) -> LlmAgentBuilder {
+    let out = b; out.tool_confirmation_policy = policy; out
+}
+
+/// Requires confirmation for `tool_name`.
+pub fn LlmAgentBuilder.require_tool_confirmation(move b: LlmAgentBuilder, tool_name: view str) -> LlmAgentBuilder {
+    let out = b
+    out.tool_confirmation_policy = out.tool_confirmation_policy.with_tool(tool_name)
+    out
+}
+
+/// Requires confirmation for all tools.
+pub fn LlmAgentBuilder.require_tool_confirmation_for_all(move b: LlmAgentBuilder) -> LlmAgentBuilder {
+    let out = b; out.tool_confirmation_policy = .Always; out
+}
+
+/// Overrides the tool execution strategy for this agent.
+pub fn LlmAgentBuilder.tool_execution_strategy(move b: LlmAgentBuilder, strategy: badk_core.ToolExecutionStrategy) -> LlmAgentBuilder {
+    let out = b; out.tool_execution_strategy = .Some(strategy); out
+}
+
+/// Enables concurrent execution of adjacent agent-delegation calls.
+pub fn LlmAgentBuilder.parallelize_agent_delegations(move b: LlmAgentBuilder, parallelize: bool) -> LlmAgentBuilder {
+    let out = b; out.parallelize_agent_delegations = parallelize; out
+}
+
+/// Sets input guardrails.
+pub fn LlmAgentBuilder.input_guardrails(move b: LlmAgentBuilder, move guardrails: GuardrailSet) -> LlmAgentBuilder {
+    let out = b; out.input_guardrails = guardrails; out
+}
+
+/// Sets output guardrails.
+pub fn LlmAgentBuilder.output_guardrails(move b: LlmAgentBuilder, move guardrails: GuardrailSet) -> LlmAgentBuilder {
+    let out = b; out.output_guardrails = guardrails; out
+}
+
+/// Sets tool guardrails.
+pub fn LlmAgentBuilder.tool_guardrails(move b: LlmAgentBuilder, move guardrails: ToolGuardrailSet) -> LlmAgentBuilder {
+    let out = b; out.tool_guardrails = guardrails; out
+}
+
+/// Attaches a `DecisionModelGate`.
+pub fn LlmAgentBuilder.decision_gate(move b: LlmAgentBuilder, move gate: badk_core.DecisionModelGate) -> LlmAgentBuilder {
+    let out = b; out.decision_gate = .Some(gate); out
+}
+
+/// Attaches a post-condition verification hook key.
+pub fn LlmAgentBuilder.post_condition(move b: LlmAgentBuilder, key: view str) -> LlmAgentBuilder {
+    let out = b; out.post_condition_key = .Some(key.to_owned()); out
+}
+
+/// Sets maximum concurrent pending long-running tool calls.
+pub fn LlmAgentBuilder.max_pending_tool_calls(move b: LlmAgentBuilder, limit: u64) -> LlmAgentBuilder {
+    let out = b; out.max_pending_tool_calls = limit; out
+}
+
+/// Appends an `EnhancedPlugin`.
+pub fn LlmAgentBuilder.enhanced_plugin(move b: LlmAgentBuilder, move plugin: badk_plugin.EnhancedPlugin) -> LlmAgentBuilder {
+    let out = b; out.enhanced_plugins.push(move plugin); out
+}
+
+/// Sets a list of `EnhancedPlugin`s.
+pub fn LlmAgentBuilder.enhanced_plugins(move b: LlmAgentBuilder, move plugins: Vec<badk_plugin.EnhancedPlugin>) -> LlmAgentBuilder {
+    let out = b
+    for p in move plugins { out.enhanced_plugins.push(move p) }
+    out
+}
+
+/// Sets a retry/reflect config.
+pub fn LlmAgentBuilder.retry_reflect(move b: LlmAgentBuilder, move config: badk_retry_reflect.RetryReflectConfig) -> LlmAgentBuilder {
+    let out = b; out.retry_reflect = .Some(config); out
+}
+
+/// Validates model presence, unique sub-agent names, and unique tool names (`agent.duplicate_tool_name`).
+pub fn LlmAgentBuilder.build(move b: LlmAgentBuilder) -> LlmAgent fails { badk_core.AdkError } {
+    let .Some(model) = b.model else {
+        fail badk_core.AdkError.new(.Agent, .InvalidInput, "agent.missing_model", "Model is required")
+    }
+    let seen_subs: Set<str> = Set.new()
+    for pair in b.sub_agent_descriptions {
+        let (sname, _) = pair
+        if !seen_subs.insert(sname.clone()) {
+            fail badk_core.AdkError.new(.Agent, .InvalidInput, "agent.duplicate_sub_agent", "Duplicate sub-agent name: ${sname}")
+        }
+    }
+    let tool_names: Vec<str> = Vec.with_capacity(b.tools.len())
+    for t in b.tools { tool_names.push(t.name.clone()) }
+    badk_core.ensure_unique_tool_name_list(b.name, tool_names.view_of())?
+    LlmAgent {
+        name: b.name
+        description: b.description ?? ""
+        model
+        instruction: b.instruction
+        instruction_provider_key: b.instruction_provider_key
+        static_instruction: b.static_instruction
+        global_instruction: b.global_instruction
+        global_instruction_provider_key: b.global_instruction_provider_key
+        skills_index: b.skills_index
+        skill_policy: b.skill_policy
+        max_skill_chars: b.max_skill_chars
+        input_schema: b.input_schema
+        output_schema: b.output_schema
+        output_max_retries: b.output_max_retries
+        disallow_transfer_to_parent: b.disallow_transfer_to_parent
+        disallow_transfer_to_peers: b.disallow_transfer_to_peers
+        include_contents: b.include_contents
+        tools: b.tools
+        long_running_tools: b.long_running_tools
+        delegation_tools: b.delegation_tools
+        toolset_keys: b.toolset_keys
+        strict_toolsets: b.strict_toolsets
+        sub_agents: b.sub_agents
+        sub_agent_descriptions: b.sub_agent_descriptions
+        output_key: b.output_key
+        generate_content_config: b.generate_content_config
+        max_iterations: b.max_iterations
+        tool_timeout_ms: b.tool_timeout_ms
+        expose_tool_error_messages: b.expose_tool_error_messages
+        before_callbacks: b.before_callbacks
+        after_callbacks: b.after_callbacks
+        history_transforms: b.history_transforms
+        history_processor_keys: b.history_processor_keys
+        before_model_callbacks: b.before_model_callbacks
+        after_model_callbacks: b.after_model_callbacks
+        before_tool_callbacks: b.before_tool_callbacks
+        after_tool_callbacks: b.after_tool_callbacks
+        after_tool_callbacks_full: b.after_tool_callbacks_full
+        on_tool_error_callbacks: b.on_tool_error_callbacks
+        default_retry_budget: b.default_retry_budget
+        tool_retry_budgets: b.tool_retry_budgets
+        circuit_breaker_threshold: b.circuit_breaker_threshold
+        tool_confirmation_policy: b.tool_confirmation_policy
+        tool_execution_strategy: b.tool_execution_strategy
+        parallelize_agent_delegations: b.parallelize_agent_delegations
+        input_guardrails: b.input_guardrails
+        output_guardrails: b.output_guardrails
+        tool_guardrails: b.tool_guardrails
+        decision_gate: b.decision_gate
+        post_condition_key: b.post_condition_key
+        max_pending_tool_calls: b.max_pending_tool_calls
+        enhanced_plugins: b.enhanced_plugins
+        retry_reflect: b.retry_reflect
+    }
+}
+
+/// Returns the `badk_core.AgentProfile` of `agent`.
+pub fn LlmAgent.profile(agent: LlmAgent) -> badk_core.AgentProfile {
+    let tool_profiles: Vec<badk_core.ToolProfile> = Vec.with_capacity(agent.tools.len())
+    for t in agent.tools {
+        tool_profiles.push(badk_core.ToolProfile.new(t.name, t.description))
+    }
+    badk_core.AgentProfile {
+        kind: .Llm
+        instruction: agent.instruction.clone()
+        global_instruction: agent.global_instruction.clone()
+        tools: tool_profiles
+    }
+}
+
+/// Returns the `badk_core.AgentCapabilities` of `agent`.
+pub fn LlmAgent.capabilities(agent: LlmAgent) -> badk_core.AgentCapabilities {
+    let _ = agent
+    badk_core.AgentCapabilities {
+        runtime_tools: true
+        handoff: true
+        relationship_confirmation: true
+        checkpoint_resume: true
+        shared_state: true
+        invocation_metadata: true
+    }
+}
+
+/// Screens user input through `agent.input_guardrails` (returns `.Some(transformed)` if modified,
+/// `.None` if unchanged, or fails with `INPUT_BLOCKED_CODE`).
+pub fn LlmAgent.screen_user_input(
+    agent: LlmAgent,
+    content: badk_core.Content,
+) -> Option<badk_core.Content> needs { AgentGuardrailService } fails { badk_core.AdkError } {
+    if agent.input_guardrails.is_empty() { return .None }
+    let screened = enforce_guardrails(agent.input_guardrails, content, .Input)?
+    if screened.content != content {
+        .Some(screened.content)
+    } else {
+        .None
+    }
+}
+
+/// Screens a late async tool result through `agent.tool_guardrails`.
+pub fn LlmAgent.screen_late_tool_result(
+    agent: LlmAgent,
+    tool_name: view str,
+    args: badk_core.JsonValue,
+    move content: badk_core.Content,
+) -> (badk_core.Content, Vec<str>) needs { AgentGuardrailService } fails { badk_core.AdkError } {
+    screen_tool_result(agent.tool_guardrails, tool_name, args, true, move content)?
+}

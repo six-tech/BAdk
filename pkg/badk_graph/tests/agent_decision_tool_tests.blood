@@ -1,0 +1,282 @@
+/// Tests for GraphAgent, AgentNode, DecisionNode, NodeTool, acting context, and requested-call refusal.
+/// Ports: acting_context_tests, agent_node_context_tests, agent_node_failure_tests,
+/// agent_node_streaming_tests, decision_node_tests, decision_node_model_tests,
+/// graph_agent_events_tests, graph_agent_lifecycle_tests, graph_agent_turn_tests,
+/// node_as_tool_tests, requested_call_tests, user_input_screening_tests.
+namespace badk_graph_agent_tests
+
+layer AgentTestClock: badk_core.ClockService {
+    fn now() -> badk_core.UtcTimestamp { badk_core.UtcTimestamp { millis: 1700000400000 } }
+}
+
+layer AgentTestLlm: badk_core.LlmService {
+    fn model_name() -> str { "scripted" }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        if req.model == "rate-limited" {
+            fail badk_core.AdkError.new(.Model, .RateLimited, "model.rate_limited", "429 too many requests")
+        }
+        let r = badk_core.LlmResponse.empty()
+        r.content = .Some(badk_core.Content.with_text(.Model, "assistant reply"))
+        r.turn_complete = true
+        r
+    }
+    fn generate_stream(req: badk_core.LlmRequest, _sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        let r = badk_core.LlmResponse.empty()
+        r.content = .Some(badk_core.Content.with_text(.Model, "assistant reply"))
+        r.turn_complete = true
+        r
+    }
+}
+
+layer ScriptedDecisionSvc: badk_graph.GraphDecisionService {
+    fn decide(
+        _node_name: str,
+        _model: str,
+        _instruction: Option<str>,
+        _options: Vec<badk_core.ChoiceOption>,
+        input: str,
+        use_decision_model: bool,
+    ) -> badk_graph.DecisionNodeAnswer fails { badk_core.AdkError } {
+        if input.contains("invoice") {
+            return badk_graph.DecisionNodeAnswer {
+                option: "billing"
+                rationale: "mentions invoice"
+                confidence: 0.92
+                unsure: false
+                readout: if use_decision_model { .Some("native") } else { .None }
+                confidence_kind: if use_decision_model { .Some("max_probability") } else { .None }
+            }
+        }
+        badk_graph.DecisionNodeAnswer {
+            option: "billing"
+            rationale: "low confidence guess"
+            confidence: 0.35
+            unsure: use_decision_model
+            readout: if use_decision_model { .Some("native") } else { .None }
+            confidence_kind: if use_decision_model { .Some("max_probability") } else { .None }
+        }
+    }
+}
+
+layer AgentTestNodes: badk_graph.PregelNodeService {
+    fn execute_node(node_key: str, ctx: badk_graph.NodeContext) -> badk_graph.GraphNodeOutput fails { badk_graph.GraphError } {
+        if node_key == "billing" {
+            return badk_graph.GraphNodeOutput.new().with_update("output", badk_core.JsonValue.from_str("routed:billing"))
+        }
+        if node_key == "technical" {
+            return badk_graph.GraphNodeOutput.new().with_update("output", badk_core.JsonValue.from_str("routed:technical"))
+        }
+        if node_key == "lookup" {
+            let city = ctx.get("city").map { move v => v.as_str() ?? "" } ?? ""
+            return badk_graph.GraphNodeOutput.new().with_update("forecast", badk_core.JsonValue.from_str("sunny in ${city}"))
+        }
+        if node_key == "echo_acting" {
+            let has_act = ctx.acting().is_some()
+            return badk_graph.GraphNodeOutput.new().with_update("has_acting", badk_core.JsonValue.from_bool(has_act))
+        }
+        if node_key == "turn_counter" {
+            let cur = ctx.get("turns").map { move v => v.as_f64() ?? 0.0 } ?? 0.0
+            let next = cur + 1.0
+            return badk_graph.GraphNodeOutput.new()
+                .with_update("turns", badk_core.JsonValue.from_f64(next))
+                .with_update("output", badk_core.JsonValue.from_str("turn:${next}"))
+        }
+        badk_graph.GraphNodeOutput.new()
+    }
+    fn handle_error(
+        _handler_key: str,
+        _node: str,
+        err: badk_graph.GraphError,
+        _state: Map<str, badk_core.JsonValue>,
+    ) -> badk_graph.GraphNodeOutput fails { badk_graph.GraphError } {
+        fail err.clone()
+    }
+}
+
+test "DecisionNode routes by confidence, falls back when unsure/below threshold, and writes provenance" {
+    let targets: Map<str, badk_graph.EdgeTarget> = Map.new()
+    targets.insert("billing", .Node { name: "billing" })
+    targets.insert("technical", .Node { name: "technical" })
+
+    let dec = badk_graph.DecisionNode.new("triage", "fast")
+        .with_instruction("Route support ticket")
+        .option("billing", "Invoices and refunds")
+        .option("technical", "Errors and outages")
+        .with_input_key("ticket")
+        .with_output_key("route")
+        .with_min_confidence(0.7)
+        .with_fallback("technical")
+        .with_decision_model()
+
+    let g = badk_graph.GraphBuilder.with_channels("triage_graph", ["ticket", "route", "route_decision", "output"])
+        .add_decision_node(move dec)
+        .add_node_fn("billing")
+        .add_node_fn("technical")
+        .add_edge(badk_graph.START, "triage")
+        .add_conditional_edges("triage", badk_graph.router_by_field("route"), move targets)
+        .add_edge("billing", badk_graph.END)
+        .add_edge("technical", badk_graph.END)
+        .compile()?
+
+    let store = std.sync.Shared.new_mutex(badk_graph.MemoryCheckpointer.new())
+    defer std.sync.Shared.release_mutex(move store)
+
+    // High confidence -> billing
+    let in1: Map<str, badk_core.JsonValue> = Map.new()
+    in1.insert("ticket", badk_core.JsonValue.from_str("Need invoice copy"))
+    let out1 = provide {
+        AgentTestNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, ScriptedDecisionSvc, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), AgentTestLlm, AgentTestClock,
+    } { g.invoke(move in1, badk_graph.ExecutionConfig.new("t-dec-1"))? }
+    assert (out1.get_cloned("output").map { move v => v.as_str() ?? "" } ?? "") == "routed:billing"
+    let rec1 = out1.get_cloned("route_decision") ?? badk_core.JsonValue.null()
+    assert (rec1.get_cloned("readout").map { move v => v.as_str() ?? "" } ?? "") == "native"
+    assert (rec1.get_cloned("confidence_kind").map { move v => v.as_str() ?? "" } ?? "") == "max_probability"
+
+    // Low confidence / unsure -> fallback to technical
+    let in2: Map<str, badk_core.JsonValue> = Map.new()
+    in2.insert("ticket", badk_core.JsonValue.from_str("Server crashed"))
+    let out2 = provide {
+        AgentTestNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, ScriptedDecisionSvc, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), AgentTestLlm, AgentTestClock,
+    } { g.invoke(move in2, badk_graph.ExecutionConfig.new("t-dec-2"))? }
+    assert (out2.get_cloned("output").map { move v => v.as_str() ?? "" } ?? "") == "routed:technical"
+}
+
+test "AgentNode preserves RateLimited AdkError category and streams Message events" {
+    let store = std.sync.Shared.new_mutex(badk_graph.MemoryCheckpointer.new())
+    defer std.sync.Shared.release_mutex(move store)
+
+    let g_ok = badk_graph.GraphBuilder.with_channels("agent_ok", ["input", "messages"])
+        .add_agent_node(badk_graph.AgentNodeConfig.new("responder", "responder", "scripted"))
+        .add_edge(badk_graph.START, "responder")
+        .add_edge("responder", badk_graph.END)
+        .compile()?
+
+    let in_ok: Map<str, badk_core.JsonValue> = Map.new()
+    in_ok.insert("input", badk_core.JsonValue.from_str("hi"))
+    let msg_events = provide {
+        AgentTestNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, ScriptedDecisionSvc, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), AgentTestLlm, AgentTestClock,
+    } { g_ok.stream(move in_ok, badk_graph.ExecutionConfig.new("t-ag-ok"), .Messages)? }
+    let saw_msg = false
+    for ev in msg_events {
+        if ev is .Message { content, .. } {
+            if content == "assistant reply" { saw_msg = true }
+        }
+    }
+    assert saw_msg
+
+    // Rate-limited model preserves AdkError category
+    let g_rl = badk_graph.GraphBuilder.with_channels("agent_rl", ["input", "messages"])
+        .add_agent_node(badk_graph.AgentNodeConfig.new("responder", "responder", "rate-limited"))
+        .add_edge(badk_graph.START, "responder")
+        .add_edge("responder", badk_graph.END)
+        .compile()?
+
+    let is_rate_limited = provide {
+        AgentTestNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, ScriptedDecisionSvc, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), AgentTestLlm, AgentTestClock,
+    } {
+        try {
+            let _ = g_rl.invoke(Map.new(), badk_graph.ExecutionConfig.new("t-ag-rl"))?
+            false
+        } catch {
+            e => e.to_adk_error().category == .RateLimited
+        }
+    }
+    assert is_rate_limited
+}
+
+test "GraphAgent multi-turn checkpoint restart, lifecycle hooks, requested_call refusal, and NodeTool" {
+    let store = std.sync.Shared.new_mutex(badk_graph.MemoryCheckpointer.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let agent = badk_graph.GraphAgent.builder("counter_agent")
+        .description("Counts turns")
+        .channels(["turns", "output", "input", "messages"])
+        .node_fn("turn_counter")
+        .edge(badk_graph.START, "turn_counter")
+        .edge("turn_counter", badk_graph.END)
+        .with_checkpointer()
+        .build()?
+
+    agent.prewarm()
+    assert agent.prewarmed
+
+    // Turn 1 -> turn:1.0, Turn 2 on same session restarts completed thread carrying state -> turn:2.0
+    let scope = badk_graph.SessionScope.new("app", "u1", "s1")
+    let evs1 = provide {
+        AgentTestNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, ScriptedDecisionSvc, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), AgentTestLlm, AgentTestClock,
+    } {
+        agent.run_turn(badk_graph.GraphTurnContext.new(scope, "inv-1", "hello"))?
+    }
+    assert evs1.len() == 1
+
+    let evs2 = provide {
+        AgentTestNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, ScriptedDecisionSvc, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), AgentTestLlm, AgentTestClock,
+    } {
+        agent.run_turn(badk_graph.GraphTurnContext.new(scope, "inv-2", "again"))?
+    }
+    assert evs2.len() == 1
+
+    // Requested-call refusal emits refusal event before running any node
+    let req_ctx = badk_graph.GraphTurnContext.new(scope, "inv-3", "run")
+    req_ctx.requested_call_blocked = true
+    let refusal = provide {
+        AgentTestNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, ScriptedDecisionSvc, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), AgentTestLlm, AgentTestClock,
+    } { agent.run_turn(req_ctx)? }
+    assert refusal.len() == 1
+
+    agent.close()
+    assert agent.closed
+
+    // NodeTool wraps graph and derives channel parameter schema
+    let g_tool = badk_graph.GraphBuilder.with_channels("weather", ["city", "forecast"])
+        .add_node_fn("lookup")
+        .add_edge(badk_graph.START, "lookup")
+        .add_edge("lookup", badk_graph.END)
+        .compile()?
+    let tool = badk_graph.NodeTool.for_graph(g_tool).with_description("Looks up forecast")
+    assert tool.is_long_running()
+    let sch = tool.effective_parameters_schema()
+    assert (sch.get_cloned("properties").map { move p => p.get_cloned("city").is_some() } ?? false)
+
+    let tool_out = provide {
+        AgentTestNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, ScriptedDecisionSvc, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), AgentTestLlm, AgentTestClock,
+    } {
+        tool.execute(
+            scope,
+            "call-1",
+            badk_core.JsonValue.from_entries(["city"], [badk_core.JsonValue.from_str("Paris")]),
+        )?
+    }
+    assert (tool_out.get_cloned("forecast").map { move v => v.as_str() ?? "" } ?? "") == "sunny in Paris"
+
+    // Acting context propagates into NodeContext
+    let g_act = badk_graph.GraphBuilder.with_channels("acting", ["has_acting"])
+        .add_node_fn("echo_acting")
+        .add_edge(badk_graph.START, "echo_acting")
+        .add_edge("echo_acting", badk_graph.END)
+        .compile()?
+    let act_out = provide {
+        AgentTestNodes, badk_graph.NoGraphRouters, badk_graph.DefaultGraphReducers,
+        badk_graph.DefaultGraphMergers, ScriptedDecisionSvc, badk_graph.NoGraphGovernance,
+        badk_graph.SharedMemoryCheckpointerLayer(store), AgentTestLlm, AgentTestClock,
+    } {
+        let cfg = badk_graph.ExecutionConfig.new("t-act").with_acting(badk_core.ActingConfig.default())
+        g_act.invoke(Map.new(), move cfg)?
+    }
+    assert (act_out.get_cloned("has_acting").map { move v => v.as_bool() ?? false } ?? false)
+}

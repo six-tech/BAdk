@@ -1,0 +1,1579 @@
+/// Shared-database checkpointers (`PostgresCheckpointer`, `RedisCheckpointer`,
+/// `MongoCheckpointer`, `Neo4jCheckpointer`, `FirestoreCheckpointer`) with exact
+/// upstream SQL/Lua/BSON/Cypher/Firestore wire codecs and pure in-memory store engines
+/// (`adk-graph/src/checkpointers/{mod,postgres,redis,mongodb,neo4j,firestore}.rs`).
+namespace badk_graph
+
+priv fn cps_storage_error(backend: view str, detail: view str) -> GraphError {
+    GraphError.CheckpointError { message: "${backend} checkpointer: ${detail}" }
+}
+
+priv fn cps_encode(checkpoint: Checkpoint) -> str {
+    checkpoint.encode_json()
+}
+
+priv fn cps_decode(backend: view str, text: view str) -> Checkpoint fails { GraphError } {
+    try {
+        Checkpoint.decode_json(text)?
+    } catch {
+        err => fail cps_storage_error(backend, "stored checkpoint is corrupt: ${err.to_str()}")
+    }
+}
+
+priv fn cps_version_i64(backend: view str, version: u64) -> i64 fails { GraphError } {
+    if version > MAX_CHECKPOINT_VERSION {
+        fail cps_storage_error(backend, "version ${version} exceeds a 64-bit integer")
+    }
+    version.to_i64()
+}
+
+priv fn cps_cmp_version_asc(a: Checkpoint, b: Checkpoint) -> Ordering {
+    if a.version < b.version {
+        .Less
+    } else if a.version > b.version {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// ===========================================================================
+// 1. PostgreSQL Checkpointer (`adk-graph/src/checkpointers/postgres.rs`)
+// ===========================================================================
+
+/// PostgreSQL backend identifier.
+pub const POSTGRES_BACKEND: str = "postgres"
+
+/// PostgreSQL advisory transaction lock executed before schema DDL.
+pub const POSTGRES_ADVISORY_LOCK_SQL: str = "SELECT pg_advisory_xact_lock(hashtext('adk_graph_checkpoints'))"
+
+/// PostgreSQL table DDL for `adk_graph_checkpoints`.
+pub const POSTGRES_CREATE_TABLE_SQL: str = "CREATE TABLE IF NOT EXISTS adk_graph_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, version BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL, data TEXT NOT NULL, CONSTRAINT adk_graph_checkpoints_thread_version UNIQUE (thread_id, version))"
+
+/// PostgreSQL thread-version index DDL.
+pub const POSTGRES_CREATE_INDEX_SQL: str = "CREATE INDEX IF NOT EXISTS adk_graph_checkpoints_thread ON adk_graph_checkpoints (thread_id, version DESC)"
+
+/// PostgreSQL guarded `INSERT` statement.
+pub const POSTGRES_SAVE_SQL: str = "INSERT INTO adk_graph_checkpoints (id, thread_id, version, created_at, data) SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS (SELECT 1 FROM adk_graph_checkpoints WHERE thread_id = $2 AND version >= $3)"
+
+/// PostgreSQL `load` statement.
+pub const POSTGRES_LOAD_SQL: str = "SELECT data FROM adk_graph_checkpoints WHERE thread_id = $1 ORDER BY version DESC LIMIT 1"
+
+/// PostgreSQL `load_by_id` statement.
+pub const POSTGRES_LOAD_BY_ID_SQL: str = "SELECT data FROM adk_graph_checkpoints WHERE id = $1"
+
+/// PostgreSQL `list` statement.
+pub const POSTGRES_LIST_SQL: str = "SELECT data FROM adk_graph_checkpoints WHERE thread_id = $1 ORDER BY version ASC"
+
+/// PostgreSQL `list_page` statement.
+pub const POSTGRES_LIST_PAGE_SQL: str = "SELECT data FROM adk_graph_checkpoints WHERE thread_id = $1 AND version < $2 ORDER BY version DESC LIMIT $3"
+
+/// PostgreSQL `delete` statement.
+pub const POSTGRES_DELETE_SQL: str = "DELETE FROM adk_graph_checkpoints WHERE thread_id = $1"
+
+/// PostgreSQL `prune` statement.
+pub const POSTGRES_PRUNE_SQL: str = "DELETE FROM adk_graph_checkpoints WHERE thread_id = $1 AND id = ANY($2)"
+
+/// Returns the ordered PostgreSQL migration statements.
+pub fn postgres_schema_statements() -> Vec<str> {
+    [POSTGRES_CREATE_TABLE_SQL.clone(), POSTGRES_CREATE_INDEX_SQL.clone()]
+}
+
+/// Connection configuration for `PostgresCheckpointer`.
+@derive(Eq)
+pub struct PostgresConnectConfig {
+    pub database_url: str
+}
+
+/// Creates a `PostgresConnectConfig` validating the URL scheme.
+pub fn PostgresConnectConfig.new(database_url: view str) -> PostgresConnectConfig fails { GraphError } {
+    if !database_url.starts_with("postgres://") && !database_url.starts_with("postgresql://") {
+        fail cps_storage_error(POSTGRES_BACKEND, "connection failed: invalid postgres URL '${database_url}'")
+    }
+    PostgresConnectConfig { database_url: database_url.to_owned() }
+}
+
+/// Row stored in PostgreSQL's `adk_graph_checkpoints` table.
+@derive(Eq)
+pub struct PostgresRow {
+    pub id: str
+    pub thread_id: str
+    pub version: i64
+    pub created_at: str
+    pub data: str
+}
+
+/// Pure in-memory PostgreSQL table engine implementing the exact guarded-insert + unique-constraint contract.
+@derive(Eq)
+pub struct PostgresPoolState {
+    pub migrated: bool
+    pub rows: Vec<PostgresRow>
+}
+
+/// Creates a new empty `PostgresPoolState`.
+pub fn PostgresPoolState.new() -> PostgresPoolState {
+    PostgresPoolState { migrated: false, rows: [] }
+}
+
+/// Applies PostgreSQL schema migration idempotently.
+pub fn PostgresPoolState.migrate(mut me: PostgresPoolState) {
+    me.migrated = true
+}
+
+priv fn cps_pg_head(me: PostgresPoolState, thread_id: view str) -> u64 {
+    let best: u64 = 0
+    for r in me.rows {
+        if r.thread_id == thread_id && r.version > 0 {
+            let v = r.version.to_u64()
+            if v > best {
+                best = v
+            }
+        }
+    }
+    best
+}
+
+/// Guarded insert into `adk_graph_checkpoints`.
+pub fn PostgresPoolState.save(mut me: PostgresPoolState, checkpoint: Checkpoint) -> str fails { GraphError } {
+    ensure_newer(checkpoint, .None)?
+    let version = cps_version_i64(POSTGRES_BACKEND, checkpoint.version)?
+    let head = cps_pg_head(me, checkpoint.thread_id)
+    if head >= checkpoint.version {
+        fail conflict(checkpoint, head)
+    }
+    for r in me.rows {
+        if r.id == checkpoint.checkpoint_id {
+            fail duplicate_id(checkpoint.checkpoint_id)
+        }
+    }
+    let cid = checkpoint.checkpoint_id.clone()
+    me.rows.push(PostgresRow {
+        id: cid.clone()
+        thread_id: checkpoint.thread_id.clone()
+        version
+        created_at: format_rfc3339_us(checkpoint.created_at_us)
+        data: cps_encode(checkpoint)
+    })
+    cid
+}
+
+/// Loads the newest checkpoint of `thread_id`.
+pub fn PostgresPoolState.load(me: PostgresPoolState, thread_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let best: Option<u64> = .None
+    let i: u64 = 0
+    while i < me.rows.len() {
+        if me.rows[i].thread_id == thread_id {
+            best = match best {
+                .Some(bi) => if me.rows[i].version > me.rows[bi].version { .Some(i) } else { .Some(bi) }
+                .None => .Some(i)
+            }
+        }
+        i += 1
+    }
+    match best {
+        .Some(idx) => .Some(cps_decode(POSTGRES_BACKEND, me.rows[idx].data)?)
+        .None => .None
+    }
+}
+
+/// Loads a checkpoint by ID.
+pub fn PostgresPoolState.load_by_id(me: PostgresPoolState, checkpoint_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    for r in me.rows {
+        if r.id == checkpoint_id {
+            return .Some(cps_decode(POSTGRES_BACKEND, r.data)?)
+        }
+    }
+    .None
+}
+
+/// Lists all checkpoints of `thread_id` ascending by version.
+pub fn PostgresPoolState.list(me: PostgresPoolState, thread_id: view str) -> Vec<Checkpoint> fails { GraphError } {
+    let out: Vec<Checkpoint> = []
+    for r in me.rows {
+        if r.thread_id == thread_id {
+            out.push(cps_decode(POSTGRES_BACKEND, r.data)?)
+        }
+    }
+    out.sort_by { a, b => cps_cmp_version_asc(a, b) }
+    out
+}
+
+/// Lists at most `limit` checkpoints descending below `before`.
+pub fn PostgresPoolState.list_page(
+    me: PostgresPoolState,
+    thread_id: view str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> fails { GraphError } {
+    if before is .Some(b) {
+        let _ = cps_version_i64(POSTGRES_BACKEND, b)?
+    }
+    default_list_page(me.list(thread_id)?, before, limit)
+}
+
+/// Deletes all checkpoints of `thread_id`.
+pub fn PostgresPoolState.delete(mut me: PostgresPoolState, thread_id: view str) {
+    let kept: Vec<PostgresRow> = Vec.with_capacity(me.rows.len())
+    for r in me.rows {
+        if r.thread_id != thread_id {
+            kept.push(r.clone())
+        }
+    }
+    me.rows = kept
+}
+
+/// Prunes expired checkpoints of `thread_id` at `now_us`.
+pub fn PostgresPoolState.prune(
+    mut me: PostgresPoolState,
+    thread_id: view str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 fails { GraphError } {
+    let expired = policy.expired_at(me.list(thread_id)?, now_us)
+    if expired.is_empty() {
+        return 0
+    }
+    let exp_set: Set<str> = Set.new()
+    for id in expired { let _ = exp_set.insert(id.clone()) }
+    let kept: Vec<PostgresRow> = Vec.with_capacity(me.rows.len())
+    let removed: u64 = 0
+    for r in me.rows {
+        if r.thread_id == thread_id && exp_set.contains(r.id) {
+            removed += 1
+        } else {
+            kept.push(r.clone())
+        }
+    }
+    me.rows = kept
+    removed
+}
+
+priv fn cps_pg_save(p: std.sync.Shared<std.sync.Mutex<PostgresPoolState>>, cp: Checkpoint) -> str fails { GraphError } {
+    let r: Result<str, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.save(cp.clone()) }
+    r?
+}
+priv fn cps_pg_load(p: std.sync.Shared<std.sync.Mutex<PostgresPoolState>>, tid: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load(tid) }
+    r?
+}
+priv fn cps_pg_load_by_id(p: std.sync.Shared<std.sync.Mutex<PostgresPoolState>>, id: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load_by_id(id) }
+    r?
+}
+priv fn cps_pg_list(p: std.sync.Shared<std.sync.Mutex<PostgresPoolState>>, tid: str) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list(tid) }
+    r?
+}
+priv fn cps_pg_list_page(p: std.sync.Shared<std.sync.Mutex<PostgresPoolState>>, tid: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list_page(tid, before, limit) }
+    r?
+}
+priv fn cps_pg_delete(p: std.sync.Shared<std.sync.Mutex<PostgresPoolState>>, tid: str) {
+    std.sync.Shared.with_mutex(p) { mut st => st.delete(tid) }
+}
+priv fn cps_pg_prune(p: std.sync.Shared<std.sync.Mutex<PostgresPoolState>>, tid: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } {
+    let r: Result<u64, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.prune(tid, policy.clone(), now_us) }
+    r?
+}
+
+/// Shareable PostgreSQL pool handle.
+pub linear struct PostgresPool {
+    pub inner: std.sync.Shared<std.sync.Mutex<PostgresPoolState>>
+}
+
+/// Creates a new `PostgresPool`.
+pub fn PostgresPool.new() -> PostgresPool {
+    PostgresPool { inner: std.sync.Shared.new_mutex(PostgresPoolState.new()) }
+}
+
+/// Clones a shared handle to the same `PostgresPool`.
+pub fn PostgresPool.share(me: PostgresPool) -> PostgresPool {
+    PostgresPool { inner: me.inner.share() }
+}
+
+/// Releases this `PostgresPool` handle.
+pub fn PostgresPool.release(move me: PostgresPool) {
+    let PostgresPool { inner } = me
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// PostgreSQL-backed checkpointer (`from_pool` / `connect_config` builders).
+pub linear struct PostgresCheckpointer {
+    pub pool: PostgresPool
+    pub config: PostgresConnectConfig
+}
+
+/// Connects to PostgreSQL using `database_url`.
+pub fn PostgresCheckpointer.new(database_url: view str) -> PostgresCheckpointer fails { GraphError } {
+    let cfg = PostgresConnectConfig.new(database_url)?
+    PostgresCheckpointer.connect_config(move cfg)
+}
+
+/// Builds a `PostgresCheckpointer` from a validated `PostgresConnectConfig`.
+pub fn PostgresCheckpointer.connect_config(move config: PostgresConnectConfig) -> PostgresCheckpointer {
+    PostgresCheckpointer { pool: PostgresPool.new(), config }
+}
+
+/// Adopts an existing `PostgresPool`.
+pub fn PostgresCheckpointer.from_pool(move pool: PostgresPool) -> PostgresCheckpointer {
+    PostgresCheckpointer {
+        pool
+        config: PostgresConnectConfig { database_url: "postgres://pool" }
+    }
+}
+
+/// Applies PostgreSQL schema migration idempotently.
+pub fn PostgresCheckpointer.migrate(me: PostgresCheckpointer) {
+    std.sync.Shared.with_mutex(me.pool.inner) { mut st => st.migrate() }
+}
+
+/// Clones a shared handle over the same pool.
+pub fn PostgresCheckpointer.share(me: PostgresCheckpointer) -> PostgresCheckpointer {
+    PostgresCheckpointer { pool: me.pool.share(), config: me.config.clone() }
+}
+
+/// Releases this checkpointer handle.
+pub fn PostgresCheckpointer.release(move me: PostgresCheckpointer) {
+    let PostgresCheckpointer { pool, .. } = me
+    pool.release()
+}
+
+pub fn PostgresCheckpointer.save(me: PostgresCheckpointer, cp: Checkpoint) -> str fails { GraphError } { cps_pg_save(me.pool.inner, cp)? }
+pub fn PostgresCheckpointer.load(me: PostgresCheckpointer, tid: view str) -> Option<Checkpoint> fails { GraphError } { cps_pg_load(me.pool.inner, tid.to_owned())? }
+pub fn PostgresCheckpointer.load_by_id(me: PostgresCheckpointer, id: view str) -> Option<Checkpoint> fails { GraphError } { cps_pg_load_by_id(me.pool.inner, id.to_owned())? }
+pub fn PostgresCheckpointer.list(me: PostgresCheckpointer, tid: view str) -> Vec<Checkpoint> fails { GraphError } { cps_pg_list(me.pool.inner, tid.to_owned())? }
+pub fn PostgresCheckpointer.list_page(me: PostgresCheckpointer, tid: view str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_pg_list_page(me.pool.inner, tid.to_owned(), before, limit)? }
+pub fn PostgresCheckpointer.delete(me: PostgresCheckpointer, tid: view str) { cps_pg_delete(me.pool.inner, tid.to_owned()) }
+pub fn PostgresCheckpointer.prune(me: PostgresCheckpointer, tid: view str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_pg_prune(me.pool.inner, tid.to_owned(), policy, now_us)? }
+
+/// Shareable `GraphCheckpointer` layer backed by `PostgresPoolState`.
+pub layer PostgresCheckpointerLayer(pool: std.sync.Shared<std.sync.Mutex<PostgresPoolState>>): GraphCheckpointer {
+    fn save(checkpoint: Checkpoint) -> str fails { GraphError } { cps_pg_save(pool, checkpoint)? }
+    fn load(thread_id: str) -> Option<Checkpoint> fails { GraphError } { cps_pg_load(pool, thread_id)? }
+    fn load_by_id(checkpoint_id: str) -> Option<Checkpoint> fails { GraphError } { cps_pg_load_by_id(pool, checkpoint_id)? }
+    fn list(thread_id: str) -> Vec<Checkpoint> fails { GraphError } { cps_pg_list(pool, thread_id)? }
+    fn list_page(thread_id: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_pg_list_page(pool, thread_id, before, limit)? }
+    fn delete(thread_id: str) -> () fails { GraphError } { cps_pg_delete(pool, thread_id) }
+    fn prune(thread_id: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_pg_prune(pool, thread_id, policy, now_us)? }
+}
+
+// ===========================================================================
+// 2. Redis Checkpointer (`adk-graph/src/checkpointers/redis.rs`)
+// ===========================================================================
+
+/// Redis backend identifier.
+pub const REDIS_BACKEND: str = "redis"
+
+/// Atomic Lua script checking the highest score in `KEYS[1]` and writing `ZADD` + `HSET`.
+pub const REDIS_SAVE_SCRIPT: str = "local top = redis.call('ZREVRANGE', KEYS[1], 0, 0, 'WITHSCORES')\nif top[2] and tonumber(top[2]) >= tonumber(ARGV[1]) then\n  return tonumber(top[2])\nend\nredis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])\nredis.call('HSET', KEYS[2], ARGV[2], ARGV[3])\nreturn -1"
+
+/// Atomic Lua script reading checkpoints ascending (`ZRANGE`) or descending (`ZREVRANGEBYSCORE`).
+pub const REDIS_READ_SCRIPT: str = "local ids\nif ARGV[3] == 'asc' then\n  ids = redis.call('ZRANGE', KEYS[1], 0, -1)\nelse\n  ids = redis.call('ZREVRANGEBYSCORE', KEYS[1], ARGV[1], '-inf', 'LIMIT', 0, ARGV[2])\nend\nif #ids == 0 then return {} end\nreturn redis.call('HMGET', KEYS[2], unpack(ids))"
+
+/// Atomic Lua script removing pruned checkpoint IDs from sorted set and hash.
+pub const REDIS_REMOVE_SCRIPT: str = "local removed = 0\nfor _, id in ipairs(ARGV) do\n  removed = removed + redis.call('ZREM', KEYS[1], id)\n  redis.call('HDEL', KEYS[2], id)\nend\nreturn removed"
+
+/// Percent-encodes `%`, `:`, `{`, `}` so Redis key segments and hash tags never collide.
+pub fn redis_encode_segment(segment: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(segment.len())
+    let i: u64 = 0
+    while i < segment.len() {
+        let b = segment.byte(i)
+        if b == '%' {
+            out.push_str("%25")
+        } else if b == ':' {
+            out.push_str("%3A")
+        } else if b == '{' {
+            out.push_str("%7B")
+        } else if b == '}' {
+            out.push_str("%7D")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? segment.to_owned()
+}
+
+/// Returns `[versions_key, data_key]` sharing a Redis Cluster hash tag for `thread_id`.
+pub fn redis_thread_keys(thread_id: view str) -> Vec<str> {
+    let enc = redis_encode_segment(thread_id)
+    ["adk:graph:{${enc}}:versions", "adk:graph:{${enc}}:data"]
+}
+
+/// Returns the Redis ID lookup key `adk:graph:id:{<encoded_id>}`.
+pub fn redis_id_key(checkpoint_id: view str) -> str {
+    let enc = redis_encode_segment(checkpoint_id)
+    "adk:graph:id:{${enc}}"
+}
+
+/// Connection configuration for `RedisCheckpointer`.
+@derive(Eq)
+pub struct RedisConnectConfig {
+    pub url: str
+}
+
+/// Creates a validated `RedisConnectConfig`.
+pub fn RedisConnectConfig.new(url: view str) -> RedisConnectConfig fails { GraphError } {
+    if !url.starts_with("redis://") && !url.starts_with("rediss://") {
+        fail cps_storage_error(REDIS_BACKEND, "connection failed: invalid redis URL '${url}'")
+    }
+    RedisConnectConfig { url: url.to_owned() }
+}
+
+/// Entry inside a Redis sorted set (`score = version`, `member = checkpoint_id`).
+@derive(Eq)
+pub struct RedisZEntry {
+    pub score: u64
+    pub member: str
+}
+
+/// Pure in-memory Redis store modeling `versions` sorted sets, `data` hashes, and `SET NX` ID keys.
+@derive(Eq)
+pub struct RedisStoreState {
+    pub scripts_loaded: bool
+    pub sorted_sets: Map<str, Vec<RedisZEntry>>
+    pub hashes: Map<str, Map<str, str>>
+    pub strings: Map<str, str>
+}
+
+/// Creates an empty `RedisStoreState`.
+pub fn RedisStoreState.new() -> RedisStoreState {
+    RedisStoreState {
+        scripts_loaded: false
+        sorted_sets: Map.new()
+        hashes: Map.new()
+        strings: Map.new()
+    }
+}
+
+/// Loads `SAVE_SCRIPT`, `READ_SCRIPT`, and `REMOVE_SCRIPT`.
+pub fn RedisStoreState.migrate(mut me: RedisStoreState) {
+    me.scripts_loaded = true
+}
+
+/// Executes Redis `SET NX` + `SAVE_SCRIPT` (releasing ID key on version conflict).
+pub fn RedisStoreState.save(mut me: RedisStoreState, checkpoint: Checkpoint) -> str fails { GraphError } {
+    ensure_newer(checkpoint, .None)?
+    let ikey = redis_id_key(checkpoint.checkpoint_id)
+    if me.strings.contains(ikey) {
+        fail duplicate_id(checkpoint.checkpoint_id)
+    }
+    // Claim ID via SET NX.
+    me.strings.insert(ikey.clone(), checkpoint.thread_id.clone())
+    let tkeys = redis_thread_keys(checkpoint.thread_id)
+    let vkey = tkeys[0].clone()
+    let dkey = tkeys[1].clone()
+    let zset = me.sorted_sets.get_cloned(vkey.clone()) ?? []
+    let top_score: u64 = 0
+    for e in zset {
+        if e.score > top_score {
+            top_score = e.score
+        }
+    }
+    if !zset.is_empty() && top_score >= checkpoint.version {
+        // Release claimed ID key just like upstream Lua refusal path.
+        let _ = me.strings.remove(ikey)
+        fail conflict(checkpoint, top_score)
+    }
+    let cid = checkpoint.checkpoint_id.clone()
+    zset.push(RedisZEntry { score: checkpoint.version, member: cid.clone() })
+    me.sorted_sets.insert(move vkey, move zset)
+    let hash = me.hashes.get_cloned(dkey.clone()) ?? Map.new()
+    hash.insert(cid.clone(), cps_encode(checkpoint))
+    me.hashes.insert(move dkey, move hash)
+    cid
+}
+
+/// Loads the highest-version checkpoint of `thread_id`.
+pub fn RedisStoreState.load(me: RedisStoreState, thread_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let page = me.list_page(thread_id, .None, 1)?
+    if page.is_empty() { .None } else { .Some(page[0].clone()) }
+}
+
+/// Loads a checkpoint via `GET id_key` + `HGET data_key checkpoint_id`.
+pub fn RedisStoreState.load_by_id(me: RedisStoreState, checkpoint_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let thread = me.strings.get_cloned(redis_id_key(checkpoint_id)) ?? return .None
+    let dkey = redis_thread_keys(thread)[1].clone()
+    let hash = me.hashes.get_view(dkey) ?? return .None
+    let raw = hash.get_cloned(checkpoint_id.to_owned()) ?? return .None
+    .Some(cps_decode(REDIS_BACKEND, raw)?)
+}
+
+/// Lists all checkpoints of `thread_id` ascending by version score.
+pub fn RedisStoreState.list(me: RedisStoreState, thread_id: view str) -> Vec<Checkpoint> fails { GraphError } {
+    let tkeys = redis_thread_keys(thread_id)
+    let zset = me.sorted_sets.get_cloned(tkeys[0]) ?? return []
+    let hash = me.hashes.get_view(tkeys[1]) ?? return []
+    let out: Vec<Checkpoint> = []
+    for e in zset {
+        if hash.get_cloned(e.member) is .Some(raw) {
+            out.push(cps_decode(REDIS_BACKEND, raw)?)
+        }
+    }
+    out.sort_by { a, b => cps_cmp_version_asc(a, b) }
+    out
+}
+
+/// Pages checkpoints descending below `before`, up to `limit`.
+pub fn RedisStoreState.list_page(
+    me: RedisStoreState,
+    thread_id: view str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> fails { GraphError } {
+    default_list_page(me.list(thread_id)?, before, limit)
+}
+
+/// Deletes `versions`, `data`, and all ID keys belonging to `thread_id`.
+pub fn RedisStoreState.delete(mut me: RedisStoreState, thread_id: view str) -> () fails { GraphError } {
+    let all = me.list(thread_id)?
+    let tkeys = redis_thread_keys(thread_id)
+    let _ = me.sorted_sets.remove(tkeys[0])
+    let _ = me.hashes.remove(tkeys[1])
+    for cp in all {
+        let _ = me.strings.remove(redis_id_key(cp.checkpoint_id))
+    }
+}
+
+/// Prunes expired checkpoints via `REMOVE_SCRIPT` + `DEL id_key`.
+pub fn RedisStoreState.prune(
+    mut me: RedisStoreState,
+    thread_id: view str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 fails { GraphError } {
+    let expired = policy.expired_at(me.list(thread_id)?, now_us)
+    if expired.is_empty() {
+        return 0
+    }
+    let exp_set: Set<str> = Set.new()
+    for id in expired { let _ = exp_set.insert(id.clone()) }
+    let tkeys = redis_thread_keys(thread_id)
+    let vkey = tkeys[0].clone()
+    let dkey = tkeys[1].clone()
+    let zset = me.sorted_sets.remove(vkey.clone()) ?? []
+    let hash = me.hashes.remove(dkey.clone()) ?? Map.new()
+    let kept: Vec<RedisZEntry> = Vec.with_capacity(zset.len())
+    let removed: u64 = 0
+    for e in zset {
+        if exp_set.contains(e.member) {
+            let _ = hash.remove(e.member)
+            let _ = me.strings.remove(redis_id_key(e.member))
+            removed += 1
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    me.sorted_sets.insert(move vkey, move kept)
+    me.hashes.insert(move dkey, move hash)
+    removed
+}
+
+priv fn cps_rd_save(p: std.sync.Shared<std.sync.Mutex<RedisStoreState>>, cp: Checkpoint) -> str fails { GraphError } {
+    let r: Result<str, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.save(cp.clone()) }
+    r?
+}
+priv fn cps_rd_load(p: std.sync.Shared<std.sync.Mutex<RedisStoreState>>, tid: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load(tid) }
+    r?
+}
+priv fn cps_rd_load_by_id(p: std.sync.Shared<std.sync.Mutex<RedisStoreState>>, id: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load_by_id(id) }
+    r?
+}
+priv fn cps_rd_list(p: std.sync.Shared<std.sync.Mutex<RedisStoreState>>, tid: str) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list(tid) }
+    r?
+}
+priv fn cps_rd_list_page(p: std.sync.Shared<std.sync.Mutex<RedisStoreState>>, tid: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list_page(tid, before, limit) }
+    r?
+}
+priv fn cps_rd_delete(p: std.sync.Shared<std.sync.Mutex<RedisStoreState>>, tid: str) -> () fails { GraphError } {
+    let r: Result<(), GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.delete(tid) }
+    r?
+}
+priv fn cps_rd_prune(p: std.sync.Shared<std.sync.Mutex<RedisStoreState>>, tid: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } {
+    let r: Result<u64, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.prune(tid, policy.clone(), now_us) }
+    r?
+}
+
+/// Shareable Redis client handle.
+pub linear struct RedisClient {
+    pub inner: std.sync.Shared<std.sync.Mutex<RedisStoreState>>
+}
+
+pub fn RedisClient.new() -> RedisClient {
+    RedisClient { inner: std.sync.Shared.new_mutex(RedisStoreState.new()) }
+}
+pub fn RedisClient.share(me: RedisClient) -> RedisClient {
+    RedisClient { inner: me.inner.share() }
+}
+pub fn RedisClient.release(move me: RedisClient) {
+    let RedisClient { inner } = me
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Redis-backed checkpointer (`from_client` / `from_pool` / `connect_config` builders).
+pub linear struct RedisCheckpointer {
+    pub client: RedisClient
+    pub config: RedisConnectConfig
+}
+
+pub fn RedisCheckpointer.new(url: view str) -> RedisCheckpointer fails { GraphError } {
+    let cfg = RedisConnectConfig.new(url)?
+    RedisCheckpointer.connect_config(move cfg)
+}
+pub fn RedisCheckpointer.connect_config(move config: RedisConnectConfig) -> RedisCheckpointer {
+    RedisCheckpointer { client: RedisClient.new(), config }
+}
+pub fn RedisCheckpointer.from_client(move client: RedisClient) -> RedisCheckpointer {
+    RedisCheckpointer { client, config: RedisConnectConfig { url: "redis://pool" } }
+}
+pub fn RedisCheckpointer.from_pool(move client: RedisClient) -> RedisCheckpointer {
+    RedisCheckpointer.from_client(move client)
+}
+pub fn RedisCheckpointer.migrate(me: RedisCheckpointer) {
+    std.sync.Shared.with_mutex(me.client.inner) { mut st => st.migrate() }
+}
+pub fn RedisCheckpointer.share(me: RedisCheckpointer) -> RedisCheckpointer {
+    RedisCheckpointer { client: me.client.share(), config: me.config.clone() }
+}
+pub fn RedisCheckpointer.release(move me: RedisCheckpointer) {
+    let RedisCheckpointer { client, .. } = me
+    client.release()
+}
+pub fn RedisCheckpointer.save(me: RedisCheckpointer, cp: Checkpoint) -> str fails { GraphError } { cps_rd_save(me.client.inner, cp)? }
+pub fn RedisCheckpointer.load(me: RedisCheckpointer, tid: view str) -> Option<Checkpoint> fails { GraphError } { cps_rd_load(me.client.inner, tid.to_owned())? }
+pub fn RedisCheckpointer.load_by_id(me: RedisCheckpointer, id: view str) -> Option<Checkpoint> fails { GraphError } { cps_rd_load_by_id(me.client.inner, id.to_owned())? }
+pub fn RedisCheckpointer.list(me: RedisCheckpointer, tid: view str) -> Vec<Checkpoint> fails { GraphError } { cps_rd_list(me.client.inner, tid.to_owned())? }
+pub fn RedisCheckpointer.list_page(me: RedisCheckpointer, tid: view str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_rd_list_page(me.client.inner, tid.to_owned(), before, limit)? }
+pub fn RedisCheckpointer.delete(me: RedisCheckpointer, tid: view str) -> () fails { GraphError } { cps_rd_delete(me.client.inner, tid.to_owned())? }
+pub fn RedisCheckpointer.prune(me: RedisCheckpointer, tid: view str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_rd_prune(me.client.inner, tid.to_owned(), policy, now_us)? }
+
+/// Shareable `GraphCheckpointer` layer backed by `RedisStoreState`.
+pub layer RedisCheckpointerLayer(store: std.sync.Shared<std.sync.Mutex<RedisStoreState>>): GraphCheckpointer {
+    fn save(checkpoint: Checkpoint) -> str fails { GraphError } { cps_rd_save(store, checkpoint)? }
+    fn load(thread_id: str) -> Option<Checkpoint> fails { GraphError } { cps_rd_load(store, thread_id)? }
+    fn load_by_id(checkpoint_id: str) -> Option<Checkpoint> fails { GraphError } { cps_rd_load_by_id(store, checkpoint_id)? }
+    fn list(thread_id: str) -> Vec<Checkpoint> fails { GraphError } { cps_rd_list(store, thread_id)? }
+    fn list_page(thread_id: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_rd_list_page(store, thread_id, before, limit)? }
+    fn delete(thread_id: str) -> () fails { GraphError } { cps_rd_delete(store, thread_id)? }
+    fn prune(thread_id: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_rd_prune(store, thread_id, policy, now_us)? }
+}
+
+// ===========================================================================
+// 3. MongoDB Checkpointer (`adk-graph/src/checkpointers/mongodb.rs`)
+// ===========================================================================
+
+/// MongoDB backend identifier.
+pub const MONGO_BACKEND: str = "mongodb"
+/// MongoDB checkpoints collection name.
+pub const MONGO_CHECKPOINTS_COLLECTION: str = "adk_graph_checkpoints"
+/// MongoDB thread head collection name.
+pub const MONGO_THREADS_COLLECTION: str = "adk_graph_threads"
+/// MongoDB unique `(thread_id, version)` index name.
+pub const MONGO_THREAD_VERSION_INDEX: str = "adk_graph_checkpoints_thread_version"
+/// MongoDB duplicate key error code (`E11000`).
+pub const MONGO_DUPLICATE_KEY_CODE: i32 = 11000i32
+
+/// Encodes a `Checkpoint` into the exact MongoDB BSON/JSON document shape.
+pub fn mongo_checkpoint_document(cp: Checkpoint) -> badk_core.JsonValue fails { GraphError } {
+    let version = cps_version_i64(MONGO_BACKEND, cp.version)?
+    badk_core.JsonValue.from_entries(
+        ["_id", "thread_id", "version", "created_at_ms", "data"],
+        [
+            badk_core.JsonValue.from_str(cp.checkpoint_id),
+            badk_core.JsonValue.from_str(cp.thread_id),
+            badk_core.JsonValue.from_i64(version),
+            badk_core.JsonValue.from_i64(cp.created_at_us / 1000i64),
+            badk_core.JsonValue.from_str(cps_encode(cp)),
+        ],
+    )
+}
+
+/// Encodes the MongoDB compare-and-set head filter `{ _id: thread_id, head: { $lt: version } }`.
+pub fn mongo_head_cas_filter(thread_id: view str, version: u64) -> badk_core.JsonValue fails { GraphError } {
+    let v = cps_version_i64(MONGO_BACKEND, version)?
+    badk_core.JsonValue.from_entries(
+        ["_id", "head"],
+        [
+            badk_core.JsonValue.from_str(thread_id),
+            badk_core.JsonValue.from_entries([r"$lt"], [badk_core.JsonValue.from_i64(v)]),
+        ],
+    )
+}
+
+/// Encodes the MongoDB `list_page` filter `{ thread_id, version?: { $lt: before } }`.
+pub fn mongo_page_filter(thread_id: view str, before: Option<u64>) -> badk_core.JsonValue fails { GraphError } {
+    let ks: Vec<str> = ["thread_id"]
+    let vs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str(thread_id)]
+    if before is .Some(b) {
+        let bv = cps_version_i64(MONGO_BACKEND, b)?
+        ks.push("version")
+        vs.push(badk_core.JsonValue.from_entries([r"$lt"], [badk_core.JsonValue.from_i64(bv)]))
+    }
+    badk_core.JsonValue.from_entries(move ks, move vs)
+}
+
+/// Connection configuration for `MongoCheckpointer`.
+@derive(Eq)
+pub struct MongoConnectConfig {
+    pub connection_string: str
+    pub database_name: str
+}
+
+pub fn MongoConnectConfig.new(connection_string: view str, database_name: view str) -> MongoConnectConfig fails { GraphError } {
+    if !connection_string.starts_with("mongodb://") && !connection_string.starts_with("mongodb+srv://") {
+        fail cps_storage_error(MONGO_BACKEND, "connection failed: invalid mongodb URI '${connection_string}'")
+    }
+    if database_name.is_empty() {
+        fail cps_storage_error(MONGO_BACKEND, "connection failed: database_name cannot be empty")
+    }
+    MongoConnectConfig {
+        connection_string: connection_string.to_owned()
+        database_name: database_name.to_owned()
+    }
+}
+
+/// Stored document in `adk_graph_checkpoints`.
+@derive(Eq)
+pub struct MongoCheckpointDoc {
+    pub id: str
+    pub thread_id: str
+    pub version: i64
+    pub created_at_ms: i64
+    pub data: str
+}
+
+/// Pure in-memory MongoDB engine modeling `adk_graph_checkpoints` + `adk_graph_threads` head CAS.
+@derive(Eq)
+pub struct MongoDatabaseState {
+    pub index_created: bool
+    pub checkpoints: Map<str, MongoCheckpointDoc>
+    pub threads_head: Map<str, i64>
+}
+
+pub fn MongoDatabaseState.new() -> MongoDatabaseState {
+    MongoDatabaseState {
+        index_created: false
+        checkpoints: Map.new()
+        threads_head: Map.new()
+    }
+}
+
+pub fn MongoDatabaseState.migrate(mut me: MongoDatabaseState) {
+    me.index_created = true
+}
+
+pub fn MongoDatabaseState.save(mut me: MongoDatabaseState, checkpoint: Checkpoint) -> str fails { GraphError } {
+    ensure_newer(checkpoint, .None)?
+    let version = cps_version_i64(MONGO_BACKEND, checkpoint.version)?
+    if me.checkpoints.contains(checkpoint.checkpoint_id) {
+        fail duplicate_id(checkpoint.checkpoint_id)
+    }
+    // Check unique (thread_id, version) index and thread head CAS.
+    let head = me.threads_head.get_cloned(checkpoint.thread_id) ?? 0i64
+    if head >= version {
+        fail conflict(checkpoint, head.to_u64())
+    }
+    let cid = checkpoint.checkpoint_id.clone()
+    let tid = checkpoint.thread_id.clone()
+    me.checkpoints.insert(
+        cid.clone(),
+        MongoCheckpointDoc {
+            id: cid.clone()
+            thread_id: tid.clone()
+            version
+            created_at_ms: checkpoint.created_at_us / 1000i64
+            data: cps_encode(checkpoint)
+        },
+    )
+    me.threads_head.insert(move tid, version)
+    cid
+}
+
+pub fn MongoDatabaseState.load(me: MongoDatabaseState, thread_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let page = me.list_page(thread_id, .None, 1)?
+    if page.is_empty() { .None } else { .Some(page[0].clone()) }
+}
+
+pub fn MongoDatabaseState.load_by_id(me: MongoDatabaseState, checkpoint_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let doc = me.checkpoints.get_cloned(checkpoint_id.to_owned()) ?? return .None
+    .Some(cps_decode(MONGO_BACKEND, doc.data)?)
+}
+
+pub fn MongoDatabaseState.list(me: MongoDatabaseState, thread_id: view str) -> Vec<Checkpoint> fails { GraphError } {
+    let out: Vec<Checkpoint> = []
+    let raw_docs: Vec<str> = []
+    me.checkpoints.for_each { _id, doc =>
+        if doc.thread_id == thread_id {
+            raw_docs.push(doc.data.clone())
+        }
+    }
+    for raw in raw_docs {
+        out.push(cps_decode(MONGO_BACKEND, raw)?)
+    }
+    out.sort_by { a, b => cps_cmp_version_asc(a, b) }
+    out
+}
+
+pub fn MongoDatabaseState.list_page(
+    me: MongoDatabaseState,
+    thread_id: view str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> fails { GraphError } {
+    if before is .Some(b) {
+        let _ = cps_version_i64(MONGO_BACKEND, b)?
+    }
+    default_list_page(me.list(thread_id)?, before, limit)
+}
+
+pub fn MongoDatabaseState.delete(mut me: MongoDatabaseState, thread_id: view str) {
+    let doomed: Vec<str> = []
+    me.checkpoints.for_each { id, doc =>
+        if doc.thread_id == thread_id {
+            doomed.push(id.clone())
+        }
+    }
+    for id in doomed {
+        let _ = me.checkpoints.remove(id)
+    }
+    let _ = me.threads_head.remove(thread_id.to_owned())
+}
+
+pub fn MongoDatabaseState.prune(
+    mut me: MongoDatabaseState,
+    thread_id: view str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 fails { GraphError } {
+    let expired = policy.expired_at(me.list(thread_id)?, now_us)
+    let removed: u64 = 0
+    for id in expired {
+        if me.checkpoints.remove(id).is_some() {
+            removed += 1
+        }
+    }
+    removed
+}
+
+priv fn cps_mg_save(p: std.sync.Shared<std.sync.Mutex<MongoDatabaseState>>, cp: Checkpoint) -> str fails { GraphError } {
+    let r: Result<str, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.save(cp.clone()) }
+    r?
+}
+priv fn cps_mg_load(p: std.sync.Shared<std.sync.Mutex<MongoDatabaseState>>, tid: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load(tid) }
+    r?
+}
+priv fn cps_mg_load_by_id(p: std.sync.Shared<std.sync.Mutex<MongoDatabaseState>>, id: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load_by_id(id) }
+    r?
+}
+priv fn cps_mg_list(p: std.sync.Shared<std.sync.Mutex<MongoDatabaseState>>, tid: str) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list(tid) }
+    r?
+}
+priv fn cps_mg_list_page(p: std.sync.Shared<std.sync.Mutex<MongoDatabaseState>>, tid: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list_page(tid, before, limit) }
+    r?
+}
+priv fn cps_mg_delete(p: std.sync.Shared<std.sync.Mutex<MongoDatabaseState>>, tid: str) {
+    std.sync.Shared.with_mutex(p) { mut st => st.delete(tid) }
+}
+priv fn cps_mg_prune(p: std.sync.Shared<std.sync.Mutex<MongoDatabaseState>>, tid: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } {
+    let r: Result<u64, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.prune(tid, policy.clone(), now_us) }
+    r?
+}
+
+/// Shareable MongoDB database handle.
+pub linear struct MongoDatabase {
+    pub inner: std.sync.Shared<std.sync.Mutex<MongoDatabaseState>>
+}
+
+pub fn MongoDatabase.new() -> MongoDatabase {
+    MongoDatabase { inner: std.sync.Shared.new_mutex(MongoDatabaseState.new()) }
+}
+pub fn MongoDatabase.share(me: MongoDatabase) -> MongoDatabase {
+    MongoDatabase { inner: me.inner.share() }
+}
+pub fn MongoDatabase.release(move me: MongoDatabase) {
+    let MongoDatabase { inner } = me
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// MongoDB-backed checkpointer (`from_database` / `from_pool` / `connect_config` builders).
+pub linear struct MongoCheckpointer {
+    pub db: MongoDatabase
+    pub config: MongoConnectConfig
+}
+
+pub fn MongoCheckpointer.new(connection_string: view str, database_name: view str) -> MongoCheckpointer fails { GraphError } {
+    let cfg = MongoConnectConfig.new(connection_string, database_name)?
+    MongoCheckpointer.connect_config(move cfg)
+}
+pub fn MongoCheckpointer.connect_config(move config: MongoConnectConfig) -> MongoCheckpointer {
+    MongoCheckpointer { db: MongoDatabase.new(), config }
+}
+pub fn MongoCheckpointer.from_database(move db: MongoDatabase) -> MongoCheckpointer {
+    MongoCheckpointer {
+        db
+        config: MongoConnectConfig { connection_string: "mongodb://pool", database_name: "pool" }
+    }
+}
+pub fn MongoCheckpointer.from_pool(move db: MongoDatabase) -> MongoCheckpointer {
+    MongoCheckpointer.from_database(move db)
+}
+pub fn MongoCheckpointer.migrate(me: MongoCheckpointer) {
+    std.sync.Shared.with_mutex(me.db.inner) { mut st => st.migrate() }
+}
+pub fn MongoCheckpointer.share(me: MongoCheckpointer) -> MongoCheckpointer {
+    MongoCheckpointer { db: me.db.share(), config: me.config.clone() }
+}
+pub fn MongoCheckpointer.release(move me: MongoCheckpointer) {
+    let MongoCheckpointer { db, .. } = me
+    db.release()
+}
+pub fn MongoCheckpointer.save(me: MongoCheckpointer, cp: Checkpoint) -> str fails { GraphError } { cps_mg_save(me.db.inner, cp)? }
+pub fn MongoCheckpointer.load(me: MongoCheckpointer, tid: view str) -> Option<Checkpoint> fails { GraphError } { cps_mg_load(me.db.inner, tid.to_owned())? }
+pub fn MongoCheckpointer.load_by_id(me: MongoCheckpointer, id: view str) -> Option<Checkpoint> fails { GraphError } { cps_mg_load_by_id(me.db.inner, id.to_owned())? }
+pub fn MongoCheckpointer.list(me: MongoCheckpointer, tid: view str) -> Vec<Checkpoint> fails { GraphError } { cps_mg_list(me.db.inner, tid.to_owned())? }
+pub fn MongoCheckpointer.list_page(me: MongoCheckpointer, tid: view str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_mg_list_page(me.db.inner, tid.to_owned(), before, limit)? }
+pub fn MongoCheckpointer.delete(me: MongoCheckpointer, tid: view str) { cps_mg_delete(me.db.inner, tid.to_owned()) }
+pub fn MongoCheckpointer.prune(me: MongoCheckpointer, tid: view str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_mg_prune(me.db.inner, tid.to_owned(), policy, now_us)? }
+
+/// Shareable `GraphCheckpointer` layer backed by `MongoDatabaseState`.
+pub layer MongoCheckpointerLayer(db: std.sync.Shared<std.sync.Mutex<MongoDatabaseState>>): GraphCheckpointer {
+    fn save(checkpoint: Checkpoint) -> str fails { GraphError } { cps_mg_save(db, checkpoint)? }
+    fn load(thread_id: str) -> Option<Checkpoint> fails { GraphError } { cps_mg_load(db, thread_id)? }
+    fn load_by_id(checkpoint_id: str) -> Option<Checkpoint> fails { GraphError } { cps_mg_load_by_id(db, checkpoint_id)? }
+    fn list(thread_id: str) -> Vec<Checkpoint> fails { GraphError } { cps_mg_list(db, thread_id)? }
+    fn list_page(thread_id: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_mg_list_page(db, thread_id, before, limit)? }
+    fn delete(thread_id: str) -> () fails { GraphError } { cps_mg_delete(db, thread_id) }
+    fn prune(thread_id: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_mg_prune(db, thread_id, policy, now_us)? }
+}
+
+// ===========================================================================
+// 4. Neo4j Checkpointer (`adk-graph/src/checkpointers/neo4j.rs`)
+// ===========================================================================
+
+/// Neo4j backend identifier.
+pub const NEO4J_BACKEND: str = "neo4j"
+/// Neo4j constraint violation error code.
+pub const NEO4J_CONSTRAINT_VIOLATION: str = "Neo.ClientError.Schema.ConstraintValidationFailed"
+
+/// Neo4j Cypher statement merging the thread lock node.
+pub const NEO4J_MERGE_THREAD_CYPHER: str = r"MERGE (:AdkGraphThread {id: $thread})"
+/// Neo4j Cypher statement write-locking the thread node and reading `head`.
+pub const NEO4J_LOCK_HEAD_CYPHER: str = r"MATCH (t:AdkGraphThread {id: $thread}) SET t.lock = coalesce(t.lock, 0) + 1 RETURN coalesce(t.head, 0) AS head"
+/// Neo4j Cypher statement advancing `head` and creating the checkpoint node.
+pub const NEO4J_CREATE_CHECKPOINT_CYPHER: str = r"MATCH (t:AdkGraphThread {id: $thread}) SET t.head = $version CREATE (:AdkGraphCheckpoint {id: $id, thread_id: $thread, version: $version, data: $data})"
+/// Neo4j Cypher `load` statement.
+pub const NEO4J_LOAD_CYPHER: str = r"MATCH (c:AdkGraphCheckpoint {thread_id: $thread}) RETURN c.data AS data ORDER BY c.version DESC LIMIT 1"
+/// Neo4j Cypher `load_by_id` statement.
+pub const NEO4J_LOAD_BY_ID_CYPHER: str = r"MATCH (c:AdkGraphCheckpoint {id: $id}) RETURN c.data AS data"
+/// Neo4j Cypher `list` statement.
+pub const NEO4J_LIST_CYPHER: str = r"MATCH (c:AdkGraphCheckpoint {thread_id: $thread}) RETURN c.data AS data ORDER BY c.version ASC"
+/// Neo4j Cypher `list_page` statement.
+pub const NEO4J_LIST_PAGE_CYPHER: str = r"MATCH (c:AdkGraphCheckpoint {thread_id: $thread}) WHERE c.version < $before RETURN c.data AS data ORDER BY c.version DESC LIMIT $limit"
+/// Neo4j Cypher `delete` statement.
+pub const NEO4J_DELETE_CYPHER: str = r"MATCH (c:AdkGraphCheckpoint {thread_id: $thread}) DETACH DELETE c WITH count(*) AS removed MATCH (t:AdkGraphThread {id: $thread}) DETACH DELETE t"
+/// Neo4j Cypher `prune` statement.
+pub const NEO4J_PRUNE_CYPHER: str = r"MATCH (c:AdkGraphCheckpoint {thread_id: $thread}) WHERE c.id IN $ids DETACH DELETE c RETURN count(*) AS removed"
+
+/// Returns the 3 Neo4j schema constraint/index Cypher statements.
+pub fn neo4j_schema_statements() -> Vec<str> {
+    [
+        "CREATE CONSTRAINT adk_graph_checkpoint_id IF NOT EXISTS FOR (c:AdkGraphCheckpoint) REQUIRE c.id IS UNIQUE",
+        "CREATE CONSTRAINT adk_graph_thread_id IF NOT EXISTS FOR (t:AdkGraphThread) REQUIRE t.id IS UNIQUE",
+        "CREATE INDEX adk_graph_checkpoint_thread IF NOT EXISTS FOR (c:AdkGraphCheckpoint) ON (c.thread_id, c.version)",
+    ]
+}
+
+/// Connection configuration for `Neo4jCheckpointer`.
+@derive(Eq)
+pub struct Neo4jConnectConfig {
+    pub uri: str
+    pub user: str
+    pub password: str
+}
+
+pub fn Neo4jConnectConfig.new(uri: view str, user: view str, password: view str) -> Neo4jConnectConfig fails { GraphError } {
+    if !uri.starts_with("bolt://") && !uri.starts_with("bolt+s://") && !uri.starts_with("neo4j://") && !uri.starts_with("neo4j+s://") {
+        fail cps_storage_error(NEO4J_BACKEND, "connection failed: invalid neo4j URI '${uri}'")
+    }
+    Neo4jConnectConfig { uri: uri.to_owned(), user: user.to_owned(), password: password.to_owned() }
+}
+
+/// Node `:AdkGraphThread` in the pure Neo4j property graph store.
+@derive(Copy, Eq, Hash)
+pub struct Neo4jThreadNode {
+    pub head: i64
+    pub lock: i64
+}
+
+/// Node `:AdkGraphCheckpoint` in the pure Neo4j property graph store.
+@derive(Eq)
+pub struct Neo4jCheckpointNode {
+    pub id: str
+    pub thread_id: str
+    pub version: i64
+    pub data: str
+}
+
+/// Pure in-memory Neo4j labeled property graph store.
+@derive(Eq)
+pub struct Neo4jGraphState {
+    pub schema_ready: bool
+    pub thread_nodes: Map<str, Neo4jThreadNode>
+    pub checkpoint_nodes: Map<str, Neo4jCheckpointNode>
+}
+
+pub fn Neo4jGraphState.new() -> Neo4jGraphState {
+    Neo4jGraphState {
+        schema_ready: false
+        thread_nodes: Map.new()
+        checkpoint_nodes: Map.new()
+    }
+}
+
+pub fn Neo4jGraphState.migrate(mut me: Neo4jGraphState) {
+    me.schema_ready = true
+}
+
+pub fn Neo4jGraphState.save(mut me: Neo4jGraphState, checkpoint: Checkpoint) -> str fails { GraphError } {
+    ensure_newer(checkpoint, .None)?
+    let version = cps_version_i64(NEO4J_BACKEND, checkpoint.version)?
+    let tid = checkpoint.thread_id.clone()
+    let tnode = me.thread_nodes.get_cloned(tid.clone()) ?? Neo4jThreadNode { head: 0, lock: 0 }
+    if tnode.head >= version {
+        fail conflict(checkpoint, tnode.head.to_u64())
+    }
+    if me.checkpoint_nodes.contains(checkpoint.checkpoint_id) {
+        fail duplicate_id(checkpoint.checkpoint_id)
+    }
+    let cid = checkpoint.checkpoint_id.clone()
+    me.thread_nodes.insert(tid.clone(), Neo4jThreadNode { head: version, lock: tnode.lock + 1 })
+    me.checkpoint_nodes.insert(
+        cid.clone(),
+        Neo4jCheckpointNode {
+            id: cid.clone()
+            thread_id: move tid
+            version
+            data: cps_encode(checkpoint)
+        },
+    )
+    cid
+}
+
+pub fn Neo4jGraphState.load(me: Neo4jGraphState, thread_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let page = me.list_page(thread_id, .None, 1)?
+    if page.is_empty() { .None } else { .Some(page[0].clone()) }
+}
+
+pub fn Neo4jGraphState.load_by_id(me: Neo4jGraphState, checkpoint_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let node = me.checkpoint_nodes.get_cloned(checkpoint_id.to_owned()) ?? return .None
+    .Some(cps_decode(NEO4J_BACKEND, node.data)?)
+}
+
+pub fn Neo4jGraphState.list(me: Neo4jGraphState, thread_id: view str) -> Vec<Checkpoint> fails { GraphError } {
+    let raw_list: Vec<str> = []
+    me.checkpoint_nodes.for_each { _id, node =>
+        if node.thread_id == thread_id {
+            raw_list.push(node.data.clone())
+        }
+    }
+    let out: Vec<Checkpoint> = Vec.with_capacity(raw_list.len())
+    for raw in raw_list {
+        out.push(cps_decode(NEO4J_BACKEND, raw)?)
+    }
+    out.sort_by { a, b => cps_cmp_version_asc(a, b) }
+    out
+}
+
+pub fn Neo4jGraphState.list_page(
+    me: Neo4jGraphState,
+    thread_id: view str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> fails { GraphError } {
+    if before is .Some(b) {
+        let _ = cps_version_i64(NEO4J_BACKEND, b)?
+    }
+    default_list_page(me.list(thread_id)?, before, limit)
+}
+
+pub fn Neo4jGraphState.delete(mut me: Neo4jGraphState, thread_id: view str) {
+    let doomed: Vec<str> = []
+    me.checkpoint_nodes.for_each { id, node =>
+        if node.thread_id == thread_id {
+            doomed.push(id.clone())
+        }
+    }
+    for id in doomed {
+        let _ = me.checkpoint_nodes.remove(id)
+    }
+    let _ = me.thread_nodes.remove(thread_id.to_owned())
+}
+
+pub fn Neo4jGraphState.prune(
+    mut me: Neo4jGraphState,
+    thread_id: view str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 fails { GraphError } {
+    let expired = policy.expired_at(me.list(thread_id)?, now_us)
+    let removed: u64 = 0
+    for id in expired {
+        if me.checkpoint_nodes.remove(id).is_some() {
+            removed += 1
+        }
+    }
+    removed
+}
+
+priv fn cps_n4j_save(p: std.sync.Shared<std.sync.Mutex<Neo4jGraphState>>, cp: Checkpoint) -> str fails { GraphError } {
+    let r: Result<str, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.save(cp.clone()) }
+    r?
+}
+priv fn cps_n4j_load(p: std.sync.Shared<std.sync.Mutex<Neo4jGraphState>>, tid: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load(tid) }
+    r?
+}
+priv fn cps_n4j_load_by_id(p: std.sync.Shared<std.sync.Mutex<Neo4jGraphState>>, id: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load_by_id(id) }
+    r?
+}
+priv fn cps_n4j_list(p: std.sync.Shared<std.sync.Mutex<Neo4jGraphState>>, tid: str) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list(tid) }
+    r?
+}
+priv fn cps_n4j_list_page(p: std.sync.Shared<std.sync.Mutex<Neo4jGraphState>>, tid: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list_page(tid, before, limit) }
+    r?
+}
+priv fn cps_n4j_delete(p: std.sync.Shared<std.sync.Mutex<Neo4jGraphState>>, tid: str) {
+    std.sync.Shared.with_mutex(p) { mut st => st.delete(tid) }
+}
+priv fn cps_n4j_prune(p: std.sync.Shared<std.sync.Mutex<Neo4jGraphState>>, tid: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } {
+    let r: Result<u64, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.prune(tid, policy.clone(), now_us) }
+    r?
+}
+
+/// Shareable Neo4j graph handle.
+pub linear struct Neo4jGraph {
+    pub inner: std.sync.Shared<std.sync.Mutex<Neo4jGraphState>>
+}
+
+pub fn Neo4jGraph.new() -> Neo4jGraph {
+    Neo4jGraph { inner: std.sync.Shared.new_mutex(Neo4jGraphState.new()) }
+}
+pub fn Neo4jGraph.share(me: Neo4jGraph) -> Neo4jGraph {
+    Neo4jGraph { inner: me.inner.share() }
+}
+pub fn Neo4jGraph.release(move me: Neo4jGraph) {
+    let Neo4jGraph { inner } = me
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Neo4j-backed checkpointer (`from_graph` / `from_pool` / `connect_config` builders).
+pub linear struct Neo4jCheckpointer {
+    pub graph: Neo4jGraph
+    pub config: Neo4jConnectConfig
+}
+
+pub fn Neo4jCheckpointer.new(uri: view str, user: view str, password: view str) -> Neo4jCheckpointer fails { GraphError } {
+    let cfg = Neo4jConnectConfig.new(uri, user, password)?
+    Neo4jCheckpointer.connect_config(move cfg)
+}
+pub fn Neo4jCheckpointer.connect_config(move config: Neo4jConnectConfig) -> Neo4jCheckpointer {
+    Neo4jCheckpointer { graph: Neo4jGraph.new(), config }
+}
+pub fn Neo4jCheckpointer.from_graph(move graph: Neo4jGraph) -> Neo4jCheckpointer {
+    Neo4jCheckpointer {
+        graph
+        config: Neo4jConnectConfig { uri: "bolt://pool", user: "neo4j", password: "" }
+    }
+}
+pub fn Neo4jCheckpointer.from_pool(move graph: Neo4jGraph) -> Neo4jCheckpointer {
+    Neo4jCheckpointer.from_graph(move graph)
+}
+pub fn Neo4jCheckpointer.migrate(me: Neo4jCheckpointer) {
+    std.sync.Shared.with_mutex(me.graph.inner) { mut st => st.migrate() }
+}
+pub fn Neo4jCheckpointer.share(me: Neo4jCheckpointer) -> Neo4jCheckpointer {
+    Neo4jCheckpointer { graph: me.graph.share(), config: me.config.clone() }
+}
+pub fn Neo4jCheckpointer.release(move me: Neo4jCheckpointer) {
+    let Neo4jCheckpointer { graph, .. } = me
+    graph.release()
+}
+pub fn Neo4jCheckpointer.save(me: Neo4jCheckpointer, cp: Checkpoint) -> str fails { GraphError } { cps_n4j_save(me.graph.inner, cp)? }
+pub fn Neo4jCheckpointer.load(me: Neo4jCheckpointer, tid: view str) -> Option<Checkpoint> fails { GraphError } { cps_n4j_load(me.graph.inner, tid.to_owned())? }
+pub fn Neo4jCheckpointer.load_by_id(me: Neo4jCheckpointer, id: view str) -> Option<Checkpoint> fails { GraphError } { cps_n4j_load_by_id(me.graph.inner, id.to_owned())? }
+pub fn Neo4jCheckpointer.list(me: Neo4jCheckpointer, tid: view str) -> Vec<Checkpoint> fails { GraphError } { cps_n4j_list(me.graph.inner, tid.to_owned())? }
+pub fn Neo4jCheckpointer.list_page(me: Neo4jCheckpointer, tid: view str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_n4j_list_page(me.graph.inner, tid.to_owned(), before, limit)? }
+pub fn Neo4jCheckpointer.delete(me: Neo4jCheckpointer, tid: view str) { cps_n4j_delete(me.graph.inner, tid.to_owned()) }
+pub fn Neo4jCheckpointer.prune(me: Neo4jCheckpointer, tid: view str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_n4j_prune(me.graph.inner, tid.to_owned(), policy, now_us)? }
+
+/// Shareable `GraphCheckpointer` layer backed by `Neo4jGraphState`.
+pub layer Neo4jCheckpointerLayer(graph: std.sync.Shared<std.sync.Mutex<Neo4jGraphState>>): GraphCheckpointer {
+    fn save(checkpoint: Checkpoint) -> str fails { GraphError } { cps_n4j_save(graph, checkpoint)? }
+    fn load(thread_id: str) -> Option<Checkpoint> fails { GraphError } { cps_n4j_load(graph, thread_id)? }
+    fn load_by_id(checkpoint_id: str) -> Option<Checkpoint> fails { GraphError } { cps_n4j_load_by_id(graph, checkpoint_id)? }
+    fn list(thread_id: str) -> Vec<Checkpoint> fails { GraphError } { cps_n4j_list(graph, thread_id)? }
+    fn list_page(thread_id: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_n4j_list_page(graph, thread_id, before, limit)? }
+    fn delete(thread_id: str) -> () fails { GraphError } { cps_n4j_delete(graph, thread_id) }
+    fn prune(thread_id: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_n4j_prune(graph, thread_id, policy, now_us)? }
+}
+
+// ===========================================================================
+// 5. Firestore Checkpointer (`adk-graph/src/checkpointers/firestore.rs`)
+// ===========================================================================
+
+/// Firestore backend identifier.
+pub const FIRESTORE_BACKEND: str = "firestore"
+/// Firestore threads collection name.
+pub const FIRESTORE_THREADS_COLLECTION: str = "adk_graph_threads"
+/// Firestore checkpoints subcollection name.
+pub const FIRESTORE_CHECKPOINTS_SUBCOLLECTION: str = "checkpoints"
+/// Firestore checkpoint IDs collection name.
+pub const FIRESTORE_IDS_COLLECTION: str = "adk_graph_checkpoint_ids"
+
+/// Computes the 64-char lowercase SHA-256 hex digest used as Firestore document IDs.
+pub fn firestore_digest(text: view str) -> str {
+    let raw = std.bytes.of_str(text.to_owned())
+    let hash = std.crypto.sha256(raw.view_of())
+    bytes_to_hex_prefix(hash, 32)
+}
+
+/// Zero-pads a positive version to 20 digits so Firestore document ID order matches version order.
+pub fn firestore_version_id(version: i64) -> str {
+    let digits: str = ""
+    std.text.push_i64(mut digits, version)
+    let out: str = ""
+    let pad = if digits.len() < 20 { 20 - digits.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits)
+    out
+}
+
+/// Returns the Firestore thread document path `adk_graph_threads/{sha256(thread_id)}`.
+pub fn firestore_thread_path(thread_id: view str) -> str {
+    "${FIRESTORE_THREADS_COLLECTION}/${firestore_digest(thread_id)}"
+}
+
+/// Returns the Firestore checkpoint document path under its thread.
+pub fn firestore_checkpoint_path(thread_id: view str, version: i64) -> str {
+    "${firestore_thread_path(thread_id)}/${FIRESTORE_CHECKPOINTS_SUBCOLLECTION}/${firestore_version_id(version)}"
+}
+
+/// Returns the Firestore ID lookup document path `adk_graph_checkpoint_ids/{sha256(id)}`.
+pub fn firestore_id_path(checkpoint_id: view str) -> str {
+    "${FIRESTORE_IDS_COLLECTION}/${firestore_digest(checkpoint_id)}"
+}
+
+/// Connection configuration for `FirestoreCheckpointer`.
+@derive(Eq)
+pub struct FirestoreConnectConfig {
+    pub project_id: str
+    pub emulator_host: Option<str>
+}
+
+pub fn FirestoreConnectConfig.new(project_id: view str) -> FirestoreConnectConfig fails { GraphError } {
+    if project_id.is_empty() {
+        fail cps_storage_error(FIRESTORE_BACKEND, "connection failed: project_id cannot be empty")
+    }
+    FirestoreConnectConfig { project_id: project_id.to_owned(), emulator_host: .None }
+}
+
+pub fn FirestoreConnectConfig.for_emulator(
+    project_id: view str,
+    emulator_host: Option<str>,
+) -> FirestoreConnectConfig fails { GraphError } {
+    let host = match emulator_host {
+        .Some(h) => {
+            if h.is_empty() {
+                fail cps_storage_error(FIRESTORE_BACKEND, "FIRESTORE_EMULATOR_HOST is not set; set it to the emulator's host:port")
+            }
+            h.clone()
+        }
+        .None => fail cps_storage_error(FIRESTORE_BACKEND, "FIRESTORE_EMULATOR_HOST is not set; set it to the emulator's host:port")
+    }
+    if project_id.is_empty() {
+        fail cps_storage_error(FIRESTORE_BACKEND, "emulator connection failed: project_id cannot be empty")
+    }
+    FirestoreConnectConfig { project_id: project_id.to_owned(), emulator_host: .Some(move host) }
+}
+
+/// Firestore thread head document.
+@derive(Eq)
+pub struct FirestoreThreadDoc {
+    pub thread_id: str
+    pub head: i64
+}
+
+/// Firestore checkpoint document.
+@derive(Eq)
+pub struct FirestoreCheckpointDoc {
+    pub checkpoint_id: str
+    pub thread_id: str
+    pub version: i64
+    pub data: str
+}
+
+/// Firestore checkpoint ID location document.
+@derive(Eq)
+pub struct FirestoreIdDoc {
+    pub checkpoint_id: str
+    pub thread_id: str
+    pub version: i64
+}
+
+/// Pure in-memory Firestore document tree engine (addressed by SHA-256 digests with full ID equality checks).
+@derive(Eq)
+pub struct FirestoreDbState {
+    pub threads: Map<str, FirestoreThreadDoc>
+    pub checkpoints: Map<str, Map<str, FirestoreCheckpointDoc>>
+    pub ids: Map<str, FirestoreIdDoc>
+}
+
+pub fn FirestoreDbState.new() -> FirestoreDbState {
+    FirestoreDbState {
+        threads: Map.new()
+        checkpoints: Map.new()
+        ids: Map.new()
+    }
+}
+
+pub fn FirestoreDbState.save(mut me: FirestoreDbState, checkpoint: Checkpoint) -> str fails { GraphError } {
+    ensure_newer(checkpoint, .None)?
+    let version = cps_version_i64(FIRESTORE_BACKEND, checkpoint.version)?
+    let thread_key = firestore_digest(checkpoint.thread_id)
+    if me.threads.get_view(thread_key.clone()) is .Some(tdoc) {
+        if tdoc.thread_id != checkpoint.thread_id {
+            fail cps_storage_error(FIRESTORE_BACKEND, "thread digest collision for '${checkpoint.thread_id}'")
+        }
+        if tdoc.head >= version {
+            fail conflict(checkpoint, tdoc.head.to_u64())
+        }
+    }
+    let id_key = firestore_digest(checkpoint.checkpoint_id)
+    if me.ids.contains(id_key.clone()) {
+        fail duplicate_id(checkpoint.checkpoint_id)
+    }
+    let cid = checkpoint.checkpoint_id.clone()
+    let tid = checkpoint.thread_id.clone()
+    let vid = firestore_version_id(version)
+    let sub = me.checkpoints.remove(thread_key.clone()) ?? Map.new()
+    sub.insert(
+        vid,
+        FirestoreCheckpointDoc {
+            checkpoint_id: cid.clone()
+            thread_id: tid.clone()
+            version
+            data: cps_encode(checkpoint)
+        },
+    )
+    me.checkpoints.insert(thread_key.clone(), move sub)
+    me.ids.insert(
+        move id_key,
+        FirestoreIdDoc { checkpoint_id: cid.clone(), thread_id: tid.clone(), version },
+    )
+    me.threads.insert(move thread_key, FirestoreThreadDoc { thread_id: move tid, head: version })
+    cid
+}
+
+pub fn FirestoreDbState.load(me: FirestoreDbState, thread_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let page = me.list_page(thread_id, .None, 1)?
+    if page.is_empty() { .None } else { .Some(page[0].clone()) }
+}
+
+pub fn FirestoreDbState.load_by_id(me: FirestoreDbState, checkpoint_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let loc = me.ids.get_cloned(firestore_digest(checkpoint_id)) ?? return .None
+    if loc.checkpoint_id != checkpoint_id {
+        return .None
+    }
+    let sub = me.checkpoints.get_view(firestore_digest(loc.thread_id)) ?? return .None
+    let doc = sub.get_cloned(firestore_version_id(loc.version)) ?? return .None
+    if doc.checkpoint_id != checkpoint_id {
+        return .None
+    }
+    .Some(cps_decode(FIRESTORE_BACKEND, doc.data)?)
+}
+
+pub fn FirestoreDbState.list(me: FirestoreDbState, thread_id: view str) -> Vec<Checkpoint> fails { GraphError } {
+    let sub = me.checkpoints.get_view(firestore_digest(thread_id)) ?? return []
+    let raws: Vec<str> = []
+    sub.for_each { _vid, doc =>
+        if doc.thread_id == thread_id {
+            raws.push(doc.data.clone())
+        }
+    }
+    let out: Vec<Checkpoint> = Vec.with_capacity(raws.len())
+    for raw in raws {
+        out.push(cps_decode(FIRESTORE_BACKEND, raw)?)
+    }
+    out.sort_by { a, b => cps_cmp_version_asc(a, b) }
+    out
+}
+
+pub fn FirestoreDbState.list_page(
+    me: FirestoreDbState,
+    thread_id: view str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> fails { GraphError } {
+    if before is .Some(b) {
+        let _ = cps_version_i64(FIRESTORE_BACKEND, b)?
+    }
+    default_list_page(me.list(thread_id)?, before, limit)
+}
+
+pub fn FirestoreDbState.delete(mut me: FirestoreDbState, thread_id: view str) -> () fails { GraphError } {
+    let all = me.list(thread_id)?
+    let tkey = firestore_digest(thread_id)
+    let _ = me.checkpoints.remove(tkey.clone())
+    let _ = me.threads.remove(tkey)
+    for cp in all {
+        let _ = me.ids.remove(firestore_digest(cp.checkpoint_id))
+    }
+}
+
+pub fn FirestoreDbState.prune(
+    mut me: FirestoreDbState,
+    thread_id: view str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 fails { GraphError } {
+    let all = me.list(thread_id)?
+    let expired = policy.expired_at(all, now_us)
+    if expired.is_empty() {
+        return 0
+    }
+    let exp_set: Set<str> = Set.new()
+    for id in expired { let _ = exp_set.insert(id.clone()) }
+    let tkey = firestore_digest(thread_id)
+    let sub = me.checkpoints.remove(tkey.clone()) ?? return 0
+    let removed: u64 = 0
+    for cp in all {
+        if exp_set.contains(cp.checkpoint_id) {
+            let v = cps_version_i64(FIRESTORE_BACKEND, cp.version)?
+            if sub.remove(firestore_version_id(v)).is_some() {
+                removed += 1
+            }
+            let _ = me.ids.remove(firestore_digest(cp.checkpoint_id))
+        }
+    }
+    me.checkpoints.insert(move tkey, move sub)
+    removed
+}
+
+priv fn cps_fs_save(p: std.sync.Shared<std.sync.Mutex<FirestoreDbState>>, cp: Checkpoint) -> str fails { GraphError } {
+    let r: Result<str, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.save(cp.clone()) }
+    r?
+}
+priv fn cps_fs_load(p: std.sync.Shared<std.sync.Mutex<FirestoreDbState>>, tid: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load(tid) }
+    r?
+}
+priv fn cps_fs_load_by_id(p: std.sync.Shared<std.sync.Mutex<FirestoreDbState>>, id: str) -> Option<Checkpoint> fails { GraphError } {
+    let r: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.load_by_id(id) }
+    r?
+}
+priv fn cps_fs_list(p: std.sync.Shared<std.sync.Mutex<FirestoreDbState>>, tid: str) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list(tid) }
+    r?
+}
+priv fn cps_fs_list_page(p: std.sync.Shared<std.sync.Mutex<FirestoreDbState>>, tid: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } {
+    let r: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.list_page(tid, before, limit) }
+    r?
+}
+priv fn cps_fs_delete(p: std.sync.Shared<std.sync.Mutex<FirestoreDbState>>, tid: str) -> () fails { GraphError } {
+    let r: Result<(), GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.delete(tid) }
+    r?
+}
+priv fn cps_fs_prune(p: std.sync.Shared<std.sync.Mutex<FirestoreDbState>>, tid: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } {
+    let r: Result<u64, GraphError> = std.sync.Shared.with_mutex(p) { mut st => try st.prune(tid, policy.clone(), now_us) }
+    r?
+}
+
+/// Shareable Firestore database handle.
+pub linear struct FirestoreDb {
+    pub inner: std.sync.Shared<std.sync.Mutex<FirestoreDbState>>
+}
+
+pub fn FirestoreDb.new() -> FirestoreDb {
+    FirestoreDb { inner: std.sync.Shared.new_mutex(FirestoreDbState.new()) }
+}
+pub fn FirestoreDb.share(me: FirestoreDb) -> FirestoreDb {
+    FirestoreDb { inner: me.inner.share() }
+}
+pub fn FirestoreDb.release(move me: FirestoreDb) {
+    let FirestoreDb { inner } = me
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Firestore-backed checkpointer (`from_db` / `from_pool` / `connect_config` / `connect_emulator` builders).
+pub linear struct FirestoreCheckpointer {
+    pub db: FirestoreDb
+    pub config: FirestoreConnectConfig
+}
+
+pub fn FirestoreCheckpointer.new(project_id: view str) -> FirestoreCheckpointer fails { GraphError } {
+    let cfg = FirestoreConnectConfig.new(project_id)?
+    FirestoreCheckpointer.connect_config(move cfg)
+}
+pub fn FirestoreCheckpointer.connect_config(move config: FirestoreConnectConfig) -> FirestoreCheckpointer {
+    FirestoreCheckpointer { db: FirestoreDb.new(), config }
+}
+pub fn FirestoreCheckpointer.connect_emulator(
+    project_id: view str,
+    emulator_host: Option<str>,
+) -> FirestoreCheckpointer fails { GraphError } {
+    let cfg = FirestoreConnectConfig.for_emulator(project_id, emulator_host)?
+    FirestoreCheckpointer.connect_config(move cfg)
+}
+pub fn FirestoreCheckpointer.from_db(move db: FirestoreDb) -> FirestoreCheckpointer {
+    FirestoreCheckpointer {
+        db
+        config: FirestoreConnectConfig { project_id: "pool", emulator_host: .None }
+    }
+}
+pub fn FirestoreCheckpointer.from_pool(move db: FirestoreDb) -> FirestoreCheckpointer {
+    FirestoreCheckpointer.from_db(move db)
+}
+pub fn FirestoreCheckpointer.migrate(me: FirestoreCheckpointer) {
+    let _ = me.config.project_id
+}
+pub fn FirestoreCheckpointer.share(me: FirestoreCheckpointer) -> FirestoreCheckpointer {
+    FirestoreCheckpointer { db: me.db.share(), config: me.config.clone() }
+}
+pub fn FirestoreCheckpointer.release(move me: FirestoreCheckpointer) {
+    let FirestoreCheckpointer { db, .. } = me
+    db.release()
+}
+pub fn FirestoreCheckpointer.save(me: FirestoreCheckpointer, cp: Checkpoint) -> str fails { GraphError } { cps_fs_save(me.db.inner, cp)? }
+pub fn FirestoreCheckpointer.load(me: FirestoreCheckpointer, tid: view str) -> Option<Checkpoint> fails { GraphError } { cps_fs_load(me.db.inner, tid.to_owned())? }
+pub fn FirestoreCheckpointer.load_by_id(me: FirestoreCheckpointer, id: view str) -> Option<Checkpoint> fails { GraphError } { cps_fs_load_by_id(me.db.inner, id.to_owned())? }
+pub fn FirestoreCheckpointer.list(me: FirestoreCheckpointer, tid: view str) -> Vec<Checkpoint> fails { GraphError } { cps_fs_list(me.db.inner, tid.to_owned())? }
+pub fn FirestoreCheckpointer.list_page(me: FirestoreCheckpointer, tid: view str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_fs_list_page(me.db.inner, tid.to_owned(), before, limit)? }
+pub fn FirestoreCheckpointer.delete(me: FirestoreCheckpointer, tid: view str) -> () fails { GraphError } { cps_fs_delete(me.db.inner, tid.to_owned())? }
+pub fn FirestoreCheckpointer.prune(me: FirestoreCheckpointer, tid: view str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_fs_prune(me.db.inner, tid.to_owned(), policy, now_us)? }
+
+/// Shareable `GraphCheckpointer` layer backed by `FirestoreDbState`.
+pub layer FirestoreCheckpointerLayer(db: std.sync.Shared<std.sync.Mutex<FirestoreDbState>>): GraphCheckpointer {
+    fn save(checkpoint: Checkpoint) -> str fails { GraphError } { cps_fs_save(db, checkpoint)? }
+    fn load(thread_id: str) -> Option<Checkpoint> fails { GraphError } { cps_fs_load(db, thread_id)? }
+    fn load_by_id(checkpoint_id: str) -> Option<Checkpoint> fails { GraphError } { cps_fs_load_by_id(db, checkpoint_id)? }
+    fn list(thread_id: str) -> Vec<Checkpoint> fails { GraphError } { cps_fs_list(db, thread_id)? }
+    fn list_page(thread_id: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cps_fs_list_page(db, thread_id, before, limit)? }
+    fn delete(thread_id: str) -> () fails { GraphError } { cps_fs_delete(db, thread_id)? }
+    fn prune(thread_id: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cps_fs_prune(db, thread_id, policy, now_us)? }
+}

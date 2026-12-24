@@ -1,4 +1,8 @@
-/// Single-SSOT `Runner`, `SteeringInbox`, `OutcomeUnknown` cancellation auditing, and balanced-cut compaction.
+/// Single-SSOT `Runner`, `SteeringInbox`, `InFlightCalls`, `OutcomeUnknown` cancellation auditing,
+/// crash recovery, transfer tree governance, plugin/skill/consent/budget integration, and compaction.
+///
+/// Preserves all existing `pub` exports additively while implementing the full `adk-runner/src/runner.rs`
+/// feature set.
 namespace badk_runner
 
 /// FIFO steering inbox for injecting mid-run user guidance messages.
@@ -65,8 +69,713 @@ pub struct RunOutcome {
     pub held_request: Option<badk_core.ToolConfirmationRequest>
 }
 
+/// Registered in-flight invocation metadata returned before polling/draining events.
+@derive(Eq)
+pub struct RunnerInvocation {
+    pub invocation_id: badk_core.InvocationId
+    pub run_id: u64
+    pub identity: badk_core.AdkIdentity
+    pub active_agent: str
+    pub telemetry_user_id: Option<str>
+    pub cancelled: bool
+}
+
+/// One in-flight run tracked by `Runner` for targeted `interrupt`, `interrupt_identity`, and `steer`.
+@derive(Eq)
+pub struct ActiveRunEntry {
+    pub run_id: u64
+    pub identity: badk_core.AdkIdentity
+    pub invocation_id: str
+    pub cancelled: bool
+    pub ready: bool
+    pub queued_steers: Vec<QueuedSteerEntry>
+}
+
+/// One steering message queued on an active run awaiting delivery at the next safe point.
+@derive(Eq)
+pub struct QueuedSteerEntry {
+    pub steer_id: str
+    pub sequence: u64
+    pub sent: badk_core.Content
+    pub screened: badk_core.Content
+    pub sender: str
+    pub input_screened: bool
+}
+
+/// Receipt metadata returned by `Runner.steer`.
+@derive(Eq)
+pub struct RunnerSteerReceipt {
+    pub run_id: u64
+    pub steer_id: str
+    pub sequence: u64
+}
+
+/// Service seam screening user messages through agent-tree input guardrails.
+pub shareable service InputScreener {
+    /// Returns `.None` when no guardrail applies, `.Some(screened)` when admitted (possibly transformed),
+    /// or fails with the blocking guardrail error.
+    fn screen_user_input(content: badk_core.Content) -> Option<badk_core.Content> fails { badk_core.AdkError }
+}
+
+/// Default `InputScreener` layer indicating no input guardrails are installed.
+pub layer NoopInputScreener: InputScreener {
+    fn screen_user_input(_content: badk_core.Content) -> Option<badk_core.Content> fails { badk_core.AdkError } {
+        .None
+    }
+}
+
+/// Decision returned by `TransferGovernor` for a multi-hop agent transfer.
+@derive(Eq)
+pub enum TransferDecision {
+    Allow
+    Deny { reason: str }
+}
+
+/// Service seam governing multi-hop agent transfers.
+pub shareable service TransferGovernor {
+    fn govern_transfer(
+        invocation_id: str,
+        from: str,
+        to: str,
+        depth: u32,
+    ) -> TransferDecision fails { badk_core.AdkError }
+}
+
+/// Default `TransferGovernor` layer allowing all policy-permitted transfers.
+pub layer AllowAllTransfers: TransferGovernor {
+    fn govern_transfer(
+        _invocation_id: str,
+        _from: str,
+        _to: str,
+        _depth: u32,
+    ) -> TransferDecision fails { badk_core.AdkError } {
+        .Allow
+    }
+}
+
+/// A tool call observed in the event stream without a matching response yet.
+@derive(Eq)
+pub struct InFlightCall {
+    pub id: Option<str>
+    pub name: str
+    pub args: badk_core.JsonValue
+    pub author: str
+    pub branch: str
+    pub invocation_id: str
+}
+
+/// Tracks tool calls from request to response so cancelled or recovered runs answer every
+/// unpaired call once each, grouped by `(author, branch, invocation_id)`.
+@derive(Eq)
+pub struct InFlightCalls {
+    pub calls: Vec<InFlightCall>
+}
+
+/// Creates an empty `InFlightCalls` tracker.
+pub fn InFlightCalls.new() -> InFlightCalls {
+    InFlightCalls { calls: [] }
+}
+
+/// Returns true when no tool calls remain unanswered.
+pub fn InFlightCalls.is_empty(me: InFlightCalls) -> bool {
+    me.calls.is_empty()
+}
+
+/// Returns the number of currently unanswered tool calls.
+pub fn InFlightCalls.len(me: InFlightCalls) -> u64 {
+    me.calls.len()
+}
+
+/// Observes a committed (non-partial) event, adding `FunctionCall` parts and removing
+/// calls answered by `FunctionResponse` parts.
+pub fn InFlightCalls.observe(mut me: InFlightCalls, event: badk_core.Event) {
+    if event.is_partial() {
+        return
+    }
+    let content = match event.llm_response.content {
+        .Some(c) => c
+        .None => return
+    }
+    for p in content.parts {
+        match p {
+            .FunctionCall { name, args, id, .. } => {
+                me.calls.push(InFlightCall {
+                    id: id.clone()
+                    name: name.clone()
+                    args: args.clone()
+                    author: event.author.clone()
+                    branch: event.branch.clone()
+                    invocation_id: event.invocation_id.clone()
+                })
+            }
+            .FunctionResponse { function_response, id, .. } => {
+                let match_idx: Option<u64> = .None
+                let i: u64 = 0
+                while i < me.calls.len() {
+                    let matched = match id {
+                        .Some(rid) => me.calls[i].id == .Some(rid.clone())
+                        .None => me.calls[i].id.is_none() && me.calls[i].name == function_response.name
+                    }
+                    if matched {
+                        match_idx = .Some(i)
+                        break
+                    }
+                    i += 1
+                }
+                if match_idx is .Some(idx) {
+                    let next: Vec<InFlightCall> = Vec.with_capacity(me.calls.len() - 1)
+                    let k: u64 = 0
+                    while k < me.calls.len() {
+                        if k != idx {
+                            next.push(me.calls[k].clone())
+                        }
+                        k += 1
+                    }
+                    me.calls = next
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Records every still-in-flight call on `trail` with the outcome produced by `assign_outcome`.
+pub fn InFlightCalls.audit_calls(
+    me: InFlightCalls,
+    mut trail: badk_core.AuditTrail,
+    run_config: InvocationRunConfig,
+    identity: badk_core.AdkIdentity,
+    cause: view str,
+    assign_outcome: InFlightCall -> badk_core.AuditRecordOutcome,
+) -> () fails { badk_core.AdkError } {
+    for call in me.calls {
+        let acting = run_config.acting_context_for(
+            identity.app_name.as_str_view()
+            call.author
+            identity.user_id.as_str_view()
+        )
+        let draft = badk_core.AuditRecordDraft.new(.ToolCall, call.name)
+            .actor(badk_core.AuditActor.new(acting, call.invocation_id))
+            .args_digest(trail.digest(call.args))
+            .outcome(assign_outcome(call))
+            .ext("cause", badk_core.JsonValue.from_str(cause))
+            .ext("sessionId", badk_core.JsonValue.from_str(identity.session_id.as_str_view()))
+        if call.id is .Some(cid) {
+            draft = draft.ext("functionCallId", badk_core.JsonValue.from_str(cid))
+        }
+        trail.record(move draft)?
+    }
+}
+
+/// Drains all in-flight calls and answers each via `respond`, coalescing into one event per
+/// `(author, branch, invocation_id)` with `TOOL_RESULT_STATUS_KEY` annotations.
+pub fn InFlightCalls.answer_with(
+    mut me: InFlightCalls,
+    timestamp_ms: i64,
+    respond: InFlightCall -> (badk_core.JsonValue, badk_core.ToolResultStatus),
+) -> Vec<badk_core.Event> {
+    let taken = std.mem.take(mut me.calls)
+    let events: Vec<badk_core.Event> = []
+    let seq: u64 = 0
+    for call in taken {
+        let (payload, status) = respond(call)
+        let part = badk_core.Part.FunctionResponse {
+            function_response: badk_core.FunctionResponseData.new(call.name, move payload)
+            id: call.id.clone()
+            annotations: .None
+        }
+        part.set_tool_result_status(status, .None)
+
+        let existing_idx: Option<u64> = .None
+        let i: u64 = 0
+        while i < events.len() {
+            if events[i].author == call.author
+                && events[i].branch == call.branch
+                && events[i].invocation_id == call.invocation_id
+            {
+                existing_idx = .Some(i)
+                break
+            }
+            i += 1
+        }
+        match existing_idx {
+            .Some(idx) => {
+                if events[idx].llm_response.content is .Some(c) {
+                    let parts = c.parts.clone()
+                    parts.push(move part)
+                    events[idx].llm_response.content = .Some(badk_core.Content { role: c.role, parts })
+                }
+            }
+            .None => {
+                seq += 1
+                let resp = badk_core.LlmResponse.empty()
+                resp.content = .Some(badk_core.Content { role: .Tool, parts: [part] })
+                let ev = badk_core.Event.new(
+                    "${call.invocation_id}-in-flight-${seq}"
+                    timestamp_ms
+                    call.invocation_id
+                    call.branch
+                    call.author
+                    move resp
+                )
+                events.push(move ev)
+            }
+        }
+    }
+    events
+}
+
+/// Answers every still-in-flight call with an `outcome_unknown` response and status annotation.
+pub fn InFlightCalls.answer_interrupted(
+    mut me: InFlightCalls,
+    timestamp_ms: i64,
+) -> Vec<badk_core.Event> {
+    me.answer_with(timestamp_ms) { call =>
+        let response = badk_core.outcome_unknown_response(
+            "the run was cancelled while '${call.name}' was in flight, so the call may have taken effect; check its result before calling it again"
+        )
+        (response, badk_core.ToolResultStatus.OutcomeUnknown)
+    }
+}
+
+/// Computes the function response payload and `ToolResultStatus` for a crashed tool call from its
+/// `ActionLedger` record.
+pub fn recovered_call_response(
+    name: view str,
+    record: Option<badk_core.ActionRecord>,
+) -> (badk_core.JsonValue, badk_core.ToolResultStatus) {
+    let outcome: Option<badk_core.ActionOutcome> = match record {
+        .Some(rec) => rec.outcome
+        .None => .None
+    }
+    let status = badk_core.tool_result_status_of_action_outcome(outcome)
+    let response = match outcome {
+        .Some(.Succeeded { result_digest }) => badk_core.JsonValue.from_entries(
+            ["status", "result_digest", "detail"]
+            [
+                badk_core.JsonValue.from_str("already_succeeded")
+                badk_core.JsonValue.from_str(result_digest)
+                badk_core.JsonValue.from_str("this call to '${name}' completed before the run was recovered; it was not executed again")
+            ]
+        )
+        .Some(.Failed { error }) => badk_core.JsonValue.from_entries(
+            ["status", "error", "detail"]
+            [
+                badk_core.JsonValue.from_str("already_failed")
+                badk_core.JsonValue.from_str(error)
+                badk_core.JsonValue.from_str("this call to '${name}' failed before the run was recovered; it was not executed again")
+            ]
+        )
+        .None => badk_core.outcome_unknown_response(
+            "the process running '${name}' stopped before the call recorded an outcome, so it may have taken effect; check its result before calling it again"
+        )
+    }
+    (response, status)
+}
+
+/// Accumulates partial streamed chunks by event ID and restores them onto a terminal empty event
+/// so persisted sessions never lose streamed text.
+pub fn preserve_streamed_content(
+    mut accumulated: Map<str, badk_core.Content>,
+    mut event: badk_core.Event,
+) {
+    if event.is_partial() {
+        if event.llm_response.content is .Some(chunk) {
+            match accumulated.remove(event.id.clone()) {
+                .Some(existing) => {
+                    let merged = existing.parts.clone()
+                    for p in chunk.parts {
+                        merged.push(p.clone())
+                    }
+                    accumulated.insert(event.id.clone(), badk_core.Content { role: existing.role, parts: merged })
+                }
+                .None => {
+                    accumulated.insert(event.id.clone(), chunk.clone())
+                }
+            }
+        }
+    } else if event.llm_response.content.is_none() {
+        event.llm_response.content = accumulated.remove(event.id.clone())
+    } else {
+        let _ = accumulated.remove(event.id.clone())
+    }
+}
+
+/// Records durable-run cumulative spend on a non-partial event so a recovered attempt resumes
+/// its budget counters accurately.
+pub fn record_run_spend(
+    durable_run_id: Option<str>,
+    tracker: Option<badk_core.BudgetTracker>,
+    mut event: badk_core.Event,
+) {
+    if !event.is_partial() {
+        if durable_run_id is .Some(rid) {
+            if tracker is .Some(tr) {
+                let sp = tr.spend(rid)
+                sp.record(mut event)
+            }
+        }
+    }
+}
+
+/// Screens saved user messages lacking `input_screened` through `InputScreener`, returning
+/// `(event_index, replacement_content)` without mutating persisted storage.
+/// If `resuming` is true and the latest user message is blocked, fails with the guardrail error;
+/// older blocked messages are withheld (`.None`).
+pub fn screen_unscreened_messages(
+    events: [badk_core.Event],
+    resuming: bool,
+) -> Vec<(u64, Option<badk_core.Content>)> needs { InputScreener } fails { badk_core.AdkError } {
+    let latest_idx: Option<u64> = .None
+    let rev = events.len
+    while rev > 0 {
+        rev -= 1
+        let ev = events[rev]
+        if ev.author == "user" {
+            if ev.llm_response.content is .Some(c) {
+                if c.carries_user_input() {
+                    latest_idx = .Some(rev)
+                    break
+                }
+            }
+        }
+    }
+
+    let replacements: Vec<(u64, Option<badk_core.Content>)> = []
+    let i: u64 = 0
+    while i < events.len {
+        let ev = events[i]
+        if ev.actions.input_screened || ev.author != "user" {
+            i += 1
+            continue
+        }
+        let content = match ev.llm_response.content {
+            .Some(c) => if c.carries_user_input() { c } else { i += 1; continue }
+            .None => { i += 1; continue }
+        }
+        let screened_res: Result<Option<badk_core.Content>, badk_core.AdkError> = try {
+            .Ok(InputScreener.screen_user_input(content)?)
+        } catch {
+            err => .Err(err)
+        }
+        match screened_res {
+            .Ok(.None) => return []
+            .Ok(.Some(screened)) => {
+                if screened.role != content.role || screened.parts != content.parts {
+                    replacements.push((i, .Some(screened)))
+                }
+            }
+            .Err(err) => {
+                if resuming && latest_idx == .Some(i) {
+                    fail err
+                }
+                replacements.push((i, .None))
+            }
+        }
+        i += 1
+    }
+    replacements
+}
+
+/// Finds an agent node by name anywhere in the tree rooted at `root_name` inside `arena`.
+pub fn find_agent_in_arena(
+    arena: badk_agent.AgentArena,
+    root_name: view str,
+    target_name: view str,
+) -> Option<badk_agent.AgentId> {
+    let root_id = arena.find_by_name(root_name)?
+    find_agent_rec(arena, root_id, target_name)
+}
+
+priv fn find_agent_rec(
+    arena: badk_agent.AgentArena,
+    current_id: badk_agent.AgentId,
+    target_name: view str,
+) -> Option<badk_agent.AgentId> {
+    let node = arena.get_cloned(current_id)?
+    if node.name_view() == target_name {
+        return .Some(current_id)
+    }
+    let children = agent_child_ids(node)
+    for cid in children {
+        if find_agent_rec(arena, cid, target_name) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn agent_child_ids(node: badk_agent.AgentNode) -> Vec<badk_agent.AgentId> {
+    match node {
+        .Llm { config } => config.sub_agents.clone()
+        .Sequential { children, .. } => children.clone()
+        .Parallel { children, .. } => children.clone()
+        .Loop { body, .. } => [body]
+        .Conditional { rules, default_target, .. } => {
+            let ids: Vec<badk_agent.AgentId> = []
+            for r in rules { ids.push(r.target) }
+            if default_target is .Some(dt) { ids.push(dt) }
+            ids
+        }
+        .Decision { branches, default_target, .. } => {
+            let ids: Vec<badk_agent.AgentId> = []
+            for b in branches { ids.push(b.target) }
+            if default_target is .Some(dt) { ids.push(dt) }
+            ids
+        }
+        .Custom { .. } => []
+        .Ambient { target, .. } => [target]
+    }
+}
+
+priv fn node_supports_transfer(node: badk_agent.AgentNode) -> bool {
+    match node {
+        .Llm { .. } => true
+        .Custom { .. } => true
+        // Deterministic workflow agents force resumption back to the workflow root.
+        .Sequential { .. } => false
+        .Parallel { .. } => false
+        .Loop { .. } => false
+        .Conditional { .. } => false
+        .Decision { .. } => false
+        .Ambient { .. } => false
+    }
+}
+
+/// Returns true iff `target_name` and every ancestor up to `root_name` permits direct resumption.
+pub fn is_agent_transferable(
+    arena: badk_agent.AgentArena,
+    root_name: view str,
+    target_name: view str,
+) -> bool {
+    let root_id = match arena.find_by_name(root_name) {
+        .Some(id) => id
+        .None => return true
+    }
+    path_supports_transfer(arena, root_id, target_name) ?? true
+}
+
+priv fn path_supports_transfer(
+    arena: badk_agent.AgentArena,
+    current_id: badk_agent.AgentId,
+    target_name: view str,
+) -> Option<bool> {
+    let node = arena.get_cloned(current_id)?
+    let ok = node_supports_transfer(node)
+    if node.name_view() == target_name {
+        return .Some(ok)
+    }
+    for cid in agent_child_ids(node) {
+        if path_supports_transfer(arena, cid, target_name) is .Some(sub_ok) {
+            return .Some(ok && sub_ok)
+        }
+    }
+    .None
+}
+
+/// Finds which agent in the tree should handle the next turn based on session history.
+/// Mirrors `Runner::find_agent_to_run`.
+pub fn find_agent_to_run(
+    arena: badk_agent.AgentArena,
+    root_name: view str,
+    events: [badk_core.Event],
+) -> str {
+    let rev = events.len
+    while rev > 0 {
+        rev -= 1
+        let ev = events[rev]
+        if ev.actions.transfer_to_agent is .Some(target_name) {
+            if find_agent_in_arena(arena, root_name, target_name).is_some() {
+                return target_name.clone()
+            }
+        }
+        if ev.author == "user" {
+            continue
+        }
+        if find_agent_in_arena(arena, root_name, ev.author).is_some() {
+            if is_agent_transferable(arena, root_name, ev.author) {
+                return ev.author.clone()
+            }
+        }
+    }
+    root_name.to_owned()
+}
+
+/// Computes `(parent_name, peer_names)` for `target_name` inside the agent tree rooted at `root_name`.
+pub fn compute_transfer_context(
+    arena: badk_agent.AgentArena,
+    root_name: view str,
+    target_name: view str,
+) -> (Option<str>, Vec<str>) {
+    if root_name == target_name {
+        return (.None, [])
+    }
+    let root_id = match arena.find_by_name(root_name) {
+        .Some(id) => id
+        .None => return (.None, [])
+    }
+    match find_parent_node(arena, root_id, target_name) {
+        .Some(parent) => {
+            let pname = parent.name_view().to_owned()
+            let peers: Vec<str> = []
+            for cid in agent_child_ids(parent) {
+                if arena.get_cloned(cid) is .Some(cnode) {
+                    let cname = cnode.name_view()
+                    if cname != target_name {
+                        peers.push(cname.to_owned())
+                    }
+                }
+            }
+            (.Some(pname), peers)
+        }
+        .None => (.None, [])
+    }
+}
+
+priv fn find_parent_node(
+    arena: badk_agent.AgentArena,
+    current_id: badk_agent.AgentId,
+    target_name: view str,
+) -> Option<badk_agent.AgentNode> {
+    let node = arena.get_cloned(current_id)?
+    for cid in agent_child_ids(node) {
+        if arena.get_cloned(cid) is .Some(child) {
+            if child.name_view() == target_name {
+                return .Some(node)
+            }
+            if find_parent_node(arena, cid, target_name) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the non-empty descriptions for every agent in `names` found in the tree rooted at `root_name`.
+pub fn describe_agents(
+    arena: badk_agent.AgentArena,
+    root_name: view str,
+    names: [str],
+) -> Map<str, str> {
+    let found: Map<str, str> = Map.new()
+    if names.len == 0 {
+        return found
+    }
+    if arena.find_by_name(root_name) is .Some(root_id) {
+        describe_visit(arena, root_id, names, mut found)
+    }
+    found
+}
+
+priv fn describe_visit(
+    arena: badk_agent.AgentArena,
+    current_id: badk_agent.AgentId,
+    names: [str],
+    mut found: Map<str, str>,
+) {
+    if arena.get_cloned(current_id) is .Some(node) {
+        let aname = node.name_view()
+        let desc = node.description_view()
+        let wanted = false
+        let i: u64 = 0
+        while i < names.len {
+            if names[i] == aname {
+                wanted = true
+            }
+            i += 1
+        }
+        if wanted && !desc.trim().is_empty() {
+            found.insert(aname.to_owned(), desc.to_owned())
+        }
+        for cid in agent_child_ids(node) {
+            describe_visit(arena, cid, names, mut found)
+        }
+    }
+}
+
+/// Returns the agent name a transfer request originates from: `author` if present in the tree,
+/// otherwise `running`.
+pub fn transfer_source(
+    arena: badk_agent.AgentArena,
+    root_name: view str,
+    author: view str,
+    running: view str,
+) -> str {
+    if !author.is_empty() && find_agent_in_arena(arena, root_name, author).is_some() {
+        author.to_owned()
+    } else {
+        running.to_owned()
+    }
+}
+
+/// Returns the list of agents `source` is allowed to transfer to, respecting explicit
+/// `transfer_overrides`, `sub_agents`, `disallow_transfer_to_parent`, and `disallow_transfer_to_peers`.
+pub fn allowed_transfer_targets(
+    arena: badk_agent.AgentArena,
+    root_name: view str,
+    source: view str,
+    transfer_overrides: Map<str, Vec<str>>,
+) -> Option<Vec<str>> {
+    if transfer_overrides.get_cloned(source) is .Some(overridden) {
+        return .Some(overridden)
+    }
+    let src_id = find_agent_in_arena(arena, root_name, source)?
+    let node = arena.get_cloned(src_id)?
+    let targets: Vec<str> = []
+    for cid in agent_child_ids(node) {
+        if arena.get_cloned(cid) is .Some(cnode) {
+            targets.push(cnode.name_view().to_owned())
+        }
+    }
+    let (allows_parent, allows_peers) = match node {
+        .Llm { config } => (!config.disallow_transfer_to_parent, !config.disallow_transfer_to_peers)
+        _ => (true, true)
+    }
+    let (parent, peers) = compute_transfer_context(arena, root_name, source)
+    if allows_parent {
+        if parent is .Some(p) {
+            targets.push(move p)
+        }
+    }
+    if allows_peers {
+        for peer in peers {
+            targets.push(peer.clone())
+        }
+    }
+    .Some(targets)
+}
+
+/// Builds a `BudgetExceeded` stop event when `err` is a budget exhaustion error.
+pub fn budget_exceeded_stop_event(
+    invocation_id: view str,
+    author: view str,
+    err: badk_core.AdkError,
+    timestamp_ms: i64,
+) -> Option<badk_core.Event> {
+    if err.category != .ResourceExhausted {
+        return .None
+    }
+    if !err.code.starts_with("budget.") {
+        return .None
+    }
+    let resp = badk_core.LlmResponse.empty()
+    resp.content = .Some(badk_core.Content.with_text(.Model, err.message))
+    resp.turn_complete = true
+    let ev = badk_core.Event.new(
+        "${invocation_id}-budget-stop"
+        timestamp_ms
+        invocation_id
+        ""
+        author
+        move resp
+    )
+    ev.event_metadata.insert(badk_core.BUDGET_LIMIT_KEY.clone(), err.code.clone())
+    .Some(move ev)
+}
+
 /// Stateful execution runner backed by a SINGLE append-only `HistoryLog` (`#1260`)
-/// and EXPLICIT `active_agent` routing state (`#419`).
+/// and EXPLICIT `active_agent` routing state (`#419`), plus full governance, audit,
+/// acting/identity, steering, cancellation, crash recovery, plugins, skills, and compaction.
 @derive(Eq)
 pub struct Runner {
     pub identity: badk_core.AdkIdentity
@@ -77,7 +786,30 @@ pub struct Runner {
     pub history: badk_core.HistoryLog
     pub state: Map<str, badk_core.JsonValue>
     pub steering: SteeringInbox
+    pub run_config: InvocationRunConfig
+    pub activity: SessionActivity
+    pub governance: badk_core.GovernanceControl
+    pub acting_resolver: ActingResolver
+    pub receipts: badk_core.InMemoryReceiptSink
+    pub llm_spend_estimate: badk_core.LlmSpendEstimate
+    pub plugin_manager: Option<badk_plugin.PluginManager>
+    pub skill_index: Option<badk_skill.SkillIndex>
+    pub skill_policy: badk_skill.SelectionPolicy
+    pub strict_transfer_policy: bool
+    pub transfer_overrides: Map<str, Vec<str>>
+    pub compaction_interval: Option<u32>
+    pub compaction_overlap: u32
+    pub closed: bool
     priv invocation_seq: u64
+    priv next_run_id: u64
+    priv steer_seq: u64
+    priv active_runs_map: Map<u64, ActiveRunEntry>
+    priv global_cancelled: bool
+}
+
+/// Creates a fluent `RunnerConfigBuilder`.
+pub fn Runner.builder() -> RunnerConfigBuilder {
+    RunnerConfigBuilder.new()
 }
 
 /// Constructs a `Runner` bound to `root_agent_name` inside `arena`.
@@ -87,6 +819,7 @@ pub fn Runner.new(
     root_agent_name: view str,
     config: RunConfig,
 ) -> Runner {
+    let app = identity.app_name.as_str_view().to_owned()
     Runner {
         identity
         arena
@@ -96,8 +829,98 @@ pub fn Runner.new(
         history: badk_core.HistoryLog.new()
         state: Map.new()
         steering: SteeringInbox.new()
+        run_config: InvocationRunConfig.default()
+        activity: SessionActivity.new()
+        governance: badk_core.GovernanceControl.new()
+        acting_resolver: ActingResolver.new(app, root_agent_name)
+        receipts: badk_core.InMemoryReceiptSink.new()
+        llm_spend_estimate: badk_core.LlmSpendEstimate.default()
+        plugin_manager: .None
+        skill_index: .None
+        skill_policy: badk_skill.SelectionPolicy.default()
+        strict_transfer_policy: false
+        transfer_overrides: Map.new()
+        compaction_interval: .None
+        compaction_overlap: 0
+        closed: false
         invocation_seq: 0
+        next_run_id: 1
+        steer_seq: 0
+        active_runs_map: Map.new()
+        global_cancelled: false
     }
+}
+
+/// Constructs a `Runner` from a full `RunnerConfig`.
+pub fn Runner.with_config(move config: RunnerConfig) -> Runner fails { badk_core.AdkError } {
+    let identity = badk_core.AdkIdentity {
+        app_name: parse_app_name_adk(config.app_name)?
+        user_id: parse_user_id_adk(config.user_id)?
+        session_id: parse_session_id_adk(config.session_id)?
+    }
+    let r = Runner.new(move identity, config.arena, config.root_agent_name, config.config)
+    r.run_config = config.run_config
+    if config.tool_policy is .Some(tp) {
+        if r.run_config.tool_policy.is_none() {
+            r.run_config.tool_policy = .Some(tp)
+        }
+    }
+    if config.egress_policy is .Some(ep) {
+        r.run_config.egress_policy = match r.run_config.egress_policy {
+            .Some(own) => .Some(ep.narrow(own))
+            .None => .Some(ep)
+        }
+    }
+    if config.action_ledger is .Some(al) {
+        if r.run_config.action_ledger.is_none() {
+            r.run_config.action_ledger = .Some(al)
+        }
+    }
+    if config.approval_store is .Some(aps) {
+        if r.run_config.approval_store.is_none() {
+            r.run_config.approval_store = .Some(aps)
+        }
+    }
+    if config.audit is .Some(aud) {
+        if r.run_config.audit.is_none() {
+            r.run_config.audit = .Some(aud)
+        }
+    }
+    if config.request_context is .Some(rc) {
+        if r.run_config.request_context.is_none() {
+            r.run_config.request_context = .Some(rc)
+        }
+    }
+    if config.consent_gate is .Some(cg) {
+        if r.run_config.consent_gate.is_none() {
+            r.run_config.consent_gate = .Some(cg)
+        }
+    }
+    r.governance = config.governance ?? badk_core.GovernanceControl.new()
+    let resolver = ActingResolver.new(config.app_name, config.root_agent_name)
+    if config.identity_source is .Some(src) {
+        resolver = resolver.with_static_source(move src)
+    }
+    if config.subject_delegation is .Some(del) {
+        resolver = resolver.with_delegation(move del)
+    }
+    r.acting_resolver = resolver
+    r.llm_spend_estimate = config.llm_spend_estimate
+    r.plugin_manager = config.plugin_manager
+    r.skill_index = config.skill_index
+    r.skill_policy = config.skill_policy
+    r.strict_transfer_policy = config.strict_transfer_policy
+    r.compaction_interval = config.compaction_interval
+    r.compaction_overlap = config.compaction_overlap
+    if config.session_activity is .Some(act) {
+        r.activity = act
+    }
+    r
+}
+
+/// Returns the runner's application name.
+pub fn Runner.app_name_view(r: Runner) -> view str {
+    r.identity.app_name.as_str_view()
 }
 
 /// Returns the explicitly tracked active agent name (`#419`).
@@ -108,6 +931,490 @@ pub fn Runner.active_agent_view(r: Runner) -> view str {
 /// Explicitly sets the active agent (for sticky sub-agent routing or reset).
 pub fn Runner.set_active_agent(mut r: Runner, agent_name: view str) {
     r.active_agent = agent_name.to_owned()
+}
+
+/// Returns the runner's default principal for `agent_name`.
+pub fn Runner.default_principal(r: Runner, agent_name: view str) -> badk_core.AgentPrincipal {
+    r.acting_resolver.default_principal(agent_name)
+}
+
+/// Sets the fallback spend estimate for unpriced LLM calls.
+pub fn Runner.with_llm_spend_estimate(
+    move r: Runner,
+    estimate: badk_core.LlmSpendEstimate,
+) -> Runner {
+    r.llm_spend_estimate = estimate
+    r
+}
+
+/// Replaces the runner's `SessionActivity` registry.
+pub fn Runner.with_session_activity(move r: Runner, move activity: SessionActivity) -> Runner {
+    r.activity = activity
+    r
+}
+
+/// Attaches a `PluginManager` to the runner.
+pub fn Runner.with_plugin_manager(move r: Runner, move manager: badk_plugin.PluginManager) -> Runner {
+    r.plugin_manager = .Some(manager)
+    r
+}
+
+/// Attaches a `SkillIndex` and `SelectionPolicy` to the runner.
+pub fn Runner.with_skill_injector(
+    move r: Runner,
+    move index: badk_skill.SkillIndex,
+    move policy: badk_skill.SelectionPolicy,
+) -> Runner {
+    r.skill_index = .Some(index)
+    r.skill_policy = policy
+    r
+}
+
+/// Returns a `HistoryControl` bound to this runner's `SessionActivity` and `AuditTrail`.
+pub fn Runner.history_control(r: Runner) -> HistoryControl {
+    let ctrl = HistoryControl.new().with_activity(r.activity.clone())
+    if r.run_config.audit is .Some(aud) {
+        ctrl = ctrl.with_audit(aud.clone())
+    }
+    ctrl
+}
+
+/// Returns the effective `RunBudget` for `override_cfg` (or the runner's own `run_config`).
+pub fn Runner.run_budget(r: Runner, override_cfg: Option<InvocationRunConfig>) -> Option<badk_core.RunBudget> {
+    match override_cfg {
+        .Some(cfg) => match cfg.budget {
+            .Some(b) => .Some(b.clone())
+            .None => r.run_config.budget.clone()
+        }
+        .None => r.run_config.budget.clone()
+    }
+}
+
+/// Closes the runner and its attached `PluginManager`.
+pub fn Runner.close(mut r: Runner) {
+    r.closed = true
+    if std.mem.take(mut r.plugin_manager) is .Some(pm) {
+        pm.close_all()
+        r.plugin_manager = .Some(pm)
+    }
+}
+
+/// Registers an active run in `r.active_runs_map` and `r.activity`, returning its `RunnerInvocation`.
+pub fn Runner.register_active_run(
+    mut r: Runner,
+    move identity: badk_core.AdkIdentity,
+) -> (RunnerInvocation, ActivityGuard) fails { badk_core.AdkError } {
+    r.invocation_seq += 1
+    let run_id = r.next_run_id
+    r.next_run_id += 1
+    let inv_s = "inv-${r.invocation_seq}"
+    let inv_id = parse_inv_id_adk(inv_s)?
+    let entry = ActiveRunEntry {
+        run_id
+        identity: identity.clone()
+        invocation_id: inv_s
+        cancelled: r.global_cancelled
+        ready: true
+        queued_steers: []
+    }
+    r.active_runs_map.insert(run_id, move entry)
+    let guard = r.activity.enter(identity.clone())
+    let inv = RunnerInvocation {
+        invocation_id: inv_id
+        run_id
+        identity
+        active_agent: r.active_agent.clone()
+        telemetry_user_id: .None
+        cancelled: r.global_cancelled
+    }
+    (inv, guard)
+}
+
+/// Deregisters an active run by `run_id`, returning any undelivered steering messages as
+/// `SteerOutcome.Returned` payloads (preserving original unscreened content).
+pub fn Runner.deregister_active_run(
+    mut r: Runner,
+    run_id: u64,
+    mut guard: ActivityGuard,
+) -> Vec<(str, badk_core.SteerOutcome)> {
+    r.activity.leave(mut guard)
+    let returned: Vec<(str, badk_core.SteerOutcome)> = []
+    if r.active_runs_map.remove(run_id) is .Some(entry) {
+        for q in entry.queued_steers {
+            returned.push((q.steer_id.clone(), badk_core.SteerOutcome.Returned { content: q.sent.clone() }))
+        }
+    }
+    returned
+}
+
+/// Cancels every active run whose `session_id` matches `session_id`.
+/// Returns true if at least one active run was cancelled.
+pub fn Runner.interrupt(mut r: Runner, session_id: view str) -> bool {
+    let matched = false
+    let keys = r.active_runs_map.keys_view()
+    let ids: Vec<u64> = []
+    for k in keys {
+        ids.push(k)
+    }
+    for rid in ids {
+        if r.active_runs_map.remove(rid) is .Some(entry) {
+            if entry.identity.session_id.as_str_view() == session_id {
+                entry.cancelled = true
+                matched = true
+            }
+            r.active_runs_map.insert(rid, move entry)
+        }
+    }
+    matched
+}
+
+/// Cancels only active runs matching the exact `(app_name, user_id, session_id)` triple.
+pub fn Runner.interrupt_identity(
+    mut r: Runner,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+) -> bool {
+    let matched = false
+    let ids: Vec<u64> = []
+    for k in r.active_runs_map.keys_view() {
+        ids.push(k)
+    }
+    for rid in ids {
+        if r.active_runs_map.remove(rid) is .Some(entry) {
+            if entry.identity.app_name.as_str_view() == app_name
+                && entry.identity.user_id.as_str_view() == user_id
+                && entry.identity.session_id.as_str_view() == session_id
+            {
+                entry.cancelled = true
+                matched = true
+            }
+            r.active_runs_map.insert(rid, move entry)
+        }
+    }
+    matched
+}
+
+/// Cancels a single registered run by its unique `run_id`.
+pub fn Runner.interrupt_run(mut r: Runner, run_id: u64) -> bool {
+    match r.active_runs_map.remove(run_id) {
+        .Some(entry) => {
+            entry.cancelled = true
+            r.active_runs_map.insert(run_id, move entry)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Cancels the global token so all current and future runs until reset see `cancelled == true`.
+pub fn Runner.cancel_all(mut r: Runner) {
+    r.global_cancelled = true
+    let ids: Vec<u64> = []
+    for k in r.active_runs_map.keys_view() {
+        ids.push(k)
+    }
+    for rid in ids {
+        if r.active_runs_map.remove(rid) is .Some(entry) {
+            entry.cancelled = true
+            r.active_runs_map.insert(rid, move entry)
+        }
+    }
+}
+
+/// Returns true if the run identified by `run_id` has been cancelled.
+pub fn Runner.is_run_cancelled(r: Runner, run_id: u64) -> bool {
+    if r.global_cancelled {
+        return true
+    }
+    match r.active_runs_map.get_view(run_id) {
+        .Some(entry) => entry.cancelled
+        .None => false
+    }
+}
+
+/// Returns the identities of every currently active run (preserving multiplicity for concurrent runs).
+pub fn Runner.active_runs(r: Runner) -> Vec<badk_core.AdkIdentity> {
+    let out: Vec<badk_core.AdkIdentity> = []
+    for k in r.active_runs_map.keys_view() {
+        if r.active_runs_map.get_view(k) is .Some(entry) {
+            out.push(entry.identity.clone())
+        }
+    }
+    out
+}
+
+/// Returns sorted, deduplicated session IDs of all currently active runs.
+pub fn Runner.active_session_ids(r: Runner) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let ids: Vec<str> = []
+    for k in r.active_runs_map.keys_view() {
+        if r.active_runs_map.get_view(k) is .Some(entry) {
+            let sid = entry.identity.session_id.as_str_view().to_owned()
+            if seen.insert(sid.clone()) {
+                ids.push(sid)
+            }
+        }
+    }
+    ids.sort()
+    ids
+}
+
+/// Requests cancellation of every unfinished durable run of this app for `(user_id, session_id)`
+/// via the `DurableRunStore` service seam, returning how many were asked to stop.
+pub fn Runner.cancel_durable_runs(
+    r: Runner,
+    user_id: view str,
+    session_id: view str,
+) -> u64 needs { badk_core.DurableRunStore } fails { badk_core.AdkError } {
+    let filter = badk_core.RunFilter {
+        queue: .None
+        states: [.Queued, .Running, .Waiting]
+        app_name: .Some(r.identity.app_name.as_str_view().to_owned())
+        user_id: .Some(user_id.to_owned())
+        session_id: .Some(session_id.to_owned())
+        concurrency_key: .None
+        limit: .None
+    }
+    let runs = badk_core.DurableRunStore.list(filter)?
+    for run in runs {
+        badk_core.DurableRunStore.request_cancel(run.run_id)?
+    }
+    runs.len()
+}
+
+/// Sends a mid-run steering message to the most recently started active run for `identity`.
+/// Validates via `validate_steering_message`, runs `PluginManager.on_user_message` and
+/// `InputScreener.screen_user_input`, and enqueues the message on the run's steering queue.
+pub fn Runner.steer(
+    mut r: Runner,
+    identity: badk_core.AdkIdentity,
+    move content: badk_core.Content,
+) -> RunnerSteerReceipt needs {
+    InputScreener,
+    badk_plugin.PluginHook,
+    badk_plugin.ReceiptSink
+} fails { badk_core.AdkError } {
+    badk_core.validate_steering_message(content)?
+    let target_run_id: Option<u64> = .None
+    for k in r.active_runs_map.keys_view() {
+        if r.active_runs_map.get_view(k) is .Some(entry) {
+            if entry.identity == identity {
+                match target_run_id {
+                    .Some(best) => if k > best { target_run_id = .Some(k) }
+                    .None => target_run_id = .Some(k)
+                }
+            }
+        }
+    }
+    let run_id = match target_run_id {
+        .Some(id) => id
+        .None => fail badk_core.AdkError.new(
+            .Agent
+            .NotFound
+            badk_core.STEER_NO_ACTIVE_RUN_CODE
+            "no run is in flight for session '${identity.session_id.as_str_view()}' of user '${identity.user_id.as_str_view()}'; send the message as the session's next message"
+        )
+    }
+
+    let screening = content.clone()
+    if std.mem.take(mut r.plugin_manager) is .Some(pm) {
+        let entry_ready = match r.active_runs_map.get_view(run_id) {
+            .Some(e) => e.ready
+            .None => false
+        }
+        if !entry_ready {
+            r.plugin_manager = .Some(pm)
+            fail badk_core.AdkError.new(
+                .Agent
+                .Unavailable
+                "agent.steer.run_not_ready"
+                "the run for session '${identity.session_id.as_str_view()}' is starting or finishing, so its plugins cannot screen the message"
+            )
+        }
+        let inv_str = match r.active_runs_map.get_view(run_id) {
+            .Some(e) => e.invocation_id.clone()
+            .None => "inv-0"
+        }
+        let inv_id = parse_inv_id_adk(inv_str)?
+        let exec_ctx = badk_core.ExecutionContext.new(
+            badk_core.ExecutionIdentity {
+                adk: identity.clone()
+                invocation_id: inv_id
+                branch: ""
+                agent_name: r.active_agent.clone()
+            }
+            true
+        )
+        let res: Result<badk_core.Content, badk_core.AdkError> = try {
+            .Ok(pm.run_on_user_message(exec_ctx, screening.clone(), 0)?)
+        } catch {
+            err => .Err(err)
+        }
+        r.plugin_manager = .Some(pm)
+        match res {
+            .Ok(modified) => { screening = modified }
+            .Err(err) => fail err
+        }
+    }
+
+    let screened_opt = InputScreener.screen_user_input(screening.clone())?
+    let input_screened = screened_opt.is_some()
+    let final_screened = screened_opt ?? screening
+
+    r.steer_seq += 1
+    let seq = r.steer_seq
+    let steer_id = "steer-${seq}"
+    if r.active_runs_map.remove(run_id) is .Some(entry) {
+        entry.queued_steers.push(QueuedSteerEntry {
+            steer_id: steer_id.clone()
+            sequence: seq
+            sent: content
+            screened: final_screened
+            sender: identity.user_id.as_str_view().to_owned()
+            input_screened
+        })
+        r.active_runs_map.insert(run_id, move entry)
+    }
+    RunnerSteerReceipt { run_id, steer_id, sequence: seq }
+}
+
+/// Drains queued steering messages for `run_id`, emitting user-authored events with `SteeringMarker`
+/// and returning `(events, delivered_outcomes)`.
+pub fn Runner.drain_steers(
+    mut r: Runner,
+    run_id: u64,
+    invocation_id: view str,
+    branch: view str,
+    timestamp_ms: i64,
+) -> (Vec<badk_core.Event>, Vec<(str, badk_core.SteerOutcome)>) {
+    let events: Vec<badk_core.Event> = []
+    let outcomes: Vec<(str, badk_core.SteerOutcome)> = []
+    if r.active_runs_map.remove(run_id) is .Some(entry) {
+        let taken = std.mem.take(mut entry.queued_steers)
+        r.active_runs_map.insert(run_id, move entry)
+        for q in taken {
+            let ev_id = "${invocation_id}-steer-${q.sequence}"
+            let resp = badk_core.LlmResponse.empty()
+            resp.content = .Some(q.screened.clone())
+            let ev = badk_core.Event.new(ev_id, timestamp_ms, invocation_id, branch, "user", move resp)
+            ev.actions.input_screened = q.input_screened
+            ev.actions.steering = .Some(badk_core.SteeringMarker.new(q.steer_id, q.sequence, q.sender))
+            outcomes.push((q.steer_id.clone(), badk_core.SteerOutcome.Delivered { event_id: ev.id.clone() }))
+            events.push(move ev)
+        }
+    }
+    (events, outcomes)
+}
+
+/// Answers every unanswered function call in the session from the configured `ActionLedger`,
+/// recording recovery audit entries before appending responses, and returns how many were answered.
+pub fn Runner.recover_unanswered_calls(
+    mut r: Runner,
+    user_id: view str,
+    session_id: view str,
+    timestamp_ms: i64,
+) -> u64 needs { badk_core.SessionService } fails { badk_core.AdkError } {
+    r.recover_unanswered_calls_with_config(user_id, session_id, .None, timestamp_ms)?
+}
+
+/// `recover_unanswered_calls` with an optional per-recovery `InvocationRunConfig` override.
+pub fn Runner.recover_unanswered_calls_with_config(
+    mut r: Runner,
+    user_id: view str,
+    session_id: view str,
+    override_cfg: Option<InvocationRunConfig>,
+    timestamp_ms: i64,
+) -> u64 needs { badk_core.SessionService } fails { badk_core.AdkError } {
+    let identity = badk_core.AdkIdentity {
+        app_name: r.identity.app_name.clone()
+        user_id: parse_user_id_adk(user_id)?
+        session_id: parse_session_id_adk(session_id)?
+    }
+    let rec = badk_core.SessionService.get(identity)?
+    let snap = badk_session.SessionSnapshot.from_session_record(rec)
+    badk_session.ensure_writable(snap)?
+
+    let in_flight = InFlightCalls.new()
+    for ev in rec.events.events_view() {
+        in_flight.observe(ev)
+    }
+    if in_flight.is_empty() {
+        return 0
+    }
+
+    let cfg = override_cfg ?? r.run_config.clone()
+    let ledger: Option<badk_core.InMemoryActionLedger> = match cfg.action_ledger {
+        .Some(l) => .Some(l.clone())
+        .None => r.run_config.action_ledger.clone()
+    }
+    let records: Map<str, Option<badk_core.ActionRecord>> = Map.new()
+    if ledger is .Some(ld) {
+        for call in in_flight.calls {
+            if call.id is .Some(cid) {
+                let key = "${r.identity.app_name.as_str_view()}/${user_id}/${session_id}/${call.invocation_id}/${cid}"
+                records.insert(cid.clone(), ld.get(key))
+            }
+        }
+    }
+
+    let trail_opt: Option<badk_core.AuditTrail> = match cfg.audit {
+        .Some(t) => .Some(t.clone())
+        .None => r.run_config.audit.clone()
+    }
+    if trail_opt is .Some(trail) {
+        let inv_id = in_flight.calls[0].invocation_id.clone()
+        let audit_box: Option<badk_core.AuditTrail> = .Some(trail)
+        r.acting_resolver.resolve(
+            r.arena
+            mut cfg.acting
+            mut audit_box
+            user_id
+            session_id
+            inv_id
+        )?
+        if audit_box is .Some(t2) {
+            in_flight.audit_calls(mut t2, cfg, identity, "recovered") { call =>
+                let action_rec: Option<badk_core.ActionRecord> = match call.id {
+                    .Some(cid) => match records.get_cloned(cid) {
+                        .Some(inner) => inner
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                let out: Option<badk_core.ActionOutcome> = match action_rec {
+                    .Some(ar) => ar.outcome
+                    .None => .None
+                }
+                match out {
+                    .Some(.Succeeded { .. }) => badk_core.AuditRecordOutcome.Succeeded
+                    .Some(.Failed { error }) => if badk_core.is_not_run(error) {
+                        badk_core.AuditRecordOutcome.NotRun
+                    } else {
+                        badk_core.AuditRecordOutcome.Failed
+                    }
+                    .None => badk_core.AuditRecordOutcome.OutcomeUnknown
+                }
+            }?
+            r.run_config.audit = .Some(t2)
+        }
+    }
+
+    let answered = in_flight.len()
+    let events = in_flight.answer_with(timestamp_ms) { call =>
+        let action_rec: Option<badk_core.ActionRecord> = match call.id {
+            .Some(cid) => match records.get_cloned(cid) {
+                .Some(inner) => inner
+                .None => .None
+            }
+            .None => .None
+        }
+        recovered_call_response(call.name, action_rec)
+    }
+    for ev in events {
+        badk_core.SessionService.append_event(identity, ev.clone())?
+    }
+    answered
 }
 
 /// Context metadata describing an unpaired-call cancellation audit event.
@@ -219,6 +1526,422 @@ pub fn Runner.compact_history(mut r: Runner, preserve_recent: u64) -> u64 {
     dropped
 }
 
+/// Full governed turn execution incorporating governance kill-switch checks, acting/subject
+/// admission, `RequestContext` user binding (`SUBJECT_MISMATCH_CODE`), `ConsentGate` write &
+/// analytics checks, `SkillIndex` injection, `PluginManager` `before_run`/`on_user_message`/
+/// `on_event`/`after_run`, `InputScreener` screening, `TransferGovernor` & strict transfer
+/// policy enforcement, `BudgetTracker` enforcement & stop-event emission, and `SessionActivity`.
+pub fn Runner.run_governed(
+    mut r: Runner,
+    user_id: view str,
+    session_id: view str,
+    move input: badk_core.Content,
+    override_cfg: Option<InvocationRunConfig>,
+    timestamp_ms: i64,
+    cancelled: bool,
+    on_event: badk_core.Event -> (),
+) -> RunOutcome needs {
+    badk_core.LlmService,
+    badk_core.ToolRegistry,
+    badk_agent.CustomAgentService,
+    badk_core.SessionService,
+    InputScreener,
+    TransferGovernor,
+    badk_plugin.PluginHook,
+    badk_plugin.ReceiptSink,
+    std.tasks.Tasks
+} fails { badk_core.AdkError } {
+    let typed_uid = parse_user_id_adk(user_id)?
+    let typed_sid = parse_session_id_adk(session_id)?
+    let identity = badk_core.AdkIdentity {
+        app_name: r.identity.app_name.clone()
+        user_id: typed_uid
+        session_id: typed_sid
+    }
+
+    let cfg = override_cfg ?? r.run_config.clone()
+    // Merge runner-level policies/ledgers/governance onto per-run config.
+    if cfg.tool_policy.is_none() {
+        cfg.tool_policy = r.run_config.tool_policy.clone()
+    }
+    if r.run_config.egress_policy is .Some(ceiling) {
+        cfg.egress_policy = match cfg.egress_policy {
+            .Some(own) => .Some(ceiling.narrow(own))
+            .None => .Some(ceiling.clone())
+        }
+    }
+    if cfg.action_ledger.is_none() {
+        cfg.action_ledger = r.run_config.action_ledger.clone()
+    }
+    if cfg.approval_store.is_none() {
+        cfg.approval_store = r.run_config.approval_store.clone()
+    }
+    if cfg.audit.is_none() {
+        cfg.audit = r.run_config.audit.clone()
+    }
+    if cfg.consent_gate.is_none() {
+        cfg.consent_gate = r.run_config.consent_gate.clone()
+    }
+    if cfg.llm_spend_estimate.is_none() {
+        cfg.llm_spend_estimate = .Some(r.llm_spend_estimate)
+    }
+    if cfg.budget_tracker.is_none() {
+        if cfg.budget is .Some(b) {
+            cfg.budget_tracker = .Some(badk_core.BudgetTracker.new(b.clone()))
+        }
+    }
+
+    // 1. RequestContext user binding check (spec 3.1 §9.2 I6).
+    let effective_rc: Option<badk_core.RequestContext> = match cfg.request_context {
+        .Some(rc) => {
+            if rc.user_id != user_id {
+                fail badk_core.AdkError.new(
+                    .Auth
+                    .Forbidden
+                    badk_core.SUBJECT_MISMATCH_CODE
+                    "the run's request context authenticates user '${rc.user_id}' but the run is for user '${user_id}'"
+                )
+            }
+            .Some(rc.clone())
+        }
+        .None => r.run_config.request_context.clone()
+    }
+    let _ = effective_rc
+
+    // 2. Governance kill switch (runner + per-run).
+    r.governance.check()?
+    cfg.check_governance()?
+
+    // 3. Consent gate check (refuse runs for subjects being erased).
+    if cfg.consent_gate is .Some(gate) {
+        let subj = badk_core.SubjectRef.new(cfg.acting.subject_kind, user_id)
+        gate.ensure_writable(subj)?
+    }
+
+    // 4. Register active run and resolve acting principals / subject admission.
+    let (inv, guard) = r.register_active_run(identity.clone())?
+    let inv_s = inv.invocation_id.as_str_view().to_owned()
+    let run_id = inv.run_id
+
+    let exec_res: Result<RunOutcome, badk_core.AdkError> = try {
+        let audit_box = cfg.audit.clone()
+        let resolve_res: Result<(), badk_core.AdkError> = try {
+            r.acting_resolver.resolve(r.arena, mut cfg.acting, mut audit_box, user_id, session_id, inv_s)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        if audit_box is .Some(updated_aud) {
+            r.run_config.audit = .Some(updated_aud)
+        }
+        match resolve_res {
+            .Ok(()) => ()
+            .Err(err) => fail err
+        }
+
+        // 5. Load session and verify writable (not archived).
+        let sess_rec = badk_core.SessionService.get(identity)?
+        let sess_snap = badk_session.SessionSnapshot.from_session_record(sess_rec)
+        badk_session.ensure_writable(sess_snap)?
+
+        // 6. Screen any previously unscreened saved user messages.
+        let _unscreened = screen_unscreened_messages(sess_rec.events.events_view(), !input.carries_user_input())?
+
+        // 7. Skill injection (runs before plugin `on_user_message`).
+        let effective_input = input
+        if r.skill_index is .Some(sidx) {
+            let query_text = ""
+            for p in effective_input.parts {
+                if p.text_view() is .Some(t) {
+                    if !query_text.is_empty() { query_text.push("\n") }
+                    query_text.push(t)
+                }
+            }
+            let matched = sidx.select(query_text, r.skill_policy)
+            if !matched.is_empty() {
+                if sidx.find_by_id_view(matched[0].skill_id) is .Some(doc) {
+                    let block = doc.engineer_prompt_block(r.skill_policy.max_injected_chars)
+                    effective_input = effective_input.add_text("\n${block}")
+                }
+            }
+        }
+
+        // 8. Plugin `before_run` and `on_user_message` hooks.
+        let plugin_ran = false
+        let early_outcome: Option<RunOutcome> = .None
+        let exec_ctx = badk_core.ExecutionContext.new(
+            badk_core.ExecutionIdentity {
+                adk: identity.clone()
+                invocation_id: inv.invocation_id.clone()
+                branch: ""
+                agent_name: r.active_agent.clone()
+            }
+            true
+        )
+        if std.mem.take(mut r.plugin_manager) is .Some(pm) {
+            plugin_ran = true
+            let br_res: Result<badk_plugin.BeforeRunDecision, badk_core.AdkError> = try {
+                .Ok(pm.run_before_run(exec_ctx, timestamp_ms)?)
+            } catch {
+                err => .Err(err)
+            }
+            match br_res {
+                .Ok(.Skip { content: early_content }) => {
+                    let resp = badk_core.LlmResponse.empty()
+                    resp.content = .Some(early_content.clone())
+                    resp.turn_complete = true
+                    let early_ev = badk_core.Event.new(
+                        "${inv_s}-early"
+                        timestamp_ms
+                        inv_s
+                        ""
+                        r.active_agent
+                        move resp
+                    )
+                    let modified_ev = pm.run_on_event(exec_ctx, early_ev, timestamp_ms)?
+                    pm.run_after_run(exec_ctx, timestamp_ms)
+                    r.plugin_manager = .Some(pm)
+                    r.history.append(modified_ev.clone())
+                    on_event(modified_ev.clone())
+                    badk_core.SessionService.append_event(identity, move modified_ev)?
+                    let early_text = ""
+                    for p in early_content.parts {
+                        if p.text_view() is .Some(t) {
+                            if !early_text.is_empty() { early_text.push("\n") }
+                            early_text.push(t)
+                        }
+                    }
+                    early_outcome = .Some(RunOutcome {
+                        final_text: early_text
+                        active_agent: r.active_agent.clone()
+                        events_emitted: 1
+                        transfers_taken: 0
+                        cancelled: false
+                        held_request: .None
+                    })
+                }
+                .Ok(.Continue) => {
+                    let um_res: Result<badk_core.Content, badk_core.AdkError> = try {
+                        .Ok(pm.run_on_user_message(exec_ctx, effective_input.clone(), timestamp_ms)?)
+                    } catch {
+                        err => .Err(err)
+                    }
+                    r.plugin_manager = .Some(pm)
+                    match um_res {
+                        .Ok(mod_in) => { effective_input = mod_in }
+                        .Err(err) => fail err
+                    }
+                }
+                .Err(err) => {
+                    r.plugin_manager = .Some(pm)
+                    fail err
+                }
+            }
+        }
+
+        if early_outcome is .Some(eo) {
+            .Ok(eo)
+        } else {
+        // 9. Screen current user message before persisting.
+        if effective_input.carries_user_input() {
+            if InputScreener.screen_user_input(effective_input.clone())? is .Some(screened) {
+                effective_input = screened
+            }
+        }
+
+        // 10. Execute turn with transfer governance, budget checking, and plugin `on_event`.
+        let prev_id = r.identity.clone()
+        r.identity = identity.clone()
+        let start_len = r.history.len()
+        let max_depth = cfg.max_transfer_depth ?? r.config.max_transfer_depth
+        let hops: u32 = 0
+        let final_text = ""
+        let held_out: Option<badk_core.ToolConfirmationRequest> = .None
+        let is_cancelled = cancelled || r.is_run_cancelled(run_id)
+        let budget_err: Option<badk_core.AdkError> = .None
+
+        if is_cancelled {
+            let audit_spec = CancelAuditSpec {
+                invocation_id: inv_s.clone()
+                branch: ""
+                author: r.active_agent.clone()
+                reason: "cancelled"
+            }
+            let _ = audit_unpaired_calls(mut r.history, audit_spec, timestamp_ms)
+        } else {
+            let current_input = match r.steering.pop() {
+                .Some(steered) => steered
+                .None => effective_input
+            }
+            loop {
+                let agent_id = match r.arena.find_by_name(r.active_agent) {
+                    .Some(id) => id
+                    .None => fail badk_core.AdkError.new(.Agent, .NotFound, "runner.active_agent_missing", "active agent '${r.active_agent}' not found in arena")
+                }
+                let run_exec_ctx = badk_core.ExecutionContext.new(
+                    badk_core.ExecutionIdentity {
+                        adk: identity.clone()
+                        invocation_id: inv.invocation_id.clone()
+                        branch: ""
+                        agent_name: r.active_agent.clone()
+                    }
+                    true
+                )
+                run_exec_ctx.state = r.state.clone()
+                let res = badk_agent.run_agent(
+                    r.arena
+                    agent_id
+                    mut r.history
+                    run_exec_ctx
+                    current_input.clone()
+                    mut r.state
+                    timestamp_ms + hops.to_i64()
+                )?
+                final_text = res.final_text
+                if res.held_request is .Some(hr) {
+                    held_out = .Some(hr)
+                    break
+                }
+                if res.transfer_to is .Some(next_agent) {
+                    let src = r.active_agent.clone()
+                    if allowed_transfer_targets(r.arena, r.root_agent_name, src, r.transfer_overrides) is .Some(allowed) {
+                        if !allowed.contains(next_agent) {
+                            if r.strict_transfer_policy {
+                                fail badk_core.AdkError.new(
+                                    .Agent
+                                    .Forbidden
+                                    "agent.transfer.target_forbidden"
+                                    "agent '${src}' cannot hand off to '${next_agent}'"
+                                )
+                            }
+                            break
+                        }
+                    }
+                    if hops >= max_depth {
+                        if r.strict_transfer_policy {
+                            fail badk_core.AdkError.new(
+                                .Agent
+                                .InvalidInput
+                                "agent.transfer.depth_exceeded"
+                                "maximum handoff depth ${max_depth} exceeded while transferring to '${next_agent}'"
+                            )
+                        }
+                        fail badk_core.AdkError.new(.Agent, .ResourceExhausted, "runner.max_transfer_depth", "exceeded max_transfer_depth ${max_depth}")
+                    }
+                    match TransferGovernor.govern_transfer(inv_s, src, next_agent, hops + 1)? {
+                        .Allow => ()
+                        .Deny { reason } => fail badk_core.AdkError.new(
+                            .Agent
+                            .Forbidden
+                            "agent.transfer.denied"
+                            "handoff from '${src}' to '${next_agent}' was denied: ${reason}"
+                        )
+                    }
+                    if r.arena.find_by_name(next_agent).is_none() {
+                        if r.strict_transfer_policy {
+                            fail badk_core.AdkError.new(
+                                .Agent
+                                .NotFound
+                                "agent.transfer.target_not_found"
+                                "handoff target '${next_agent}' was not found in the agent tree"
+                            )
+                        }
+                        break
+                    }
+                    r.active_agent = next_agent
+                    hops += 1
+                    continue
+                }
+                break
+            }
+        }
+
+        // Emit & persist committed events, applying plugins + budget tracker.
+        let end_len = r.history.len()
+        let emitted: u64 = 0
+        let idx = start_len
+        while idx < end_len {
+            if r.history.get_view(idx) is .Some(ev) {
+                let owned = ev.to_owned()
+                if std.mem.take(mut r.plugin_manager) is .Some(pm) {
+                    let mod_res: Result<badk_core.Event, badk_core.AdkError> = try {
+                        .Ok(pm.run_on_event(exec_ctx, owned.clone(), timestamp_ms)?)
+                    } catch {
+                        err => .Err(err)
+                    }
+                    r.plugin_manager = .Some(pm)
+                    owned = match mod_res {
+                        .Ok(m) => m
+                        .Err(err) => fail err
+                    }
+                }
+                if std.mem.take(mut cfg.budget_tracker) is .Some(tr) {
+                    let b_res: Result<(), badk_core.BudgetExceeded> = try {
+                        tr.record_event(mut owned)?
+                        .Ok(())
+                    } catch {
+                        ex => .Err(ex)
+                    }
+                    record_run_spend(cfg.durable_run_id.clone(), .Some(tr.clone()), mut owned)
+                    cfg.budget_tracker = .Some(tr)
+                    if b_res is .Err(ex) {
+                        budget_err = .Some(ex.to_adk_error())
+                    }
+                }
+                on_event(owned.clone())
+                if !owned.is_partial() {
+                    badk_core.SessionService.append_event(identity, move owned)?
+                }
+                emitted += 1
+                if budget_err.is_some() {
+                    break
+                }
+            }
+            idx += 1
+        }
+
+        if budget_err is .Some(berr) {
+            if budget_exceeded_stop_event(inv_s, r.active_agent, berr, timestamp_ms) is .Some(stop_ev) {
+                on_event(stop_ev.clone())
+                badk_core.SessionService.append_event(identity, move stop_ev)?
+            }
+            if plugin_ran {
+                if std.mem.take(mut r.plugin_manager) is .Some(pm) {
+                    pm.run_after_run(exec_ctx, timestamp_ms)
+                    r.plugin_manager = .Some(pm)
+                }
+            }
+            r.identity = prev_id
+            fail berr
+        }
+
+        if plugin_ran {
+            if std.mem.take(mut r.plugin_manager) is .Some(pm) {
+                pm.run_after_run(exec_ctx, timestamp_ms)
+                r.plugin_manager = .Some(pm)
+            }
+        }
+        r.identity = prev_id
+        .Ok(RunOutcome {
+            final_text
+            active_agent: r.active_agent.clone()
+            events_emitted: emitted
+            transfers_taken: hops
+            cancelled: is_cancelled
+            held_request: held_out
+        })
+        }
+    } catch {
+        err => .Err(err)
+    }
+
+    let _ = r.deregister_active_run(run_id, mut guard)
+    match exec_res {
+        .Ok(out) => out
+        .Err(err) => fail err
+    }
+}
+
 /// Runs one turn using zero-alloc inline event callback (`on_event`) — Blood's fastest streaming path.
 /// Routes directly via explicit `r.active_agent` (`#419`), executes multi-hop transfers up to
 /// `max_transfer_depth`, drains steering messages, and audits unpaired calls if cancelled.
@@ -235,6 +1958,8 @@ pub fn Runner.run_with(
     badk_core.SessionService,
     std.tasks.Tasks
 } fails { badk_core.AdkError } {
+    r.governance.check()?
+    r.run_config.check_governance()?
     r.invocation_seq += 1
     let inv_s = "inv-${r.invocation_seq}"
     let inv_id = try {
@@ -242,7 +1967,7 @@ pub fn Runner.run_with(
     } catch {
         _ => fail badk_core.AdkError.agent("invalid invocation id")
     }
-    if cancelled {
+    if cancelled || r.global_cancelled {
         let audit_spec = CancelAuditSpec {
             invocation_id: inv_s
             branch: ""

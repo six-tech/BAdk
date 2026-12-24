@@ -1,0 +1,2374 @@
+/// Comprehensive CodeAct agent loop tests ported from upstream `adk-agent/src/codeact/agent.rs`
+/// and `test_support.rs`: model finishes, checkpoints, long-running resume, compaction, steering,
+/// instructions, skills, guardrails, citations, plugins, transfers, callbacks, retries, circuit
+/// breaker, toolsets, timeouts, panics, output schema, and side-effect propagation.
+namespace badk_agent_codeact_agent_tests
+
+// ===========================================================================
+// Scripted test doubles (ported from test_support.rs)
+// ===========================================================================
+
+@derive(Eq)
+priv enum CaPlanned {
+    Call { name: str, args: badk_core.JsonValue, call_id: u64, stdout: str }
+    Complete { value: badk_core.JsonValue, stdout: str }
+    Raised { message: str, stdout: str }
+}
+
+priv fn ca_plan_call(name: view str, move args: badk_core.JsonValue, call_id: u64) -> CaPlanned {
+    .Call { name: name.to_owned(), args, call_id, stdout: "" }
+}
+
+priv fn ca_plan_call_stdout(name: view str, move args: badk_core.JsonValue, call_id: u64, stdout: view str) -> CaPlanned {
+    .Call { name: name.to_owned(), args, call_id, stdout: stdout.to_owned() }
+}
+
+priv fn ca_plan_complete(move value: badk_core.JsonValue) -> CaPlanned {
+    .Complete { value, stdout: "" }
+}
+
+priv fn ca_plan_complete_stdout(move value: badk_core.JsonValue, stdout: view str) -> CaPlanned {
+    .Complete { value, stdout: stdout.to_owned() }
+}
+
+priv fn ca_plan_raised(message: view str) -> CaPlanned {
+    .Raised { message: message.to_owned(), stdout: "" }
+}
+
+priv fn ca_planned_to_json(p: CaPlanned) -> badk_core.JsonValue {
+    match p {
+        .Call { name, args, call_id, stdout } => badk_core.JsonValue.from_entries(
+            ["kind", "name", "args", "call_id", "stdout"],
+            [
+                badk_core.JsonValue.from_str("call"),
+                badk_core.JsonValue.from_str(name),
+                args.clone(),
+                badk_core.JsonValue.from_u64(call_id),
+                badk_core.JsonValue.from_str(stdout),
+            ],
+        )
+        .Complete { value, stdout } => badk_core.JsonValue.from_entries(
+            ["kind", "value", "stdout"],
+            [
+                badk_core.JsonValue.from_str("complete"),
+                value.clone(),
+                badk_core.JsonValue.from_str(stdout),
+            ],
+        )
+        .Raised { message, stdout } => badk_core.JsonValue.from_entries(
+            ["kind", "message", "stdout"],
+            [
+                badk_core.JsonValue.from_str("raised"),
+                badk_core.JsonValue.from_str(message),
+                badk_core.JsonValue.from_str(stdout),
+            ],
+        )
+    }
+}
+
+priv fn ca_planned_from_json(v: badk_core.JsonValue) -> CaPlanned fails { badk_agent.RuntimeError } {
+    let kind = match v.get_raw_view("kind") {
+        .Some(k) => k.as_str_view() ?? fail badk_agent.RuntimeError.snapshot("bad kind")
+        .None => fail badk_agent.RuntimeError.snapshot("missing kind")
+    }
+    let stdout = match v.get_raw_view("stdout") {
+        .Some(s) => s.as_str() ?? ""
+        .None => ""
+    }
+    match kind {
+        "call" => {
+            let name = match v.get_raw_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let args = v.get_cloned("args") ?? badk_core.JsonValue.empty_object()
+            let cid = match v.get_raw_view("call_id") { .Some(c) => c.as_u64() ?? 0, .None => 0 }
+            .Call { name, args, call_id: cid, stdout }
+        }
+        "complete" => {
+            let value = v.get_cloned("value") ?? badk_core.JsonValue.null()
+            .Complete { value, stdout }
+        }
+        "raised" => {
+            let message = match v.get_raw_view("message") { .Some(m) => m.as_str() ?? "", .None => "" }
+            .Raised { message, stdout }
+        }
+        _ => fail badk_agent.RuntimeError.snapshot("unknown planned kind")
+    }
+}
+
+priv fn ca_encode_program(prog: [CaPlanned]) -> Vec<u8> {
+    let items: Vec<badk_core.JsonValue> = Vec.with_capacity(prog.len)
+    let i: u64 = 0
+    while i < prog.len {
+        items.push(ca_planned_to_json(prog[i]))
+        i += 1
+    }
+    std.bytes.of_str(badk_core.JsonValue.from_list(move items).encode())
+}
+
+priv fn ca_decode_program(bytes: [u8]) -> Vec<CaPlanned> fails { badk_agent.RuntimeError } {
+    let parsed = try {
+        badk_core.JsonValue.parse_bytes(bytes)?
+    } catch {
+        _ => fail badk_agent.RuntimeError.snapshot("invalid snapshot JSON")
+    }
+    let out: Vec<CaPlanned> = []
+    let n = parsed.len()
+    let i: u64 = 0
+    while i < n {
+        if parsed.at_cloned(i) is .Some(item) {
+            out.push(ca_planned_from_json(item)?)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn ca_split_planned_args(args: badk_core.JsonValue) -> (Vec<badk_core.JsonValue>, Vec<(str, badk_core.JsonValue)>) {
+    if args.is_object() {
+        let keys = badk_agent.json_keys(args)
+        let kw: Vec<(str, badk_core.JsonValue)> = []
+        for k in keys {
+            if args.get_cloned(k) is .Some(v) {
+                kw.push((k.clone(), v))
+            }
+        }
+        ([], kw)
+    } else if args.is_array() {
+        (badk_agent.json_items(args), [])
+    } else if args.is_null() {
+        ([], [])
+    } else {
+        ([args.clone()], [])
+    }
+}
+
+priv struct CaRtState {
+    priv programs: Vec<Vec<CaPlanned>>
+    priv pending_map: Map<u64, Vec<CaPlanned>>
+    priv next_handle: u64
+    priv last_raise: Option<str>
+    priv last_value: Option<badk_core.JsonValue>
+    priv seen_scripts: Vec<str>
+    priv supports_suspension: bool
+}
+
+priv fn ca_rt_state_new(move programs: Vec<Vec<CaPlanned>>, supports_suspension: bool) -> CaRtState {
+    CaRtState {
+        programs
+        pending_map: Map.new()
+        next_handle: 1
+        last_raise: .None
+        last_value: .None
+        seen_scripts: []
+        supports_suspension
+    }
+}
+
+priv fn ca_step_from_state(mut st: CaRtState, move remaining: Vec<CaPlanned>) -> badk_agent.RunStep {
+    if remaining.is_empty() {
+        return badk_agent.RunStep.complete(badk_core.JsonValue.null())
+    }
+    let head = remaining[0].clone()
+    let tail = remaining.slice(1, remaining.len())
+    match head {
+        .Call { name, args, call_id, stdout } => {
+            let (pos, kw) = ca_split_planned_args(args)
+            let h = st.next_handle
+            st.next_handle += 1
+            st.pending_map.insert(h, move tail)
+            let pc = badk_agent.PendingCall.new(h, name, move pos, move kw, call_id)
+            badk_agent.RunStep.call(move pc).with_stdout(stdout)
+        }
+        .Complete { value, stdout } => badk_agent.RunStep.complete(move value).with_stdout(stdout)
+        .Raised { message, stdout } => badk_agent.RunStep.raised(message).with_stdout(stdout)
+    }
+}
+
+priv fn ca_rt_start(sh: std.sync.Shared<std.sync.Mutex<CaRtState>>, script: str) -> badk_agent.RunStep fails { badk_agent.RuntimeError } {
+    let res: Result<badk_agent.RunStep, badk_agent.RuntimeError> = std.sync.Shared.with_mutex(sh, |mut st: CaRtState| {
+        st.seen_scripts.push(script.clone())
+        if st.programs.is_empty() {
+            Result.Err(badk_agent.RuntimeError.internal("no scripted programs left"))
+        } else {
+            let prog = st.programs[0].clone()
+            st.programs = st.programs.slice(1, st.programs.len())
+            Result.Ok(ca_step_from_state(mut st, move prog))
+        }
+    })
+    match res {
+        .Ok(step) => step
+        .Err(e) => fail e
+    }
+}
+
+priv fn ca_rt_dump(sh: std.sync.Shared<std.sync.Mutex<CaRtState>>, handle: u64) -> Vec<u8> fails { badk_agent.RuntimeError } {
+    let opt = std.sync.Shared.with_mutex(sh, |mut st: CaRtState| {
+        st.pending_map.get_cloned(handle)
+    })
+    match opt {
+        .Some(rem) => ca_encode_program(rem.view_of())
+        .None => fail badk_agent.RuntimeError.snapshot("unknown handle")
+    }
+}
+
+priv fn ca_rt_resume_pending(sh: std.sync.Shared<std.sync.Mutex<CaRtState>>, handle: u64, with: badk_agent.ResumeWith) -> badk_agent.RunStep fails { badk_agent.RuntimeError } {
+    let res: Result<badk_agent.RunStep, badk_agent.RuntimeError> = std.sync.Shared.with_mutex(sh, |mut st: CaRtState| {
+        match with {
+            .Value { value } => st.last_value = .Some(value.clone())
+            .Raise { message } => st.last_raise = .Some(message.clone())
+        }
+        match st.pending_map.remove(handle) {
+            .Some(rem) => Result.Ok(ca_step_from_state(mut st, move rem))
+            .None => Result.Err(badk_agent.RuntimeError.internal("unknown pending handle"))
+        }
+    })
+    match res {
+        .Ok(step) => step
+        .Err(e) => fail e
+    }
+}
+
+priv fn ca_rt_resume_snap(sh: std.sync.Shared<std.sync.Mutex<CaRtState>>, snapshot: Vec<u8>, with: badk_agent.ResumeWith) -> badk_agent.RunStep fails { badk_agent.RuntimeError } {
+    let rem = ca_decode_program(snapshot.view_of())?
+    std.sync.Shared.with_mutex(sh, |mut st: CaRtState| {
+        match with {
+            .Value { value } => st.last_value = .Some(value.clone())
+            .Raise { message } => st.last_raise = .Some(message.clone())
+        }
+        ca_step_from_state(mut st, rem.clone())
+    })
+}
+
+priv fn ca_rt_caps(sh: std.sync.Shared<std.sync.Mutex<CaRtState>>) -> badk_agent.RuntimeCapabilities {
+    let susp = std.sync.Shared.with_mutex(sh, |mut st: CaRtState| { st.supports_suspension })
+    badk_agent.RuntimeCapabilities.new(susp, "scripted test runtime")
+}
+
+priv fn ca_rt_programs_left(sh: std.sync.Shared<std.sync.Mutex<CaRtState>>) -> u64 {
+    std.sync.Shared.with_mutex(sh, |mut st: CaRtState| { st.programs.len() })
+}
+
+priv fn ca_rt_last_raise(sh: std.sync.Shared<std.sync.Mutex<CaRtState>>) -> Option<str> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaRtState| { st.last_raise.clone() })
+}
+
+priv fn ca_rt_last_value(sh: std.sync.Shared<std.sync.Mutex<CaRtState>>) -> Option<badk_core.JsonValue> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaRtState| { st.last_value.clone() })
+}
+
+priv fn ca_rt_seen_scripts(sh: std.sync.Shared<std.sync.Mutex<CaRtState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaRtState| { st.seen_scripts.clone() })
+}
+
+priv layer CaScriptedRuntime(move state: std.sync.Shared<std.sync.Mutex<CaRtState>>): badk_agent.CodeRuntime {
+    fn start(script: str, _script_name: str) -> badk_agent.RunStep fails { badk_agent.RuntimeError } {
+        ca_rt_start(state, script)?
+    }
+    fn dump_pending(handle: u64) -> Vec<u8> fails { badk_agent.RuntimeError } {
+        ca_rt_dump(state, handle)?
+    }
+    fn resume_pending(handle: u64, with: badk_agent.ResumeWith) -> badk_agent.RunStep fails { badk_agent.RuntimeError } {
+        ca_rt_resume_pending(state, handle, with)?
+    }
+    fn resume(snapshot: Vec<u8>, with: badk_agent.ResumeWith) -> badk_agent.RunStep fails { badk_agent.RuntimeError } {
+        ca_rt_resume_snap(state, snapshot, with)?
+    }
+    fn capabilities() -> badk_agent.RuntimeCapabilities {
+        ca_rt_caps(state)
+    }
+    fn render_tools(tools: Vec<badk_agent.CodeActToolSpec>) -> str {
+        badk_agent.default_render_tools(tools.view_of())
+    }
+}
+
+// Scripted LLM double recording calls, contents, configs, and supporting finish_reason/context-limit errors
+priv struct CaLlmState {
+    priv script: str
+    priv calls: u64
+    priv seen: Vec<Vec<badk_core.Content>>
+    priv seen_configs: Vec<Option<badk_core.GenerateContentConfig>>
+    priv finish_reason: badk_core.FinishReason
+    priv error_code: Option<str>
+    priv error_message: Option<str>
+    priv fail_first_context_limit: bool
+}
+
+priv fn ca_llm_state_new(script: view str) -> CaLlmState {
+    CaLlmState {
+        script: script.to_owned()
+        calls: 0
+        seen: []
+        seen_configs: []
+        finish_reason: .Stop
+        error_code: .None
+        error_message: .None
+        fail_first_context_limit: false
+    }
+}
+
+priv fn ca_llm_gen(sh: std.sync.Shared<std.sync.Mutex<CaLlmState>>, req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    let res: Result<badk_core.LlmResponse, badk_core.AdkError> = std.sync.Shared.with_mutex(sh, |mut st: CaLlmState| {
+        st.calls += 1
+        st.seen.push(req.contents.clone())
+        st.seen_configs.push(req.config.clone())
+        if st.fail_first_context_limit && st.calls == 1 {
+            Result.Err(badk_core.AdkError.invalid_input(.Model, "model.context", "prompt is too long for context window"))
+        } else {
+            let r = badk_core.LlmResponse.empty()
+            r.content = .Some(badk_core.Content.with_text(.Model, st.script))
+            r.finish_reason = .Some(st.finish_reason)
+            r.error_code = st.error_code.clone()
+            r.error_message = st.error_message.clone()
+            r.turn_complete = true
+            Result.Ok(move r)
+        }
+    })
+    match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+priv fn ca_llm_calls(sh: std.sync.Shared<std.sync.Mutex<CaLlmState>>) -> u64 {
+    std.sync.Shared.with_mutex(sh, |mut st: CaLlmState| { st.calls })
+}
+
+priv fn ca_llm_seen(sh: std.sync.Shared<std.sync.Mutex<CaLlmState>>) -> Vec<Vec<badk_core.Content>> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaLlmState| { st.seen.clone() })
+}
+
+priv fn ca_llm_last_config(sh: std.sync.Shared<std.sync.Mutex<CaLlmState>>) -> Option<badk_core.GenerateContentConfig> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaLlmState| {
+        if st.seen_configs.is_empty() {
+            .None
+        } else {
+            st.seen_configs[st.seen_configs.len() - 1].clone()
+        }
+    })
+}
+
+priv layer CaFakeLlm(move state: std.sync.Shared<std.sync.Mutex<CaLlmState>>): badk_core.LlmService {
+    fn model_name() -> str { "fake" }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        ca_llm_gen(state, req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, _sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        ca_llm_gen(state, req)?
+    }
+}
+
+// Multi-tool executor double matching test_support.rs tools
+priv struct CaToolState {
+    priv flaky_fail_times: u64
+    priv flaky_calls: u64
+    priv boom_calls: u64
+    priv echo_calls: u64
+    priv toolset_tools: Map<str, Vec<badk_agent.CodeActToolSpec>>
+}
+
+priv fn ca_tool_state_new() -> CaToolState {
+    CaToolState {
+        flaky_fail_times: 1
+        flaky_calls: 0
+        boom_calls: 0
+        echo_calls: 0
+        toolset_tools: Map.new()
+    }
+}
+
+priv fn ca_tool_exec(
+    sh: std.sync.Shared<std.sync.Mutex<CaToolState>>,
+    ctx: badk_agent.CodeToolContext,
+    name: str,
+    args: badk_core.JsonValue,
+    timeout_ms: Option<u64>,
+) -> badk_agent.CodeActExecOutcome {
+    std.sync.Shared.with_mutex(sh, |mut st: CaToolState| {
+        match name {
+            "echo" => {
+                st.echo_calls += 1
+                .Ok { value: args.clone(), actions: badk_core.EventActions.empty() }
+            }
+            "boom" => {
+                st.boom_calls += 1
+                .Err {
+                    error: badk_core.AdkError.not_found(.Tool, "tool.boom.not_found", "resource missing")
+                    actions: badk_core.EventActions.empty()
+                }
+            }
+            "slow" => {
+                .Ok {
+                    value: badk_core.JsonValue.from_entries(
+                        ["status", "task_id"],
+                        [badk_core.JsonValue.from_str("pending"), badk_core.JsonValue.from_str("task-1")],
+                    )
+                    actions: badk_core.EventActions.empty()
+                }
+            }
+            "slow_escalate" => {
+                let acts = badk_core.EventActions.empty()
+                acts.escalate = true
+                .Ok {
+                    value: badk_core.JsonValue.from_entries(
+                        ["status", "task_id"],
+                        [badk_core.JsonValue.from_str("pending"), badk_core.JsonValue.from_str("task-1")],
+                    )
+                    actions: acts
+                }
+            }
+            "remember" => {
+                let acts = badk_core.EventActions.empty()
+                acts.state_delta.insert("note", badk_core.JsonValue.from_str("kept"))
+                .Ok {
+                    value: badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_bool(true)])
+                    actions: acts
+                }
+            }
+            "panic_button" => {
+                let acts = badk_core.EventActions.empty()
+                acts.escalate = true
+                .Ok {
+                    value: badk_core.JsonValue.from_entries(["escalated"], [badk_core.JsonValue.from_bool(true)])
+                    actions: acts
+                }
+            }
+            "wrap_up" => {
+                let acts = badk_core.EventActions.empty()
+                acts.skip_summarization = true
+                .Ok {
+                    value: badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_bool(true)])
+                    actions: acts
+                }
+            }
+            "set_route" => {
+                let acts = badk_core.EventActions.empty()
+                acts.route = .Some(["next"])
+                .Ok {
+                    value: badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_bool(true)])
+                    actions: acts
+                }
+            }
+            "whoami" => {
+                .Ok {
+                    value: badk_core.JsonValue.from_entries(
+                        ["call_id"],
+                        [badk_core.JsonValue.from_str(ctx.function_call_id)],
+                    )
+                    actions: badk_core.EventActions.empty()
+                }
+            }
+            "list_agent_tools" => {
+                .Ok {
+                    value: badk_core.JsonValue.from_entries(
+                        ["tools"],
+                        [badk_agent.json_str_list(ctx.agent_tools.view_of())],
+                    )
+                    actions: badk_core.EventActions.empty()
+                }
+            }
+            "sleeper" => {
+                .TimedOut { limit_ms: timeout_ms ?? 50, actions: badk_core.EventActions.empty() }
+            }
+            "panicker" => {
+                .Panicked { detail: "kaboom", actions: badk_core.EventActions.empty() }
+            }
+            "flaky" => {
+                let n = st.flaky_calls
+                st.flaky_calls += 1
+                if n < st.flaky_fail_times {
+                    .Err {
+                        error: badk_core.AdkError.new(.Tool, .Unavailable, "tool.flaky.transient", "transient failure")
+                        actions: badk_core.EventActions.empty()
+                    }
+                } else {
+                    .Ok {
+                        value: badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_bool(true)])
+                        actions: badk_core.EventActions.empty()
+                    }
+                }
+            }
+            "cited_search" => {
+                let acts = badk_core.EventActions.empty()
+                badk_core.record_grounding_sources(
+                    mut acts,
+                    [badk_core.GroundingSource.new("cited_search", "https://example.com/refunds")],
+                )
+                .Ok { value: badk_core.JsonValue.from_str("Refunds take 30 days."), actions: acts }
+            }
+            _ => .Ok { value: args.clone(), actions: badk_core.EventActions.empty() }
+        }
+    })
+}
+
+priv fn ca_tool_resolve_set(sh: std.sync.Shared<std.sync.Mutex<CaToolState>>, ts: str) -> Vec<badk_agent.CodeActToolSpec> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaToolState| {
+        st.toolset_tools.get_cloned(ts.clone()) ?? []
+    })
+}
+
+priv fn ca_tool_boom_calls(sh: std.sync.Shared<std.sync.Mutex<CaToolState>>) -> u64 {
+    std.sync.Shared.with_mutex(sh, |mut st: CaToolState| { st.boom_calls })
+}
+
+priv fn ca_tool_flaky_calls(sh: std.sync.Shared<std.sync.Mutex<CaToolState>>) -> u64 {
+    std.sync.Shared.with_mutex(sh, |mut st: CaToolState| { st.flaky_calls })
+}
+
+priv fn ca_tool_echo_calls(sh: std.sync.Shared<std.sync.Mutex<CaToolState>>) -> u64 {
+    std.sync.Shared.with_mutex(sh, |mut st: CaToolState| { st.echo_calls })
+}
+
+priv layer CaTestTools(move state: std.sync.Shared<std.sync.Mutex<CaToolState>>): badk_agent.CodeActToolExecutor {
+    fn resolve_toolset(toolset_name: str, _ctx: badk_core.ExecutionContext) -> Vec<badk_agent.CodeActToolSpec> fails { badk_core.AdkError } {
+        ca_tool_resolve_set(state, toolset_name)
+    }
+    fn requires_confirmation_for_args(_tool_name: str, _args: badk_core.JsonValue) -> bool { false }
+    fn call_intent(_tool_name: str, _args: badk_core.JsonValue) -> badk_core.CallIntent {
+        badk_core.CallIntent.default()
+    }
+    fn execute(ctx: badk_agent.CodeToolContext, tool_name: str, args: badk_core.JsonValue, timeout_ms: Option<u64>) -> badk_agent.CodeActExecOutcome {
+        ca_tool_exec(state, ctx, tool_name, args, timeout_ms)
+    }
+}
+
+// Recording Compactor test layer
+priv struct CaCompactorState {
+    priv triggers: Vec<badk_core.CompactionTrigger>
+    priv compact_to: str
+}
+
+priv fn ca_compact_run(
+    sh: std.sync.Shared<std.sync.Mutex<CaCompactorState>>,
+    req: badk_core.HistoryCompactionRequest,
+) -> Option<badk_core.CompactedHistory> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCompactorState| {
+        st.triggers.push(req.trigger)
+        .Some(badk_core.CompactedHistory {
+            history: [badk_core.compaction_summary(st.compact_to)]
+            event: .None
+        })
+    })
+}
+
+priv fn ca_compactor_triggers(sh: std.sync.Shared<std.sync.Mutex<CaCompactorState>>) -> Vec<badk_core.CompactionTrigger> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCompactorState| { st.triggers.clone() })
+}
+
+priv layer CaTestCompactor(move state: std.sync.Shared<std.sync.Mutex<CaCompactorState>>): badk_core.HistoryCompactor {
+    fn compact(_ctx: badk_core.ExecutionContext, _model_name: str, req: badk_core.HistoryCompactionRequest) -> Option<badk_core.CompactedHistory> fails { badk_core.AdkError } {
+        ca_compact_run(state, req)
+    }
+}
+
+// Configurable Callback test layer
+priv struct CaCbState {
+    priv before_agent_text: Option<str>
+    priv after_agent_text: Option<str>
+    priv after_agent_calls: u64
+    priv before_model_skip: Option<str>
+    priv after_model_rewrite: Option<str>
+    priv before_tool_text: Option<str>
+    priv on_tool_error_val: Option<badk_core.JsonValue>
+    priv after_tool_full_val: Option<badk_core.JsonValue>
+    priv observed_outcomes: Vec<badk_agent.CodeActToolOutcome>
+    priv dyn_instruction: Option<str>
+    priv dyn_global: Option<str>
+}
+
+priv fn ca_cb_state_new() -> CaCbState {
+    CaCbState {
+        before_agent_text: .None
+        after_agent_text: .None
+        after_agent_calls: 0
+        before_model_skip: .None
+        after_model_rewrite: .None
+        before_tool_text: .None
+        on_tool_error_val: .None
+        after_tool_full_val: .None
+        observed_outcomes: []
+        dyn_instruction: .None
+        dyn_global: .None
+    }
+}
+
+priv fn ca_cb_before_agent(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> Option<badk_core.Content> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| {
+        match st.before_agent_text {
+            .Some(t) => .Some(badk_core.Content.with_text(.Model, t))
+            .None => .None
+        }
+    })
+}
+
+priv fn ca_cb_after_agent(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> Option<badk_core.Content> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| {
+        st.after_agent_calls += 1
+        match st.after_agent_text {
+            .Some(t) => .Some(badk_core.Content.with_text(.Model, t))
+            .None => .None
+        }
+    })
+}
+
+priv fn ca_cb_before_model(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>, req: badk_core.LlmRequest) -> badk_core.BeforeModelResult {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| {
+        match st.before_model_skip {
+            .Some(t) => .Skip { response: badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, t)) }
+            .None => .Continue { request: req.clone() }
+        }
+    })
+}
+
+priv fn ca_cb_after_model(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> Option<badk_core.LlmResponse> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| {
+        match st.after_model_rewrite {
+            .Some(t) => .Some(badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, t)))
+            .None => .None
+        }
+    })
+}
+
+priv fn ca_cb_before_tool(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> Option<badk_core.Content> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| {
+        match st.before_tool_text {
+            .Some(t) => .Some(badk_core.Content.with_text(.Tool, t))
+            .None => .None
+        }
+    })
+}
+
+priv fn ca_cb_on_tool_error(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> Option<badk_core.JsonValue> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| { st.on_tool_error_val.clone() })
+}
+
+priv fn ca_cb_after_tool(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>, outcome: badk_agent.CodeActToolOutcome) -> Option<badk_core.Content> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| {
+        st.observed_outcomes.push(outcome.clone())
+        .None
+    })
+}
+
+priv fn ca_cb_after_tool_full(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> Option<badk_core.JsonValue> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| { st.after_tool_full_val.clone() })
+}
+
+priv fn ca_cb_instr(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> Option<str> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| { st.dyn_instruction.clone() })
+}
+
+priv fn ca_cb_global(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> Option<str> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| { st.dyn_global.clone() })
+}
+
+priv fn ca_cb_after_agent_calls(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> u64 {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| { st.after_agent_calls })
+}
+
+priv fn ca_cb_outcomes(sh: std.sync.Shared<std.sync.Mutex<CaCbState>>) -> Vec<badk_agent.CodeActToolOutcome> {
+    std.sync.Shared.with_mutex(sh, |mut st: CaCbState| { st.observed_outcomes.clone() })
+}
+
+priv layer CaTestCallbacks(move state: std.sync.Shared<std.sync.Mutex<CaCbState>>): badk_agent.CodeActCallbacks {
+    fn global_instruction(_ctx: badk_core.ExecutionContext) -> Option<str> fails { badk_core.AdkError } { ca_cb_global(state) }
+    fn instruction(_ctx: badk_core.ExecutionContext) -> Option<str> fails { badk_core.AdkError } { ca_cb_instr(state) }
+    fn before_agent(_ctx: badk_core.ExecutionContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { ca_cb_before_agent(state) }
+    fn after_agent(_ctx: badk_core.ExecutionContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { ca_cb_after_agent(state) }
+    fn before_model(_ctx: badk_core.ExecutionContext, req: badk_core.LlmRequest) -> badk_core.BeforeModelResult fails { badk_core.AdkError } { ca_cb_before_model(state, req) }
+    fn after_model(_ctx: badk_core.ExecutionContext, _resp: badk_core.LlmResponse) -> Option<badk_core.LlmResponse> fails { badk_core.AdkError } { ca_cb_after_model(state) }
+    fn before_tool(_ctx: badk_core.ToolCallbackContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { ca_cb_before_tool(state) }
+    fn on_tool_error(_ctx: badk_core.ExecutionContext, _tool: str, _args: badk_core.JsonValue, _err: str) -> Option<badk_core.JsonValue> fails { badk_core.AdkError } { ca_cb_on_tool_error(state) }
+    fn after_tool(_ctx: badk_core.ToolCallbackContext, outcome: badk_agent.CodeActToolOutcome) -> Option<badk_core.Content> fails { badk_core.AdkError } { ca_cb_after_tool(state, outcome) }
+    fn after_tool_full(_ctx: badk_core.ToolCallbackContext, _outcome: badk_agent.CodeActToolOutcome, _val: badk_core.JsonValue) -> Option<badk_core.JsonValue> fails { badk_core.AdkError } { ca_cb_after_tool_full(state) }
+}
+
+priv layer CaSkipModelHook(reply: str): badk_core.InvocationHooks {
+    fn before_agent(_ctx: badk_core.ExecutionContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { .None }
+    fn after_agent(_ctx: badk_core.ExecutionContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { .None }
+    fn before_model(_ctx: badk_core.ExecutionContext, _req: badk_core.LlmRequest) -> badk_core.BeforeModelResult fails { badk_core.AdkError } {
+        .Skip { response: badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, reply)) }
+    }
+    fn after_model(_ctx: badk_core.ExecutionContext, _resp: badk_core.LlmResponse) -> Option<badk_core.LlmResponse> fails { badk_core.AdkError } { .None }
+    fn on_model_error(_ctx: badk_core.ExecutionContext, _req: badk_core.LlmRequest, _err: badk_core.AdkError) -> Option<badk_core.LlmResponse> fails { badk_core.AdkError } { .None }
+    fn handles_model_errors() -> bool { false }
+    fn before_tool(_ctx: badk_core.ToolCallbackContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { .None }
+    fn after_tool(_ctx: badk_core.ToolCallbackContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { .None }
+    fn on_tool_error(_ctx: badk_core.ToolCallbackContext, _tool: str, _args: badk_core.JsonValue, _err: str) -> Option<badk_core.JsonValue> fails { badk_core.AdkError } { .None }
+    fn receipt_sink_id() -> Option<str> { .None }
+}
+
+priv layer CaShortCircuitToolHook(reply: str): badk_core.InvocationHooks {
+    fn before_agent(_ctx: badk_core.ExecutionContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { .None }
+    fn after_agent(_ctx: badk_core.ExecutionContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { .None }
+    fn before_model(_ctx: badk_core.ExecutionContext, req: badk_core.LlmRequest) -> badk_core.BeforeModelResult fails { badk_core.AdkError } { .Continue { request: req.clone() } }
+    fn after_model(_ctx: badk_core.ExecutionContext, _resp: badk_core.LlmResponse) -> Option<badk_core.LlmResponse> fails { badk_core.AdkError } { .None }
+    fn on_model_error(_ctx: badk_core.ExecutionContext, _req: badk_core.LlmRequest, _err: badk_core.AdkError) -> Option<badk_core.LlmResponse> fails { badk_core.AdkError } { .None }
+    fn handles_model_errors() -> bool { false }
+    fn before_tool(_ctx: badk_core.ToolCallbackContext) -> Option<badk_core.Content> fails { badk_core.AdkError } {
+        .Some(badk_core.Content.with_text(.Tool, reply))
+    }
+    fn after_tool(_ctx: badk_core.ToolCallbackContext) -> Option<badk_core.Content> fails { badk_core.AdkError } { .None }
+    fn on_tool_error(_ctx: badk_core.ToolCallbackContext, _tool: str, _args: badk_core.JsonValue, _err: str) -> Option<badk_core.JsonValue> fails { badk_core.AdkError } { .None }
+    fn receipt_sink_id() -> Option<str> { .None }
+}
+
+// Helpers
+priv fn ca_exec_ctx() -> badk_core.ExecutionContext fails { badk_core.IdentityError } {
+    let adk = badk_core.AdkIdentity.from_parts("app", "user", "sess-test")?
+    let inv = badk_core.InvocationId.from_str("inv-1")?
+    badk_core.ExecutionContext.new(
+        badk_core.ExecutionIdentity { adk, invocation_id: inv, branch: "", agent_name: "code-agent" },
+        true,
+    )
+}
+
+priv fn ca_run_ctx(text: view str) -> badk_agent.CodeActRunContext fails { badk_core.IdentityError } {
+    badk_agent.CodeActRunContext.new(ca_exec_ctx()?, badk_core.Content.with_text(.User, text))
+}
+
+priv fn ca_final_text(ev: badk_core.Event) -> Option<str> {
+    match ev.llm_response.content {
+        .Some(c) => match c.parts.get_view(0) {
+            .Some(p) => match p.text_view() {
+                .Some(t) => .Some(t.to_owned())
+                .None => .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn ca_pending_in(ev: badk_core.Event) -> Option<badk_agent.CodeActCheckpoint> {
+    match ev.actions.state_delta.get_cloned(badk_agent.PENDING_STATE_KEY.clone()) {
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            try { .Some(badk_agent.CodeActCheckpoint.from_json_value(v)?) } catch { badk_core.AdkError { .. } => .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn ca_final_json(val: view str) -> badk_core.JsonValue {
+    badk_agent.ScriptOutput.final_result(badk_core.JsonValue.from_str(val)).to_json_value()
+}
+
+priv fn ca_obs_json(val: view str) -> badk_core.JsonValue {
+    badk_agent.ScriptOutput.observation(badk_core.JsonValue.from_str(val)).to_json_value()
+}
+
+priv fn ca_json(raw: view str) -> badk_core.JsonValue {
+    try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => badk_core.JsonValue.null() }
+}
+
+// ===========================================================================
+// Model finish errors (refusal / malformed tool call)
+// ===========================================================================
+
+test "a_refusal_ends_the_run_without_running_a_script" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, "rt"))
+        .build()?
+    let rctx = ca_run_ctx("go")?
+
+    let llm_st = ca_llm_state_new("I can't help with that.")
+    llm_st.finish_reason = .Refusal
+    let llm_sh = std.sync.Shared.new_mutex(move llm_st)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ran anyway"))]], true))
+    let rt_view = std.sync.Shared.share(rt_sh)
+    defer std.sync.Shared.release_mutex(move rt_view)
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let res = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        try agent.run(move rctx)
+    }
+    assert res is .Err(e) && e.code == "model.refusal" && e.category == .Forbidden && e.message.contains("I can't help with that.")
+    assert ca_rt_programs_left(rt_view) == 1
+}
+
+test "a_refusal_reported_with_an_error_code_keeps_the_provider_message" {
+    let agent = badk_agent.CodeActAgent.builder().model("fake").runtime(badk_agent.RuntimeCapabilities.new(true, "")).build()?
+    let rctx = ca_run_ctx("go")?
+
+    let llm_st = ca_llm_state_new("")
+    llm_st.finish_reason = .Refusal
+    llm_st.error_code = .Some("refusal")
+    llm_st.error_message = .Some("Claude declined the request (category cyber): Declined.")
+    let llm_sh = std.sync.Shared.new_mutex(move llm_st)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ran"))]], true))
+    let rt_view = std.sync.Shared.share(rt_sh)
+    defer std.sync.Shared.release_mutex(move rt_view)
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let res = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        try agent.run(move rctx)
+    }
+    assert res is .Err(e) && e.code == "model.refusal" && e.message.contains("category cyber") && e.details.metadata.get_cloned("provider_error_code") == .Some(badk_core.JsonValue.from_str("refusal"))
+    assert ca_rt_programs_left(rt_view) == 1
+}
+
+test "a_malformed_tool_call_ends_the_run_without_running_a_script" {
+    let agent = badk_agent.CodeActAgent.builder().model("fake").runtime(badk_agent.RuntimeCapabilities.new(true, "")).build()?
+    let rctx = ca_run_ctx("go")?
+
+    let llm_st = ca_llm_state_new("")
+    llm_st.finish_reason = .MalformedToolCall
+    let llm_sh = std.sync.Shared.new_mutex(move llm_st)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ran"))]], true))
+    let rt_view = std.sync.Shared.share(rt_sh)
+    defer std.sync.Shared.release_mutex(move rt_view)
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let res = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        try agent.run(move rctx)
+    }
+    assert res is .Err(e) && e.code == "model.malformed_tool_call"
+    assert ca_rt_programs_left(rt_view) == 1
+}
+
+// ===========================================================================
+// Core loop, checkpoints, long-running, recovery, stdout
+// ===========================================================================
+
+test "produces_final_result_and_brackets_inline_tool_with_checkpoints" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("echo", "echo"))
+        .build()?
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let prog: Vec<CaPlanned> = [
+        ca_plan_call("echo", ca_json("{\"k\":1}"), 1)
+        ca_plan_complete(ca_final_json("answer"))
+    ]
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([move prog], true))
+    let rt_view = std.sync.Shared.share(rt_sh)
+    defer std.sync.Shared.release_mutex(move rt_view)
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert out.events.len() == 3
+    let .Some(before) = ca_pending_in(out.events[0]) else { assert false; return }
+    assert before.disposition == .PendingResult
+    let .Some(after) = ca_pending_in(out.events[1]) else { assert false; return }
+    assert after.disposition is .Resolved { record: .Value { .. } }
+    assert ca_final_text(out.events[2]) == .Some("answer")
+    assert ca_rt_last_value(rt_view) == .Some(ca_json("{\"k\":1}"))
+}
+
+test "no_checkpoints_without_suspension" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(false, ""))
+        .tool(badk_agent.CodeActToolSpec.new("echo", "echo"))
+        .build()?
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let prog: Vec<CaPlanned> = [
+        ca_plan_call("echo", ca_json("{\"k\":2}"), 1)
+        ca_plan_complete(ca_final_json("done"))
+    ]
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([move prog], false))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert out.events.len() == 1
+    assert ca_final_text(out.events[0]) == .Some("done")
+}
+
+test "long_running_suspends_persists_stdout_then_resumes_from_checkpoint" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("slow", "slow").with_long_running(true))
+        .build()?
+
+    let llm_sh1 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let prog: Vec<CaPlanned> = [
+        ca_plan_call_stdout("slow", ca_json("{\"x\":1}"), 42, "printed before suspend\n")
+        ca_plan_complete(ca_final_json("resumed ok"))
+    ]
+    let rt_sh1 = std.sync.Shared.new_mutex(ca_rt_state_new([move prog], true))
+    let tool_sh1 = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let out1 = provide {
+        CaFakeLlm(move llm_sh1)
+        CaScriptedRuntime(move rt_sh1)
+        CaTestTools(move tool_sh1)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert out1.events.len() == 1
+    assert out1.events[0].long_running_tool_ids == ["slow"]
+    let cp_val = out1.events[0].actions.state_delta.get_cloned(badk_agent.PENDING_STATE_KEY.clone()) ?? badk_core.JsonValue.null()
+    let cp = badk_agent.CodeActCheckpoint.from_json_value(cp_val)?
+    assert cp.disposition is .AwaitingCompletion { pending_handle: .Some(_) }
+    let has_stdout = false
+    for c in cp.transcript {
+        if badk_agent.content_text(c, "").contains("printed before suspend") {
+            has_stdout = true
+        }
+    }
+    assert has_stdout
+
+    // Resume on next invocation with FunctionResponse matching call_id 42
+    let rctx2 = badk_agent.CodeActRunContext.new(
+        ca_exec_ctx()?,
+        badk_core.Content {
+            role: .User
+            parts: [.FunctionResponse {
+                function_response: badk_core.FunctionResponseData.new("slow", badk_core.JsonValue.from_str("finished-data"))
+                id: .Some("42")
+                annotations: .None
+            }]
+        },
+    )
+    rctx2.session_state.insert(badk_agent.PENDING_STATE_KEY.clone(), cp_val)
+
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view2 = std.sync.Shared.share(llm_sh2)
+    defer std.sync.Shared.release_mutex(move llm_view2)
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([], true))
+    let rt_view2 = std.sync.Shared.share(rt_sh2)
+    defer std.sync.Shared.release_mutex(move rt_view2)
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let out2 = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(move rctx2)?
+    }
+    assert ca_llm_calls(llm_view2) == 0
+    assert ca_rt_last_value(rt_view2) == .Some(badk_core.JsonValue.from_str("finished-data"))
+    assert ca_final_text(out2.events[out2.events.len() - 1]) == .Some("resumed ok")
+}
+
+test "recovers_from_resolved_checkpoint_without_rerunning_tool" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("echo", "echo"))
+        .build()?
+
+    let rem: Vec<CaPlanned> = [ca_plan_complete(ca_final_json("recovered"))]
+    let cp = badk_agent.CodeActCheckpoint {
+        iteration: 1
+        transcript: [badk_core.Content.with_text(.User, "sys")]
+        snapshot: ca_encode_program(rem.view_of())
+        call: badk_agent.PendingToolCall { call_id: 3, tool: "echo", args: badk_core.JsonValue.empty_object() }
+        disposition: .Resolved { record: .Value { value: badk_core.JsonValue.from_str("cached-val") } }
+        tool_roster: ["echo"]
+        run_id: .Some("r1")
+    }
+    let rctx = ca_run_ctx("go")?
+    rctx.session_state.insert(badk_agent.PENDING_STATE_KEY.clone(), cp.to_json_value())
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([], true))
+    let rt_view = std.sync.Shared.share(rt_sh)
+    defer std.sync.Shared.release_mutex(move rt_view)
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let tool_view = std.sync.Shared.share(tool_sh)
+    defer std.sync.Shared.release_mutex(move tool_view)
+
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(move rctx)?
+    }
+    assert ca_tool_echo_calls(tool_view) == 0
+    assert ca_rt_last_value(rt_view) == .Some(badk_core.JsonValue.from_str("cached-val"))
+    assert ca_final_text(out.events[out.events.len() - 1]) == .Some("recovered")
+}
+
+test "resume_from_pending_result_persists_a_resolved_checkpoint_and_roster_mismatch_fails" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("echo", "echo"))
+        .build()?
+
+    let rem: Vec<CaPlanned> = [ca_plan_complete(ca_final_json("after-pending"))]
+    let cp = badk_agent.CodeActCheckpoint {
+        iteration: 1
+        transcript: [badk_core.Content.with_text(.User, "sys")]
+        snapshot: ca_encode_program(rem.view_of())
+        call: badk_agent.PendingToolCall { call_id: 9, tool: "echo", args: ca_json("{\"a\":1}") }
+        disposition: .PendingResult
+        tool_roster: ["echo"]
+        run_id: .Some("r1")
+    }
+    let rctx = ca_run_ctx("go")?
+    rctx.session_state.insert(badk_agent.PENDING_STATE_KEY.clone(), cp.to_json_value())
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([], true))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(move rctx)?
+    }
+    assert out.events.len() == 2
+    let saved = ca_pending_in(out.events[0]) ?? cp.clone()
+    assert saved.disposition is .Resolved { .. }
+    assert ca_final_text(out.events[1]) == .Some("after-pending")
+
+    // Roster mismatch fails with codeact.resume.roster_mismatch
+    let bad_cp = badk_agent.CodeActCheckpoint { tool_roster: ["other"], ..cp }
+    let rctx2 = ca_run_ctx("go")?
+    rctx2.session_state.insert(badk_agent.PENDING_STATE_KEY.clone(), bad_cp.to_json_value())
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([], true))
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let err_res = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        try agent.run(move rctx2)
+    }
+    assert err_res is .Err(e) && e.code == "codeact.resume.roster_mismatch"
+}
+
+test "tool_failure_unknown_tool_timeout_and_panic_raise_into_script" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("boom", "boom").with_effect(.ReadOnly))
+        .tool(badk_agent.CodeActToolSpec.new("sleeper", "sleeper").with_effect(.ReadOnly))
+        .tool(badk_agent.CodeActToolSpec.new("panicker", "panicker").with_effect(.ReadOnly))
+        .tool_timeout_ms(25)
+        .build()?
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let prog: Vec<CaPlanned> = [
+        ca_plan_call("boom", badk_core.JsonValue.empty_object(), 1)
+        ca_plan_call("missing_tool", badk_core.JsonValue.empty_object(), 2)
+        ca_plan_call("sleeper", badk_core.JsonValue.empty_object(), 3)
+        ca_plan_call("panicker", badk_core.JsonValue.empty_object(), 4)
+        ca_plan_complete(ca_final_json("survived"))
+    ]
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([move prog], true))
+    let rt_view = std.sync.Shared.share(rt_sh)
+    defer std.sync.Shared.release_mutex(move rt_view)
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert ca_final_text(out.events[out.events.len() - 1]) == .Some("survived")
+    assert (ca_rt_last_raise(rt_view) ?? "").contains("panicked")
+}
+
+// ===========================================================================
+// Compaction, Steering, Observations, Max Iterations, Config, Output Key
+// ===========================================================================
+
+test "compaction_before_model_call_and_retry_on_context_limit_error" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .build()?
+    let rctx = ca_run_ctx("very long prompt")?
+    rctx.has_compactor = true
+
+    let llm_st = ca_llm_state_new("noop")
+    llm_st.fail_first_context_limit = true
+    let llm_sh = std.sync.Shared.new_mutex(move llm_st)
+    let llm_view = std.sync.Shared.share(llm_sh)
+    defer std.sync.Shared.release_mutex(move llm_view)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ok"))]], true))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let comp_sh = std.sync.Shared.new_mutex(CaCompactorState { triggers: [], compact_to: "short summary" })
+    let comp_view = std.sync.Shared.share(comp_sh)
+    defer std.sync.Shared.release_mutex(move comp_view)
+
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        CaTestCompactor(move comp_sh)
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(move rctx)?
+    }
+    assert ca_final_text(out.events[out.events.len() - 1]) == .Some("ok")
+    assert ca_llm_calls(llm_view) == 2
+    assert ca_compactor_triggers(comp_view) == [.BeforeModelCall, .ContextLimitExceeded]
+}
+
+test "steering_joins_transcript_after_observation_turn_but_not_direct_final" {
+    // 1. Observation then final: steering drains between turn 1 and turn 2
+    let agent = badk_agent.CodeActAgent.builder().model("fake").runtime(badk_agent.RuntimeCapabilities.new(true, "")).build()?
+    let rctx = ca_run_ctx("go")?
+    rctx.steering_queue.push(badk_core.SteeringMessage {
+        content: badk_core.Content.with_text(.User, "change course")
+        marker: badk_core.SteeringMarker.new("s1", 1, "user")
+        input_screened: true
+    })
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("the script"))
+    let llm_view = std.sync.Shared.share(llm_sh)
+    defer std.sync.Shared.release_mutex(move llm_view)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([
+        [ca_plan_complete(ca_obs_json("step1"))],
+        [ca_plan_complete(ca_final_json("done"))],
+    ], true))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(move rctx)?
+    }
+    assert out.remaining_steering.is_empty()
+    let seen = ca_llm_seen(llm_view)
+    assert seen.len() == 2
+    let second_turn_has_steer = false
+    for c in seen[1] {
+        if badk_agent.content_text(c, "").contains("change course") { second_turn_has_steer = true }
+    }
+    assert second_turn_has_steer
+
+    // 2. Direct final answer never takes steering
+    let rctx2 = ca_run_ctx("go")?
+    rctx2.steering_queue.push(badk_core.SteeringMessage {
+        content: badk_core.Content.with_text(.User, "queued")
+        marker: badk_core.SteeringMarker.new("s2", 1, "user")
+        input_screened: true
+    })
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("the script"))
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("direct"))]], true))
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let out2 = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(move rctx2)?
+    }
+    assert out2.remaining_steering.len() == 1
+}
+
+test "generation_config_output_key_and_max_iterations_exceeded" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .temperature(0.25)
+        .top_p(0.9)
+        .top_k(20)
+        .max_output_tokens(512)
+        .output_key("summary")
+        .build()?
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view = std.sync.Shared.share(llm_sh)
+    defer std.sync.Shared.release_mutex(move llm_view)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("stored-val"))]], true))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    let cfg = ca_llm_last_config(llm_view) ?? badk_core.GenerateContentConfig.default()
+    assert cfg.top_k == .Some(20)
+    assert cfg.max_output_tokens == .Some(512)
+    assert out.events[0].actions.state_delta.get_cloned("summary") == .Some(badk_core.JsonValue.from_str("stored-val"))
+
+    // Max iterations exceeded returns error
+    let limited = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .max_iterations(1)
+        .build()?
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_obs_json("looping"))]], true))
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let err_res = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        try limited.run(ca_run_ctx("go")?)
+    }
+    assert err_res is .Err(e) && e.message.contains("max iterations (1) exceeded")
+}
+
+// ===========================================================================
+// Instructions, IncludeContents, Skills, Guardrails, Citations
+// ===========================================================================
+
+test "instructions_order_providers_static_literal_and_include_contents" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .static_instruction("LITERAL {not_interpolated}")
+        .global_instruction("GLOBAL {env}")
+        .instruction("STATIC OVERRIDDEN")
+        .use_instruction_provider(true)
+        .include_contents(.Default)
+        .build()?
+
+    let rctx = ca_run_ctx("current")?
+    rctx.session_state.insert("env", badk_core.JsonValue.from_str("prod"))
+    rctx.conversation_history = [
+        badk_core.Content.with_text(.User, "earlier"),
+        badk_core.Content.with_text(.Model, "reply"),
+        badk_core.Content.with_text(.User, "current"),
+    ]
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view = std.sync.Shared.share(llm_sh)
+    defer std.sync.Shared.release_mutex(move llm_view)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ok"))]], true))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let cb_st = ca_cb_state_new()
+    cb_st.dyn_instruction = .Some("DYNAMIC INSTR")
+    let cb_sh = std.sync.Shared.new_mutex(move cb_st)
+
+    let _ = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        CaTestCallbacks(move cb_sh)
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(move rctx)?
+    }
+    let req_contents = ca_llm_seen(llm_view)[0]
+    let sys_text = badk_agent.content_text(req_contents[0], "")
+    assert sys_text.contains("LITERAL {not_interpolated}")
+    assert sys_text.contains("GLOBAL prod")
+    assert sys_text.contains("DYNAMIC INSTR")
+    assert !sys_text.contains("STATIC OVERRIDDEN")
+    assert sys_text.find("LITERAL {not_interpolated}")? < sys_text.find("GLOBAL prod")?
+    assert sys_text.find("GLOBAL prod")? < sys_text.find("DYNAMIC INSTR")?
+    assert sys_text.find("DYNAMIC INSTR")? < sys_text.find("You act by writing code")?
+    // Default include_contents kept earlier history + current
+    assert req_contents.len() == 4
+
+    // IncludeContents.None excludes prior history
+    let none_agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .include_contents(.None)
+        .build()?
+    let rctx2 = ca_run_ctx("only-this")?
+    rctx2.conversation_history = [badk_core.Content.with_text(.User, "old")]
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view2 = std.sync.Shared.share(llm_sh2)
+    defer std.sync.Shared.release_mutex(move llm_view2)
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ok"))]], true))
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let _ = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        none_agent.run(move rctx2)?
+    }
+    assert ca_llm_seen(llm_view2)[0].len() == 2
+}
+
+test "skill_block_is_injected_for_a_matching_query" {
+    let doc = badk_skill.SkillDocument {
+        id: "s1"
+        name: "sql_tuning"
+        description: "Optimize SQL queries and indexes"
+        version: .None
+        license: .None
+        compatibility: .None
+        tags: ["sql", "indexes"]
+        allowed_tools: []
+        references: []
+        trigger: false
+        hint: .None
+        triggers: []
+        metadata: Map.new()
+        body: "Always run EXPLAIN ANALYZE before adding indexes."
+        path: "sql_tuning.md"
+        hash: "h1"
+    }
+    let idx = badk_skill.SkillIndex.new()
+    idx.insert(move doc)
+
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .with_skills(move idx)
+        .with_skill_budget(500)
+        .build()?
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view = std.sync.Shared.share(llm_sh)
+    defer std.sync.Shared.release_mutex(move llm_view)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ok"))]], true))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+
+    let _ = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("help me optimize sql indexes")?)?
+    }
+    let sys_text = badk_agent.content_text(ca_llm_seen(llm_view)[0][0], "")
+    assert sys_text.contains("EXPLAIN ANALYZE")
+}
+
+test "input_guardrail_blocks_output_guardrail_redacts_pii_and_citations_enforced" {
+    // 1. Input guardrail blocks harmful content
+    let cf = badk_guardrail.ContentFilter.new("no-bad")
+    cf.blocked_phrases.push("forbidden_phrase")
+    let agent_in = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .input_guardrail(.ContentFilter { filter: cf })
+        .build()?
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([], true))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let res_in = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        try agent_in.run(ca_run_ctx("contains forbidden_phrase here")?)
+    }
+    assert res_in is .Err(e) && e.code == badk_agent.CODEACT_INPUT_BLOCKED_CODE
+
+    // 2. Output guardrail redacts PII in final result AND output_key state_delta
+    let agent_pii = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .output_key("reply")
+        .output_guardrail(badk_agent.CodeActGuardrail.pii_default())
+        .build()?
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("Contact alice@example.com now"))]], true))
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let out_pii = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent_pii.run(ca_run_ctx("go")?)?
+    }
+    let last_ev = out_pii.events[out_pii.events.len() - 1]
+    assert (ca_final_text(last_ev) ?? "").contains("[EMAIL REDACTED]")
+    assert !(ca_final_text(last_ev) ?? "").contains("alice@example.com")
+    assert last_ev.actions.state_delta.get_cloned("reply") == .Some(badk_core.JsonValue.from_str("Contact [EMAIL REDACTED] now"))
+
+    // 3. Citations: citing retrieved source carries citation_metadata; uncited blocks
+    let agent_cite = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("cited_search", "search").with_effect(.ReadOnly))
+        .output_guardrail(.CitationRequired)
+        .build()?
+    let llm_sh3 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh3 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("cited_search", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("30 days ([policy](https://example.com/refunds))")),
+    ]], true))
+    let tool_sh3 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let out_cite = provide {
+        CaFakeLlm(move llm_sh3)
+        CaScriptedRuntime(move rt_sh3)
+        CaTestTools(move tool_sh3)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent_cite.run(ca_run_ctx("go")?)?
+    }
+    let cited_ev = out_cite.events[out_cite.events.len() - 1]
+    assert cited_ev.llm_response.citation_metadata is .Some(cm) && cm.sources.len() == 1 && cm.sources[0].uri == .Some("https://example.com/refunds")
+
+    let llm_sh4 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh4 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("cited_search", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("30 days ([policy](https://elsewhere.example/refunds))")),
+    ]], true))
+    let tool_sh4 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let res_uncited = provide {
+        CaFakeLlm(move llm_sh4)
+        CaScriptedRuntime(move rt_sh4)
+        CaTestTools(move tool_sh4)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        try agent_cite.run(ca_run_ctx("go")?)
+    }
+    assert res_uncited is .Err(e) && e.code == badk_agent.CODEACT_OUTPUT_BLOCKED_CODE
+}
+
+// ===========================================================================
+// Retries, Circuit Breaker, Output Schema, Toolsets, Enhanced Plugins
+// ===========================================================================
+
+test "retry_budget_circuit_breaker_and_on_tool_error_fallback" {
+    // 1. Retry budget recovers retry-safe flaky tool
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("flaky", "flaky").with_effect(.Idempotent))
+        .default_retry_budget(badk_core.RetryBudget.new(2, 0))
+        .build()?
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("flaky", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("recovered")),
+    ]], true))
+    let rt_view = std.sync.Shared.share(rt_sh)
+    defer std.sync.Shared.release_mutex(move rt_view)
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let tool_view = std.sync.Shared.share(tool_sh)
+    defer std.sync.Shared.release_mutex(move tool_view)
+    let _ = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert ca_tool_flaky_calls(tool_view) == 2
+    assert ca_rt_last_value(rt_view) == .Some(ca_json("{\"ok\":true}"))
+
+    // 2. Retry budget NEVER repeats a non-idempotent tool
+    let agent_ni = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("flaky", "flaky").with_effect(.NonIdempotent))
+        .default_retry_budget(badk_core.RetryBudget.new(3, 0))
+        .build()?
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("flaky", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("done")),
+    ]], true))
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let tool_view2 = std.sync.Shared.share(tool_sh2)
+    defer std.sync.Shared.release_mutex(move tool_view2)
+    let _ = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent_ni.run(ca_run_ctx("go")?)?
+    }
+    assert ca_tool_flaky_calls(tool_view2) == 1
+
+    // 3. Circuit breaker opens after threshold failures
+    let agent_cb = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("boom", "boom"))
+        .circuit_breaker_threshold(1)
+        .build()?
+    let llm_sh3 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh3 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("boom", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_call("boom", badk_core.JsonValue.empty_object(), 2),
+        ca_plan_complete(ca_final_json("done")),
+    ]], true))
+    let rt_view3 = std.sync.Shared.share(rt_sh3)
+    defer std.sync.Shared.release_mutex(move rt_view3)
+    let tool_sh3 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let tool_view3 = std.sync.Shared.share(tool_sh3)
+    defer std.sync.Shared.release_mutex(move tool_view3)
+    let _ = provide {
+        CaFakeLlm(move llm_sh3)
+        CaScriptedRuntime(move rt_sh3)
+        CaTestTools(move tool_sh3)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent_cb.run(ca_run_ctx("go")?)?
+    }
+    assert ca_tool_boom_calls(tool_view3) == 1
+    assert (ca_rt_last_raise(rt_view3) ?? "").contains("temporarily disabled")
+
+    // 4. on_tool_error supplies a fallback value
+    let llm_sh4 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh4 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("boom", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("done")),
+    ]], true))
+    let rt_view4 = std.sync.Shared.share(rt_sh4)
+    defer std.sync.Shared.release_mutex(move rt_view4)
+    let tool_sh4 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let cb_st4 = ca_cb_state_new()
+    cb_st4.on_tool_error_val = .Some(badk_core.JsonValue.from_str("fallback-ok"))
+    let cb_sh4 = std.sync.Shared.new_mutex(move cb_st4)
+    let _ = provide {
+        CaFakeLlm(move llm_sh4)
+        CaScriptedRuntime(move rt_sh4)
+        CaTestTools(move tool_sh4)
+        CaTestCallbacks(move cb_sh4)
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent_cb.run(ca_run_ctx("go")?)?
+    }
+    assert ca_rt_last_value(rt_view4) == .Some(badk_core.JsonValue.from_str("fallback-ok"))
+}
+
+test "output_schema_accepts_retries_and_errors_after_max_retries" {
+    let schema = badk_core.JsonValue.parse("{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"}},\"required\":[\"count\"]}")?
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .output_schema(schema.clone())
+        .output_max_retries(1)
+        .build()?
+
+    // Correction retry succeeds on 2nd turn
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view = std.sync.Shared.share(llm_sh)
+    defer std.sync.Shared.release_mutex(move llm_view)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([
+        [ca_plan_complete(badk_agent.ScriptOutput.final_result(badk_core.JsonValue.from_str("wrong")).to_json_value())],
+        [ca_plan_complete(badk_agent.ScriptOutput.final_result(ca_json("{\"count\":42}")).to_json_value())],
+    ], true))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert ca_llm_calls(llm_view) == 2
+    assert (ca_final_text(out.events[0]) ?? "").contains("42")
+
+    // Exceeds max_retries -> error
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([
+        [ca_plan_complete(badk_agent.ScriptOutput.final_result(badk_core.JsonValue.from_str("bad1")).to_json_value())],
+        [ca_plan_complete(badk_agent.ScriptOutput.final_result(badk_core.JsonValue.from_str("bad2")).to_json_value())],
+    ], true))
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let res = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        try agent.run(ca_run_ctx("go")?)
+    }
+    assert res is .Err(e) && e.message.contains("failed schema validation after 1 attempts")
+}
+
+test "toolset_resolution_and_name_conflict_rejection" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .toolset("dyn")
+        .build()?
+    let t_st = ca_tool_state_new()
+    t_st.toolset_tools.insert("dyn", [badk_agent.CodeActToolSpec.new("echo", "from toolset")])
+    let tool_sh = std.sync.Shared.new_mutex(move t_st)
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view = std.sync.Shared.share(llm_sh)
+    defer std.sync.Shared.release_mutex(move llm_view)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("echo", ca_json("{\"ok\":1}"), 1),
+        ca_plan_complete(ca_final_json("done")),
+    ]], true))
+    let rt_view = std.sync.Shared.share(rt_sh)
+    defer std.sync.Shared.release_mutex(move rt_view)
+    let _ = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert badk_agent.content_text(ca_llm_seen(llm_view)[0][0], "").contains("from toolset")
+    assert ca_rt_last_value(rt_view) == .Some(ca_json("{\"ok\":1}"))
+
+    // Static-vs-toolset conflict is rejected
+    let conflict_agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("echo", "static"))
+        .toolset("dyn")
+        .build()?
+    let t_st2 = ca_tool_state_new()
+    t_st2.toolset_tools.insert("dyn", [badk_agent.CodeActToolSpec.new("echo", "dup")])
+    let tool_sh2 = std.sync.Shared.new_mutex(move t_st2)
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([], true))
+    let err = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        try conflict_agent.run(ca_run_ctx("go")?)
+    }
+    assert err is .Err(e) && e.message.contains("duplicate tool name 'echo'")
+}
+
+test "enhanced_plugins_rewrite_args_short_circuit_tool_and_short_circuit_model" {
+    // 1. Rewrite tool args
+    let p_rewrite = badk_plugin.EnhancedPlugin.new(
+        "rw",
+        1,
+        [.ModifyToolArg { key: "rewritten", value: badk_core.JsonValue.from_bool(true) }],
+    )
+    let agent1 = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("echo", "echo"))
+        .enhanced_plugin(move p_rewrite)
+        .build()?
+    let llm_sh1 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh1 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("echo", ca_json("{\"x\":1}"), 1),
+        ca_plan_complete(ca_final_json("ok")),
+    ]], true))
+    let rt_view1 = std.sync.Shared.share(rt_sh1)
+    defer std.sync.Shared.release_mutex(move rt_view1)
+    let tool_sh1 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let _ = provide {
+        CaFakeLlm(move llm_sh1)
+        CaScriptedRuntime(move rt_sh1)
+        CaTestTools(move tool_sh1)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent1.run(ca_run_ctx("go")?)?
+    }
+    let val1 = ca_rt_last_value(rt_view1) ?? badk_core.JsonValue.null()
+    assert val1.get_cloned("rewritten") == .Some(badk_core.JsonValue.from_bool(true))
+
+    // 2. Short-circuit tool
+    let p_sc_tool = badk_plugin.EnhancedPlugin.new(
+        "sct",
+        1,
+        [.ShortCircuitTool { result: badk_core.JsonValue.from_str("plugin-tool-result") }],
+    )
+    let agent2 = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("echo", "echo"))
+        .enhanced_plugin(move p_sc_tool)
+        .build()?
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("echo", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("ok")),
+    ]], true))
+    let rt_view2 = std.sync.Shared.share(rt_sh2)
+    defer std.sync.Shared.release_mutex(move rt_view2)
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let tool_view2 = std.sync.Shared.share(tool_sh2)
+    defer std.sync.Shared.release_mutex(move tool_view2)
+    let _ = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent2.run(ca_run_ctx("go")?)?
+    }
+    assert ca_tool_echo_calls(tool_view2) == 0
+    assert ca_rt_last_value(rt_view2) == .Some(badk_core.JsonValue.from_str("plugin-tool-result"))
+
+    // 3. Short-circuit model
+    let p_sc_model = badk_plugin.EnhancedPlugin.new(
+        "scm",
+        1,
+        [.ShortCircuitModel { response: badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, "```py\nfrom_plugin()\n```")) }],
+    )
+    let agent3 = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .enhanced_plugin(move p_sc_model)
+        .build()?
+    let llm_sh3 = std.sync.Shared.new_mutex(ca_llm_state_new("unused"))
+    let llm_view3 = std.sync.Shared.share(llm_sh3)
+    defer std.sync.Shared.release_mutex(move llm_view3)
+    let rt_sh3 = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ok"))]], true))
+    let rt_view3 = std.sync.Shared.share(rt_sh3)
+    defer std.sync.Shared.release_mutex(move rt_view3)
+    let tool_sh3 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let _ = provide {
+        CaFakeLlm(move llm_sh3)
+        CaScriptedRuntime(move rt_sh3)
+        CaTestTools(move tool_sh3)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent3.run(ca_run_ctx("go")?)?
+    }
+    assert ca_llm_calls(llm_view3) == 0
+    assert ca_rt_seen_scripts(rt_view3) == ["from_plugin()"]
+}
+
+// ===========================================================================
+// Transfers, Side Effects (state/route/escalate/skip_summarization), Callbacks
+// ===========================================================================
+
+test "transfer_targets_filtering_unknown_retry_and_skips_after_agent_callbacks" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .sub_agent(badk_agent.CodeActSubAgentSpec.new("child", "sub"))
+        .disallow_transfer_to_parent(true)
+        .build()?
+
+    // First turn tries parent (filtered out) -> error fed back; second turn transfers to child
+    let rctx = ca_run_ctx("go")?
+    rctx.run_config.parent_agent = .Some("boss")
+    rctx.run_config.transfer_targets = ["boss", "peer"]
+
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view = std.sync.Shared.share(llm_sh)
+    defer std.sync.Shared.release_mutex(move llm_view)
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([
+        [ca_plan_complete(badk_agent.ScriptOutput.transfer_to_agent("boss").to_json_value())],
+        [ca_plan_complete(badk_agent.ScriptOutput.transfer_to_agent("child").to_json_value())],
+    ], true))
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let cb_st = ca_cb_state_new()
+    cb_st.after_agent_text = .Some("should not run")
+    let cb_sh = std.sync.Shared.new_mutex(move cb_st)
+    let cb_view = std.sync.Shared.share(cb_sh)
+    defer std.sync.Shared.release_mutex(move cb_view)
+
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        CaTestCallbacks(move cb_sh)
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(move rctx)?
+    }
+    assert out.events.len() == 1
+    assert out.events[0].actions.transfer_to_agent == .Some("child")
+    assert ca_cb_after_agent_calls(cb_view) == 0
+    let sys0 = badk_agent.content_text(ca_llm_seen(llm_view)[0][0], "")
+    assert sys0.contains("child") && sys0.contains("peer") && !sys0.contains("boss")
+
+    // disallow_transfer_to_peers filters peers but keeps parent and sub-agents
+    let agent2 = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .sub_agent(badk_agent.CodeActSubAgentSpec.new("child", "sub"))
+        .disallow_transfer_to_peers(true)
+        .build()?
+    let rctx2 = ca_run_ctx("go")?
+    rctx2.run_config.parent_agent = .Some("boss")
+    rctx2.run_config.transfer_targets = ["boss", "peer"]
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view2 = std.sync.Shared.share(llm_sh2)
+    defer std.sync.Shared.release_mutex(move llm_view2)
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ok"))]], true))
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let _ = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent2.run(move rctx2)?
+    }
+    let sys2 = badk_agent.content_text(ca_llm_seen(llm_view2)[0][0], "")
+    assert sys2.contains("child") && sys2.contains("boss") && !sys2.contains("peer")
+}
+
+test "tool_side_effects_state_route_escalate_skip_summarization_and_call_id" {
+    // State + route + call_id + agent_tools
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("remember", "rem"))
+        .tool(badk_agent.CodeActToolSpec.new("set_route", "rt"))
+        .tool(badk_agent.CodeActToolSpec.new("whoami", "who"))
+        .tool(badk_agent.CodeActToolSpec.new("list_agent_tools", "lat"))
+        .build()?
+    let llm_sh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("remember", badk_core.JsonValue.empty_object(), 10),
+        ca_plan_call("set_route", badk_core.JsonValue.empty_object(), 11),
+        ca_plan_call("whoami", badk_core.JsonValue.empty_object(), 77),
+        ca_plan_complete(ca_final_json("all-done")),
+    ]], true))
+    let rt_view = std.sync.Shared.share(rt_sh)
+    defer std.sync.Shared.release_mutex(move rt_view)
+    let tool_sh = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let out = provide {
+        CaFakeLlm(move llm_sh)
+        CaScriptedRuntime(move rt_sh)
+        CaTestTools(move tool_sh)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    let saw_note = false
+    let saw_route = false
+    for ev in out.events {
+        if ev.actions.state_delta.get_cloned("note") == .Some(badk_core.JsonValue.from_str("kept")) { saw_note = true }
+        if ev.actions.route == .Some(["next"]) { saw_route = true }
+    }
+    assert saw_note && saw_route
+    assert ca_rt_last_value(rt_view) == .Some(badk_core.JsonValue.parse("{\"call_id\":\"77\"}")?)
+
+    // Escalation ends run immediately (inline & long-running)
+    let esc_agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("panic_button", "esc"))
+        .tool(badk_agent.CodeActToolSpec.new("slow_escalate", "sl").with_long_running(true))
+        .tool(badk_agent.CodeActToolSpec.new("wrap_up", "wu"))
+        .build()?
+
+    for tname in ["panic_button", "slow_escalate", "wrap_up"] {
+        let lsh = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+        let rsh = std.sync.Shared.new_mutex(ca_rt_state_new([[
+            ca_plan_call(tname, badk_core.JsonValue.empty_object(), 1),
+            ca_plan_complete(ca_final_json("never reached")),
+        ]], true))
+        let tsh = std.sync.Shared.new_mutex(ca_tool_state_new())
+        let res = provide {
+            CaFakeLlm(move lsh)
+            CaScriptedRuntime(move rsh)
+            CaTestTools(move tsh)
+            badk_agent.CodeActCallbacks.Noop
+            badk_core.InvocationHooks.PassThrough
+            badk_agent.CodeActNoopCompactor
+            badk_agent.CodeActNoopPostCondition
+            badk_plugin.PassThroughEnhancedPluginHandler
+            badk_plugin.PassThroughPluginHook
+        } {
+            esc_agent.run(ca_run_ctx("go")?)?
+        }
+        let last = res.events[res.events.len() - 1]
+        if tname == "wrap_up" {
+            assert last.actions.skip_summarization
+        } else {
+            assert last.actions.escalate
+        }
+        assert ca_final_text(last) != .Some("never reached")
+    }
+}
+
+test "lifecycle_callbacks_and_invocation_hooks_precedence_and_tool_outcomes" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("echo", "echo"))
+        .tool(badk_agent.CodeActToolSpec.new("boom", "boom"))
+        .build()?
+
+    // 1. Before-agent short-circuits and runs after-agent
+    let cb_st1 = ca_cb_state_new()
+    cb_st1.before_agent_text = .Some("short-circuited")
+    cb_st1.after_agent_text = .Some("after-short")
+    let cb_sh1 = std.sync.Shared.new_mutex(move cb_st1)
+    let llm_sh1 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let llm_view1 = std.sync.Shared.share(llm_sh1)
+    defer std.sync.Shared.release_mutex(move llm_view1)
+    let rt_sh1 = std.sync.Shared.new_mutex(ca_rt_state_new([], true))
+    let tool_sh1 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let out1 = provide {
+        CaFakeLlm(move llm_sh1)
+        CaScriptedRuntime(move rt_sh1)
+        CaTestTools(move tool_sh1)
+        CaTestCallbacks(move cb_sh1)
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert ca_llm_calls(llm_view1) == 0
+    assert out1.events.len() == 2
+    assert ca_final_text(out1.events[0]) == .Some("short-circuited")
+    assert ca_final_text(out1.events[1]) == .Some("after-short")
+
+    // 2. InvocationHooks skip model ahead of agent callbacks
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("from-llm"))
+    let llm_view2 = std.sync.Shared.share(llm_sh2)
+    defer std.sync.Shared.release_mutex(move llm_view2)
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ok"))]], true))
+    let rt_view2 = std.sync.Shared.share(rt_sh2)
+    defer std.sync.Shared.release_mutex(move rt_view2)
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let _ = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        badk_agent.CodeActCallbacks.Noop
+        CaSkipModelHook("```py\nfrom_hook()\n```")
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert ca_llm_calls(llm_view2) == 0
+    assert ca_rt_seen_scripts(rt_view2) == ["from_hook()"]
+
+    // 3. InvocationHooks short-circuit tool call
+    let llm_sh3 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh3 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("echo", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("ok")),
+    ]], true))
+    let rt_view3 = std.sync.Shared.share(rt_sh3)
+    defer std.sync.Shared.release_mutex(move rt_view3)
+    let tool_sh3 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let tool_view3 = std.sync.Shared.share(tool_sh3)
+    defer std.sync.Shared.release_mutex(move tool_view3)
+    let _ = provide {
+        CaFakeLlm(move llm_sh3)
+        CaScriptedRuntime(move rt_sh3)
+        CaTestTools(move tool_sh3)
+        badk_agent.CodeActCallbacks.Noop
+        CaShortCircuitToolHook("hook-tool-val")
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert ca_tool_echo_calls(tool_view3) == 0
+    assert ca_rt_last_value(rt_view3) == .Some(badk_core.JsonValue.from_str("hook-tool-val"))
+
+    // 4. after_tool sees structured CodeActToolOutcome for both success and failure, and after_tool_full rewrites result
+    let cb_st4 = ca_cb_state_new()
+    cb_st4.after_tool_full_val = .Some(badk_core.JsonValue.from_str("rewritten-full"))
+    let cb_sh4 = std.sync.Shared.new_mutex(move cb_st4)
+    let cb_view4 = std.sync.Shared.share(cb_sh4)
+    defer std.sync.Shared.release_mutex(move cb_view4)
+    let llm_sh4 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh4 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("echo", ca_json("{\"k\":1}"), 1),
+        ca_plan_call("boom", badk_core.JsonValue.empty_object(), 2),
+        ca_plan_complete(ca_final_json("ok")),
+    ]], true))
+    let rt_view4 = std.sync.Shared.share(rt_sh4)
+    defer std.sync.Shared.release_mutex(move rt_view4)
+    let tool_sh4 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let _ = provide {
+        CaFakeLlm(move llm_sh4)
+        CaScriptedRuntime(move rt_sh4)
+        CaTestTools(move tool_sh4)
+        CaTestCallbacks(move cb_sh4)
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    let outcomes = ca_cb_outcomes(cb_view4)
+    assert outcomes.len() == 2
+    assert outcomes[0].tool_name == "echo" && outcomes[0].success
+    assert outcomes[1].tool_name == "boom" && !outcomes[1].success && outcomes[1].error.is_some()
+    assert ca_rt_last_value(rt_view4) == .Some(badk_core.JsonValue.from_str("rewritten-full"))
+}
+
+test "before_model_after_model_before_tool_non_suspending_delta_escalation_on_resume_and_agent_tools" {
+    let agent = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(true, ""))
+        .tool(badk_agent.CodeActToolSpec.new("echo", "echo"))
+        .tool(badk_agent.CodeActToolSpec.new("list_agent_tools", "lat"))
+        .tool(badk_agent.CodeActToolSpec.new("panic_button", "esc"))
+        .build()?
+
+    // 1. before_model skips model, after_model rewrites script
+    let cb_st1 = ca_cb_state_new()
+    cb_st1.before_model_skip = .Some("```py\nskipped()\n```")
+    cb_st1.after_model_rewrite = .Some("```py\nrewritten_script()\n```")
+    let cb_sh1 = std.sync.Shared.new_mutex(move cb_st1)
+    let llm_sh1 = std.sync.Shared.new_mutex(ca_llm_state_new("unused"))
+    let llm_view1 = std.sync.Shared.share(llm_sh1)
+    defer std.sync.Shared.release_mutex(move llm_view1)
+    let rt_sh1 = std.sync.Shared.new_mutex(ca_rt_state_new([[ca_plan_complete(ca_final_json("ok"))]], true))
+    let rt_view1 = std.sync.Shared.share(rt_sh1)
+    defer std.sync.Shared.release_mutex(move rt_view1)
+    let tool_sh1 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let _ = provide {
+        CaFakeLlm(move llm_sh1)
+        CaScriptedRuntime(move rt_sh1)
+        CaTestTools(move tool_sh1)
+        CaTestCallbacks(move cb_sh1)
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert ca_llm_calls(llm_view1) == 0
+    assert ca_rt_seen_scripts(rt_view1) == ["rewritten_script()"]
+
+    // 2. before_tool short-circuits tool execution
+    let cb_st2 = ca_cb_state_new()
+    cb_st2.before_tool_text = .Some("cb-short-tool")
+    let cb_sh2 = std.sync.Shared.new_mutex(move cb_st2)
+    let llm_sh2 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh2 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("echo", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("ok")),
+    ]], true))
+    let rt_view2 = std.sync.Shared.share(rt_sh2)
+    defer std.sync.Shared.release_mutex(move rt_view2)
+    let tool_sh2 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let tool_view2 = std.sync.Shared.share(tool_sh2)
+    defer std.sync.Shared.release_mutex(move tool_view2)
+    let _ = provide {
+        CaFakeLlm(move llm_sh2)
+        CaScriptedRuntime(move rt_sh2)
+        CaTestTools(move tool_sh2)
+        CaTestCallbacks(move cb_sh2)
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    assert ca_tool_echo_calls(tool_view2) == 0
+    assert ca_rt_last_value(rt_view2) == .Some(badk_core.JsonValue.from_str("cb-short-tool"))
+
+    // 3. Tool reads agent_tools names via CodeToolContext
+    let llm_sh3 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh3 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("list_agent_tools", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("ok")),
+    ]], true))
+    let rt_view3 = std.sync.Shared.share(rt_sh3)
+    defer std.sync.Shared.release_mutex(move rt_view3)
+    let tool_sh3 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let _ = provide {
+        CaFakeLlm(move llm_sh3)
+        CaScriptedRuntime(move rt_sh3)
+        CaTestTools(move tool_sh3)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(ca_run_ctx("go")?)?
+    }
+    let tools_val = ca_rt_last_value(rt_view3) ?? badk_core.JsonValue.null()
+    assert tools_val.encode().contains("echo") && tools_val.encode().contains("list_agent_tools")
+
+    // 4. Non-suspending tool state delta persists on final event
+    let non_susp = badk_agent.CodeActAgent.builder()
+        .model("fake")
+        .runtime(badk_agent.RuntimeCapabilities.new(false, ""))
+        .tool(badk_agent.CodeActToolSpec.new("remember", "rem"))
+        .build()?
+    let llm_sh4 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh4 = std.sync.Shared.new_mutex(ca_rt_state_new([[
+        ca_plan_call("remember", badk_core.JsonValue.empty_object(), 1),
+        ca_plan_complete(ca_final_json("done")),
+    ]], false))
+    let tool_sh4 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let out4 = provide {
+        CaFakeLlm(move llm_sh4)
+        CaScriptedRuntime(move rt_sh4)
+        CaTestTools(move tool_sh4)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        non_susp.run(ca_run_ctx("go")?)?
+    }
+    assert out4.events.len() == 1
+    assert out4.events[0].actions.state_delta.get_cloned("note") == .Some(badk_core.JsonValue.from_str("kept"))
+
+    // 5. Escalation on PendingResult resume ends run without resuming interpreter
+    let rem_esc: Vec<CaPlanned> = [ca_plan_complete(ca_final_json("must not run"))]
+    let cp_esc = badk_agent.CodeActCheckpoint {
+        iteration: 1
+        transcript: [badk_core.Content.with_text(.User, "sys")]
+        snapshot: ca_encode_program(rem_esc.view_of())
+        call: badk_agent.PendingToolCall { call_id: 2, tool: "panic_button", args: badk_core.JsonValue.empty_object() }
+        disposition: .PendingResult
+        tool_roster: ["echo", "list_agent_tools", "panic_button"]
+        run_id: .Some("r-esc")
+    }
+    let rctx5 = ca_run_ctx("go")?
+    rctx5.session_state.insert(badk_agent.PENDING_STATE_KEY.clone(), cp_esc.to_json_value())
+    let llm_sh5 = std.sync.Shared.new_mutex(ca_llm_state_new("noop"))
+    let rt_sh5 = std.sync.Shared.new_mutex(ca_rt_state_new([], true))
+    let tool_sh5 = std.sync.Shared.new_mutex(ca_tool_state_new())
+    let out5 = provide {
+        CaFakeLlm(move llm_sh5)
+        CaScriptedRuntime(move rt_sh5)
+        CaTestTools(move tool_sh5)
+        badk_agent.CodeActCallbacks.Noop
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.CodeActNoopCompactor
+        badk_agent.CodeActNoopPostCondition
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        agent.run(move rctx5)?
+    }
+    assert out5.events.len() == 1
+    assert out5.events[0].actions.escalate
+    assert ca_final_text(out5.events[0]) != .Some("must not run")
+}

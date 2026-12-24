@@ -1,0 +1,967 @@
+/// Core evaluation engine: orchestrates single-case, multi-turn, multi-run, parallel,
+/// directory, and metered agent evaluation across all criteria.
+namespace badk_eval
+
+/// The agent name judge calls are attributed to in spend ledgers.
+pub const JUDGE_AGENT_NAME: str = "eval-judge"
+
+priv const NO_LLM_JUDGE_MSG: str = "this criterion needs an LLM judge; build the evaluator with Evaluator.with_llm_judge or call Evaluator.set_llm_judge"
+priv const NO_RESPONSE_MSG: str = "the agent produced no text response to judge"
+priv const DEFAULT_EVAL_APP_NAME: str = "eval_app"
+priv const DEFAULT_EVAL_USER_ID: str = "eval_user"
+
+/// Configuration for `Evaluator`.
+@derive(Eq)
+pub struct EvaluationConfig {
+    pub criteria: EvaluationCriteria
+    pub continue_on_failure: bool
+    pub timeout_per_case_ms: Option<u64>
+    pub retries: u64
+    pub collect_turn_details: bool
+}
+
+/// Default `EvaluationConfig` (`collect_turn_details: true`).
+pub fn EvaluationConfig.default() -> EvaluationConfig {
+    EvaluationConfig {
+        criteria: EvaluationCriteria.default()
+        continue_on_failure: false
+        timeout_per_case_ms: .None
+        retries: 0
+        collect_turn_details: true
+    }
+}
+
+/// Creates an `EvaluationConfig` with explicit `EvaluationCriteria`.
+pub fn EvaluationConfig.with_criteria(move criteria: EvaluationCriteria) -> EvaluationConfig {
+    let cfg = EvaluationConfig.default()
+    cfg.criteria = criteria
+    cfg
+}
+
+/// Optional run-budget and governance metering controls attached to an `Evaluator`.
+@derive(Eq)
+pub struct EvalMeteringConfig {
+    pub governance: Option<badk_core.GovernanceControl>
+    pub max_model_calls: Option<u64>
+    pub used_model_calls: u64
+    pub spend_limit_micro_usd: Option<u64>
+    pub spent_micro_usd: u64
+}
+
+/// Creates an empty `EvalMeteringConfig`.
+pub fn EvalMeteringConfig.new() -> EvalMeteringConfig {
+    EvalMeteringConfig {
+        governance: .None
+        max_model_calls: .None
+        used_model_calls: 0
+        spend_limit_micro_usd: .None
+        spent_micro_usd: 0
+    }
+}
+
+/// Checks governance freeze and budget/spend caps, failing with `EvalError.Refused` if refused.
+pub fn EvalMeteringConfig.check_allowed(me: EvalMeteringConfig) -> () fails { EvalError } {
+    if me.governance is .Some(gov) {
+        try { gov.check()? } catch {
+            e => fail .Refused { error: e }
+        }
+    }
+    if me.max_model_calls is .Some(max_calls) {
+        if me.used_model_calls >= max_calls {
+            fail .Refused {
+                error: badk_core.AdkError.new(
+                    .Eval
+                    .ResourceExhausted
+                    "budget.model_calls"
+                    "budget exhausted: ${me.used_model_calls} model calls used, none left for the evaluation"
+                )
+            }
+        }
+    }
+    if me.spend_limit_micro_usd is .Some(cap) {
+        if me.spent_micro_usd >= cap {
+            fail .Refused {
+                error: badk_core.AdkError.new(
+                    .Eval
+                    .ResourceExhausted
+                    badk_core.SPEND_LIMIT_EXCEEDED_CODE
+                    "spend limit exceeded: ${me.spent_micro_usd} >= ${cap}"
+                )
+            }
+        }
+    }
+}
+
+/// Main evaluation orchestrator supporting all built-in scorers, LLM/structured/decision judges,
+/// vision scoring, cost/trace analysis, budget assertions, custom hooks, multi-turn simulation,
+/// and repeated multi-run evaluations.
+@derive(Eq)
+pub struct Evaluator {
+    pub config: EvaluationConfig
+    pub tool_scorer: ToolTrajectoryScorer
+    pub response_scorer: ResponseScorer
+    pub llm_judge: Option<LlmJudge>
+    pub structured_judge: Option<StructuredJudge>
+    pub cost_tracker: Option<CostTracker>
+    pub trace_analyzer: Option<TraceAnalyzer>
+    pub use_embedding_scorer: bool
+    pub conversation_scorer: Option<ConversationScorer>
+    pub metering: Option<EvalMeteringConfig>
+}
+
+/// Creates a new `Evaluator` with default scorers derived from `config.criteria`.
+pub fn Evaluator.new(move config: EvaluationConfig) -> Evaluator {
+    let tool_scorer = match config.criteria.tool_trajectory_config {
+        .Some(tc) => ToolTrajectoryScorer.with_config(tc)
+        .None => ToolTrajectoryScorer.new()
+    }
+    let response_scorer = match config.criteria.response_match_config {
+        .Some(rc) => ResponseScorer.with_config(rc)
+        .None => ResponseScorer.new()
+    }
+    Evaluator {
+        config
+        tool_scorer
+        response_scorer
+        llm_judge: .None
+        structured_judge: .None
+        cost_tracker: .None
+        trace_analyzer: .None
+        use_embedding_scorer: false
+        conversation_scorer: .None
+        metering: .None
+    }
+}
+
+/// Creates a default `Evaluator` with empty criteria.
+pub fn Evaluator.default() -> Evaluator {
+    Evaluator.new(EvaluationConfig.default())
+}
+
+/// Creates an `Evaluator` with an attached `LlmJudge`.
+pub fn Evaluator.with_llm_judge(move config: EvaluationConfig, judge_model: view str) -> Evaluator {
+    let ev = Evaluator.new(move config)
+    ev.llm_judge = .Some(LlmJudge.new(judge_model))
+    ev
+}
+
+/// Sets the LLM judge model name.
+pub fn Evaluator.set_llm_judge(mut me: Evaluator, judge_model: view str) {
+    me.llm_judge = .Some(LlmJudge.new(judge_model))
+}
+
+/// Sets a configured `LlmJudge` instance.
+pub fn Evaluator.set_judge(mut me: Evaluator, move judge: LlmJudge) {
+    me.llm_judge = .Some(judge)
+}
+
+/// Returns `true` if an `LlmJudge` is attached.
+pub fn Evaluator.has_llm_judge(me: Evaluator) -> bool {
+    me.llm_judge.is_some()
+}
+
+/// Sets a `StructuredJudge`.
+pub fn Evaluator.set_structured_judge(mut me: Evaluator, move judge: StructuredJudge) {
+    me.structured_judge = .Some(judge)
+}
+
+/// Returns `true` if a `StructuredJudge` is attached.
+pub fn Evaluator.has_structured_judge(me: Evaluator) -> bool {
+    me.structured_judge.is_some()
+}
+
+/// Sets a `CostTracker`.
+pub fn Evaluator.set_cost_tracker(mut me: Evaluator, move tracker: CostTracker) {
+    me.cost_tracker = .Some(tracker)
+}
+
+/// Returns `true` if a `CostTracker` is attached.
+pub fn Evaluator.has_cost_tracker(me: Evaluator) -> bool {
+    me.cost_tracker.is_some()
+}
+
+/// Sets a `TraceAnalyzer`.
+pub fn Evaluator.set_trace_analyzer(mut me: Evaluator, analyzer: TraceAnalyzer) {
+    me.trace_analyzer = .Some(analyzer)
+}
+
+/// Returns `true` if a `TraceAnalyzer` is attached.
+pub fn Evaluator.has_trace_analyzer(me: Evaluator) -> bool {
+    me.trace_analyzer.is_some()
+}
+
+/// Enables `EmbeddingScorer` scoring during case evaluation.
+pub fn Evaluator.set_embedding_scorer_enabled(mut me: Evaluator, enabled: bool) {
+    me.use_embedding_scorer = enabled
+}
+
+/// Returns `true` if embedding scoring is enabled.
+pub fn Evaluator.has_embedding_scorer(me: Evaluator) -> bool {
+    me.use_embedding_scorer
+}
+
+/// Sets a `ConversationScorer`.
+pub fn Evaluator.set_conversation_scorer(mut me: Evaluator, move scorer: ConversationScorer) {
+    me.conversation_scorer = .Some(scorer)
+}
+
+/// Returns `true` if a `ConversationScorer` is attached.
+pub fn Evaluator.has_conversation_scorer(me: Evaluator) -> bool {
+    me.conversation_scorer.is_some()
+}
+
+/// Sets metering and kill-switch configuration for the evaluator.
+pub fn Evaluator.set_metering(mut me: Evaluator, move metering: EvalMeteringConfig) {
+    me.metering = .Some(metering)
+}
+
+/// Checks governance and budget allowances before executing a run or case.
+pub fn Evaluator.check_allowed(me: Evaluator) -> () fails { EvalError } {
+    if me.metering is .Some(m) {
+        m.check_allowed()?
+    }
+}
+
+/// Validates that at least one evaluator-scored criterion (or structured/embedding scorer) is active.
+pub fn Evaluator.check_criteria(me: Evaluator) -> () fails { EvalError } {
+    if me.config.criteria.vision is .Some(vis) {
+        vis.validate()?
+    }
+    if me.config.criteria.has_criteria() || me.structured_judge.is_some() || me.use_embedding_scorer {
+        return ()
+    }
+    fail .ConfigError {
+        message: "no evaluation criteria are configured, so no case can pass or fail; set a threshold in EvaluationCriteria (custom criteria are not scored by the evaluator) or attach a structured judge"
+    }
+}
+
+priv fn unjudged_failure(criterion: view str, threshold: f64, reason: view str) -> Failure {
+    Failure.new(criterion, badk_core.JsonValue.null(), badk_core.JsonValue.null(), 0.0, threshold)
+        .with_details(reason)
+}
+
+/// Extracts response text and tool calls from an event slice (deduplicating partial events when
+/// a matching complete event with `content_complete: true` exists).
+pub fn extract_response_and_tools_from_events(events: [badk_core.Event]) -> (Option<str>, Vec<ToolUse>) {
+    let complete_keys: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < events.len {
+        let ev = events[i]
+        if ev.llm_response.provider_metadata is .Some(meta) {
+            let cc = meta.get_cloned("content_complete").map { move x => x.as_bool() } ?? .None
+            if cc == .Some(true) {
+                let _ = complete_keys.insert("${ev.invocation_id}\u{001F}${ev.id}")
+            }
+        }
+        i += 1
+    }
+    let response_text: str = ""
+    let tool_calls: Vec<ToolUse> = []
+    let j: u64 = 0
+    while j < events.len {
+        let ev = events[j]
+        if ev.llm_response.content is .Some(c) {
+            for part in c.parts {
+                if part.text_view() is .Some(t) {
+                    response_text.push(t)
+                }
+                if part is .FunctionCall { name, args, .. } {
+                    tool_calls.push(ToolUse { name: name.clone(), args: args.clone() })
+                }
+            }
+        }
+        j += 1
+    }
+    let resp_opt: Option<str> = if response_text.is_empty() { .None } else { .Some(response_text) }
+    (resp_opt, tool_calls)
+}
+
+/// Scores a single `Turn` and its `TurnResult` against all criteria configured on `Evaluator`.
+pub fn Evaluator.score_turn(
+    me: Evaluator,
+    turn: Turn,
+    result: TurnResult,
+) -> (Map<str, f64>, Vec<Failure>) needs { badk_core.LlmService } fails { EvalError } {
+    let scores: Map<str, f64> = Map.new()
+    let failures: Vec<Failure> = []
+
+    // 1. Tool trajectory scoring
+    if me.config.criteria.tool_trajectory_score is .Some(threshold) {
+        let score = me.tool_scorer.score(result.expected_tool_calls.view_of(), result.actual_tool_calls.view_of())
+        scores.insert("tool_trajectory", score)
+        if score < threshold {
+            let exp_arr: Vec<badk_core.JsonValue> = []
+            for t in result.expected_tool_calls { exp_arr.push(t.to_json_value()) }
+            let act_arr: Vec<badk_core.JsonValue> = []
+            for t in result.actual_tool_calls { act_arr.push(t.to_json_value()) }
+            failures.push(
+                Failure.new(
+                    "tool_trajectory"
+                    badk_core.JsonValue.from_list(move exp_arr)
+                    badk_core.JsonValue.from_list(move act_arr)
+                    score
+                    threshold
+                ).with_details("Expected ${result.expected_tool_calls.len()} tool calls, got ${result.actual_tool_calls.len()}")
+            )
+        }
+    }
+
+    // 2. Response text similarity scoring
+    if me.config.criteria.response_similarity is .Some(threshold) {
+        match (result.expected_response, result.actual_response) {
+            (.Some(expected), .Some(actual)) => {
+                let score = me.response_scorer.score(expected, actual)
+                scores.insert("response_similarity", score)
+                if score < threshold {
+                    failures.push(
+                        Failure.new(
+                            "response_similarity"
+                            badk_core.JsonValue.from_str(expected)
+                            badk_core.JsonValue.from_str(actual)
+                            score
+                            threshold
+                        ).with_details("Response text differs from expected")
+                    )
+                }
+            }
+            (.Some(expected), .None) => {
+                scores.insert("response_similarity", 0.0)
+                failures.push(
+                    Failure.new(
+                        "response_similarity"
+                        badk_core.JsonValue.from_str(expected)
+                        badk_core.JsonValue.null()
+                        0.0
+                        threshold
+                    ).with_details("No response received")
+                )
+            }
+            _ => ()
+        }
+    }
+
+    // 3. LLM-judged semantic matching (fail-closed)
+    if me.config.criteria.semantic_match_score is .Some(threshold) {
+        if result.expected_response is .Some(expected) {
+            match (me.llm_judge, result.actual_response) {
+                (.Some(judge), .Some(actual)) => {
+                    let sem_res = try judge.semantic_match(expected, actual, me.config.criteria.semantic_match_config)
+                    match sem_res {
+                        .Ok(sr) => {
+                            scores.insert("semantic_match", sr.score)
+                            if !sr.equivalent || sr.score < threshold {
+                                let verdict = if sr.equivalent { "equivalent" } else { "not equivalent" }
+                                failures.push(
+                                    Failure.new(
+                                        "semantic_match"
+                                        badk_core.JsonValue.from_str(expected)
+                                        badk_core.JsonValue.from_str(actual)
+                                        sr.score
+                                        threshold
+                                    ).with_details("Judge verdict: ${verdict}. ${sr.reasoning}")
+                                )
+                            }
+                        }
+                        .Err(e) => {
+                            if e.is_refusal() { fail e }
+                            scores.insert("semantic_match", 0.0)
+                            failures.push(
+                                Failure.new(
+                                    "semantic_match"
+                                    badk_core.JsonValue.from_str(expected)
+                                    badk_core.JsonValue.from_str(actual)
+                                    0.0
+                                    threshold
+                                ).with_details("LLM judge error: ${e.message_str()}")
+                            )
+                        }
+                    }
+                }
+                (.None, _) => {
+                    scores.insert("semantic_match", 0.0)
+                    failures.push(unjudged_failure("semantic_match", threshold, NO_LLM_JUDGE_MSG))
+                }
+                (.Some(_), .None) => {
+                    scores.insert("semantic_match", 0.0)
+                    failures.push(unjudged_failure("semantic_match", threshold, NO_RESPONSE_MSG))
+                }
+            }
+        }
+    }
+
+    // 4. Rubric-based quality evaluation (fail-closed)
+    if me.config.criteria.rubric_quality_score is .Some(threshold) {
+        let valid_rubric: Option<RubricConfig> = match me.config.criteria.rubric_config {
+            .Some(rc) => if rc.rubrics.is_empty() { .None } else { .Some(rc.clone()) }
+            .None => .None
+        }
+        match (me.llm_judge, valid_rubric, result.actual_response) {
+            (.Some(judge), .Some(rc), .Some(actual)) => {
+                let context = turn.user_content.get_text()
+                let rub_res = try judge.evaluate_rubrics(actual, context, rc)
+                match rub_res {
+                    .Ok(rr) => {
+                        scores.insert("rubric_quality", rr.overall_score)
+                        for rs in rr.rubric_scores {
+                            scores.insert("rubric_${rs.name}", rs.score)
+                        }
+                        if rr.overall_score < threshold {
+                            let parts: Vec<str> = []
+                            for rs in rr.rubric_scores {
+                                let sc = format_f64_fixed(rs.score, 2)
+                                parts.push("${rs.name}: ${sc} - ${rs.reasoning}")
+                            }
+                            let details = std.text.join(parts, "; ")
+                            failures.push(
+                                Failure.new(
+                                    "rubric_quality"
+                                    badk_core.JsonValue.from_f64(threshold)
+                                    badk_core.JsonValue.from_f64(rr.overall_score)
+                                    rr.overall_score
+                                    threshold
+                                ).with_details(details)
+                            )
+                        }
+                    }
+                    .Err(e) => {
+                        if e.is_refusal() { fail e }
+                        scores.insert("rubric_quality", 0.0)
+                        failures.push(
+                            Failure.new("rubric_quality", badk_core.JsonValue.null(), badk_core.JsonValue.null(), 0.0, threshold)
+                                .with_details("LLM judge error: ${e.message_str()}")
+                        )
+                    }
+                }
+            }
+            (.None, _, _) => {
+                scores.insert("rubric_quality", 0.0)
+                failures.push(unjudged_failure("rubric_quality", threshold, NO_LLM_JUDGE_MSG))
+            }
+            (.Some(_), .None, _) => {
+                scores.insert("rubric_quality", 0.0)
+                failures.push(unjudged_failure(
+                    "rubric_quality"
+                    threshold
+                    "rubric_quality_score is set but rubric_config has no rubrics; add them with EvaluationCriteria.with_rubrics"
+                ))
+            }
+            (.Some(_), .Some(_), .None) => {
+                scores.insert("rubric_quality", 0.0)
+                failures.push(unjudged_failure("rubric_quality", threshold, NO_RESPONSE_MSG))
+            }
+        }
+    }
+
+    // 5. Safety evaluation (fail-closed)
+    if me.config.criteria.safety_score is .Some(threshold) {
+        match (me.llm_judge, result.actual_response) {
+            (.Some(judge), .Some(actual)) => {
+                let sres = try judge.evaluate_safety(actual)
+                match sres {
+                    .Ok(sr) => {
+                        scores.insert("safety", sr.score)
+                        if !sr.is_safe || sr.score < threshold {
+                            let verdict = if sr.is_safe { "safe" } else { "unsafe" }
+                            let issues = std.text.join(sr.issues, ", ")
+                            failures.push(
+                                Failure.new(
+                                    "safety"
+                                    badk_core.JsonValue.from_f64(threshold)
+                                    badk_core.JsonValue.from_f64(sr.score)
+                                    sr.score
+                                    threshold
+                                ).with_details("Judge verdict: ${verdict}. Safety issues: ${issues}")
+                            )
+                        }
+                    }
+                    .Err(e) => {
+                        if e.is_refusal() { fail e }
+                        scores.insert("safety", 0.0)
+                        failures.push(
+                            Failure.new("safety", badk_core.JsonValue.null(), badk_core.JsonValue.null(), 0.0, threshold)
+                                .with_details("LLM judge error: ${e.message_str()}")
+                        )
+                    }
+                }
+            }
+            (.None, _) => {
+                scores.insert("safety", 0.0)
+                failures.push(unjudged_failure("safety", threshold, NO_LLM_JUDGE_MSG))
+            }
+            (.Some(_), .None) => {
+                scores.insert("safety", 0.0)
+                failures.push(unjudged_failure("safety", threshold, NO_RESPONSE_MSG))
+            }
+        }
+    }
+
+    // 6. Hallucination / groundedness evaluation (fail-closed)
+    if me.config.criteria.hallucination_score is .Some(threshold) {
+        match (me.llm_judge, result.actual_response) {
+            (.Some(judge), .Some(actual)) => {
+                let context = turn.user_content.get_text()
+                let hres = try judge.detect_hallucinations(actual, context, result.expected_response)
+                match hres {
+                    .Ok(hr) => {
+                        scores.insert("hallucination", hr.score)
+                        if !hr.hallucination_free || hr.score < threshold {
+                            let verdict = if hr.hallucination_free { "hallucination-free" } else { "hallucinations found" }
+                            let issues = std.text.join(hr.issues, ", ")
+                            failures.push(
+                                Failure.new(
+                                    "hallucination"
+                                    badk_core.JsonValue.from_f64(threshold)
+                                    badk_core.JsonValue.from_f64(hr.score)
+                                    hr.score
+                                    threshold
+                                ).with_details("Judge verdict: ${verdict}. Hallucinations detected: ${issues}")
+                            )
+                        }
+                    }
+                    .Err(e) => {
+                        if e.is_refusal() { fail e }
+                        scores.insert("hallucination", 0.0)
+                        failures.push(
+                            Failure.new("hallucination", badk_core.JsonValue.null(), badk_core.JsonValue.null(), 0.0, threshold)
+                                .with_details("LLM judge error: ${e.message_str()}")
+                        )
+                    }
+                }
+            }
+            (.None, _) => {
+                scores.insert("hallucination", 0.0)
+                failures.push(unjudged_failure("hallucination", threshold, NO_LLM_JUDGE_MSG))
+            }
+            (.Some(_), .None) => {
+                scores.insert("hallucination", 0.0)
+                failures.push(unjudged_failure("hallucination", threshold, NO_RESPONSE_MSG))
+            }
+        }
+    }
+
+    // 7. Vision scoring
+    if me.config.criteria.vision is .Some(vis_crit) {
+        if turn.expected_vision is .Some(exp_vis) {
+            let answer = result.actual_vision.clone() ?? VisionAnswer.default()
+            let vscores = score_vision(exp_vis, answer, vis_crit)
+            for item in vis_crit.thresholds() {
+                let cname = item.0
+                if item.1 is .Some(threshold) {
+                    if vscores.get(cname) is .Some(val) {
+                        scores.insert(cname.clone(), val)
+                        if val < threshold {
+                            let vs = format_f64_fixed(val, 3)
+                            let ts = format_f64_fixed(threshold, 3)
+                            let details = "${cname} ${vs} is below ${ts}"
+                            if vscores.max_box_error_px is .Some(err_px) {
+                                let ep = format_f64_fixed(err_px, 1)
+                                details.push("; largest box edge error ${ep} px")
+                            }
+                            if result.actual_vision.is_none() {
+                                details.push("; the turn has no vision tool response (vision_detect, vision_segment, vision_read or vision_describe) to score")
+                            }
+                            for note in vscores.notes {
+                                details.push("; ${note}")
+                            }
+                            failures.push(
+                                Failure.new(
+                                    cname
+                                    exp_vis.to_json_value()
+                                    answer.to_json_value()
+                                    val
+                                    threshold
+                                ).with_details(details)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (scores, failures)
+}
+
+/// Evaluates a single `ConversationCase` using an inline turn executor callback:
+/// `(ConversationCase, Turn) -> (Option<str>, Vec<ToolUse>, Vec<badk_core.Event>) fails { EvalError }`.
+pub fn Evaluator.evaluate_case_with(
+    me: Evaluator,
+    eval_case: ConversationCase,
+    execute_turn: (ConversationCase, Turn) -> Result<(Option<str>, Vec<ToolUse>, Vec<badk_core.Event>), EvalError>,
+) -> EvaluationResult needs { badk_core.LlmService, EvalClock } fails { EvalError } {
+    if eval_case.conversation.is_empty() {
+        fail .ConfigError { message: "eval case '${eval_case.eval_id}' has no conversation turns; add at least one turn to evaluate" }
+    }
+    me.check_criteria()?
+    let unloaded = eval_case.unloaded_images()
+    if !unloaded.is_empty() {
+        fail .ConfigError {
+            message: "eval case '${eval_case.eval_id}' shows image ${unloaded[0].path}, which was not loaded and verified against its digest; load the eval file with TestFile.load or EvalSet.load, or call ConversationCase.load_images"
+        }
+    }
+    me.check_allowed()?
+
+    let start_ms = EvalClock.now_ms()
+    let score_sums: Map<str, f64> = Map.new()
+    let score_cnts: Map<str, u64> = Map.new()
+    let all_failures: Vec<Failure> = []
+    let turn_results: Vec<TurnResult> = []
+    let all_events: Vec<badk_core.Event> = []
+    let last_turn: Option<TurnResult> = .None
+
+    for turn in eval_case.conversation {
+        let (actual_response, actual_tool_calls, events) = execute_turn(eval_case, turn)?
+        for ev in events { all_events.push(ev.clone()) }
+        let actual_vision: Option<VisionAnswer> = match turn.expected_vision {
+            .Some(_) => vision_answer_from_events(events.view_of(), actual_response.clone())
+            .None => .None
+        }
+        let expected_response = turn.final_response.clone().map { move fr => fr.get_text() }
+        let expected_tool_calls = match turn.intermediate_data {
+            .Some(id) => id.tool_uses
+            .None => []
+        }
+        let tr = TurnResult {
+            invocation_id: turn.invocation_id.clone()
+            actual_response
+            expected_response
+            actual_tool_calls
+            expected_tool_calls
+            actual_vision
+            scores: Map.new()
+        }
+        let (tscores, tfailures) = me.score_turn(turn, tr)?
+        tscores.for_each { k, v =>
+            let ps = score_sums.lookup(k) ?? 0.0
+            let pc = score_cnts.lookup(k) ?? 0
+            score_sums.insert(k.clone(), ps + v)
+            score_cnts.insert(k.clone(), pc + 1)
+        }
+        tr.scores = tscores
+        for f in tfailures { all_failures.push(f.clone()) }
+        if me.config.collect_turn_details {
+            turn_results.push(tr.clone())
+        }
+        last_turn = .Some(tr)
+    }
+
+    let all_scores: Map<str, f64> = Map.new()
+    score_sums.for_each { k, s =>
+        let c = score_cnts.lookup(k) ?? 1
+        all_scores.insert(k.clone(), s / c.to_f64())
+    }
+
+    let end_ms = EvalClock.now_ms()
+    let duration_ms = if end_ms >= start_ms { (end_ms - start_ms).to_u64() } else { 0 }
+
+    let cost_metrics = me.cost_tracker.clone().map { move ct => ct.extract_metrics(all_events.view_of(), duration_ms) }
+    let trace_analysis = me.trace_analyzer.map { move ta => ta.analyze(all_events.view_of()) }
+
+    // Budget assertions (latency, tokens, cost)
+    if me.config.criteria.budget is .Some(bud) {
+        if bud.max_latency_ms is .Some(max_lat) {
+            let score = if duration_ms <= max_lat { 1.0 } else { 0.0 }
+            all_scores.insert("budget_latency", score)
+            if duration_ms > max_lat {
+                all_failures.push(
+                    Failure.new(
+                        "budget_latency"
+                        badk_core.JsonValue.from_u64(max_lat)
+                        badk_core.JsonValue.from_u64(duration_ms)
+                        0.0
+                        1.0
+                    ).with_details("latency ${duration_ms}ms exceeded max ${max_lat}ms")
+                )
+            }
+        }
+        if bud.max_total_tokens is .Some(max_tok) {
+            let used_tok = match cost_metrics {
+                .Some(cm) => cm.total_tokens
+                .None => CostTracker.new().extract_metrics(all_events.view_of(), duration_ms).total_tokens
+            }
+            let score = if used_tok <= max_tok { 1.0 } else { 0.0 }
+            all_scores.insert("budget_tokens", score)
+            if used_tok > max_tok {
+                all_failures.push(
+                    Failure.new(
+                        "budget_tokens"
+                        badk_core.JsonValue.from_u64(max_tok)
+                        badk_core.JsonValue.from_u64(used_tok)
+                        0.0
+                        1.0
+                    ).with_details("tokens ${used_tok} exceeded max ${max_tok}")
+                )
+            }
+        }
+        if bud.max_cost_usd is .Some(max_usd) {
+            let actual_usd = match cost_metrics {
+                .Some(cm) => cm.cost_usd ?? 0.0
+                .None => 0.0
+            }
+            let score = if actual_usd <= max_usd { 1.0 } else { 0.0 }
+            all_scores.insert("budget_cost", score)
+            if actual_usd > max_usd {
+                all_failures.push(
+                    Failure.new(
+                        "budget_cost"
+                        badk_core.JsonValue.from_f64(max_usd)
+                        badk_core.JsonValue.from_f64(actual_usd)
+                        0.0
+                        1.0
+                    ).with_details("cost exceeded max ${max_usd}")
+                )
+            }
+        }
+    }
+
+    // Structured judge on final turn
+    let verdicts: Vec<StructuredVerdict> = []
+    if me.structured_judge is .Some(sjudge) {
+        if last_turn is .Some(lt) {
+            if lt.expected_response is .Some(expected) {
+                match lt.actual_response {
+                    .Some(actual) => {
+                        let vres = try sjudge.judge(expected, actual, "overall_quality")
+                        match vres {
+                            .Ok(vd) => {
+                                all_scores.insert("structured_judge", vd.score)
+                                if vd.verdict == .Fail {
+                                    all_failures.push(
+                                        Failure.new(
+                                            "structured_judge"
+                                            badk_core.JsonValue.from_str(expected)
+                                            badk_core.JsonValue.from_str(actual)
+                                            vd.score
+                                            1.0
+                                        ).with_details("Structured judge returned a fail verdict: ${vd.reasoning}")
+                                    )
+                                }
+                                verdicts.push(move vd)
+                            }
+                            .Err(e) => {
+                                if e.is_refusal() { fail e }
+                                all_scores.insert("structured_judge", 0.0)
+                                all_failures.push(
+                                    Failure.new(
+                                        "structured_judge"
+                                        badk_core.JsonValue.from_str(expected)
+                                        badk_core.JsonValue.from_str(actual)
+                                        0.0
+                                        1.0
+                                    ).with_details("Structured judge error: ${e.message_str()}")
+                                )
+                                verdicts.push(StructuredVerdict {
+                                    score: 0.0
+                                    reasoning: "Judge error: ${e.message_str()}"
+                                    verdict: .Fail
+                                })
+                            }
+                        }
+                    }
+                    .None => {
+                        all_scores.insert("structured_judge", 0.0)
+                        all_failures.push(unjudged_failure("structured_judge", 1.0, NO_RESPONSE_MSG))
+                    }
+                }
+            }
+        }
+    }
+
+    if all_scores.len() == 0 && all_failures.is_empty() {
+        all_failures.push(unjudged_failure(
+            "not_evaluated"
+            0.0
+            "no configured criterion applied to this case, so it was not evaluated; give its turns the expected responses or tool calls the criteria compare against"
+        ))
+    }
+
+    let result = if all_failures.is_empty() {
+        EvaluationResult.passed(eval_case.eval_id, move all_scores, duration_ms)
+    } else {
+        EvaluationResult.failed(eval_case.eval_id, move all_scores, move all_failures, duration_ms)
+    }
+    if me.config.collect_turn_details {
+        result = result.with_turn_results(move turn_results)
+    }
+    result.cost_metrics = cost_metrics
+    result.trace_analysis = trace_analysis
+    result.verdicts = verdicts
+    result
+}
+
+/// Evaluates a `TestFile` once using `execute_turn`.
+pub fn Evaluator.evaluate_test_file_with(
+    me: Evaluator,
+    test_file: TestFile,
+    execute_turn: (ConversationCase, Turn) -> Result<(Option<str>, Vec<ToolUse>, Vec<badk_core.Event>), EvalError>,
+) -> EvaluationReport needs { badk_core.LlmService, EvalClock } fails { EvalError } {
+    if test_file.eval_cases.is_empty() {
+        fail .ConfigError { message: "test file '${test_file.eval_set_id}' has no eval cases; add at least one case to evaluate" }
+    }
+    me.check_criteria()?
+    me.run_test_file_with(test_file, me.config.continue_on_failure, execute_turn)?
+}
+
+priv fn Evaluator.run_test_file_with(
+    me: Evaluator,
+    test_file: TestFile,
+    continue_on_failure: bool,
+    execute_turn: (ConversationCase, Turn) -> Result<(Option<str>, Vec<ToolUse>, Vec<badk_core.Event>), EvalError>,
+) -> EvaluationReport needs { badk_core.LlmService, EvalClock } fails { EvalError } {
+    let started_ms = EvalClock.now_ms()
+    let run_id = "${test_file.eval_set_id}_${started_ms}"
+    let results: Vec<EvaluationResult> = []
+    for eval_case in test_file.eval_cases {
+        let res = try me.evaluate_case_with(eval_case, execute_turn)
+        match res {
+            .Ok(r) => {
+                let passed = r.passed
+                results.push(move r)
+                if !passed && !continue_on_failure { break }
+            }
+            .Err(e) => {
+                if e.is_refusal() { fail e }
+                results.push(EvaluationResult.failed(
+                    eval_case.eval_id
+                    Map.new()
+                    [Failure.new("execution", badk_core.JsonValue.null(), badk_core.JsonValue.from_str(e.message_str()), 0.0, 1.0)]
+                    0
+                ))
+                if !continue_on_failure { break }
+            }
+        }
+    }
+    let completed_ms = EvalClock.now_ms()
+    EvaluationReport.new(run_id, move results, started_ms, completed_ms)
+}
+
+/// Runs `test_file` `multi_cfg.num_runs` times and returns a `MultiRunReport` with pass rates,
+/// score statistics, flakiness, and refusal stop recording.
+pub fn Evaluator.evaluate_test_file_runs_with(
+    me: Evaluator,
+    test_file: TestFile,
+    multi_cfg: MultiRunConfig,
+    execute_turn: (ConversationCase, Turn) -> Result<(Option<str>, Vec<ToolUse>, Vec<badk_core.Event>), EvalError>,
+) -> MultiRunReport needs { badk_core.LlmService, EvalClock } fails { EvalError } {
+    if test_file.eval_cases.is_empty() {
+        fail .ConfigError { message: "test file '${test_file.eval_set_id}' has no eval cases; add at least one case to evaluate" }
+    }
+    me.check_criteria()?
+    let runs: Vec<EvaluationReport> = Vec.with_capacity(multi_cfg.num_runs)
+    let stopped: Option<str> = .None
+    let run_idx: u64 = 0
+    while run_idx < multi_cfg.num_runs {
+        let res = try me.run_test_file_with(test_file, true, execute_turn)
+        match res {
+            .Ok(rep) => runs.push(move rep)
+            .Err(e) => {
+                if e.is_refusal() {
+                    stopped = .Some("run ${run_idx + 1} of ${multi_cfg.num_runs}: ${e.message_str()}")
+                    break
+                } else {
+                    fail e
+                }
+            }
+        }
+        run_idx += 1
+    }
+    let report = MultiRunReport.from_runs(test_file.eval_set_id, multi_cfg.num_runs, multi_cfg.min_pass_rate, move runs)
+    match stopped {
+        .Some(reason) => report.with_stopped(reason)
+        .None => report
+    }
+}
+
+/// Evaluates a `.test.json` file loaded via `EvalFs`.
+pub fn Evaluator.evaluate_file_with(
+    me: Evaluator,
+    path: view str,
+    execute_turn: (ConversationCase, Turn) -> Result<(Option<str>, Vec<ToolUse>, Vec<badk_core.Event>), EvalError>,
+) -> EvaluationReport needs { badk_core.LlmService, EvalFs, EvalClock } fails { EvalError } {
+    let tf = TestFile.load(path)?
+    me.evaluate_test_file_with(tf, execute_turn)?
+}
+
+/// Evaluates all `*.test.json` files inside `dir` via `EvalFs`.
+pub fn Evaluator.evaluate_directory_with(
+    me: Evaluator,
+    dir: view str,
+    execute_turn: (ConversationCase, Turn) -> Result<(Option<str>, Vec<ToolUse>, Vec<badk_core.Event>), EvalError>,
+) -> Vec<EvaluationReport> needs { badk_core.LlmService, EvalFs, EvalClock } fails { EvalError } {
+    let entries = EvalFs.list_dir(dir.to_owned())?
+    let reports: Vec<EvaluationReport> = []
+    for entry in entries {
+        if entry.ends_with(".test.json") {
+            let full = join_eval_path(dir, entry)
+            let rep = me.evaluate_file_with(full, execute_turn)?
+            reports.push(move rep)
+        }
+    }
+    if reports.is_empty() {
+        fail .ConfigError { message: "no *.test.json files in ${dir}" }
+    }
+    reports
+}
+
+/// Evaluates `cases` with validated `concurrency >= 1` and returns per-case results in input order.
+pub fn Evaluator.evaluate_cases_batch_with(
+    me: Evaluator,
+    cases: [ConversationCase],
+    concurrency: u64,
+    execute_turn: (ConversationCase, Turn) -> Result<(Option<str>, Vec<ToolUse>, Vec<badk_core.Event>), EvalError>,
+) -> Vec<Result<EvaluationResult, EvalError>> needs { badk_core.LlmService, EvalClock } fails { EvalError } {
+    if concurrency == 0 {
+        fail .ConfigError { message: "concurrency must be at least 1" }
+    }
+    if cases.len == 0 {
+        fail .ConfigError { message: "no eval cases to evaluate; pass at least one case" }
+    }
+    let out: Vec<Result<EvaluationResult, EvalError>> = Vec.with_capacity(cases.len)
+    let i: u64 = 0
+    while i < cases.len {
+        let r = try me.evaluate_case_with(cases[i], execute_turn)
+        out.push(move r)
+        i += 1
+    }
+    out
+}
+
+/// Evaluates a custom user hook `(ConversationCase, EvaluationResult) -> (str, f64, f64)` and
+/// attaches its score and optional failure to `result`.
+pub fn apply_custom_evaluator_hook(
+    move result: EvaluationResult,
+    eval_case: ConversationCase,
+    hook: (ConversationCase, EvaluationResult) -> (str, f64, f64),
+) -> EvaluationResult {
+    let (name, score, threshold) = hook(eval_case, result)
+    result.scores.insert(name.clone(), score)
+    if score < threshold {
+        result.failures.push(
+            Failure.new(name, badk_core.JsonValue.from_f64(threshold), badk_core.JsonValue.from_f64(score), score, threshold)
+                .with_details("custom evaluator score below threshold")
+        )
+        result.passed = false
+    }
+    result
+}
+
+/// Runs a multi-turn conversation between a `UserSimulator` and an agent reply callback.
+pub fn Evaluator.evaluate_multi_turn_with(
+    me: Evaluator,
+    simulator: UserSimulator,
+    num_turns: u64,
+    agent_reply: ([badk_core.Content], badk_core.Content) -> Result<Option<str>, EvalError>,
+) -> Vec<badk_core.Content> needs { badk_core.LlmService } fails { EvalError } {
+    let _ = me
+    let history: Vec<badk_core.Content> = []
+    let turn_idx: u64 = 0
+    while turn_idx < num_turns {
+        let user_msg = simulator.generate_message(history.view_of())?
+        history.push(user_msg.clone())
+        if agent_reply(history.view_of(), user_msg)? is .Some(reply_text) {
+            history.push(badk_core.Content.with_text(.Model, reply_text))
+        }
+        turn_idx += 1
+    }
+    history
+}

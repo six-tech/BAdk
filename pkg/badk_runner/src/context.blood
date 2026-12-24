@@ -1,0 +1,1253 @@
+/// `MutableSession` and `InvocationContext` for runner invocations.
+///
+/// Mirrors `adk-runner/src/context.rs`:
+/// - `MutableSession` moves events out of an owned `SessionSnapshot` without copying,
+///   maintains live state deltas (including `temp:` keys during an invocation), validates
+///   state keys, and projects history per agent and per branch (compaction boundary,
+///   provider-origin marking, thinking stripping after non-native compaction, branch &
+///   tool-branch isolation, long-running call rearrangement, held-call superseding, and
+///   orphan/interrupted tool-call normalization).
+/// - `InvocationContext` carries typed `ExecutionIdentity`, authenticated `RequestContext`
+///   override, `is_authenticated()`, `request_metadata()` precedence, `acting_context()`,
+///   orchestration root tracking, cancellation, and `SecretService` delegation.
+namespace badk_runner
+
+/// Provider metadata key marking native compaction events that preserve thinking blocks.
+pub const COMPACTION_KEEPS_THINKING_KEY: str = "keeps_thinking"
+
+/// Shareable service seam for runtime secret retrieval (`InvocationContext.get_secret`).
+pub shareable service SecretService {
+    fn get_secret_for(request: SecretRequest) -> str fails { badk_core.AdkError }
+}
+
+/// Request descriptor for `SecretService`.
+@derive(Eq)
+pub struct SecretRequest {
+    pub name: str
+    pub app_name: Option<str>
+    pub user_id: Option<str>
+    pub session_id: Option<str>
+    pub invocation_id: Option<str>
+}
+
+/// Constructs a `SecretRequest` for `name`.
+pub fn SecretRequest.new(name: view str) -> SecretRequest {
+    SecretRequest {
+        name: name.to_owned()
+        app_name: .None
+        user_id: .None
+        session_id: .None
+        invocation_id: .None
+    }
+}
+
+/// Attaches session identity fields to a `SecretRequest`.
+pub fn SecretRequest.with_identity(
+    move me: SecretRequest,
+    app_name: view str,
+    user_id: view str,
+    session_id: view str,
+) -> SecretRequest {
+    me.app_name = .Some(app_name.to_owned())
+    me.user_id = .Some(user_id.to_owned())
+    me.session_id = .Some(session_id.to_owned())
+    me
+}
+
+/// Attaches an invocation id to a `SecretRequest`.
+pub fn SecretRequest.with_invocation_id(move me: SecretRequest, invocation_id: view str) -> SecretRequest {
+    me.invocation_id = .Some(invocation_id.to_owned())
+    me
+}
+
+/// Default `SecretService` layer returning `NotFound` when no secret backend is provided.
+pub layer NoSecretService: SecretService {
+    fn get_secret_for(request: SecretRequest) -> str fails { badk_core.AdkError } {
+        fail badk_core.AdkError.new(.Agent, .NotFound, "secret.not_found", "secret '${request.name}' not found")
+    }
+}
+
+/// How history projection renders events authored by other agents.
+@derive(Copy, Eq)
+priv enum OtherAgentsMode {
+    Exclude
+    AsContext
+    AsOwnTurns
+}
+
+@derive(Eq)
+priv struct HistoryContentEntry {
+    priv content: badk_core.Content
+    priv invocation_id: Option<str>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PartLoc {
+    priv content_idx: u64
+    priv part_idx: u64
+}
+
+@derive(Eq)
+priv struct PendingCallEntry {
+    priv loc: PartLoc
+    priv id: Option<str>
+    priv name: str
+    priv user_turn: u64
+    priv invocation_id: Option<str>
+}
+
+@derive(Eq)
+priv struct HeldAnswerEntry {
+    priv loc: PartLoc
+    priv id: Option<str>
+    priv name: str
+}
+
+@derive(Eq)
+priv struct RelocatedResponse {
+    priv call_part_idx: u64
+    priv role: badk_core.Role
+    priv source_loc: PartLoc
+    priv part: badk_core.Part
+}
+
+priv fn is_confirmation_pending_val(v: badk_core.JsonValue) -> bool {
+    match v.get_cloned("status") {
+        .Some(sv) => (sv.as_str() ?? "") == "confirmation_pending"
+        .None => false
+    }
+}
+
+priv fn is_native_compaction_content(c: badk_core.Content) -> bool {
+    for p in c.parts {
+        if badk_core.is_native(p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn long_running_call_ids(events: [badk_core.Event]) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < events.len {
+        let ev = events[i]
+        if !ev.long_running_tool_ids.is_empty() {
+            if ev.llm_response.content is .Some(c) {
+                for p in c.parts {
+                    if p is .FunctionCall { name, id: .Some(cid), .. } {
+                        let listed = false
+                        for lid in ev.long_running_tool_ids {
+                            if lid == cid || lid == name {
+                                listed = true
+                            }
+                        }
+                        if listed {
+                            let _ = ids.insert(cid.clone())
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    ids
+}
+
+/// Rearranges a history whose newest turn answers long-running calls after intervening turns
+/// so the history ends on the call turn followed by one response per call (newest winning).
+priv fn answer_resumed_calls(
+    move history: Vec<HistoryContentEntry>,
+    long_running: Set<str>,
+) -> Vec<HistoryContentEntry> {
+    if history.is_empty() {
+        return history
+    }
+    let newest = history.len() - 1
+    let answered: Set<str> = Set.new()
+    for p in history[newest].content.parts {
+        match p {
+            .FunctionResponse { id: .Some(cid), .. } => {
+                let _ = answered.insert(cid.clone())
+            }
+            _ => return history
+        }
+    }
+    if answered.is_empty() {
+        return history
+    }
+    for aid in answered.items_view() {
+        if !long_running.contains(aid) {
+            return history
+        }
+    }
+
+    // Find latest turn before `newest` containing a matching FunctionCall.
+    let call_turn_opt: Option<u64> = .None
+    let scan = newest
+    while scan > 0 {
+        scan -= 1
+        let found = false
+        for p in history[scan].content.parts {
+            if p is .FunctionCall { id: .Some(cid), .. } {
+                if answered.contains(cid) {
+                    found = true
+                }
+            }
+        }
+        if found {
+            call_turn_opt = .Some(scan)
+            break
+        }
+    }
+    let call_turn = match call_turn_opt {
+        .Some(idx) => idx
+        .None => return history
+    }
+
+    let call_ids: Vec<str> = []
+    for p in history[call_turn].content.parts {
+        if p is .FunctionCall { id: .Some(cid), .. } {
+            call_ids.push(cid.clone())
+        }
+    }
+    for aid in answered.items_view() {
+        if !call_ids.contains(aid) {
+            return history
+        }
+    }
+
+    // Check whether the conversation moved on between `call_turn` and `newest`.
+    let moved_on = false
+    let mid = call_turn + 1
+    while mid < newest {
+        for p in history[mid].content.parts {
+            match p {
+                .FunctionResponse { id: .Some(cid), .. } => {
+                    if answered.contains(cid) || !call_ids.contains(cid) {
+                        moved_on = true
+                    }
+                }
+                _ => {
+                    moved_on = true
+                }
+            }
+        }
+        mid += 1
+    }
+    if !moved_on {
+        return history
+    }
+
+    // Collect one newest response per call in the call turn's order.
+    let responses: Vec<Option<badk_core.Part>> = Vec.with_capacity(call_ids.len())
+    let ri: u64 = 0
+    while ri < call_ids.len() {
+        responses.push(.None)
+        ri += 1
+    }
+    let k = call_turn + 1
+    while k <= newest {
+        for p in history[k].content.parts {
+            if p is .FunctionResponse { id: .Some(cid), .. } {
+                let ci: u64 = 0
+                while ci < call_ids.len() {
+                    if call_ids[ci] == cid {
+                        responses[ci] = .Some(p.clone())
+                    }
+                    ci += 1
+                }
+            }
+        }
+        k += 1
+    }
+
+    let answer_inv = history[newest].invocation_id.clone()
+    let kept: Vec<HistoryContentEntry> = Vec.with_capacity(call_turn + 2)
+    let j: u64 = 0
+    while j <= call_turn {
+        kept.push(history[j].clone())
+        j += 1
+    }
+    let resp_parts: Vec<badk_core.Part> = []
+    for opt_p in responses {
+        if opt_p is .Some(part) {
+            resp_parts.push(part.clone())
+        }
+    }
+    kept.push(HistoryContentEntry {
+        content: badk_core.Content { role: .Tool, parts: resp_parts }
+        invocation_id: answer_inv
+    })
+    kept
+}
+
+/// Normalizes persisted conversation history for model consumption without mutating stored events:
+/// pairs out-of-order responses, supersedes held/pending answers in place, drops orphaned
+/// responses, and omits unmatched calls from earlier user turns.
+priv fn close_interrupted_tool_calls(move history: Vec<HistoryContentEntry>) -> Vec<badk_core.Content> {
+    let pending: Vec<PendingCallEntry> = []
+    let removed_parts: Set<PartLoc> = Set.new()
+    let responses_after: Map<u64, Vec<RelocatedResponse>> = Map.new()
+    let held_answers: Vec<HeldAnswerEntry> = []
+    let superseded: Map<PartLoc, badk_core.Part> = Map.new()
+    let user_turn: u64 = 0
+
+    let cidx: u64 = 0
+    while cidx < history.len() {
+        let entry = history[cidx]
+        let pidx: u64 = 0
+        while pidx < entry.content.parts.len() {
+            let part = entry.content.parts[pidx]
+            match part {
+                .FunctionCall { name, id, .. } => {
+                    pending.push(PendingCallEntry {
+                        loc: PartLoc { content_idx: cidx, part_idx: pidx }
+                        id: id.clone()
+                        name: name.clone()
+                        user_turn
+                        invocation_id: entry.invocation_id.clone()
+                    })
+                }
+                .FunctionResponse { function_response, id, .. } => {
+                    let match_idx: Option<u64> = match id {
+                        .Some(rid) => {
+                            let found: Option<u64> = .None
+                            let pi: u64 = 0
+                            while pi < pending.len() {
+                                if pending[pi].id == .Some(rid.clone()) {
+                                    found = .Some(pi)
+                                    break
+                                }
+                                pi += 1
+                            }
+                            found
+                        }
+                        .None => {
+                            let found: Option<u64> = .None
+                            let pi: u64 = 0
+                            while pi < pending.len() {
+                                if pending[pi].name == function_response.name
+                                    && entry.invocation_id.is_some()
+                                    && pending[pi].invocation_id == entry.invocation_id
+                                {
+                                    found = .Some(pi)
+                                    break
+                                }
+                                pi += 1
+                            }
+                            if found.is_none() {
+                                let matches: Vec<u64> = []
+                                let qi: u64 = 0
+                                while qi < pending.len() {
+                                    if pending[qi].name == function_response.name
+                                        && (pending[qi].invocation_id.is_none() || entry.invocation_id.is_none())
+                                    {
+                                        matches.push(qi)
+                                    }
+                                    qi += 1
+                                }
+                                if matches.len() == 1 {
+                                    found = .Some(matches[0])
+                                }
+                            }
+                            found
+                        }
+                    }
+                    let loc = PartLoc { content_idx: cidx, part_idx: pidx }
+                    if match_idx is .Some(midx) {
+                        let call = pending[midx].clone()
+                        // Remove `midx` preserving order.
+                        let next_pending: Vec<PendingCallEntry> = Vec.with_capacity(pending.len() - 1)
+                        let pi: u64 = 0
+                        while pi < pending.len() {
+                            if pi != midx {
+                                next_pending.push(pending[pi].clone())
+                            }
+                            pi += 1
+                        }
+                        pending = next_pending
+
+                        if is_confirmation_pending_val(function_response.response)
+                            || badk_core.PendingToolResult.from_part(part).is_some()
+                        {
+                            held_answers.push(HeldAnswerEntry {
+                                loc
+                                id: id.clone()
+                                name: function_response.name.clone()
+                            })
+                        }
+                        if call.user_turn < user_turn {
+                            let _ = removed_parts.insert(loc)
+                            let ins = call.loc.content_idx
+                            while ins + 1 < history.len() {
+                                let nxt = history[ins + 1].content
+                                if nxt.parts.is_empty() {
+                                    break
+                                }
+                                let all_resp = true
+                                for np in nxt.parts {
+                                    if !np.is_function_response() {
+                                        all_resp = false
+                                    }
+                                }
+                                if !all_resp {
+                                    break
+                                }
+                                ins += 1
+                            }
+                            let bucket = responses_after.remove(ins) ?? []
+                            bucket.push(RelocatedResponse {
+                                call_part_idx: call.loc.part_idx
+                                role: entry.content.role
+                                source_loc: loc
+                                part: part.clone()
+                            })
+                            responses_after.insert(ins, move bucket)
+                        }
+                    } else {
+                        // Check if this response supersedes an earlier held/pending answer.
+                        let held_idx: Option<u64> = .None
+                        let hi = held_answers.len()
+                        while hi > 0 {
+                            hi -= 1
+                            let h = held_answers[hi]
+                            let matches_held = match id {
+                                .Some(rid) => h.id == .Some(rid.clone())
+                                .None => h.id.is_none() && h.name == function_response.name
+                            }
+                            if matches_held {
+                                held_idx = .Some(hi)
+                                break
+                            }
+                        }
+                        if held_idx is .Some(hidx) {
+                            let _ = removed_parts.insert(loc)
+                            superseded.insert(held_answers[hidx].loc, part.clone())
+                            if !is_confirmation_pending_val(function_response.response)
+                                && badk_core.PendingToolResult.from_part(part).is_none()
+                            {
+                                let next_held: Vec<HeldAnswerEntry> = Vec.with_capacity(held_answers.len() - 1)
+                                let k: u64 = 0
+                                while k < held_answers.len() {
+                                    if k != hidx {
+                                        next_held.push(held_answers[k].clone())
+                                    }
+                                    k += 1
+                                }
+                                held_answers = next_held
+                            }
+                        } else {
+                            // Orphaned response whose call is not in retained history.
+                            let _ = removed_parts.insert(loc)
+                        }
+                    }
+                }
+                _ => ()
+            }
+            pidx += 1
+        }
+        if entry.content.role == .User {
+            let has_non_resp = false
+            for p in entry.content.parts {
+                if !p.is_function_response() {
+                    has_non_resp = true
+                }
+            }
+            if has_non_resp {
+                user_turn += 1
+            }
+        }
+        cidx += 1
+    }
+
+    for call in pending {
+        if call.user_turn < user_turn {
+            let _ = removed_parts.insert(call.loc)
+        }
+    }
+
+    let normalized: Vec<badk_core.Content> = Vec.with_capacity(history.len())
+    let idx: u64 = 0
+    while idx < history.len() {
+        let entry = history[idx]
+        let kept_parts: Vec<badk_core.Part> = []
+        let pi: u64 = 0
+        while pi < entry.content.parts.len() {
+            let loc = PartLoc { content_idx: idx, part_idx: pi }
+            if !removed_parts.contains(loc) {
+                match superseded.remove(loc) {
+                    .Some(rep) => kept_parts.push(move rep)
+                    .None => kept_parts.push(entry.content.parts[pi].clone())
+                }
+            }
+            pi += 1
+        }
+        if !kept_parts.is_empty() {
+            normalized.push(badk_core.Content { role: entry.content.role, parts: kept_parts })
+        }
+        if responses_after.remove(idx) is .Some(relocated) {
+            // Sort relocated responses by original `call_part_idx`.
+            relocated.sort_by { a, b =>
+                if a.call_part_idx < b.call_part_idx {
+                    Ordering.Less
+                } else if a.call_part_idx > b.call_part_idx {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            for rr in relocated {
+                let final_part = match superseded.remove(rr.source_loc) {
+                    .Some(rep) => rep
+                    .None => rr.part
+                }
+                normalized.push(badk_core.Content { role: rr.role, parts: [final_part] })
+            }
+        }
+        idx += 1
+    }
+    normalized
+}
+
+/// Mutable in-invocation session view sharing state deltas and events across agents.
+@derive(Eq)
+pub struct MutableSession {
+    pub id: str
+    pub app_name: str
+    pub user_id: str
+    priv state: Map<str, badk_core.JsonValue>
+    priv events: Vec<badk_core.Event>
+}
+
+/// Constructs a `MutableSession` by moving events out of an owned `SessionSnapshot` without copying.
+pub fn MutableSession.new(move snapshot: badk_session.SessionSnapshot) -> MutableSession {
+    let id = snapshot.id()
+    let app_name = snapshot.app_name()
+    let user_id = snapshot.user_id()
+    let state = snapshot.state_all()
+    let events = snapshot.take_events()
+    MutableSession { id, app_name, user_id, state, events }
+}
+
+/// Constructs a `MutableSession` directly from identity fields, state map, and events.
+pub fn MutableSession.from_parts(
+    id: view str,
+    app_name: view str,
+    user_id: view str,
+    move state: Map<str, badk_core.JsonValue>,
+    move events: Vec<badk_core.Event>,
+) -> MutableSession {
+    MutableSession {
+        id: id.to_owned()
+        app_name: app_name.to_owned()
+        user_id: user_id.to_owned()
+        state
+        events
+    }
+}
+
+/// Applies every entry in `delta` (including `temp:` keys) to the in-invocation mutable state.
+pub fn MutableSession.apply_state_delta(
+    mut me: MutableSession,
+    delta: Map<str, badk_core.JsonValue>,
+) {
+    if delta.is_empty() {
+        return
+    }
+    for k in delta.keys_view() {
+        if delta.get_cloned(k) is .Some(v) {
+            me.state.insert(k.clone(), move v)
+        }
+    }
+}
+
+/// Appends an event to the session's live event list.
+pub fn MutableSession.append_event(mut me: MutableSession, move event: badk_core.Event) {
+    me.events.push(move event)
+}
+
+/// Returns a cloned snapshot of all events currently in the session.
+pub fn MutableSession.events_snapshot(me: MutableSession) -> Vec<badk_core.Event> {
+    me.events.clone()
+}
+
+/// Borrows the session events slice without cloning.
+pub fn MutableSession.events_view(me: MutableSession) -> [badk_core.Event] {
+    me.events.view_of()
+}
+
+/// Replaces all events (used by intra-invocation compaction and unscreened-message filtering).
+pub fn MutableSession.replace_events(mut me: MutableSession, move new_events: Vec<badk_core.Event>) {
+    me.events = new_events
+}
+
+/// Returns the number of accumulated events without cloning.
+pub fn MutableSession.events_len(me: MutableSession) -> u64 {
+    me.events.len()
+}
+
+/// Reads a state value by key.
+pub fn MutableSession.state_get(me: MutableSession, key: view str) -> Option<badk_core.JsonValue> {
+    me.state.get_cloned(key)
+}
+
+/// Sets a state value if `key` passes `badk_core.validate_state_key`, ignoring invalid keys.
+pub fn MutableSession.state_set(
+    mut me: MutableSession,
+    key: view str,
+    move value: badk_core.JsonValue,
+) {
+    let valid = try {
+        let _ = badk_core.validate_state_key(key)?
+        true
+    } catch {
+        badk_core.StateKeyError { .. } => false
+    }
+    if valid {
+        me.state.insert(key.to_owned(), move value)
+    }
+}
+
+/// Returns a cloned copy of the session state map.
+pub fn MutableSession.state_all(me: MutableSession) -> Map<str, badk_core.JsonValue> {
+    me.state.clone()
+}
+
+/// Returns true because `MutableSession` records invocation events live.
+pub fn MutableSession.records_invocation_events(me: MutableSession) -> bool {
+    let _ = me
+    true
+}
+
+/// Projects unscoped conversation history (all events as own turns).
+pub fn MutableSession.conversation_history(me: MutableSession) -> Vec<badk_core.Content> {
+    me.project_history(.None, .AsOwnTurns, "")
+}
+
+/// Projects conversation history filtered for `agent_name` (excluding other agents' turns).
+pub fn MutableSession.conversation_history_for_agent(
+    me: MutableSession,
+    agent_name: view str,
+) -> Vec<badk_core.Content> {
+    me.project_history(.Some(agent_name.to_owned()), .Exclude, "")
+}
+
+/// Projects conversation history scoped to optional `agent_name` and `branch`.
+pub fn MutableSession.conversation_history_scoped(
+    me: MutableSession,
+    agent_name: Option<str>,
+    branch: view str,
+) -> Vec<badk_core.Content> {
+    match agent_name {
+        .Some(name) => me.project_history(.Some(name.clone()), .Exclude, branch)
+        .None => me.project_history(.None, .AsOwnTurns, branch)
+    }
+}
+
+/// Projects conversation history for `agent_name` on `branch`, rendering other agents' turns as context.
+pub fn MutableSession.conversation_history_with_context(
+    me: MutableSession,
+    agent_name: view str,
+    branch: view str,
+) -> Vec<badk_core.Content> {
+    me.project_history(.Some(agent_name.to_owned()), .AsContext, branch)
+}
+
+priv fn MutableSession.project_history(
+    me: MutableSession,
+    agent_name: Option<str>,
+    others: OtherAgentsMode,
+    branch: view str,
+) -> Vec<badk_core.Content> {
+    let events = me.events.view_of()
+    let history: Vec<HistoryContentEntry> = []
+    let call_ids = badk_core.function_call_ids(events)
+
+    let compaction_boundary: Option<i64> = .None
+    let compacted_at: Option<i64> = .None
+
+    let rev = events.len
+    while rev > 0 {
+        rev -= 1
+        let ev = events[rev]
+        if ev.actions.compaction is .Some(comp) {
+            let content = comp.compacted_content.clone()
+            let origin: Option<badk_core.ProviderOrigin> = if is_native_compaction_content(content) {
+                badk_core.ProviderOrigin.from_response(ev.llm_response.provider_metadata)
+            } else {
+                .None
+            }
+            if origin.is_some() {
+                badk_core.mark_origin(mut content, origin)
+            } else {
+                badk_core.strip_native(mut content)
+            }
+            let keeps_thinking = if origin.is_some() {
+                match ev.llm_response.provider_metadata {
+                    .Some(pm) => match pm.get_cloned(COMPACTION_KEEPS_THINKING_KEY) {
+                        .Some(kv) => kv.as_bool() ?? false
+                        .None => false
+                    }
+                    .None => false
+                }
+            } else {
+                false
+            }
+            if !keeps_thinking {
+                compacted_at = .Some(ev.timestamp_ms)
+            }
+            history.push(HistoryContentEntry { content, invocation_id: .None })
+            compaction_boundary = .Some(comp.end_timestamp_ms)
+            break
+        }
+    }
+
+    let i: u64 = 0
+    while i < events.len {
+        let ev = events[i]
+        i += 1
+        if ev.actions.compaction.is_some() {
+            continue
+        }
+        if ev.is_partial() {
+            continue
+        }
+        if ev.actions.tool_confirmation.is_some() {
+            continue
+        }
+        if compaction_boundary is .Some(boundary) {
+            if ev.timestamp_ms <= boundary {
+                continue
+            }
+        }
+        if !badk_core.event_belongs_to_branch(branch, ev.branch) {
+            continue
+        }
+        if badk_core.is_tool_branch_event(branch, ev.branch, call_ids) {
+            continue
+        }
+        let content = match ev.llm_response.content {
+            .Some(c) => c
+            .None => continue
+        }
+        if badk_core.is_system_notice_event(ev) {
+            history.push(HistoryContentEntry {
+                content: content.clone()
+                invocation_id: .Some(ev.invocation_id.clone())
+            })
+            continue
+        }
+        let other_agent = match agent_name {
+            .Some(aname) => ev.author != "user" && ev.author != aname
+            .None => false
+        }
+        let mapped_opt: Option<badk_core.Content> = match others {
+            .Exclude if other_agent => .None
+            .AsContext if other_agent => badk_core.other_agent_context(ev.author, content)
+            _ => {
+                let mapped = content.clone()
+                mapped.role = if ev.author == "user" {
+                    badk_core.Role.User
+                } else if content.role == .Tool {
+                    content.role
+                } else {
+                    badk_core.Role.Model
+                }
+                if compacted_at is .Some(at) {
+                    if ev.timestamp_ms < at {
+                        let kept: Vec<badk_core.Part> = []
+                        for p in mapped.parts {
+                            if !p.is_thinking() {
+                                kept.push(p.clone())
+                            }
+                        }
+                        if kept.is_empty() {
+                            mapped.parts = []
+                        } else {
+                            mapped.parts = kept
+                        }
+                    }
+                }
+                if mapped.parts.is_empty() {
+                    .None
+                } else {
+                    if mapped.role == .Model {
+                        let origin = badk_core.ProviderOrigin.from_response(ev.llm_response.provider_metadata)
+                        badk_core.mark_origin(mut mapped, origin)
+                    } else {
+                        badk_core.strip_native(mut mapped)
+                    }
+                    .Some(move mapped)
+                }
+            }
+        }
+        if mapped_opt is .Some(mapped_c) {
+            history.push(HistoryContentEntry {
+                content: mapped_c
+                invocation_id: .Some(ev.invocation_id.clone())
+            })
+        }
+    }
+
+    let long_running = long_running_call_ids(events)
+    close_interrupted_tool_calls(answer_resumed_calls(move history, long_running))
+}
+
+/// Returns unresolved confirmation-held tool calls for `agent_name` on `branch`.
+pub fn MutableSession.held_tool_calls(
+    me: MutableSession,
+    agent_name: view str,
+    branch: view str,
+) -> Vec<badk_core.ToolConfirmationRequest> {
+    let out: Vec<badk_core.ToolConfirmationRequest> = []
+    let resolved: Set<str> = Set.new()
+    for ev in me.events {
+        if !badk_core.event_belongs_to_branch(branch, ev.branch) {
+            continue
+        }
+        if ev.llm_response.content is .Some(c) {
+            for p in c.parts {
+                if p is .FunctionResponse { function_response, id: .Some(cid), .. } {
+                    if !is_confirmation_pending_val(function_response.response) {
+                        let _ = resolved.insert(cid.clone())
+                    }
+                }
+            }
+        }
+    }
+    for ev in me.events {
+        if ev.author != agent_name {
+            continue
+        }
+        if !badk_core.event_belongs_to_branch(branch, ev.branch) {
+            continue
+        }
+        if ev.actions.tool_confirmation is .Some(req) {
+            let keep = match req.function_call_id {
+                .Some(fcid) => !resolved.contains(fcid)
+                .None => true
+            }
+            if keep {
+                out.push(req.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Returns workflow resume positions recorded on `branch` for `workflow`.
+pub fn MutableSession.workflow_resume_positions(
+    me: MutableSession,
+    workflow: view str,
+    branch: view str,
+) -> Vec<badk_core.WorkflowPosition> {
+    let out: Vec<badk_core.WorkflowPosition> = []
+    for ev in me.events {
+        if !badk_core.event_belongs_to_branch(branch, ev.branch) {
+            continue
+        }
+        if ev.actions.workflow_positions.get_cloned(workflow) is .Some(pos) {
+            out.push(move pos)
+        }
+    }
+    out
+}
+
+/// Per-invocation runtime configuration carried inside `InvocationContext` and `Runner`.
+pub struct InvocationRunConfig {
+    pub streaming: bool
+    pub history_max_events: Option<u64>
+    pub max_transfer_depth: Option<u32>
+    pub acting: badk_core.ActingConfig
+    pub budget: Option<badk_core.RunBudget>
+    pub budget_tracker: Option<badk_core.BudgetTracker>
+    pub durable_run_id: Option<str>
+    pub egress_policy: Option<badk_core.EgressPolicy>
+    pub tool_policy: Option<badk_core.StrictestPolicy>
+    pub governance: Vec<badk_core.GovernanceControl>
+    pub action_ledger: Option<badk_core.InMemoryActionLedger>
+    pub approval_store: Option<badk_core.InMemoryApprovalStore>
+    pub audit: Option<badk_core.AuditTrail>
+    pub request_context: Option<badk_core.RequestContext>
+    pub request_metadata: Map<str, str>
+    pub consent_gate: Option<badk_core.ConsentGate>
+    pub llm_spend_estimate: Option<badk_core.LlmSpendEstimate>
+    pub cached_content: Option<str>
+    pub transfer_targets: Vec<str>
+    pub parent_agent: Option<str>
+    pub transfer_target_descriptions: Map<str, str>
+    pub intra_compaction: Option<badk_core.IntraCompactionConfig>
+}
+
+impl Eq for InvocationRunConfig {
+    fn eq(a: InvocationRunConfig, b: InvocationRunConfig) -> bool {
+        let tp_eq = match (a.tool_policy, b.tool_policy) {
+            (.Some(pa), .Some(pb)) => pa.policy_ref() == pb.policy_ref() && pa.len() == pb.len()
+            (.None, .None) => true
+            _ => false
+        }
+        a.streaming == b.streaming
+            && a.history_max_events == b.history_max_events
+            && a.max_transfer_depth == b.max_transfer_depth
+            && a.acting == b.acting
+            && a.budget == b.budget
+            && a.budget_tracker == b.budget_tracker
+            && a.durable_run_id == b.durable_run_id
+            && a.egress_policy == b.egress_policy
+            && tp_eq
+            && a.governance == b.governance
+            && a.action_ledger == b.action_ledger
+            && a.approval_store == b.approval_store
+            && a.audit == b.audit
+            && a.request_context == b.request_context
+            && a.request_metadata == b.request_metadata
+            && a.consent_gate == b.consent_gate
+            && a.llm_spend_estimate == b.llm_spend_estimate
+            && a.cached_content == b.cached_content
+            && a.transfer_targets == b.transfer_targets
+            && a.parent_agent == b.parent_agent
+            && a.transfer_target_descriptions == b.transfer_target_descriptions
+            && a.intra_compaction == b.intra_compaction
+    }
+}
+
+/// Creates a default `InvocationRunConfig`.
+pub fn InvocationRunConfig.default() -> InvocationRunConfig {
+    InvocationRunConfig {
+        streaming: true
+        history_max_events: .None
+        max_transfer_depth: .None
+        acting: badk_core.ActingConfig.default()
+        budget: .None
+        budget_tracker: .None
+        durable_run_id: .None
+        egress_policy: .None
+        tool_policy: .None
+        governance: []
+        action_ledger: .None
+        approval_store: .None
+        audit: .None
+        request_context: .None
+        request_metadata: Map.new()
+        consent_gate: .None
+        llm_spend_estimate: .None
+        cached_content: .None
+        transfer_targets: []
+        parent_agent: .None
+        transfer_target_descriptions: Map.new()
+        intra_compaction: .None
+    }
+}
+
+/// Checks every attached `GovernanceControl` kill switch on this config.
+pub fn InvocationRunConfig.check_governance(me: InvocationRunConfig) -> () fails { badk_core.AdkError } {
+    for g in me.governance {
+        g.check()?
+    }
+}
+
+/// Returns the `ActingContext` for `agent_name` and `user_id` under this config.
+pub fn InvocationRunConfig.acting_context_for(
+    me: InvocationRunConfig,
+    app_name: view str,
+    agent_name: view str,
+    user_id: view str,
+) -> badk_core.ActingContext {
+    me.acting.acting_context_for(app_name, agent_name, user_id)
+}
+
+/// Runtime context for a single agent invocation.
+pub struct InvocationContext {
+    pub identity: badk_core.ExecutionIdentity
+    pub user_content: badk_core.Content
+    pub run_config: InvocationRunConfig
+    pub session: MutableSession
+    pub request_context: Option<badk_core.RequestContext>
+    pub orchestration_root_invocation_id: str
+    priv ended_flag: bool
+    priv cancelled_flag: bool
+}
+
+priv fn parse_inv_id_adk(raw: view str) -> badk_core.InvocationId fails { badk_core.AdkError } {
+    try {
+        badk_core.InvocationId.from_str(raw)?
+    } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Session, "identity.invalid_invocation_id", "invalid invocation id '${raw}'")
+    }
+}
+
+priv fn parse_user_id_adk(raw: view str) -> badk_core.UserId fails { badk_core.AdkError } {
+    try {
+        badk_core.UserId.from_str(raw)?
+    } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Session, "identity.invalid_user_id", "invalid user id '${raw}'")
+    }
+}
+
+priv fn parse_app_name_adk(raw: view str) -> badk_core.AppName fails { badk_core.AdkError } {
+    try {
+        badk_core.AppName.from_str(raw)?
+    } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Session, "identity.invalid_app_name", "invalid app name '${raw}'")
+    }
+}
+
+priv fn parse_session_id_adk(raw: view str) -> badk_core.SessionId fails { badk_core.AdkError } {
+    try {
+        badk_core.SessionId.from_str(raw)?
+    } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Session, "identity.invalid_session_id", "invalid session id '${raw}'")
+    }
+}
+
+/// Creates a new `InvocationContext` from validated typed identifiers.
+pub fn InvocationContext.new_typed(
+    invocation_id: view str,
+    agent_name: view str,
+    move user_id: badk_core.UserId,
+    move app_name: badk_core.AppName,
+    move session_id: badk_core.SessionId,
+    move user_content: badk_core.Content,
+    move snapshot: badk_session.SessionSnapshot,
+) -> InvocationContext fails { badk_core.AdkError } {
+    let inv = parse_inv_id_adk(invocation_id)?
+    let identity = badk_core.ExecutionIdentity {
+        adk: badk_core.AdkIdentity { app_name, user_id, session_id }
+        invocation_id: inv
+        branch: ""
+        agent_name: agent_name.to_owned()
+    }
+    InvocationContext {
+        identity
+        user_content
+        run_config: InvocationRunConfig.default()
+        session: MutableSession.new(move snapshot)
+        request_context: .None
+        orchestration_root_invocation_id: invocation_id.to_owned()
+        ended_flag: false
+        cancelled_flag: false
+    }
+}
+
+/// Raw string identity descriptor passed to `InvocationContext.new` and `with_mutable_session`.
+@derive(Eq)
+pub struct InvocationSpec {
+    pub invocation_id: str
+    pub agent_name: str
+    pub user_id: str
+    pub app_name: str
+    pub session_id: str
+}
+
+/// Creates a new `InvocationContext` from raw string identifiers in `spec` (validating each one).
+pub fn InvocationContext.new(
+    spec: InvocationSpec,
+    move user_content: badk_core.Content,
+    move snapshot: badk_session.SessionSnapshot,
+) -> InvocationContext fails { badk_core.AdkError } {
+    InvocationContext.new_typed(
+        spec.invocation_id
+        spec.agent_name
+        parse_user_id_adk(spec.user_id)?
+        parse_app_name_adk(spec.app_name)?
+        parse_session_id_adk(spec.session_id)?
+        move user_content
+        move snapshot
+    )?
+}
+
+/// Creates an `InvocationContext` reusing an existing `MutableSession` with typed identifiers.
+pub fn InvocationContext.with_mutable_session_typed(
+    invocation_id: view str,
+    agent_name: view str,
+    move user_id: badk_core.UserId,
+    move app_name: badk_core.AppName,
+    move session_id: badk_core.SessionId,
+    move user_content: badk_core.Content,
+    move session: MutableSession,
+) -> InvocationContext fails { badk_core.AdkError } {
+    let inv = parse_inv_id_adk(invocation_id)?
+    let identity = badk_core.ExecutionIdentity {
+        adk: badk_core.AdkIdentity { app_name, user_id, session_id }
+        invocation_id: inv
+        branch: ""
+        agent_name: agent_name.to_owned()
+    }
+    InvocationContext {
+        identity
+        user_content
+        run_config: InvocationRunConfig.default()
+        session
+        request_context: .None
+        orchestration_root_invocation_id: invocation_id.to_owned()
+        ended_flag: false
+        cancelled_flag: false
+    }
+}
+
+/// Creates an `InvocationContext` reusing an existing `MutableSession` from raw string identifiers.
+pub fn InvocationContext.with_mutable_session(
+    spec: InvocationSpec,
+    move user_content: badk_core.Content,
+    move session: MutableSession,
+) -> InvocationContext fails { badk_core.AdkError } {
+    InvocationContext.with_mutable_session_typed(
+        spec.invocation_id
+        spec.agent_name
+        parse_user_id_adk(spec.user_id)?
+        parse_app_name_adk(spec.app_name)?
+        parse_session_id_adk(spec.session_id)?
+        move user_content
+        move session
+    )?
+}
+
+/// Sets the event branch identifier on this context.
+pub fn InvocationContext.with_branch(move me: InvocationContext, branch: view str) -> InvocationContext {
+    me.identity.branch = branch.to_owned()
+    me
+}
+
+/// Sets the `InvocationRunConfig` on this context.
+pub fn InvocationContext.with_run_config(move me: InvocationContext, move config: InvocationRunConfig) -> InvocationContext {
+    me.run_config = config
+    me
+}
+
+/// Sets the authenticated `RequestContext` override on this context.
+pub fn InvocationContext.with_request_context(move me: InvocationContext, move ctx: badk_core.RequestContext) -> InvocationContext {
+    me.request_context = .Some(ctx)
+    me
+}
+
+/// Sets the cooperative cancellation flag on this context.
+pub fn InvocationContext.with_cancelled(move me: InvocationContext, cancelled: bool) -> InvocationContext {
+    me.cancelled_flag = cancelled
+    me
+}
+
+/// Sets the stable orchestration root invocation ID across handoffs.
+pub fn InvocationContext.with_orchestration_root_invocation_id(
+    move me: InvocationContext,
+    root_inv_id: view str,
+) -> InvocationContext {
+    me.orchestration_root_invocation_id = root_inv_id.to_owned()
+    me
+}
+
+/// Returns a copy of this context with replaced `user_content`.
+pub fn InvocationContext.with_user_content(me: InvocationContext, move content: badk_core.Content) -> InvocationContext {
+    let copy = me.clone()
+    copy.user_content = content
+    copy
+}
+
+/// Returns the invocation ID string.
+pub fn InvocationContext.invocation_id_view(me: InvocationContext) -> view str {
+    me.identity.invocation_id.as_str_view()
+}
+
+/// Returns the agent name.
+pub fn InvocationContext.agent_name_view(me: InvocationContext) -> view str {
+    me.identity.agent_name
+}
+
+/// Returns the effective user ID (`request_context.user_id` overrides session identity when present).
+pub fn InvocationContext.user_id_view(me: InvocationContext) -> view str {
+    match me.request_context {
+        .Some(rc) => rc.user_id
+        .None => me.identity.adk.user_id.as_str_view()
+    }
+}
+
+/// Returns the application name.
+pub fn InvocationContext.app_name_view(me: InvocationContext) -> view str {
+    me.identity.adk.app_name.as_str_view()
+}
+
+/// Returns the session ID.
+pub fn InvocationContext.session_id_view(me: InvocationContext) -> view str {
+    me.identity.adk.session_id.as_str_view()
+}
+
+/// Returns the branch string.
+pub fn InvocationContext.branch_view(me: InvocationContext) -> view str {
+    me.identity.branch
+}
+
+/// Returns the resolved `ActingContext` for this invocation.
+pub fn InvocationContext.acting_context(me: InvocationContext) -> badk_core.ActingContext {
+    me.run_config.acting_context_for(me.app_name_view(), me.agent_name_view(), me.user_id_view())
+}
+
+/// Returns true when `request_context` is present AND subject kind is not `Visitor`.
+pub fn InvocationContext.is_authenticated(me: InvocationContext) -> bool {
+    me.request_context.is_some() && me.run_config.acting.subject_kind != .Visitor
+}
+
+/// Returns the authenticated user scopes (empty when no `RequestContext` is present).
+pub fn InvocationContext.user_scopes(me: InvocationContext) -> Vec<str> {
+    match me.request_context {
+        .Some(rc) => rc.scopes.clone()
+        .None => []
+    }
+}
+
+/// Returns merged request metadata with authenticated `request_context.metadata` taking precedence.
+pub fn InvocationContext.request_metadata(me: InvocationContext) -> Map<str, badk_core.JsonValue> {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    for k in me.run_config.request_metadata.keys_view() {
+        if me.run_config.request_metadata.get_cloned(k) is .Some(v) {
+            out.insert(k.clone(), badk_core.JsonValue.from_str(v))
+        }
+    }
+    if me.request_context is .Some(rc) {
+        for k in rc.metadata.keys_view() {
+            if rc.metadata.get_cloned(k) is .Some(v) {
+                out.insert(k.clone(), badk_core.JsonValue.from_str(v))
+            }
+        }
+    }
+    out
+}
+
+/// Marks this invocation as ended.
+pub fn InvocationContext.end_invocation(mut me: InvocationContext) {
+    me.ended_flag = true
+}
+
+/// Returns true if `end_invocation` was called.
+pub fn InvocationContext.ended(me: InvocationContext) -> bool {
+    me.ended_flag
+}
+
+/// Marks this invocation as cancelled.
+pub fn InvocationContext.cancel(mut me: InvocationContext) {
+    me.cancelled_flag = true
+}
+
+/// Returns true if this invocation has been cancelled.
+pub fn InvocationContext.is_cancelled(me: InvocationContext) -> bool {
+    me.cancelled_flag
+}
+
+/// Retrieves a secret by name via the `SecretService` seam scoped to this invocation's identity.
+pub fn InvocationContext.get_secret(
+    me: InvocationContext,
+    name: view str,
+) -> str needs { SecretService } fails { badk_core.AdkError } {
+    let req = SecretRequest.new(name)
+        .with_identity(me.app_name_view(), me.user_id_view(), me.session_id_view())
+        .with_invocation_id(me.invocation_id_view())
+    SecretService.get_secret_for(req)?
+}
+
+/// Retrieves a secret for a custom `SecretRequest` via the `SecretService` seam.
+pub fn InvocationContext.get_secret_for(
+    me: InvocationContext,
+    move request: SecretRequest,
+) -> str needs { SecretService } fails { badk_core.AdkError } {
+    let _ = me
+    SecretService.get_secret_for(request)?
+}

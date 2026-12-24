@@ -1,0 +1,346 @@
+/// Context compaction strategies (`TruncationCompaction`, `SummarisationCompaction`),
+/// `ContextOverflowError`, `CompactionConfig`, and retry loop (`apply_compaction_with_retry`).
+namespace badk_runner
+
+/// Error code emitted when compaction exhausts retries and context still exceeds budget.
+pub const CONTEXT_OVERFLOW_CODE: str = "runner.context_overflow"
+
+/// Error code emitted when a summarization model fails or stops before finishing its summary.
+pub const SUMMARY_INCOMPLETE_CODE: str = "model.summary_incomplete"
+
+/// Raised when the conversation context still exceeds the model's token budget after compaction.
+@derive(Copy, Eq)
+pub struct ContextOverflowError {
+    pub token_count: u64
+    pub limit: u64
+}
+
+/// Formats `ContextOverflowError` in canonical upstream display form.
+pub fn ContextOverflowError.message(err: ContextOverflowError) -> str {
+    "Context overflow: ${err.token_count} tokens (limit: ${err.limit})"
+}
+
+impl std.Show for ContextOverflowError {
+    fn show(err: ContextOverflowError, mut s: str) {
+        s.push(err.message())
+    }
+}
+
+/// Converts `ContextOverflowError` into a structured `badk_core.AdkError`.
+pub fn ContextOverflowError.to_adk_error(err: ContextOverflowError) -> badk_core.AdkError {
+    badk_core.AdkError.new(
+        .Model,
+        .InvalidInput,
+        CONTEXT_OVERFLOW_CODE,
+        err.message(),
+    )
+}
+
+/// Drops oldest events while preserving event `0` (system prompt) and the last `preserve_recent`
+/// events, moving the cut earlier when needed so no `FunctionResponse` is separated from its call.
+@derive(Copy, Eq)
+pub struct TruncationCompaction {
+    pub preserve_recent: u64
+}
+
+/// Applies truncation compaction to `events`, ignoring `_budget`.
+pub fn TruncationCompaction.compact(
+    s: TruncationCompaction,
+    move events: Vec<badk_core.Event>,
+    _budget: u64,
+) -> Vec<badk_core.Event> {
+    let len = events.len()
+    if len <= s.preserve_recent + 1 {
+        return events
+    }
+    let start = badk_core.balanced_cut(events.view_of(), len - s.preserve_recent)
+    if start <= 1 {
+        return events
+    }
+    let compacted: Vec<badk_core.Event> = Vec.with_capacity(len - start + 1)
+    compacted.push(events[0].clone())
+    let i = start
+    while i < len {
+        compacted.push(events[i].clone())
+        i += 1
+    }
+    compacted
+}
+
+/// Summarizes older events into a single condensed event via `badk_core.LlmService`,
+/// keeping recent events verbatim and preserving call/response pairs.
+@derive(Eq)
+pub struct SummarisationCompaction {
+    pub model_name: str
+    pub turns_to_summarise: u64
+}
+
+/// Constructs a `SummarisationCompaction` targeting `model_name` over `turns_to_summarise` turns.
+pub fn SummarisationCompaction.new(model_name: view str, turns_to_summarise: u64) -> SummarisationCompaction {
+    SummarisationCompaction {
+        model_name: model_name.to_owned()
+        turns_to_summarise
+    }
+}
+
+/// Builds a summarization prompt from a slice of events using `badk_core.render_part_for_summary`.
+/// Partial streaming events are skipped.
+pub fn build_summary_prompt(events: [badk_core.Event]) -> str {
+    let prompt: str = "Summarize the following conversation history into a concise summary that preserves key facts, decisions, and context. Be brief but complete.\n\n"
+    let i: u64 = 0
+    while i < events.len {
+        let ev = events[i]
+        if !ev.is_partial() {
+            if ev.llm_response.content is .Some(content) {
+                let role_s = content.role.as_str_view()
+                let j: u64 = 0
+                while j < content.parts.len() {
+                    if badk_core.render_part_for_summary(content.parts[j]) is .Some(rendered) {
+                        prompt.push("[${role_s}]: ${rendered}\n")
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    prompt
+}
+
+priv fn wrap_summary_cause(cause: badk_core.AdkError) -> badk_core.AdkError {
+    let details = cause.details.clone()
+    details.metadata.insert("cause_code", badk_core.JsonValue.from_str(cause.code))
+    badk_core.AdkError.new(
+        .Model,
+        cause.category,
+        SUMMARY_INCOMPLETE_CODE,
+        "the summarization model failed before finishing its summary (${cause.message}); summarise fewer turns or retry",
+    )
+    .with_retry(cause.retry)
+    .with_details(move details)
+}
+
+/// Summarizes the oldest balanced prefix of `events` using `LlmService`, metered against `scope`.
+/// Returns `events` unchanged if the summary is empty or not strictly smaller than what it replaces.
+/// Fails with `model.summary_incomplete` on upstream model error or non-`Stop` finish reason.
+/// Budget and spend refusals propagate directly without wrapping.
+pub fn SummarisationCompaction.compact_metered(
+    s: SummarisationCompaction,
+    mut scope: Option<badk_core.ModelCallScope>,
+    move events: Vec<badk_core.Event>,
+    _budget: u64,
+) -> Vec<badk_core.Event> needs { badk_core.LlmService } fails { badk_core.AdkError } {
+    let len = events.len()
+    if len <= s.turns_to_summarise {
+        return events
+    }
+    let summarize_end = badk_core.balanced_cut(events.view_of(), s.turns_to_summarise)
+    if summarize_end == 0 {
+        return events
+    }
+
+    let to_summarize: Vec<badk_core.Event> = Vec.with_capacity(summarize_end)
+    let i: u64 = 0
+    while i < summarize_end {
+        to_summarize.push(events[i].clone())
+        i += 1
+    }
+
+    let summary_text = build_summary_prompt(to_summarize.view_of())
+    let model = if s.model_name.is_empty() {
+        badk_core.LlmService.model_name()
+    } else {
+        s.model_name.clone()
+    }
+    let req = badk_core.LlmRequest.new(model, [badk_core.Content.with_text(.User, summary_text)])
+
+    let resp = try {
+        badk_core.generate_metered(mut scope, req, .None)?
+    } catch {
+        cause => {
+            // Budget, spend, and governance refusals propagate directly before any model call.
+            if cause.code.starts_with("budget.")
+                || cause.code.starts_with("spend.")
+                || cause.code.starts_with("governance.")
+            {
+                fail cause
+            }
+            fail wrap_summary_cause(cause)
+        }
+    }
+
+    if resp.error_code is .Some(err_code) {
+        let msg = resp.error_message ?? "stream error"
+        let cause = badk_core.AdkError.new(.Model, .Internal, err_code, msg)
+        fail wrap_summary_cause(cause)
+    }
+
+    if resp.finish_reason is .Some(reason) {
+        if reason != .Stop {
+            fail badk_core.AdkError.new(
+                .Model,
+                .Internal,
+                SUMMARY_INCOMPLETE_CODE,
+                "the summarization model stopped before finishing its summary (${reason.to_wire_name()}); raise its output limit or summarise fewer turns",
+            )
+        }
+    }
+
+    let summary_content: str = ""
+    if resp.content is .Some(c) {
+        for part in c.parts {
+            if part is .Text { text } {
+                summary_content.push(text)
+            }
+        }
+    }
+
+    let summary_event = badk_core.Event.with_id("compaction-summary", "compaction")
+    summary_event.author = "system"
+    summary_event.set_content(badk_core.Content.with_text(.Model, "[Context Summary]\n${summary_content}"))
+
+    let summary_slice: Vec<badk_core.Event> = [summary_event.clone()]
+    if summary_content.trim().is_empty()
+        || estimate_event_tokens(summary_slice.view_of()) >= estimate_event_tokens(to_summarize.view_of())
+    {
+        return events
+    }
+
+    let compacted: Vec<badk_core.Event> = Vec.with_capacity(1 + (len - summarize_end))
+    compacted.push(move summary_event)
+    let j = summarize_end
+    while j < len {
+        compacted.push(events[j].clone())
+        j += 1
+    }
+    compacted
+}
+
+/// Unmetered convenience wrapper for `SummarisationCompaction.compact_metered`.
+pub fn SummarisationCompaction.compact(
+    s: SummarisationCompaction,
+    move events: Vec<badk_core.Event>,
+    budget: u64,
+) -> Vec<badk_core.Event> needs { badk_core.LlmService } fails { badk_core.AdkError } {
+    let scope: Option<badk_core.ModelCallScope> = .None
+    s.compact_metered(mut scope, move events, budget)?
+}
+
+/// Defunctionalized compaction strategy union replacing `Box<dyn CompactionStrategy>`.
+@derive(Eq)
+pub enum CompactionStrategy {
+    Truncation { strategy: TruncationCompaction }
+    Summarisation { strategy: SummarisationCompaction }
+}
+
+/// Dispatches compaction to the active strategy variant under optional metering `scope`.
+pub fn CompactionStrategy.compact_metered(
+    strategy: CompactionStrategy,
+    mut scope: Option<badk_core.ModelCallScope>,
+    move events: Vec<badk_core.Event>,
+    budget: u64,
+) -> Vec<badk_core.Event> needs { badk_core.LlmService } fails { badk_core.AdkError } {
+    match strategy {
+        .Truncation { strategy: t } => t.compact(move events, budget)
+        .Summarisation { strategy: s } => s.compact_metered(mut scope, move events, budget)?
+    }
+}
+
+/// Configuration for automatic context compaction with retry budget.
+@derive(Eq)
+pub struct CompactionConfig {
+    pub strategy: CompactionStrategy
+    pub context_budget: u64
+    pub max_retries: u64
+}
+
+/// Creates a `CompactionConfig` with default `max_retries = 2`.
+pub fn CompactionConfig.new(move strategy: CompactionStrategy, context_budget: u64) -> CompactionConfig {
+    CompactionConfig {
+        strategy
+        context_budget
+        max_retries: 2
+    }
+}
+
+impl std.Show for CompactionConfig {
+    fn show(cfg: CompactionConfig, mut s: str) {
+        s.push("CompactionConfig { context_budget: ")
+        std.text.push_u64(mut s, cfg.context_budget)
+        s.push(", max_retries: ")
+        std.text.push_u64(mut s, cfg.max_retries)
+        s.push(", strategy: ")
+        match cfg.strategy {
+            .Truncation { .. } => s.push("Truncation")
+            .Summarisation { .. } => s.push("Summarisation")
+        }
+        s.push(" }")
+    }
+}
+
+/// Returns true when `err` represents a token/context limit refusal from a model.
+pub fn is_token_limit_error(err: badk_core.AdkError) -> bool {
+    badk_core.is_context_limit_error(err)
+}
+
+/// Estimates total token count across `events` at ~4 characters per token,
+/// including function call arguments and function response payloads.
+pub fn estimate_event_tokens(events: [badk_core.Event]) -> u64 {
+    badk_core.estimate_tokens(events, 4)
+}
+
+/// Applies `config.strategy` up to `config.max_retries` times while keeping any held
+/// confirmation call (and everything after it) intact. Fails with `ContextOverflowError`
+/// (`runner.context_overflow`) if estimated tokens remain above `config.context_budget`.
+pub fn apply_compaction_with_retry_metered(
+    config: CompactionConfig,
+    mut scope: Option<badk_core.ModelCallScope>,
+    move events: Vec<badk_core.Event>,
+) -> Vec<badk_core.Event> needs { badk_core.LlmService } fails { badk_core.AdkError } {
+    let current = events
+    let attempt: u64 = 0
+    while attempt < config.max_retries {
+        let held_limit = badk_core.held_call_limit(current.view_of(), current.len())
+        let held_from = badk_core.balanced_cut(current.view_of(), held_limit)
+
+        let prefix: Vec<badk_core.Event> = Vec.with_capacity(held_from)
+        let kept: Vec<badk_core.Event> = Vec.with_capacity(current.len() - held_from)
+        let i: u64 = 0
+        while i < current.len() {
+            if i < held_from {
+                prefix.push(current[i].clone())
+            } else {
+                kept.push(current[i].clone())
+            }
+            i += 1
+        }
+
+        let compacted_prefix = config.strategy.compact_metered(mut scope, move prefix, config.context_budget)?
+        let merged: Vec<badk_core.Event> = Vec.with_capacity(compacted_prefix.len() + kept.len())
+        for ev in move compacted_prefix {
+            merged.push(move ev)
+        }
+        for ev in move kept {
+            merged.push(move ev)
+        }
+        current = merged
+
+        let est = estimate_event_tokens(current.view_of())
+        if est <= config.context_budget {
+            return current
+        }
+        attempt += 1
+    }
+
+    let final_tokens = estimate_event_tokens(current.view_of())
+    fail (ContextOverflowError { token_count: final_tokens, limit: config.context_budget }).to_adk_error()
+}
+
+/// Unmetered convenience wrapper for `apply_compaction_with_retry_metered`.
+pub fn apply_compaction_with_retry(
+    config: CompactionConfig,
+    move events: Vec<badk_core.Event>,
+) -> Vec<badk_core.Event> needs { badk_core.LlmService } fails { badk_core.AdkError } {
+    let scope: Option<badk_core.ModelCallScope> = .None
+    apply_compaction_with_retry_metered(config, mut scope, move events)?
+}

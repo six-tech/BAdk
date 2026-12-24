@@ -1,0 +1,2440 @@
+/// Full CodeAct execution loop, write-ahead checkpointing, suspend/resume (HITL confirmation &
+/// long-running tools), waiting-call survival, tool robustness (retry budgets, circuit breaker,
+/// resource lanes, action ledger, decision gate, post-conditions), guardrails, compaction,
+/// steering, plugins, and lifecycle callbacks (`caps: []`).
+///
+/// Mirrors upstream `adk-agent/src/codeact/agent.rs` (`run_codeact`, `drive_codeact`,
+/// `run_with_agent_callbacks`, `run_tool`, `CodeActAgent::run`).
+namespace badk_agent
+
+priv const CA_STDOUT_PREFIX: str = "Output (stdout):\n"
+
+/// Mutable per-invocation runtime context passed to `CodeActAgent.run`.
+pub struct CodeActRunContext {
+    pub execution: badk_core.ExecutionContext
+    pub incoming: badk_core.Content
+    pub session_state: Map<str, badk_core.JsonValue>
+    pub artifacts: Map<str, str>
+    pub conversation_history: Vec<badk_core.Content>
+    pub session_events: Vec<badk_core.Event>
+    pub run_config: badk_core.RunConfig
+    pub governance_config: badk_core.GovernanceRunConfig
+    pub tool_screen: Option<badk_core.ToolScreenAction>
+    pub action_ledger: Option<badk_core.InMemoryActionLedger>
+    pub lane_registry: Option<badk_core.LaneRegistry>
+    pub steering_queue: Vec<badk_core.SteeringMessage>
+    pub authoritative_transfer_targets: bool
+    pub now_ms: i64
+    pub has_compactor: bool
+    pub run_id_seed: Option<str>
+}
+
+/// Constructs a default `CodeActRunContext` for `execution` and `incoming`.
+pub fn CodeActRunContext.new(
+    move execution: badk_core.ExecutionContext,
+    move incoming: badk_core.Content,
+) -> CodeActRunContext {
+    CodeActRunContext {
+        execution
+        incoming
+        session_state: Map.new()
+        artifacts: Map.new()
+        conversation_history: []
+        session_events: []
+        run_config: badk_core.RunConfig.default()
+        governance_config: badk_core.GovernanceRunConfig.default()
+        tool_screen: .None
+        action_ledger: .None
+        lane_registry: .None
+        steering_queue: []
+        authoritative_transfer_targets: false
+        now_ms: 0
+        has_compactor: false
+        run_id_seed: .None
+    }
+}
+
+/// Output produced by running a `CodeActAgent` invocation.
+pub struct CodeActRunOutput {
+    pub events: Vec<badk_core.Event>
+    pub governance_config: badk_core.GovernanceRunConfig
+    pub action_ledger: Option<badk_core.InMemoryActionLedger>
+    pub lane_registry: Option<badk_core.LaneRegistry>
+    pub remaining_steering: Vec<badk_core.SteeringMessage>
+    pub tool_calls_used: u64
+}
+
+/// Per-invocation consecutive-failure circuit breaker.
+priv struct CaCircuitBreaker {
+    priv threshold: u32
+    priv failures: Map<str, u32>
+}
+
+priv fn ca_cb_new(threshold: u32) -> CaCircuitBreaker {
+    CaCircuitBreaker { threshold, failures: Map.new() }
+}
+
+priv fn ca_cb_is_open(cb: CaCircuitBreaker, tool: view str) -> bool {
+    let count = cb.failures.get_cloned(tool.to_owned()) ?? 0
+    count >= cb.threshold
+}
+
+priv fn ca_cb_record(mut cb: CaCircuitBreaker, tool: view str, success: bool) {
+    let key = tool.to_owned()
+    if success {
+        let _ = cb.failures.remove(key)
+    } else {
+        let prev = cb.failures.get_cloned(key.clone()) ?? 0
+        cb.failures.insert(key, prev + 1)
+    }
+}
+
+/// Run-control signals raised by a tool via `EventActions`.
+priv struct CaToolControl {
+    priv escalate: bool
+    priv skip_summarization: bool
+    priv transfer_to_agent: Option<str>
+}
+
+priv fn ca_tool_control_empty() -> CaToolControl {
+    CaToolControl { escalate: false, skip_summarization: false, transfer_to_agent: .None }
+}
+
+priv fn ca_tool_control_is_terminal(c: CaToolControl) -> bool {
+    c.escalate || c.skip_summarization || c.transfer_to_agent.is_some()
+}
+
+priv fn ca_capture_actions(
+    mut pending: badk_core.EventActions,
+    mut retrieved: Vec<badk_core.GroundingSource>,
+    actions: badk_core.EventActions,
+) -> CaToolControl {
+    for src in actions.grounding_sources {
+        retrieved.push(src.clone())
+        pending.grounding_sources.push(src.clone())
+    }
+    actions.state_delta.for_each { k, v =>
+        pending.state_delta.insert(k.clone(), v.clone())
+    }
+    actions.artifact_delta.for_each { k, ver =>
+        pending.artifact_delta.insert(k.clone(), ver)
+    }
+    if actions.route is .Some(r) {
+        pending.route = .Some(r.clone())
+    }
+    CaToolControl {
+        escalate: actions.escalate
+        skip_summarization: actions.skip_summarization
+        transfer_to_agent: actions.transfer_to_agent.clone()
+    }
+}
+
+priv fn ca_flush_actions(mut ev: badk_core.Event, mut pending: badk_core.EventActions) {
+    pending.state_delta.for_each { k, v =>
+        ev.actions.state_delta.insert(k.clone(), v.clone())
+    }
+    pending.state_delta = Map.new()
+    pending.artifact_delta.for_each { k, ver =>
+        ev.actions.artifact_delta.insert(k.clone(), ver)
+    }
+    pending.artifact_delta = Map.new()
+    if pending.route is .Some(r) {
+        ev.actions.route = .Some(r.clone())
+        pending.route = .None
+    }
+    for src in pending.grounding_sources {
+        ev.actions.grounding_sources.push(src.clone())
+    }
+    pending.grounding_sources = []
+}
+
+priv fn ca_mk_event(invocation_id: view str, agent_name: view str, seq: u64, now_ms: i64) -> badk_core.Event {
+    let ev = badk_core.Event.new(
+        "${invocation_id}-ca-${seq}"
+        now_ms
+        invocation_id
+        ""
+        agent_name
+        badk_core.LlmResponse.empty()
+    )
+    ev
+}
+
+priv fn ca_callback_event(
+    invocation_id: view str,
+    agent_name: view str,
+    move content: badk_core.Content,
+    seq: u64,
+    now_ms: i64,
+) -> badk_core.Event {
+    let ev = ca_mk_event(invocation_id, agent_name, seq, now_ms)
+    ev.llm_response.content = .Some(content)
+    ev
+}
+
+priv fn ca_control_terminal_event(
+    invocation_id: view str,
+    agent_name: view str,
+    control: CaToolControl,
+    seq: u64,
+    now_ms: i64,
+) -> badk_core.Event {
+    let ev = ca_mk_event(invocation_id, agent_name, seq, now_ms)
+    ev.actions.escalate = control.escalate
+    ev.actions.skip_summarization = control.skip_summarization
+    ev.actions.transfer_to_agent = control.transfer_to_agent.clone()
+    ev.actions.state_delta.insert(PENDING_STATE_KEY.clone(), badk_core.JsonValue.null())
+    ev
+}
+
+priv fn ca_checkpoint_event(
+    invocation_id: view str,
+    agent_name: view str,
+    cp: CodeActCheckpoint,
+    seq: u64,
+    now_ms: i64,
+) -> badk_core.Event {
+    let ev = ca_mk_event(invocation_id, agent_name, seq, now_ms)
+    ev.actions.state_delta.insert(PENDING_STATE_KEY.clone(), cp.to_json_value())
+    ev
+}
+
+priv fn ca_suspend_event(
+    invocation_id: view str,
+    agent_name: view str,
+    cp: CodeActCheckpoint,
+    seq: u64,
+    now_ms: i64,
+) -> badk_core.Event {
+    let ev = ca_checkpoint_event(invocation_id, agent_name, cp, seq, now_ms)
+    match cp.disposition {
+        .AwaitingConfirmation => {
+            ev.actions.tool_confirmation = .Some(badk_core.ToolConfirmationRequest {
+                agent_id: ""
+                tool_name: cp.call.tool.clone()
+                function_call_id: .Some("${cp.call.call_id}")
+                args: cp.call.args.clone()
+                origin: .None
+                evidence: []
+            })
+            ev.llm_response.interrupted = true
+            ev.llm_response.turn_complete = true
+            ev.llm_response.content = .Some(badk_core.Content.with_text(
+                .Model,
+                "Tool confirmation required for '${cp.call.tool}'. Provide approve/deny decision to continue.",
+            ))
+        }
+        .AwaitingCompletion { .. } => {
+            ev.long_running_tool_ids.push(cp.call.tool.clone())
+            let c = badk_core.Content.new(.Model)
+            c.parts.push(.FunctionCall {
+                name: cp.call.tool.clone()
+                args: cp.call.args.clone()
+                id: .Some("${cp.call.call_id}")
+                thought_signature: .None
+            })
+            ev.llm_response.content = .Some(move c)
+        }
+        _ => ()
+    }
+    ev
+}
+
+priv fn ca_held_event(
+    invocation_id: view str,
+    agent_name: view str,
+    cp: CodeActCheckpoint,
+    move request: badk_core.ToolConfirmationRequest,
+    window_ms: Option<i64>,
+    seq: u64,
+    now_ms: i64,
+) -> badk_core.Event {
+    let ev = ca_suspend_event(invocation_id, agent_name, cp, seq, now_ms)
+    ev.actions.tool_confirmation = .Some(request)
+    if window_ms is .Some(at_ms) {
+        if ev.actions.state_delta.get_cloned(PENDING_STATE_KEY.clone()) is .Some(cp_val) {
+            let ts_str = badk_core.UtcTimestamp.from_millis(at_ms).to_rfc3339()
+            let updated = json_set(cp_val, HELD_WINDOW_STATE_FIELD, badk_core.JsonValue.from_str(ts_str))
+            ev.actions.state_delta.insert(PENDING_STATE_KEY.clone(), move updated)
+        }
+    }
+    ev
+}
+
+priv fn ca_render_final(value: badk_core.JsonValue) -> str {
+    match value.as_str() {
+        .Some(s) => s
+        .None => {
+            let compact = value.encode()
+            try {
+                std.json.format_pretty(compact)?
+            } catch {
+                std.json.Bad { .. } => compact
+            }
+        }
+    }
+}
+
+priv fn ca_terminal_event(
+    invocation_id: view str,
+    agent_name: view str,
+    text: view str,
+    seq: u64,
+    now_ms: i64,
+) -> badk_core.Event {
+    let ev = ca_mk_event(invocation_id, agent_name, seq, now_ms)
+    ev.llm_response.content = .Some(badk_core.Content.with_text(.Model, text))
+    ev.actions.state_delta.insert(PENDING_STATE_KEY.clone(), badk_core.JsonValue.null())
+    ev
+}
+
+priv fn ca_final_event(
+    invocation_id: view str,
+    agent_name: view str,
+    value: badk_core.JsonValue,
+    seq: u64,
+    now_ms: i64,
+) -> badk_core.Event {
+    ca_terminal_event(invocation_id, agent_name, ca_render_final(value), seq, now_ms)
+}
+
+priv fn ca_transfer_event(
+    invocation_id: view str,
+    agent_name: view str,
+    target: view str,
+    seq: u64,
+    now_ms: i64,
+) -> badk_core.Event {
+    let ev = ca_mk_event(invocation_id, agent_name, seq, now_ms)
+    ev.actions.transfer_to_agent = .Some(target.to_owned())
+    ev.actions.state_delta.insert(PENDING_STATE_KEY.clone(), badk_core.JsonValue.null())
+    ev
+}
+
+priv fn ca_held_call_answer(
+    call: PendingToolCall,
+    rec: ResolutionRecord,
+    status: Option<badk_core.ToolResultStatus>,
+) -> badk_core.Content {
+    let response = match rec {
+        .Value { value } => value.clone()
+        .Raise { message } => badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str(message)])
+    }
+    let part: badk_core.Part = .FunctionResponse {
+        function_response: badk_core.FunctionResponseData.new(call.tool, move response)
+        id: .Some("${call.call_id}")
+        annotations: .None
+    }
+    if status is .Some(st) {
+        part.set_tool_result_status(st, .None)
+    }
+    badk_core.Content { role: .Tool, parts: [move part] }
+}
+
+priv fn ca_content_to_tool_value(content: badk_core.Content) -> badk_core.JsonValue {
+    for part in content.parts {
+        if part is .FunctionResponse { function_response, .. } {
+            return function_response.response.clone()
+        }
+    }
+    badk_core.JsonValue.from_str(content_text(content, ""))
+}
+
+priv fn ca_observation_content(value: badk_core.JsonValue) -> badk_core.Content {
+    badk_core.Content.with_text(.User, "Observation:\n${codeact_render_value(value)}")
+}
+
+priv fn ca_error_content(message: view str) -> badk_core.Content {
+    badk_core.Content.with_text(.User, "Error during execution:\n${message}")
+}
+
+priv fn ca_stdout_content(output: view str) -> badk_core.Content {
+    badk_core.Content.with_text(.User, "${CA_STDOUT_PREFIX}${output}")
+}
+
+/// Appends captured `stdout` to a copy of `transcript` only when `stdout` is non-empty.
+pub fn codeact_transcript_with_stdout(
+    transcript: [badk_core.Content],
+    stdout: view str,
+    max_chars: u64,
+) -> Vec<badk_core.Content> {
+    let out: Vec<badk_core.Content> = Vec.with_capacity(transcript.len + 1)
+    let i: u64 = 0
+    while i < transcript.len {
+        out.push(transcript[i].clone())
+        i += 1
+    }
+    if !stdout.is_empty() {
+        out.push(ca_stdout_content(codeact_truncate_middle(stdout, max_chars)))
+    }
+    out
+}
+
+priv fn ca_resolution_to_resume(rec: ResolutionRecord) -> ResumeWith {
+    match rec {
+        .Value { value } => .Value { value: value.clone() }
+        .Raise { message } => .Raise { message: message.clone() }
+    }
+}
+
+priv fn ca_resume_to_record(with: ResumeWith) -> ResolutionRecord {
+    match with {
+        .Value { value } => .Value { value: value.clone() }
+        .Raise { message } => .Raise { message: message.clone() }
+    }
+}
+
+priv fn ca_mk_checkpoint(
+    iteration: u32,
+    move transcript: Vec<badk_core.Content>,
+    move snapshot: Vec<u8>,
+    move call: PendingToolCall,
+    move disposition: Disposition,
+    roster: [str],
+    run_id: view str,
+) -> CodeActCheckpoint {
+    let r: Vec<str> = Vec.with_capacity(roster.len)
+    let i: u64 = 0
+    while i < roster.len {
+        r.push(roster[i].clone())
+        i += 1
+    }
+    CodeActCheckpoint {
+        iteration
+        transcript
+        snapshot
+        call
+        disposition
+        tool_roster: r
+        run_id: .Some(run_id.to_owned())
+    }
+}
+
+/// Finds a matching `FunctionResponse` in `content` for long-running tool resumption.
+/// Prefers an exact `call_id` match, falling back to a response matching `tool` with `id == None`.
+priv fn ca_completion_for(
+    content: badk_core.Content,
+    tool: view str,
+    call_id: u64,
+) -> Option<badk_core.JsonValue> {
+    let want_id = "${call_id}"
+    for part in content.parts {
+        if part is .FunctionResponse { function_response, id: .Some(pid), .. } {
+            if function_response.name == tool && pid == want_id {
+                return .Some(function_response.response.clone())
+            }
+        }
+    }
+    for part in content.parts {
+        if part is .FunctionResponse { function_response, id: .None, .. } {
+            if function_response.name == tool {
+                return .Some(function_response.response.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn ca_batch_answer(tool: CodeActToolSpec, move answer: badk_core.JsonValue) -> Result<badk_core.JsonValue, str> {
+    match tool.descriptor.batch_group {
+        .Some(_) => .Err(codeact_render_value(answer))
+        .None => .Ok(answer)
+    }
+}
+
+priv fn ca_build_gate(
+    move gov_cfg: badk_core.GovernanceRunConfig,
+    agent_name: view str,
+    exec_ctx: badk_core.ExecutionContext,
+    tool_screen: Option<badk_core.ToolScreenAction>,
+    decision_gate_rule: Option<badk_core.GovernanceDecisionGateRule>,
+    task: Option<str>,
+    now_ms: i64,
+) -> badk_core.ToolGate {
+    let scope = badk_core.ApprovalScope.new(
+        exec_ctx.identity.adk.app_name.as_str_view(),
+        exec_ctx.identity.adk.user_id.as_str_view(),
+        exec_ctx.identity.adk.session_id.as_str_view(),
+    )
+    let gate = badk_core.ToolGate.new(
+        move gov_cfg,
+        agent_name,
+        exec_ctx.identity.invocation_id.as_str_view(),
+        move scope,
+    )
+    gate = gate.with_now_ms(now_ms)
+    if tool_screen is .Some(sc) {
+        gate = gate.with_screen(sc.clone())
+    }
+    if decision_gate_rule is .Some(dg) {
+        gate = gate.with_decision_gate(dg.clone())
+    }
+    if task is .Some(t) {
+        gate = gate.with_task(t)
+    }
+    gate
+}
+
+priv fn ca_sync_run_config_into_gov(
+    run_cfg: badk_core.RunConfig,
+    mut gov_cfg: badk_core.GovernanceRunConfig,
+) {
+    run_cfg.tool_confirmation_decisions.for_each { k, v =>
+        if !gov_cfg.tool_confirmation_decisions.contains(k.clone()) {
+            gov_cfg.tool_confirmation_decisions.insert(k.clone(), v)
+        }
+    }
+    run_cfg.tool_confirmation_fingerprints.for_each { k, v =>
+        if !gov_cfg.tool_confirmation_fingerprints.contains(k.clone()) {
+            gov_cfg.tool_confirmation_fingerprints.insert(k.clone(), v.clone())
+        }
+    }
+    run_cfg.tool_approvals.for_each { k, v =>
+        if !gov_cfg.tool_approvals.contains(k.clone()) {
+            gov_cfg.tool_approvals.insert(k.clone(), v.clone())
+        }
+    }
+    if gov_cfg.governance.is_empty() && !run_cfg.governance.is_empty() {
+        for g in run_cfg.governance {
+            gov_cfg.governance.push(g.clone())
+        }
+    }
+    if gov_cfg.task.is_none() {
+        gov_cfg.task = run_cfg.task()
+    }
+    if run_cfg.deny_on_confirmation_timeout {
+        gov_cfg.deny_on_confirmation_timeout = true
+    }
+}
+
+priv enum CaToolRun {
+    Finished { result: Result<badk_core.JsonValue, str>, status: Option<badk_core.ToolResultStatus> }
+    Held { request: badk_core.ToolConfirmationRequest, window_ms: Option<i64> }
+    Abort { error: badk_core.AdkError }
+}
+
+priv enum CaResumed {
+    Ready { with: ResumeWith, actions: badk_core.EventActions, status: Option<badk_core.ToolResultStatus> }
+    Held { request: badk_core.ToolConfirmationRequest, window_ms: Option<i64> }
+    Abort { error: badk_core.AdkError }
+}
+
+priv struct CaLoopMutable {
+    priv gov_cfg: badk_core.GovernanceRunConfig
+    priv ledger: Option<badk_core.InMemoryActionLedger>
+    priv lane_registry: Option<badk_core.LaneRegistry>
+    priv circuit: Option<CaCircuitBreaker>
+    priv unconfirmed_calls: Set<str>
+    priv epm: Option<badk_plugin.EnhancedPluginManager>
+    priv events: Vec<badk_core.Event>
+    priv event_seq: u64
+    priv tool_calls_used: u64
+}
+
+priv fn ca_next_seq(mut st: CaLoopMutable) -> u64 {
+    st.event_seq += 1
+    st.event_seq
+}
+
+priv fn ca_audit_actor_for(exec_ctx: badk_core.ExecutionContext, _agent_name: view str) -> badk_core.AuditActor {
+    badk_core.AuditActor.new(
+        exec_ctx.acting_context(),
+        exec_ctx.identity.invocation_id.as_str_view(),
+    )
+}
+
+priv fn ca_run_tool(
+    agent: CodeActAgent,
+    tool: CodeActToolSpec,
+    mut tool_ctx: CodeToolContext,
+    move args: badk_core.JsonValue,
+    resumes: Option<(badk_core.ToolConfirmationRequest, Option<i64>)>,
+    tool_screen: Option<badk_core.ToolScreenAction>,
+    run_cfg: badk_core.RunConfig,
+    now_ms: i64,
+    mut st: CaLoopMutable,
+) -> CaToolRun needs {
+    CodeActToolExecutor,
+    CodeActCallbacks,
+    badk_core.InvocationHooks,
+    badk_core.PostCondition,
+    badk_plugin.EnhancedPluginHandler,
+    badk_plugin.PluginHook,
+} {
+    let name = tool.descriptor.name.clone()
+
+    // 1. Circuit breaker open check
+    if st.circuit is .Some(cb) {
+        if ca_cb_is_open(cb, name) {
+            return .Finished {
+                result: .Err("tool '${name}' is temporarily disabled after ${cb.threshold} consecutive failures")
+                status: .Some(.NotRun)
+            }
+        }
+    }
+
+    // 2. Before-tool enhanced plugins (rewrite args or short-circuit)
+    let cur_args = args
+    if std.mem.replace(mut st.epm, .None) is .Some(epm_mut) {
+        let bres: Result<badk_plugin.BeforeToolCallResult, badk_core.AdkError> = try {
+            .Ok(epm_mut.run_before_tool_call(name, cur_args.clone(), tool_ctx.execution)?)
+        } catch {
+            e => .Err(e)
+        }
+        st.epm = .Some(epm_mut)
+        match bres {
+            .Ok(.Continue { args: modified }) => cur_args = modified
+            .Ok(.ShortCircuit { result }) => {
+                return .Finished { result: .Ok(result), status: .None }
+            }
+            .Err(e) => {
+                return .Finished { result: .Err(e.display_line()), status: .Some(.NotRun) }
+            }
+        }
+    }
+
+    // 3. Before-tool invocation hooks, then agent before-tool callbacks
+    let cb_ctx = badk_core.ToolCallbackContext.new(tool_ctx.execution.clone(), name, cur_args.clone())
+    let hook_bt: Result<Option<badk_core.Content>, badk_core.AdkError> = try {
+        .Ok(badk_core.InvocationHooks.before_tool(cb_ctx)?)
+    } catch {
+        e => .Err(e)
+    }
+    match hook_bt {
+        .Ok(.Some(content)) => {
+            return .Finished { result: .Ok(ca_content_to_tool_value(content)), status: .None }
+        }
+        .Ok(.None) => ()
+        .Err(e) => {
+            return .Finished { result: .Err(e.display_line()), status: .Some(.NotRun) }
+        }
+    }
+    let agent_bt: Result<Option<badk_core.Content>, badk_core.AdkError> = try {
+        .Ok(CodeActCallbacks.before_tool(cb_ctx)?)
+    } catch {
+        e => .Err(e)
+    }
+    match agent_bt {
+        .Ok(.Some(content)) => {
+            return .Finished { result: .Ok(ca_content_to_tool_value(content)), status: .None }
+        }
+        .Ok(.None) => ()
+        .Err(e) => {
+            return .Finished { result: .Err(e.display_line()), status: .Some(.NotRun) }
+        }
+    }
+
+    // 4. Governed authorization path (policy, screen, decision gate, confirmation)
+    let fp = badk_core.tool_call_fingerprint(name, cur_args)
+    let repeats_unconfirmed = st.unconfirmed_calls.contains(fp)
+    let requires_confirmation = agent.policy.requires_confirmation(name)
+        || tool.requires_confirmation
+        || CodeActToolExecutor.requires_confirmation_for_args(name, cur_args.clone())
+        || repeats_unconfirmed
+
+    let intent = CodeActToolExecutor.call_intent(name, cur_args.clone())
+    let desc = tool.descriptor.clone()
+    if desc.origin.is_none() {
+        desc.origin = .Some(badk_core.ToolOrigin.from_descriptor(desc, "local", .None))
+    }
+    let gcall = badk_core.GovernedCall.for_descriptor(desc, tool_ctx.function_call_id, cur_args.clone())
+        .requiring_confirmation(requires_confirmation)
+
+    let held_window_ms: Option<i64> = .None
+    if resumes is .Some((held_req, win_opt)) {
+        if held_req.tool_name == name {
+            gcall = gcall.resuming(held_req.clone(), .None)
+            held_window_ms = win_opt
+        }
+    }
+
+    let facts = badk_core.CallFacts.default()
+        .with_effect_class(tool.descriptor.effect_class)
+        .with_declared_effect(intent.declared_effect)
+        .with_held_window_ms(held_window_ms)
+    if intent.unmade is .Some(unmade_note) {
+        facts = facts.unmade(unmade_note)
+    }
+
+    let gate = ca_build_gate(
+        move std.mem.replace(mut st.gov_cfg, badk_core.GovernanceRunConfig.default()),
+        agent.name,
+        tool_ctx.execution,
+        tool_screen,
+        agent.decision_gate_rule,
+        run_cfg.task(),
+        now_ms,
+    )
+    let auth_res: Result<badk_core.ToolGateOutcome, badk_core.AdkError> = try {
+        .Ok(badk_core.authorize_tool_call_outcome(mut gate, move gcall, facts)?)
+    } catch {
+        e => .Err(e)
+    }
+    st.gov_cfg = gate.config
+
+    let auth_args = match auth_res {
+        .Ok(.Execute { args: final_args, source, .. }) => {
+            tool_ctx.confirmation_source = .Some(source)
+            final_args
+        }
+        .Ok(.Refuse { reason, confirmation }) => {
+            let msg = match confirmation {
+                .Some(.Deny) => denied_message(name)
+                _ => reason
+            }
+            return .Finished { result: .Err(msg), status: .Some(.Refused) }
+        }
+        .Ok(.Pending { request, expires_at_ms, .. }) => {
+            return .Held { request, window_ms: expires_at_ms }
+        }
+        .Ok(.ReturnUnmade { note }) => {
+            let answer = badk_core.JsonValue.from_entries(
+                ["status", "note"],
+                [badk_core.JsonValue.from_str("not_run"), badk_core.JsonValue.from_str(note)],
+            )
+            return .Finished { result: ca_batch_answer(tool, move answer), status: .Some(.Unmade) }
+        }
+        .Ok(.NotNow { reason, .. }) => {
+            return .Finished { result: .Err(reason), status: .Some(.NotRun) }
+        }
+        .Err(error) => {
+            return .Abort { error }
+        }
+    }
+
+    // 5. Resource lane acquisition (after authorization, before timeout)
+    let lane_permit: Option<badk_core.LanePermit> = .None
+    if tool.resource_lane is .Some(lane_name) {
+        let scoped = badk_core.scoped_lane_name(
+            tool_ctx.execution.identity.adk.app_name.as_str_view(),
+            lane_name,
+        )
+        if std.mem.replace(mut st.lane_registry, .None) is .Some(lreg) {
+            if lreg.is_held(scoped) {
+                let queued_ev = badk_core.event_tool_lane(
+                    tool_ctx.execution.identity.invocation_id.as_str_view(),
+                    agent.name,
+                    badk_core.LaneEvent.new(lane_name, .Queued, name, tool_ctx.function_call_id),
+                )
+                queued_ev.branch = tool_ctx.execution.branch.clone()
+                st.events.push(move queued_ev)
+                st.lane_registry = .Some(lreg)
+                return .Finished {
+                    result: .Err("resource lane '${lane_name}' is busy")
+                    status: .Some(.NotRun)
+                }
+            }
+            let acquired = lreg.try_acquire(scoped)
+            st.lane_registry = .Some(lreg)
+            if acquired is .Some(perm) {
+                let acq_ev = badk_core.event_tool_lane(
+                    tool_ctx.execution.identity.invocation_id.as_str_view(),
+                    agent.name,
+                    badk_core.LaneEvent.new(lane_name, .Acquired, name, tool_ctx.function_call_id),
+                )
+                acq_ev.branch = tool_ctx.execution.branch.clone()
+                st.events.push(move acq_ev)
+                lane_permit = .Some(perm)
+            }
+        }
+    }
+
+    // 6. Action ledger check for non-idempotent calls
+    let effect = tool.descriptor.effect
+    let actor = ca_audit_actor_for(tool_ctx.execution, agent.name)
+    let sess_id = tool_ctx.execution.identity.adk.session_id.as_str_view()
+    let ledgered: Option<badk_core.LedgeredCall> = .None
+    if std.mem.replace(mut st.ledger, .None) is .Some(l_mut) {
+        let audit_opt = std.mem.replace(mut st.gov_cfg.audit, .None)
+        let lres: Result<Result<Option<badk_core.LedgeredCall>, badk_core.LedgerAnswer>, badk_core.AdkError> = try {
+            .Ok(badk_core.begin_ledgered_call(
+                mut l_mut,
+                mut audit_opt,
+                actor.clone(),
+                sess_id,
+                effect,
+                tool_ctx.idempotency_key,
+                name,
+                auth_args.clone(),
+                now_ms,
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        st.gov_cfg.audit = audit_opt
+        st.ledger = .Some(l_mut)
+        match lres {
+            .Ok(.Ok(lc_opt)) => ledgered = lc_opt
+            .Ok(.Err(ans)) => {
+                ca_release_lane(mut st, lane_permit)
+                return .Finished {
+                    result: .Err(codeact_render_value(ans.response))
+                    status: .Some(ans.status)
+                }
+            }
+            .Err(error) => {
+                ca_release_lane(mut st, lane_permit)
+                return .Abort { error }
+            }
+        }
+    }
+
+    // 7. Second governance kill-switch check after lane/ledger
+    let post_gov: Result<(), badk_core.AdkError> = try {
+        st.gov_cfg.check_governance(now_ms)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if post_gov is .Err(refusal) {
+        if ledgered is .Some(lc) {
+            ca_complete_ledger(mut st, lc, .None, badk_core.not_run_text(refusal), now_ms)
+        }
+        ca_release_lane(mut st, lane_permit)
+        return .Abort { error: refusal }
+    }
+
+    // 8. Execute tool with retry budget (only for retry-safe effects + retryable errors)
+    let budget_opt: Option<badk_core.RetryBudget> = if effect.is_retry_safe() {
+        match agent.tool_retry_budgets.get_cloned(name.clone()) {
+            .Some(b) => .Some(b)
+            .None => agent.default_retry_budget
+        }
+    } else {
+        .None
+    }
+    let max_attempts: u32 = match budget_opt {
+        .Some(b) => b.max_retries + 1
+        .None => 1
+    }
+    let eff_timeout = tool.timeout_override.resolve_ms(.Some(agent.tool_timeout_ms))
+    let initial_actions = tool_ctx.actions.clone()
+
+    let last_error: str = ""
+    let last_failure: Option<badk_core.AdkError> = .None
+    let value_opt: Option<badk_core.JsonValue> = .None
+    let interrupted = false
+    let final_attempt: u32 = 0
+
+    let attempt: u32 = 0
+    while attempt < max_attempts {
+        if attempt > 0 {
+            let gov_retry: Result<(), badk_core.AdkError> = try {
+                st.gov_cfg.check_governance(now_ms)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            if gov_retry is .Err(_) {
+                break
+            }
+            tool_ctx.actions = initial_actions.clone()
+        }
+        final_attempt = attempt
+        let exec_out = CodeActToolExecutor.execute(tool_ctx, name, auth_args, eff_timeout)
+        let retryable = match exec_out {
+            .Ok { value, actions } => {
+                tool_ctx.actions = actions
+                value_opt = .Some(value)
+                interrupted = false
+                false
+            }
+            .Err { error, actions } => {
+                tool_ctx.actions = actions
+                last_error = tool_error_message(error)
+                interrupted = false
+                let r = error.is_retryable()
+                last_failure = .Some(error)
+                r
+            }
+            .TimedOut { limit_ms, actions } => {
+                tool_ctx.actions = actions
+                last_error = "tool timed out after ${limit_ms}ms"
+                last_failure = .Some(badk_core.AdkError.new(.Tool, .Timeout, "tool.timeout", last_error))
+                interrupted = true
+                true
+            }
+            .Panicked { detail, actions } => {
+                tool_ctx.actions = actions
+                last_error = if detail.is_empty() {
+                    "tool '${name}' panicked during execution"
+                } else {
+                    "tool '${name}' panicked during execution: ${detail}"
+                }
+                last_failure = .Some(badk_core.AdkError.new(.Tool, .Internal, "tool.panicked", last_error))
+                interrupted = true
+                false
+            }
+        }
+        if value_opt.is_some() || !retryable {
+            break
+        }
+        attempt += 1
+    }
+
+    // 9. Record interrupted non-idempotent call as outcome unknown
+    let outcome_unknown = interrupted && effect == .NonIdempotent
+    if outcome_unknown {
+        let audit_opt = std.mem.replace(mut st.gov_cfg.audit, .None)
+        let rec_res: Result<(), badk_core.AdkError> = try {
+            badk_core.record_outcome_unknown(mut audit_opt, actor, sess_id, name, auth_args.clone(), "interrupted")?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        st.gov_cfg.audit = audit_opt
+        if rec_res is .Err(error) {
+            ca_release_lane(mut st, lane_permit)
+            return .Abort { error }
+        }
+    }
+
+    // 10. Post-condition check while holding resource lane
+    let unconfirmed_opt: Option<badk_core.UnconfirmedCall> = .None
+    let unchecked = false
+    if agent.post_condition_enabled && value_opt.is_some() {
+        if intent.expectation is .Some(expectation) {
+            let freeze_opt: Option<badk_core.AdkError> = try {
+                st.gov_cfg.check_governance(now_ms)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            let checked = badk_core.verify_post_condition(freeze_opt, expectation)
+            unchecked = checked is .Unchecked { .. }
+            unconfirmed_opt = checked.unconfirmed(name, expectation, effect)
+        }
+    }
+
+    ca_release_lane(mut st, lane_permit)
+
+    if unconfirmed_opt is .Some(unc) {
+        if unc.repeat_needs_approval {
+            let cause: view str = if unchecked { "post_condition_unchecked" } else { "post_condition_unmet" }
+            let audit_opt = std.mem.replace(mut st.gov_cfg.audit, .None)
+            let rec_res: Result<(), badk_core.AdkError> = try {
+                badk_core.record_outcome_unknown(mut audit_opt, actor, sess_id, name, auth_args.clone(), cause)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            st.gov_cfg.audit = audit_opt
+            if rec_res is .Err(error) {
+                return .Abort { error }
+            }
+            let _ = st.unconfirmed_calls.insert(badk_core.tool_call_fingerprint(name, auth_args))
+        }
+    }
+
+    // 11. Complete action ledger entry unless outcome_unknown or unchecked unconfirmed
+    if ledgered is .Some(lc) {
+        if !outcome_unknown && !(unchecked && unconfirmed_opt.is_some()) {
+            ca_complete_ledger(mut st, lc, value_opt.clone(), last_error, now_ms)
+        }
+    }
+
+    // 12. Circuit breaker update
+    let tool_succeeded = value_opt.is_some()
+    if std.mem.replace(mut st.circuit, .None) is .Some(cb_mut) {
+        ca_cb_record(mut cb_mut, name, tool_succeeded)
+        st.circuit = .Some(cb_mut)
+    }
+
+    // 13. Unconfirmed post-condition answer takes precedence over after-tool stages
+    if unconfirmed_opt is .Some(unc) {
+        return .Finished {
+            result: ca_batch_answer(tool, unc.response.clone())
+            status: .Some(unc.status)
+        }
+    }
+
+    let failure_json = if outcome_unknown {
+        interrupted_call_response(last_error)
+    } else {
+        badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str(last_error)])
+    }
+    let failure_message = if outcome_unknown {
+        codeact_render_value(failure_json)
+    } else {
+        last_error.clone()
+    }
+    let failure_status: badk_core.ToolResultStatus = if outcome_unknown {
+        .OutcomeUnknown
+    } else {
+        match last_failure {
+            .Some(err) => badk_core.ToolResultStatus.from_tool_error(err)
+            .None => .Failed
+        }
+    }
+    let unknown_opt: Option<badk_core.ToolResultStatus> = if outcome_unknown { .Some(.OutcomeUnknown) } else { .None }
+    let withheld_status: badk_core.ToolResultStatus = unknown_opt ?? .Withheld
+
+    let outcome = CodeActToolOutcome {
+        tool_name: name.clone()
+        tool_args: auth_args.clone()
+        success: tool_succeeded
+        duration_ms: 0
+        error_message: if tool_succeeded { .None } else { .Some(last_error.clone()) }
+        error: if tool_succeeded { .None } else { last_failure.clone() }
+        attempt: final_attempt
+    }
+
+    // 14. On-tool-error fallbacks (hooks then agent callbacks)
+    let cur_result: Result<badk_core.JsonValue, str> = match value_opt {
+        .Some(v) => .Ok(v)
+        .None => {
+            let fallback: Option<badk_core.JsonValue> = .None
+            let err_cb_ctx = badk_core.ToolCallbackContext.new(tool_ctx.execution.clone(), name, auth_args.clone())
+            let hook_fb: Result<Option<badk_core.JsonValue>, badk_core.AdkError> = try {
+                .Ok(badk_core.InvocationHooks.on_tool_error(err_cb_ctx, name, auth_args.clone(), last_error)?)
+            } catch {
+                badk_core.AdkError { .. } => .Ok(.None)
+            }
+            if hook_fb is .Ok(.Some(v)) {
+                fallback = .Some(v)
+            }
+            if fallback.is_none() {
+                let ag_fb: Result<Option<badk_core.JsonValue>, badk_core.AdkError> = try {
+                    .Ok(CodeActCallbacks.on_tool_error(tool_ctx.execution.clone(), name, auth_args.clone(), last_error)?)
+                } catch {
+                    badk_core.AdkError { .. } => .Ok(.None)
+                }
+                if ag_fb is .Ok(.Some(v)) {
+                    fallback = .Some(v)
+                }
+            }
+            match fallback {
+                .Some(v) => .Ok(v)
+                .None => .Err(failure_message)
+            }
+        }
+    }
+
+    // 15. After-tool hooks & callbacks (legacy content-returning, then rich value-returning)
+    let core_outcome: badk_core.ToolOutcome = match cur_result {
+        .Ok(v) => .Ok { value: v.clone() }
+        .Err(_) => match last_failure {
+            .Some(err) => .Failed { error: err.clone() }
+            .None => .Failed { error: badk_core.AdkError.tool(last_error) }
+        }
+    }
+    let after_cb_ctx = badk_core.ToolCallbackContext.new(tool_ctx.execution.clone(), name, auth_args.clone())
+        .with_outcome(move core_outcome)
+
+    let hook_at: Result<Option<badk_core.Content>, badk_core.AdkError> = try {
+        .Ok(badk_core.InvocationHooks.after_tool(after_cb_ctx)?)
+    } catch {
+        e => .Err(e)
+    }
+    match hook_at {
+        .Ok(.Some(c)) => cur_result = .Ok(ca_content_to_tool_value(c))
+        .Ok(.None) => ()
+        .Err(e) => return .Finished { result: .Err(e.display_line()), status: .Some(withheld_status) }
+    }
+
+    let ag_at: Result<Option<badk_core.Content>, badk_core.AdkError> = try {
+        .Ok(CodeActCallbacks.after_tool(after_cb_ctx, outcome)?)
+    } catch {
+        e => .Err(e)
+    }
+    match ag_at {
+        .Ok(.Some(c)) => cur_result = .Ok(ca_content_to_tool_value(c))
+        .Ok(.None) => ()
+        .Err(e) => return .Finished { result: .Err(e.display_line()), status: .Some(withheld_status) }
+    }
+
+    let full_input = match cur_result {
+        .Ok(v) => v.clone()
+        .Err(_) => failure_json.clone()
+    }
+    let ag_at_full: Result<Option<badk_core.JsonValue>, badk_core.AdkError> = try {
+        .Ok(CodeActCallbacks.after_tool_full(after_cb_ctx, outcome, full_input)?)
+    } catch {
+        e => .Err(e)
+    }
+    match ag_at_full {
+        .Ok(.Some(modified)) => cur_result = .Ok(modified)
+        .Ok(.None) => ()
+        .Err(e) => return .Finished { result: .Err(e.display_line()), status: .Some(withheld_status) }
+    }
+
+    let final_val = match cur_result {
+        .Ok(v) => v
+        .Err(msg) => return .Finished { result: .Err(msg), status: .Some(failure_status) }
+    }
+
+    // 16. After-tool enhanced plugins
+    if std.mem.replace(mut st.epm, .None) is .Some(epm_mut) {
+        let ares: Result<badk_plugin.AfterToolCallResult, badk_core.AdkError> = try {
+            .Ok(epm_mut.run_after_tool_call(name, auth_args, final_val, tool_ctx.execution)?)
+        } catch {
+            e => .Err(e)
+        }
+        st.epm = .Some(epm_mut)
+        match ares {
+            .Ok(.Continue { result: modified }) => {
+                return .Finished { result: .Ok(modified), status: unknown_opt }
+            }
+            .Err(e) => {
+                return .Finished { result: .Err(e.display_line()), status: .Some(withheld_status) }
+            }
+        }
+    }
+
+    .Finished { result: .Ok(final_val), status: unknown_opt }
+}
+
+priv fn ca_release_lane(mut st: CaLoopMutable, permit_opt: Option<badk_core.LanePermit>) {
+    if permit_opt is .Some(perm) {
+        if std.mem.replace(mut st.lane_registry, .None) is .Some(lreg) {
+            let _ = lreg.release(perm)
+            st.lane_registry = .Some(lreg)
+        }
+    }
+}
+
+priv fn ca_complete_ledger(
+    mut st: CaLoopMutable,
+    lc: badk_core.LedgeredCall,
+    result: Option<badk_core.JsonValue>,
+    error: view str,
+    now_ms: i64,
+) {
+    if std.mem.replace(mut st.ledger, .None) is .Some(l_mut) {
+        let outcome: badk_core.ActionOutcome = match result {
+            .Some(v) => .Succeeded { result_digest: badk_core.json_digest(v) }
+            .None => .Failed { error: error.to_owned() }
+        }
+        let _completed = try {
+            l_mut.complete(lc.key, outcome, now_ms)?
+            true
+        } catch {
+            badk_core.AdkError { .. } => false
+        }
+        st.ledger = .Some(l_mut)
+    }
+}
+
+priv fn ca_execute_for_resume(
+    agent: CodeActAgent,
+    tool_map: ToolMap,
+    mut tool_ctx: CodeToolContext,
+    call: PendingToolCall,
+    resumes: Option<(badk_core.ToolConfirmationRequest, Option<i64>)>,
+    tool_screen: Option<badk_core.ToolScreenAction>,
+    run_cfg: badk_core.RunConfig,
+    now_ms: i64,
+    mut st: CaLoopMutable,
+) -> CaResumed needs {
+    CodeActToolExecutor,
+    CodeActCallbacks,
+    badk_core.InvocationHooks,
+    badk_core.PostCondition,
+    badk_plugin.EnhancedPluginHandler,
+    badk_plugin.PluginHook,
+} {
+    match tool_map.get_cloned(call.tool) {
+        .Some(tool) => {
+            let run_out = ca_run_tool(
+                agent,
+                tool,
+                mut tool_ctx,
+                call.args.clone(),
+                resumes,
+                tool_screen,
+                run_cfg,
+                now_ms,
+                mut st,
+            )
+            match run_out {
+                .Finished { result: .Ok(v), status } => .Ready {
+                    with: .Value { value: v }
+                    actions: tool_ctx.actions.clone()
+                    status
+                }
+                .Finished { result: .Err(msg), status } => .Ready {
+                    with: .Raise { message: msg }
+                    actions: tool_ctx.actions.clone()
+                    status
+                }
+                .Held { request, window_ms } => .Held { request, window_ms }
+                .Abort { error } => .Abort { error }
+            }
+        }
+        .None => .Ready {
+            with: .Raise { message: unknown_tool_message(call.tool) }
+            actions: badk_core.EventActions.empty()
+            status: .Some(.NotRun)
+        }
+    }
+}
+
+priv fn ca_next_script(
+    model_name: view str,
+    transcript: [badk_core.Content],
+    gen_config: Option<badk_core.GenerateContentConfig>,
+    exec_ctx: badk_core.ExecutionContext,
+    mut st: CaLoopMutable,
+) -> str needs {
+    badk_core.LlmService,
+    badk_core.InvocationHooks,
+    CodeActCallbacks,
+    badk_plugin.EnhancedPluginHandler,
+    badk_plugin.PluginHook,
+} fails { badk_core.AdkError } {
+    let contents: Vec<badk_core.Content> = Vec.with_capacity(transcript.len)
+    let i: u64 = 0
+    while i < transcript.len {
+        contents.push(transcript[i].clone())
+        i += 1
+    }
+    let request = badk_core.LlmRequest.new(model_name, move contents)
+    if gen_config is .Some(cfg) {
+        request = request.with_config(cfg.clone())
+    }
+
+    let content_opt: Option<badk_core.Content> = .None
+
+    // 1. before-model enhanced plugins
+    if std.mem.replace(mut st.epm, .None) is .Some(epm_mut) {
+        let pres: Result<badk_plugin.BeforeModelCallResult, badk_core.AdkError> = try {
+            .Ok(epm_mut.run_before_model_call(request.clone(), exec_ctx)?)
+        } catch {
+            e => .Err(e)
+        }
+        st.epm = .Some(epm_mut)
+        match pres {
+            .Ok(.Continue { request: modified }) => request = modified
+            .Ok(.ShortCircuit { response }) => content_opt = response.content
+            .Err(e) => fail e
+        }
+    }
+
+    // 2. before-model invocation hooks, then agent callbacks
+    if content_opt.is_none() {
+        match badk_core.InvocationHooks.before_model(exec_ctx, request.clone())? {
+            .Continue { request: modified } => request = modified
+            .Skip { response } => content_opt = response.content
+        }
+    }
+    if content_opt.is_none() {
+        match CodeActCallbacks.before_model(exec_ctx, request.clone())? {
+            .Continue { request: modified } => request = modified
+            .Skip { response } => content_opt = response.content
+        }
+    }
+
+    // 3. Call LLM if not short-circuited
+    if content_opt.is_none() {
+        let resp = badk_core.LlmService.generate(request)?
+        let text = match resp.content {
+            .Some(c) => content_text(c, "")
+            .None => ""
+        }
+        let detail: Option<str> = match resp.error_message {
+            .Some(em) => .Some(em)
+            .None => .Some(text.clone())
+        }
+        if codeact_finish_error(resp.finish_reason, detail, resp.error_code) is .Some(ferr) {
+            fail ferr
+        }
+        content_opt = .Some(badk_core.Content.with_text(.Model, text))
+    }
+
+    // 4. after-model invocation hooks, then agent callbacks
+    let hook_resp = badk_core.LlmResponse.empty()
+    hook_resp.content = content_opt.clone()
+    if badk_core.InvocationHooks.after_model(exec_ctx, hook_resp)? is .Some(mod_r) {
+        content_opt = mod_r.content
+    }
+    let ag_resp = badk_core.LlmResponse.empty()
+    ag_resp.content = content_opt.clone()
+    if CodeActCallbacks.after_model(exec_ctx, ag_resp)? is .Some(mod_r) {
+        content_opt = mod_r.content
+    }
+
+    // 5. after-model enhanced plugins
+    if std.mem.replace(mut st.epm, .None) is .Some(epm_mut) {
+        let p_resp = badk_core.LlmResponse.empty()
+        p_resp.content = content_opt.clone()
+        let ares: Result<badk_plugin.AfterModelCallResult, badk_core.AdkError> = try {
+            .Ok(epm_mut.run_after_model_call(p_resp, exec_ctx)?)
+        } catch {
+            e => .Err(e)
+        }
+        st.epm = .Some(epm_mut)
+        match ares {
+            .Ok(.Continue { response: mod_r }) => content_opt = mod_r.content
+            .Err(e) => fail e
+        }
+    }
+
+    let raw_text = match content_opt {
+        .Some(c) => content_text(c, "")
+        .None => ""
+    }
+    extract_code_block(raw_text)
+}
+
+priv fn ca_resolve_tools(
+    agent: CodeActAgent,
+    ctx: badk_core.ExecutionContext,
+    run_cfg: badk_core.RunConfig,
+) -> Vec<CodeActToolSpec> needs { CodeActToolExecutor } fails { badk_core.AdkError } {
+    if agent.toolsets.is_empty() && run_cfg.runtime_toolset_names.is_empty() {
+        return agent.tools.clone()
+    }
+    let resolved: Vec<CodeActToolSpec> = agent.tools.clone()
+    let static_names: Set<str> = Set.new()
+    for t in agent.tools {
+        let _ = static_names.insert(t.descriptor.name.clone())
+    }
+    let source: Map<str, str> = Map.new()
+    let active_sets: Vec<str> = []
+    for s in agent.toolsets { active_sets.push(s.clone()) }
+    for s in run_cfg.runtime_toolset_names { active_sets.push(s.clone()) }
+
+    for ts_name in active_sets {
+        let provided = CodeActToolExecutor.resolve_toolset(ts_name, ctx)?
+        for tool in provided {
+            let tname = tool.descriptor.name.clone()
+            if static_names.contains(tname) {
+                fail badk_core.AdkError.agent("duplicate tool name '${tname}': conflict between a static tool and toolset '${ts_name}'")
+            }
+            if source.get_view(tname) is .Some(other) {
+                fail badk_core.AdkError.agent("duplicate tool name '${tname}': conflict between toolset '${other}' and toolset '${ts_name}'")
+            }
+            source.insert(tname, ts_name.clone())
+            resolved.push(tool.clone())
+        }
+    }
+    resolved
+}
+
+priv fn ca_resolve_conversation(
+    agent: CodeActAgent,
+    incoming: badk_core.Content,
+    history_in: [badk_core.Content],
+) -> Vec<badk_core.Content> {
+    match agent.include_contents {
+        .None => [incoming.clone()]
+        .Default => {
+            let history: Vec<badk_core.Content> = Vec.with_capacity(history_in.len + 1)
+            let i: u64 = 0
+            while i < history_in.len {
+                history.push(history_in[i].clone())
+                i += 1
+            }
+            // Prefer exact match of current incoming content, else last user turn
+            let found_idx: Option<u64> = .None
+            let j = history.len()
+            while j > 0 {
+                j -= 1
+                if history[j] == incoming {
+                    found_idx = .Some(j)
+                    break
+                }
+            }
+            if found_idx.is_none() {
+                let k = history.len()
+                while k > 0 {
+                    k -= 1
+                    if history[k].role == .User {
+                        found_idx = .Some(k)
+                        break
+                    }
+                }
+            }
+            match found_idx {
+                .Some(idx) => {
+                    let _ = std.mem.replace(mut history[idx], incoming.clone())
+                }
+                .None => {
+                    history.push(incoming.clone())
+                }
+            }
+            history
+        }
+    }
+}
+
+priv fn ca_is_stdout_content(c: badk_core.Content) -> bool {
+    match c.parts.get_view(0) {
+        .Some(p) => match p.text_view() {
+            .Some(t) => t.starts_with(CA_STDOUT_PREFIX)
+            .None => false
+        }
+        .None => false
+    }
+}
+
+priv fn ca_has_unanswered_user_input(transcript: [badk_core.Content]) -> bool {
+    let last_model: Option<u64> = .None
+    let i = transcript.len
+    while i > 0 {
+        i -= 1
+        if transcript[i].role == .Model {
+            last_model = .Some(i)
+            break
+        }
+    }
+    let .Some(turn) = last_model else {
+        return false
+    }
+    let j = turn + 1
+    while j < transcript.len {
+        if transcript[j].carries_user_input() && !ca_is_stdout_content(transcript[j]) {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+/// Runs `agent` to completion (or suspension) for one invocation, returning all emitted events
+/// and updated governance/ledger/lane state.
+pub fn CodeActAgent.run(
+    agent: CodeActAgent,
+    move run_ctx: CodeActRunContext,
+) -> CodeActRunOutput needs {
+    badk_core.LlmService,
+    CodeRuntime,
+    CodeActToolExecutor,
+    CodeActCallbacks,
+    badk_core.InvocationHooks,
+    badk_core.HistoryCompactor,
+    badk_core.PostCondition,
+    badk_plugin.EnhancedPluginHandler,
+    badk_plugin.PluginHook,
+} fails { badk_core.AdkError } {
+    // 1. A requested call needs an agent that can hold it for a person's decision (spec 3.3 §7.4 rule 5)
+    if run_ctx.run_config.requested_call is .Some(rc) {
+        let evs = rc.refusal_events(
+            run_ctx.execution.identity.invocation_id.as_str_view(),
+            run_ctx.execution.branch,
+            run_ctx.now_ms,
+            agent.name,
+            "this agent runs code and cannot hold a call for a person's decision",
+        )
+        return CodeActRunOutput {
+            events: move evs
+            governance_config: run_ctx.governance_config
+            action_ledger: run_ctx.action_ledger
+            lane_registry: run_ctx.lane_registry
+            remaining_steering: run_ctx.steering_queue
+            tool_calls_used: 0
+        }
+    }
+
+    // 2. Scope acting agent context
+    let exec_ctx = scope_acting_context(run_ctx.execution, agent.name)
+
+    // 3. Input guardrails (block or transform incoming user content)
+    let incoming = if agent.input_guardrails.is_empty() {
+        run_ctx.incoming.clone()
+    } else {
+        codeact_enforce_input_guardrails(agent.input_guardrails.view_of(), run_ctx.incoming)?
+    }
+
+    // 4. Load pending checkpoint and held approval window from session state
+    let pending_state_opt = run_ctx.session_state.get_cloned(PENDING_STATE_KEY.clone())
+    let held_window_ms: Option<i64> = match pending_state_opt {
+        .Some(ps) => match ps.get_raw_view(HELD_WINDOW_STATE_FIELD) {
+            .Some(wv) => match wv.as_str_view() {
+                .Some(ts_s) => match badk_core.UtcTimestamp.parse_rfc3339(ts_s) {
+                    .Some(ts) => .Some(ts.as_millis())
+                    .None => .None
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let pending_cp: Option<CodeActCheckpoint> = match pending_state_opt {
+        .Some(ps) => if ps.is_null() {
+            .None
+        } else {
+            try { .Some(CodeActCheckpoint.from_json_value(ps)?) } catch { badk_core.AdkError { .. } => .None }
+        }
+        .None => .None
+    }
+
+    // 5. Merge and filter transfer targets
+    let transfer_targets: Vec<str> = []
+    if !run_ctx.authoritative_transfer_targets {
+        for sub in agent.sub_agents {
+            transfer_targets.push(sub.name.clone())
+        }
+    }
+    let parent_opt = run_ctx.run_config.parent_agent.clone()
+    for target in run_ctx.run_config.transfer_targets {
+        if transfer_targets.contains(target) {
+            continue
+        }
+        let is_parent = match parent_opt {
+            .Some(p) => p == target
+            .None => false
+        }
+        if is_parent && agent.disallow_transfer_to_parent {
+            continue
+        }
+        if !is_parent && agent.disallow_transfer_to_peers {
+            continue
+        }
+        transfer_targets.push(target.clone())
+    }
+
+    // 6. Resolve static + toolset tools
+    let resolved_tools = ca_resolve_tools(agent, exec_ctx, run_ctx.run_config)?
+
+    // 7. Resolve instructions, skill block, and assemble system prompt
+    let global_instr: Option<str> = if agent.use_global_instruction_provider {
+        match CodeActCallbacks.global_instruction(exec_ctx)? {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) }
+            .None => .None
+        }
+    } else if agent.global_instruction is .Some(tmpl) {
+        let rendered = badk_core.render_instruction_template(tmpl, run_ctx.session_state, run_ctx.artifacts)?
+        if rendered.is_empty() { .None } else { .Some(rendered) }
+    } else {
+        .None
+    }
+
+    let agent_instr: Option<str> = if agent.use_instruction_provider {
+        match CodeActCallbacks.instruction(exec_ctx)? {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) }
+            .None => .None
+        }
+    } else if agent.instruction is .Some(tmpl) {
+        let rendered = badk_core.render_instruction_template(tmpl, run_ctx.session_state, run_ctx.artifacts)?
+        if rendered.is_empty() { .None } else { .Some(rendered) }
+    } else {
+        .None
+    }
+
+    let transfer_section: Option<str> = if transfer_targets.is_empty() {
+        .None
+    } else {
+        .Some(codeact_transfer_prompt(transfer_targets.view_of()))
+    }
+    let skill_block = agent.select_skill_block(incoming)
+    let rt_caps = CodeRuntime.capabilities()
+    let rendered_tools = CodeRuntime.render_tools(resolved_tools)
+    let system_prompt = codeact_assemble_system_prompt(
+        skill_block,
+        agent.static_instruction,
+        global_instr,
+        agent_instr,
+        rt_caps.prompt,
+        rendered_tools,
+        transfer_section,
+    )
+    if agent.output_schema is .Some(sch) {
+        system_prompt.push("\n\nYour final_result value MUST be valid JSON conforming to this schema:\n${sch.encode()}")
+    }
+
+    let conversation = ca_resolve_conversation(agent, incoming, run_ctx.conversation_history.view_of())
+
+    // Prepare mutable loop state
+    let gov_cfg = run_ctx.governance_config
+    ca_sync_run_config_into_gov(run_ctx.run_config, mut gov_cfg)
+    let st = CaLoopMutable {
+        gov_cfg
+        ledger: run_ctx.action_ledger
+        lane_registry: run_ctx.lane_registry
+        circuit: match agent.circuit_breaker_threshold {
+            .Some(th) => .Some(ca_cb_new(th))
+            .None => .None
+        }
+        unconfirmed_calls: Set.new()
+        epm: agent.enhanced_plugin_manager.clone()
+        events: []
+        event_seq: 0
+        tool_calls_used: 0
+    }
+    let inv_id = exec_ctx.identity.invocation_id.as_str_view().to_owned()
+    let steering_queue = run_ctx.steering_queue
+
+    // 8. Before-agent callbacks (InvocationHooks then CodeActCallbacks)
+    let short_circuit_content: Option<badk_core.Content> = badk_core.InvocationHooks.before_agent(exec_ctx)?
+    if short_circuit_content.is_none() {
+        short_circuit_content = CodeActCallbacks.before_agent(exec_ctx)?
+    }
+    if short_circuit_content is .Some(sc) {
+        let seq = ca_next_seq(mut st)
+        st.events.push(ca_callback_event(inv_id, agent.name, move sc, seq, run_ctx.now_ms))
+        let after_c = badk_core.InvocationHooks.after_agent(exec_ctx)?
+        if after_c.is_none() {
+            after_c = CodeActCallbacks.after_agent(exec_ctx)?
+        }
+        if after_c is .Some(ac) {
+            let seq2 = ca_next_seq(mut st)
+            st.events.push(ca_callback_event(inv_id, agent.name, move ac, seq2, run_ctx.now_ms))
+        }
+        return CodeActRunOutput {
+            events: st.events
+            governance_config: st.gov_cfg
+            action_ledger: st.ledger
+            lane_registry: st.lane_registry
+            remaining_steering: steering_queue
+            tool_calls_used: st.tool_calls_used
+        }
+    }
+
+    // 9. Waiting-call / held-call routing (spec 3.3 §7.3, §7.4)
+    let hold_req: Option<badk_core.ToolConfirmationRequest> = .None
+    let waiting_pair: Option<(CodeActCheckpoint, badk_core.ToolConfirmationRequest)> = .None
+    let resumes_req: Option<badk_core.ToolConfirmationRequest> = .None
+
+    if pending_cp is .Some(cp_check) {
+        if cp_check.disposition == .AwaitingConfirmation {
+            let tool_exists = for t in resolved_tools {
+                if t.descriptor.name == cp_check.call.tool {
+                    break true
+                }
+            } else {
+                false
+            }
+            if tool_exists {
+                let call_id_s = "${cp_check.call.call_id}"
+                let held_list = badk_core.held_tool_calls(
+                    run_ctx.session_events.view_of(),
+                    agent.name,
+                    exec_ctx.branch,
+                )
+                let matched_req: Option<badk_core.ToolConfirmationRequest> = .None
+                let hi = held_list.len()
+                while hi > 0 {
+                    hi -= 1
+                    let hr = held_list[hi].request.clone()
+                    if hr.tool_name == cp_check.call.tool && hr.function_call_id == .Some(call_id_s.clone()) {
+                        matched_req = .Some(move hr)
+                        break
+                    }
+                }
+                let gate = ca_build_gate(
+                    move std.mem.replace(mut st.gov_cfg, badk_core.GovernanceRunConfig.default()),
+                    agent.name,
+                    exec_ctx,
+                    run_ctx.tool_screen,
+                    agent.decision_gate_rule,
+                    run_ctx.run_config.task(),
+                    run_ctx.now_ms,
+                )
+                let req = match matched_req {
+                    .Some(r) => r
+                    .None => badk_core.ToolConfirmationRequest.new_bare(cp_check.call.tool, cp_check.call.args.clone())
+                        .with_function_call_id(call_id_s)
+                        .with_acting_context(gate.acting)
+                }
+                let fp = req.governed_fingerprint()
+                let has_dec = badk_core.confirmation_decision_available(gate, req, fp)
+                st.gov_cfg = gate.config
+                if has_dec {
+                    resumes_req = .Some(move req)
+                } else if incoming.carries_user_input() {
+                    waiting_pair = .Some((cp_check.clone(), move req))
+                } else {
+                    hold_req = .Some(move req)
+                }
+            }
+        }
+    }
+
+    let beside_fp: Option<str> = .None
+    let beside_watched = false
+    let waiting_req: Option<badk_core.ToolConfirmationRequest> = .None
+    let waiting_call: Option<PendingToolCall> = .None
+    let eff_supports_suspension = agent.supports_suspension
+
+    if waiting_pair is .Some((wcp, wreq)) {
+        pending_cp = .None
+        eff_supports_suspension = false
+        let wfp = wreq.governed_fingerprint()
+        let scope = badk_core.ApprovalScope.new(
+            exec_ctx.identity.adk.app_name.as_str_view(),
+            exec_ctx.identity.adk.user_id.as_str_view(),
+            exec_ctx.identity.adk.session_id.as_str_view(),
+        )
+        if st.gov_cfg.approval_store is .Some(store) {
+            for entry in store.pending(scope) {
+                if entry.fingerprint == wfp {
+                    beside_watched = true
+                    break
+                }
+            }
+        }
+        beside_fp = .Some(wfp)
+        waiting_call = .Some(wcp.call.clone())
+        waiting_req = .Some(wreq)
+    }
+
+    // 10. Drive main loop
+    let tool_map = build_tool_map(resolved_tools.view_of())
+    let roster = tool_map.keys_sorted()
+    let run_id: str = match pending_cp {
+        .Some(cp) => match cp.run_id {
+            .Some(rid) => rid.clone()
+            .None => run_ctx.run_id_seed ?? "run-${std.sync.next_unique_id()}"
+        }
+        .None => run_ctx.run_id_seed ?? "run-${std.sync.next_unique_id()}"
+    }
+
+    let transcript: Vec<badk_core.Content> = []
+    let iteration: u32 = 0
+    let pending_step: Option<RunStep> = .None
+    let pending_actions = badk_core.EventActions.empty()
+    let retrieved: Vec<badk_core.GroundingSource> = []
+    let schema_retries: u64 = 0
+    let unanswered = false
+    let steering_due = false
+    let loop_finished = false
+
+    // Self-route: resume a pending checkpoint or start fresh
+    match pending_cp {
+        .None => {
+            transcript.push(badk_core.Content.with_text(.User, system_prompt))
+            for c in conversation {
+                transcript.push(c.clone())
+            }
+            iteration = 0
+            pending_step = .None
+        }
+        .Some(cp) => {
+            if cp.tool_roster != roster {
+                fail badk_core.AdkError.new(
+                    .Agent,
+                    .InvalidInput,
+                    "codeact.resume.roster_mismatch",
+                    "tool roster changed since suspend; cannot resume continuation",
+                )
+            }
+            // Attach incoming user message to resumed transcript if not already present (spec 3.3 §12)
+            if cp.disposition == .AwaitingConfirmation && incoming.carries_user_input() {
+                let already = for tc in cp.transcript {
+                    if tc == incoming {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !already {
+                    cp.transcript.push(incoming.clone())
+                }
+            }
+            unanswered = ca_has_unanswered_user_input(cp.transcript.view_of())
+
+            let resume_control = ca_tool_control_empty()
+            let held_out: Option<(badk_core.ToolConfirmationRequest, Option<i64>)> = .None
+            let resolved_status: Option<badk_core.ToolResultStatus> = .None
+
+            let resolution_opt: Option<ResolutionRecord> = match cp.disposition {
+                .AwaitingConfirmation => {
+                    if hold_req is .Some(hr) {
+                        held_out = .Some((hr, held_window_ms))
+                        .None
+                    } else {
+                        let tool_ctx = CodeToolContext.new(exec_ctx, run_id, cp.iteration, cp.call.call_id, tool_map)
+                        let res_pair: Option<(badk_core.ToolConfirmationRequest, Option<i64>)> = match resumes_req {
+                            .Some(r) => .Some((r, held_window_ms))
+                            .None => .None
+                        }
+                        match ca_execute_for_resume(
+                            agent,
+                            tool_map,
+                            mut tool_ctx,
+                            cp.call,
+                            res_pair,
+                            run_ctx.tool_screen,
+                            run_ctx.run_config,
+                            run_ctx.now_ms,
+                            mut st,
+                        ) {
+                            .Ready { with, actions, status } => {
+                                resume_control = ca_capture_actions(mut pending_actions, mut retrieved, actions)
+                                resolved_status = status
+                                .Some(ca_resume_to_record(with))
+                            }
+                            .Held { request, window_ms } => {
+                                held_out = .Some((request, window_ms))
+                                .None
+                            }
+                            .Abort { error } => fail error
+                        }
+                    }
+                }
+                .PendingResult => {
+                    let tool_ctx = CodeToolContext.new(exec_ctx, run_id, cp.iteration, cp.call.call_id, tool_map)
+                    match ca_execute_for_resume(
+                        agent,
+                        tool_map,
+                        mut tool_ctx,
+                        cp.call,
+                        .None,
+                        run_ctx.tool_screen,
+                        run_ctx.run_config,
+                        run_ctx.now_ms,
+                        mut st,
+                    ) {
+                        .Ready { with, actions, status } => {
+                            resume_control = ca_capture_actions(mut pending_actions, mut retrieved, actions)
+                            resolved_status = status
+                            .Some(ca_resume_to_record(with))
+                        }
+                        .Held { request, window_ms } => {
+                            held_out = .Some((request, window_ms))
+                            .None
+                        }
+                        .Abort { error } => fail error
+                    }
+                }
+                .Resolved { record } => .Some(record.clone())
+                .AwaitingCompletion { .. } => {
+                    match ca_completion_for(incoming, cp.call.tool, cp.call.call_id) {
+                        .Some(v) => .Some(.Value { value: v })
+                        .None => .None
+                    }
+                }
+            }
+
+            match resolution_opt {
+                .None => {
+                    let seq = ca_next_seq(mut st)
+                    let ev = match held_out {
+                        .Some((req, win)) => {
+                            let waiting_cp = CodeActCheckpoint { disposition: .AwaitingConfirmation, ..cp.clone() }
+                            ca_held_event(inv_id, agent.name, waiting_cp, move req, win, seq, run_ctx.now_ms)
+                        }
+                        .None => ca_suspend_event(inv_id, agent.name, cp, seq, run_ctx.now_ms)
+                    }
+                    ca_flush_actions(mut ev, mut pending_actions)
+                    st.events.push(move ev)
+                    loop_finished = true
+                }
+                .Some(rec) => {
+                    let answer_opt: Option<badk_core.Content> = if cp.disposition == .AwaitingConfirmation {
+                        .Some(ca_held_call_answer(cp.call, rec, resolved_status))
+                    } else {
+                        .None
+                    }
+                    if ca_tool_control_is_terminal(resume_control) {
+                        let seq = ca_next_seq(mut st)
+                        let ev = ca_control_terminal_event(inv_id, agent.name, resume_control, seq, run_ctx.now_ms)
+                        ev.llm_response.content = answer_opt
+                        ca_flush_actions(mut ev, mut pending_actions)
+                        st.events.push(move ev)
+                        loop_finished = true
+                    } else {
+                        if !(cp.disposition is .Resolved { .. }) {
+                            let after = ca_mk_checkpoint(
+                                cp.iteration,
+                                cp.transcript.clone(),
+                                cp.snapshot.clone(),
+                                cp.call.clone(),
+                                .Resolved { record: rec.clone() },
+                                roster.view_of(),
+                                run_id,
+                            )
+                            let seq = ca_next_seq(mut st)
+                            let after_ev = ca_checkpoint_event(inv_id, agent.name, after, seq, run_ctx.now_ms)
+                            after_ev.llm_response.content = answer_opt
+                            ca_flush_actions(mut after_ev, mut pending_actions)
+                            st.events.push(move after_ev)
+                        }
+                        let step = try {
+                            CodeRuntime.resume(cp.snapshot, ca_resolution_to_resume(rec))?
+                        } catch {
+                            e => fail e.to_adk_error()
+                        }
+                        transcript = cp.transcript
+                        iteration = cp.iteration
+                        pending_step = .Some(move step)
+                    }
+                }
+            }
+        }
+    }
+
+    // Main CodeAct turn loop
+    while !loop_finished {
+        let step = match std.mem.replace(mut pending_step, .None) {
+            .Some(s) => s
+            .None => {
+                iteration += 1
+                if iteration > agent.max_iterations {
+                    fail badk_core.AdkError.agent(
+                        "max iterations (${agent.max_iterations}) exceeded without a final result",
+                    )
+                }
+                // Governance kill switch before every model call
+                st.gov_cfg.check_governance(run_ctx.now_ms)?
+
+                // Safe point: drain queued steering messages only after a prior script turn handed back control
+                if steering_due {
+                    steering_due = false
+                    if !steering_queue.is_empty() {
+                        let drained = std.mem.replace(mut steering_queue, [])
+                        for msg in drained {
+                            st.events.push(msg.to_event(inv_id, exec_ctx.branch))
+                            transcript.push(msg.content.clone())
+                        }
+                    }
+                }
+                unanswered = false
+
+                // Auto-compaction before model call + 1 retry on context-limit error
+                let rejected: Option<badk_core.AdkError> = .None
+                let resent = false
+                let script: str = ""
+                loop {
+                    let cur_rejection = std.mem.replace(mut rejected, .None)
+                    if run_ctx.has_compactor && transcript.len() >= 1 {
+                        let trigger: badk_core.CompactionTrigger = if cur_rejection.is_some() {
+                            .ContextLimitExceeded
+                        } else {
+                            .BeforeModelCall
+                        }
+                        let preamble: Vec<badk_core.Content> = [transcript[0].clone()]
+                        let hist_slice: Vec<badk_core.Content> = transcript.slice(1, transcript.len())
+                        let creq = badk_core.HistoryCompactionRequest.new(move hist_slice, trigger)
+                            .with_preamble(move preamble)
+                        match badk_core.HistoryCompactor.compact(exec_ctx, agent.model_name, creq)? {
+                            .Some(compacted) => {
+                                let next_t: Vec<badk_core.Content> = [transcript[0].clone()]
+                                for hc in compacted.history {
+                                    next_t.push(hc.clone())
+                                }
+                                transcript = next_t
+                                if compacted.event is .Some(cev) {
+                                    st.events.push(move cev)
+                                }
+                            }
+                            .None => {
+                                if cur_rejection is .Some(err) {
+                                    fail err
+                                }
+                            }
+                        }
+                    }
+                    let model_res: Result<str, badk_core.AdkError> = try {
+                        .Ok(ca_next_script(
+                            agent.model_name,
+                            transcript.view_of(),
+                            agent.generate_content_config,
+                            exec_ctx,
+                            mut st,
+                        )?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match model_res {
+                        .Ok(s) => {
+                            script = s
+                            break
+                        }
+                        .Err(e) => {
+                            if run_ctx.has_compactor && badk_core.is_context_limit_error(e) && !resent {
+                                resent = true
+                                rejected = .Some(e)
+                            } else {
+                                fail e
+                            }
+                        }
+                    }
+                }
+
+                transcript.push(badk_core.Content.with_text(.Model, script))
+                try {
+                    CodeRuntime.start(script, "agent")?
+                } catch {
+                    e => fail e.to_adk_error()
+                }
+            }
+        }
+
+        let script_output: str = ""
+        let turn_done = false
+
+        while !turn_done && !loop_finished {
+            match step {
+                .Call { call, stdout } => {
+                    script_output.push(stdout)
+                    let cname = call.function_name.clone()
+                    let cid = call.call_id
+
+                    let tool_opt = tool_map.get_cloned(cname)
+                    let .Some(tool) = tool_opt else {
+                        step = try {
+                            CodeRuntime.resume_pending(call.handle, .Raise { message: unknown_tool_message(cname) })?
+                        } catch {
+                            e => fail e.to_adk_error()
+                        }
+                        continue
+                    }
+
+                    let bound_args = bind_call_args(
+                        tool,
+                        call.positional_args.view_of(),
+                        call.keyword_args.view_of(),
+                    )
+                    let pcall = PendingToolCall {
+                        call_id: cid
+                        tool: cname.clone()
+                        args: bound_args.clone()
+                    }
+
+                    // Run budget max_tool_calls check
+                    st.tool_calls_used += 1
+                    if run_ctx.run_config.budget is .Some(bgt) {
+                        if bgt.max_tool_calls is .Some(limit) {
+                            if st.tool_calls_used > limit {
+                                fail badk_core.AdkError.new(
+                                    .Agent,
+                                    .ResourceExhausted,
+                                    "budget.exceeded",
+                                    "tool call budget (${limit}) exceeded",
+                                )
+                            }
+                        }
+                    }
+
+                    // Long-running tool deferral (requires suspension)
+                    if eff_supports_suspension && tool.is_long_running {
+                        let snap = try { call.dump()? } catch { e => fail e.to_adk_error() }
+                        let tool_ctx = CodeToolContext.new(exec_ctx, run_id, iteration, cid, tool_map)
+                        let exec_res = ca_run_tool(
+                            agent,
+                            tool,
+                            mut tool_ctx,
+                            bound_args,
+                            .None,
+                            run_ctx.tool_screen,
+                            run_ctx.run_config,
+                            run_ctx.now_ms,
+                            mut st,
+                        )
+                        match exec_res {
+                            .Held { request, window_ms } => {
+                                let cp = ca_mk_checkpoint(
+                                    iteration,
+                                    codeact_transcript_with_stdout(transcript.view_of(), script_output, agent.max_error_chars),
+                                    move snap,
+                                    move pcall,
+                                    .AwaitingConfirmation,
+                                    roster.view_of(),
+                                    run_id,
+                                )
+                                let seq = ca_next_seq(mut st)
+                                let ev = ca_held_event(inv_id, agent.name, cp, move request, window_ms, seq, run_ctx.now_ms)
+                                ca_flush_actions(mut ev, mut pending_actions)
+                                st.events.push(move ev)
+                                loop_finished = true
+                                break
+                            }
+                            .Abort { error } => fail error
+                            .Finished { result: exec_val, .. } => {
+                                let control = ca_capture_actions(mut pending_actions, mut retrieved, tool_ctx.actions)
+                                if ca_tool_control_is_terminal(control) {
+                                    let seq = ca_next_seq(mut st)
+                                    let ev = ca_control_terminal_event(inv_id, agent.name, control, seq, run_ctx.now_ms)
+                                    ca_flush_actions(mut ev, mut pending_actions)
+                                    st.events.push(move ev)
+                                    loop_finished = true
+                                    break
+                                }
+                                match exec_val {
+                                    .Ok(handle) => {
+                                        let cp = ca_mk_checkpoint(
+                                            iteration,
+                                            codeact_transcript_with_stdout(transcript.view_of(), script_output, agent.max_error_chars),
+                                            move snap,
+                                            move pcall,
+                                            .AwaitingCompletion { pending_handle: .Some(handle) },
+                                            roster.view_of(),
+                                            run_id,
+                                        )
+                                        let seq = ca_next_seq(mut st)
+                                        let ev = ca_suspend_event(inv_id, agent.name, cp, seq, run_ctx.now_ms)
+                                        ca_flush_actions(mut ev, mut pending_actions)
+                                        st.events.push(move ev)
+                                        loop_finished = true
+                                        break
+                                    }
+                                    .Err(msg) => {
+                                        step = try {
+                                            CodeRuntime.resume_pending(call.handle, .Raise { message: msg })?
+                                        } catch {
+                                            e => fail e.to_adk_error()
+                                        }
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Inline tool execution
+                    let resume_with: ResumeWith = if eff_supports_suspension {
+                        let snap = try { call.dump()? } catch { e => fail e.to_adk_error() }
+                        // SAVE-BEFORE checkpoint
+                        let before = ca_mk_checkpoint(
+                            iteration,
+                            codeact_transcript_with_stdout(transcript.view_of(), script_output, agent.max_error_chars),
+                            snap.clone(),
+                            pcall.clone(),
+                            .PendingResult,
+                            roster.view_of(),
+                            run_id,
+                        )
+                        let seq_b = ca_next_seq(mut st)
+                        let before_ev = ca_checkpoint_event(inv_id, agent.name, before, seq_b, run_ctx.now_ms)
+                        ca_flush_actions(mut before_ev, mut pending_actions)
+                        st.events.push(move before_ev)
+
+                        let tool_ctx = CodeToolContext.new(exec_ctx, run_id, iteration, cid, tool_map)
+                        let exec_res = ca_run_tool(
+                            agent,
+                            tool,
+                            mut tool_ctx,
+                            bound_args,
+                            .None,
+                            run_ctx.tool_screen,
+                            run_ctx.run_config,
+                            run_ctx.now_ms,
+                            mut st,
+                        )
+                        match exec_res {
+                            .Held { request, window_ms } => {
+                                let cp = ca_mk_checkpoint(
+                                    iteration,
+                                    codeact_transcript_with_stdout(transcript.view_of(), script_output, agent.max_error_chars),
+                                    move snap,
+                                    move pcall,
+                                    .AwaitingConfirmation,
+                                    roster.view_of(),
+                                    run_id,
+                                )
+                                let seq_h = ca_next_seq(mut st)
+                                let ev = ca_held_event(inv_id, agent.name, cp, move request, window_ms, seq_h, run_ctx.now_ms)
+                                ca_flush_actions(mut ev, mut pending_actions)
+                                st.events.push(move ev)
+                                loop_finished = true
+                                break
+                            }
+                            .Abort { error } => fail error
+                            .Finished { result: exec_val, .. } => {
+                                let control = ca_capture_actions(mut pending_actions, mut retrieved, tool_ctx.actions)
+                                let resolution: ResolutionRecord = match exec_val {
+                                    .Ok(v) => .Value { value: v }
+                                    .Err(msg) => .Raise { message: msg }
+                                }
+                                if ca_tool_control_is_terminal(control) {
+                                    let seq_t = ca_next_seq(mut st)
+                                    let ev = ca_control_terminal_event(inv_id, agent.name, control, seq_t, run_ctx.now_ms)
+                                    ca_flush_actions(mut ev, mut pending_actions)
+                                    st.events.push(move ev)
+                                    loop_finished = true
+                                    break
+                                }
+                                // SAVE-AFTER checkpoint
+                                let after = ca_mk_checkpoint(
+                                    iteration,
+                                    codeact_transcript_with_stdout(transcript.view_of(), script_output, agent.max_error_chars),
+                                    move snap,
+                                    move pcall,
+                                    .Resolved { record: resolution.clone() },
+                                    roster.view_of(),
+                                    run_id,
+                                )
+                                let seq_a = ca_next_seq(mut st)
+                                let after_ev = ca_checkpoint_event(inv_id, agent.name, after, seq_a, run_ctx.now_ms)
+                                ca_flush_actions(mut after_ev, mut pending_actions)
+                                st.events.push(move after_ev)
+                                ca_resolution_to_resume(resolution)
+                            }
+                        }
+                    } else {
+                        let tool_ctx = CodeToolContext.new(exec_ctx, run_id, iteration, cid, tool_map)
+                        let exec_res = ca_run_tool(
+                            agent,
+                            tool,
+                            mut tool_ctx,
+                            bound_args,
+                            .None,
+                            run_ctx.tool_screen,
+                            run_ctx.run_config,
+                            run_ctx.now_ms,
+                            mut st,
+                        )
+                        let exec_val: Result<badk_core.JsonValue, str> = match exec_res {
+                            .Finished { result, .. } => result
+                            .Abort { error } => fail error
+                            .Held { request, .. } => {
+                                let req_fp = request.governed_fingerprint()
+                                match waiting_req {
+                                    .Some(wreq) => {
+                                        if req_fp == wreq.governed_fingerprint() {
+                                            .Err("this call to '${cname}' is already waiting for a decision; it runs once that decision is made")
+                                        } else {
+                                            ca_withdraw_call(mut st, agent, exec_ctx, run_ctx.tool_screen, run_ctx.run_config.task(), run_ctx.now_ms, req_fp)?
+                                            .Err("tool '${cname}' needs a decision, but a call to '${wreq.tool_name}' is already waiting for one; call it again once that call is decided")
+                                        }
+                                    }
+                                    .None => {
+                                        ca_withdraw_call(mut st, agent, exec_ctx, run_ctx.tool_screen, run_ctx.run_config.task(), run_ctx.now_ms, req_fp)?
+                                        .Err("tool '${cname}' requires confirmation but this runtime cannot pause")
+                                    }
+                                }
+                            }
+                        }
+                        let control = ca_capture_actions(mut pending_actions, mut retrieved, tool_ctx.actions)
+                        if ca_tool_control_is_terminal(control) {
+                            let seq_t = ca_next_seq(mut st)
+                            let ev = ca_control_terminal_event(inv_id, agent.name, control, seq_t, run_ctx.now_ms)
+                            ca_flush_actions(mut ev, mut pending_actions)
+                            st.events.push(move ev)
+                            loop_finished = true
+                            break
+                        }
+                        match exec_val {
+                            .Ok(v) => .Value { value: v }
+                            .Err(msg) => .Raise { message: msg }
+                        }
+                    }
+
+                    step = try {
+                        CodeRuntime.resume_pending(call.handle, resume_with)?
+                    } catch {
+                        e => fail e.to_adk_error()
+                    }
+                }
+                .Complete { value, stdout } => {
+                    script_output.push(stdout)
+                    match ScriptOutput.decode(value) {
+                        .Observation { value: obs } => {
+                            transcript.push(ca_observation_content(obs))
+                            turn_done = true
+                        }
+                        .Error { message } => {
+                            transcript.push(ca_error_content(codeact_truncate_middle(message, agent.max_error_chars)))
+                            turn_done = true
+                        }
+                        .FinalResult { value: fin } => {
+                            if unanswered {
+                                transcript.push(ca_observation_content(fin))
+                                turn_done = true
+                            } else {
+                                // Validate against output_schema with correction retries
+                                let schema_failed_msg: Option<str> = match agent.output_schema {
+                                    .Some(sch) => {
+                                        let valid = try {
+                                            badk_core.validate_value_against_schema(sch, fin)?
+                                        } catch {
+                                            err => {
+                                                fail badk_core.AdkError.agent("invalid output schema: ${err.message}")
+                                            }
+                                        }
+                                        if valid {
+                                            .None
+                                        } else {
+                                            .Some("value ${fin.encode()} did not satisfy schema")
+                                        }
+                                    }
+                                    .None => .None
+                                }
+                                if schema_failed_msg is .Some(err_msg) {
+                                    if schema_retries >= agent.output_max_retries {
+                                        fail badk_core.AdkError.agent(
+                                            "final result failed schema validation after ${agent.output_max_retries} attempts: ${err_msg}",
+                                        )
+                                    }
+                                    schema_retries += 1
+                                    transcript.push(ca_error_content(
+                                        "final_result did not match the required schema: ${err_msg}. Return a conforming final_result.",
+                                    ))
+                                    turn_done = true
+                                } else {
+                                    let seq = ca_next_seq(mut st)
+                                    let ev = ca_final_event(inv_id, agent.name, fin, seq, run_ctx.now_ms)
+                                    let stored_value = fin.clone()
+                                    let original_text = ca_render_final(fin)
+                                    let rendered = badk_core.Content.with_text(.Model, original_text)
+                                    let citations = answer_citations(rendered, retrieved.view_of(), .None)
+                                    ev.llm_response.citation_metadata = citations.clone()
+
+                                    if !agent.output_guardrails.is_empty() {
+                                        let (screened_c, next_cit) = codeact_enforce_output_guardrails(
+                                            agent.output_guardrails.view_of(),
+                                            rendered,
+                                            retrieved.view_of(),
+                                            citations,
+                                        )?
+                                        let guarded_text = content_text(screened_c, "")
+                                        if guarded_text != original_text {
+                                            stored_value = badk_core.JsonValue.from_str(guarded_text)
+                                        }
+                                        ev.llm_response.citation_metadata = next_cit
+                                        ev.llm_response.content = .Some(move screened_c)
+                                    }
+
+                                    if agent.output_key is .Some(okey) {
+                                        ev.actions.state_delta.insert(okey.clone(), move stored_value)
+                                    }
+                                    ca_flush_actions(mut ev, mut pending_actions)
+                                    st.events.push(move ev)
+                                    loop_finished = true
+                                }
+                            }
+                        }
+                        .TransferToAgent { agent_name: target } => {
+                            if transfer_targets.contains(target) {
+                                let seq = ca_next_seq(mut st)
+                                let ev = ca_transfer_event(inv_id, agent.name, target, seq, run_ctx.now_ms)
+                                ca_flush_actions(mut ev, mut pending_actions)
+                                st.events.push(move ev)
+                                loop_finished = true
+                            } else {
+                                transcript.push(ca_error_content(
+                                    "cannot transfer to '${target}'; valid agents: ${codeact_roster_list(transfer_targets.view_of())}",
+                                ))
+                                turn_done = true
+                            }
+                        }
+                    }
+                }
+                .Raised { message, stdout } => {
+                    script_output.push(stdout)
+                    transcript.push(ca_error_content(codeact_truncate_middle(message, agent.max_error_chars)))
+                    turn_done = true
+                }
+            }
+        }
+
+        if !loop_finished {
+            if !script_output.is_empty() {
+                transcript.push(ca_stdout_content(codeact_truncate_middle(script_output, agent.max_error_chars)))
+            }
+            steering_due = true
+        }
+    }
+
+    // 11. Waiting-call checkpoint preservation filter (spec 3.3 §7.3, §7.4)
+    if beside_fp is .Some(bfp) {
+        let filtered: Vec<badk_core.Event> = Vec.with_capacity(st.events.len() + 1)
+        let scope = badk_core.ApprovalScope.new(
+            exec_ctx.identity.adk.app_name.as_str_view(),
+            exec_ctx.identity.adk.user_id.as_str_view(),
+            exec_ctx.identity.adk.session_id.as_str_view(),
+        )
+        for ev in st.events {
+            let cur_ev = ev.clone()
+            let clears_pending = match cur_ev.actions.state_delta.get_view(PENDING_STATE_KEY.clone()) {
+                .Some(v) => v.is_null()
+                .None => false
+            }
+            if clears_pending {
+                let answered = if beside_watched {
+                    match st.gov_cfg.approval_store {
+                        .Some(store) => {
+                            let decided = store.has_decision(scope, bfp, run_ctx.now_ms)
+                            let still_pending = for entry in store.pending(scope) {
+                                if entry.fingerprint == bfp {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            !decided && !still_pending
+                        }
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+                if !answered {
+                    let _ = cur_ev.actions.state_delta.remove(PENDING_STATE_KEY.clone())
+                } else if waiting_call is .Some(wcall) {
+                    let seq_w = ca_next_seq(mut st)
+                    let ans_ev = ca_mk_event(inv_id, agent.name, seq_w, run_ctx.now_ms)
+                    let ans_payload = badk_core.JsonValue.from_entries(
+                        ["status", "detail"],
+                        [
+                            badk_core.JsonValue.from_str("decided"),
+                            badk_core.JsonValue.from_str("an identical call in a later turn took this call's decision"),
+                        ],
+                    )
+                    ans_ev.llm_response.content = .Some(ca_held_call_answer(
+                        wcall,
+                        .Value { value: move ans_payload },
+                        .Some(.NotRun),
+                    ))
+                    filtered.push(move ans_ev)
+                }
+            }
+            filtered.push(move cur_ev)
+        }
+        st.events = filtered
+    }
+
+    // 12. After-agent callbacks: run only on normal completion (not suspend, transfer, escalation, skip_summarization)
+    let completed = true
+    let handed_off = false
+    for ev in st.events {
+        if ev.actions.state_delta.get_view(PENDING_STATE_KEY.clone()) is .Some(pv) {
+            completed = pv.is_null()
+        }
+        if ev.actions.escalate || ev.actions.skip_summarization || ev.actions.transfer_to_agent.is_some() {
+            handed_off = true
+        }
+    }
+    if completed && !handed_off {
+        let after_c = badk_core.InvocationHooks.after_agent(exec_ctx)?
+        if after_c.is_none() {
+            after_c = CodeActCallbacks.after_agent(exec_ctx)?
+        }
+        if after_c is .Some(ac) {
+            let seq = ca_next_seq(mut st)
+            st.events.push(ca_callback_event(inv_id, agent.name, move ac, seq, run_ctx.now_ms))
+        }
+    }
+
+    CodeActRunOutput {
+        events: st.events
+        governance_config: st.gov_cfg
+        action_ledger: st.ledger
+        lane_registry: st.lane_registry
+        remaining_steering: steering_queue
+        tool_calls_used: st.tool_calls_used
+    }
+}
+
+priv fn ca_withdraw_call(
+    mut st: CaLoopMutable,
+    agent: CodeActAgent,
+    exec_ctx: badk_core.ExecutionContext,
+    tool_screen: Option<badk_core.ToolScreenAction>,
+    task: Option<str>,
+    now_ms: i64,
+    fingerprint: view str,
+) -> () fails { badk_core.AdkError } {
+    let gate = ca_build_gate(
+        move std.mem.replace(mut st.gov_cfg, badk_core.GovernanceRunConfig.default()),
+        agent.name,
+        exec_ctx,
+        tool_screen,
+        agent.decision_gate_rule,
+        task,
+        now_ms,
+    )
+    let res: Result<(), badk_core.AdkError> = try {
+        badk_core.withdraw_held_call(mut gate, fingerprint)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    st.gov_cfg = gate.config
+    if res is .Err(e) {
+        fail e
+    }
+}

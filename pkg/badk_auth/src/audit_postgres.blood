@@ -1,0 +1,285 @@
+/// PostgreSQL audit sink (`audit_postgres.rs` parity): DDL migrations with advisory lock,
+/// safe literal-substring `strpos` query builder, BIGINT limit/offset validation, and
+/// swappable `PostgresAuditDriver` seam with an offline in-memory SQL test backend.
+namespace badk_auth
+
+/// Advisory lock statement executed inside the migration transaction.
+pub const POSTGRES_AUDIT_ADVISORY_LOCK_SQL: str = "SELECT pg_advisory_xact_lock(hashtext('audit_events'))"
+
+/// Returns the ordered DDL statements run by `PostgresAuditSink.migrate()`.
+pub fn postgres_audit_migration_statements() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS audit_events (id BIGSERIAL PRIMARY KEY, timestamp TIMESTAMPTZ NOT NULL, user_id TEXT NOT NULL, session_id TEXT, event_type TEXT NOT NULL, resource TEXT NOT NULL, outcome TEXT NOT NULL, metadata JSONB, workspace_id TEXT, tenant_id TEXT, request_id TEXT, ip_address TEXT, resource_id TEXT, action TEXT, prev_hash TEXT)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_workspace ON audit_events (workspace_id, timestamp DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_events (tenant_id, timestamp DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_events (user_id, timestamp DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_event_type ON audit_events (event_type, timestamp DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_resource_id ON audit_events (resource_id) WHERE resource_id IS NOT NULL",
+        "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS agent_id TEXT",
+        "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS on_behalf_of JSONB",
+        "CREATE INDEX IF NOT EXISTS idx_audit_agent ON audit_events (agent_id, timestamp DESC)",
+    ]
+}
+
+/// Bound parameter value for a parameterized PostgreSQL audit query.
+@derive(Eq)
+pub enum PostgresBindValue {
+    Text { value: str }
+    Int64 { value: i64 }
+    TimestampMs { millis: i64 }
+}
+
+/// Built SQL statement and ordered parameter bindings for `AuditFilter` queries.
+@derive(Eq)
+pub struct PostgresQueryPlan {
+    pub sql: str
+    pub binds: Vec<PostgresBindValue>
+}
+
+/// Builds the exact parameterized PostgreSQL SELECT query for `filter`.
+/// Uses `strpos(resource, $N) > 0` for literal substring matching (never `LIKE`) and
+/// rejects `limit`/`offset` exceeding signed PostgreSQL `BIGINT` (`i64.MAX`).
+pub fn build_postgres_audit_query(filter: AuditFilter) -> PostgresQueryPlan fails { AuthError } {
+    let sql: str = "SELECT timestamp, user_id, session_id, event_type, resource, outcome, metadata, workspace_id, tenant_id, request_id, ip_address, resource_id, action, prev_hash, agent_id, on_behalf_of FROM audit_events WHERE TRUE"
+    let binds: Vec<PostgresBindValue> = []
+    let param: u64 = 1
+
+    if filter.user is .Some(u) {
+        sql.push(" AND user_id = $${param}")
+        binds.push(.Text { value: u.clone() })
+        param += 1
+    }
+    if filter.workspace_id is .Some(ws) {
+        sql.push(" AND workspace_id = $${param}")
+        binds.push(.Text { value: ws.clone() })
+        param += 1
+    }
+    if filter.tenant_id is .Some(tid) {
+        sql.push(" AND tenant_id = $${param}")
+        binds.push(.Text { value: tid.clone() })
+        param += 1
+    }
+    if filter.event_type is .Some(et) {
+        sql.push(" AND event_type = $${param}")
+        binds.push(.Text { value: et.as_str_view().to_owned() })
+        param += 1
+    }
+    if filter.outcome is .Some(oc) {
+        sql.push(" AND outcome = $${param}")
+        binds.push(.Text { value: oc.as_str_view().to_owned() })
+        param += 1
+    }
+    if filter.resource is .Some(res) {
+        sql.push(" AND strpos(resource, $${param}) > 0")
+        binds.push(.Text { value: res.clone() })
+        param += 1
+    }
+    if filter.resource_id is .Some(rid) {
+        sql.push(" AND resource_id = $${param}")
+        binds.push(.Text { value: rid.clone() })
+        param += 1
+    }
+    if filter.agent_id is .Some(aid) {
+        sql.push(" AND agent_id = $${param}")
+        binds.push(.Text { value: aid.clone() })
+        param += 1
+    }
+    if filter.after is .Some(after) {
+        sql.push(" AND timestamp > $${param}")
+        binds.push(.TimestampMs { millis: after.millis })
+        param += 1
+    }
+    if filter.before is .Some(before) {
+        sql.push(" AND timestamp < $${param}")
+        binds.push(.TimestampMs { millis: before.millis })
+        param += 1
+    }
+
+    let max_i64_u64: u64 = 9223372036854775807u64
+    let lim_u64 = filter.limit ?? 1000u64
+    if lim_u64 > max_i64_u64 {
+        fail AuthError.audit_error("query limit exceeds PostgreSQL BIGINT range")
+    }
+    let off_u64 = filter.offset ?? 0u64
+    if off_u64 > max_i64_u64 {
+        fail AuthError.audit_error("query offset exceeds PostgreSQL BIGINT range")
+    }
+
+    sql.push(" ORDER BY timestamp DESC LIMIT $${param}")
+    binds.push(.Int64 { value: lim_u64.to_i64() })
+    param += 1
+    sql.push(" OFFSET $${param}")
+    binds.push(.Int64 { value: off_u64.to_i64() })
+
+    PostgresQueryPlan { sql, binds }
+}
+
+/// Shareable service seam connecting `PostgresAuditSink` to a real PostgreSQL pool or test backend.
+pub shareable service PostgresAuditDriver {
+    fn migrate(advisory_lock_sql: str, statements: Vec<str>) -> () fails { AuthError }
+    fn insert(move event: AuditEvent) -> () fails { AuthError }
+    fn insert_batch(move events: Vec<AuditEvent>) -> () fails { AuthError }
+    fn query_with_plan(plan: PostgresQueryPlan, filter: AuditFilter) -> Vec<AuditEvent> fails { AuthError }
+    fn purge_before(cutoff: badk_core.UtcTimestamp) -> u64 fails { AuthError }
+}
+
+/// PostgreSQL-backed audit sink (works offline with its built-in table model or via `PostgresAuditDriver`).
+@derive(Eq)
+pub struct PostgresAuditSink {
+    pub database_url: str
+    priv migrated: bool
+    priv migration_runs: u64
+    priv rows: Vec<AuditEvent>
+    priv last_query_plan: Option<PostgresQueryPlan>
+}
+
+/// Creates a `PostgresAuditSink` configured for `database_url`.
+pub fn PostgresAuditSink.new(database_url: view str) -> PostgresAuditSink {
+    PostgresAuditSink {
+        database_url: database_url.to_owned()
+        migrated: false
+        migration_runs: 0
+        rows: []
+        last_query_plan: .None
+    }
+}
+
+/// Runs the idempotent advisory-locked DDL migration statements locally.
+pub fn PostgresAuditSink.migrate(mut sink: PostgresAuditSink) {
+    let _ = POSTGRES_AUDIT_ADVISORY_LOCK_SQL
+    let _ = postgres_audit_migration_statements()
+    sink.migrated = true
+    sink.migration_runs += 1
+}
+
+/// Runs migrations through the `PostgresAuditDriver` service seam.
+pub fn PostgresAuditSink.migrate_via_driver(
+    mut sink: PostgresAuditSink,
+) -> () needs { PostgresAuditDriver } fails { AuthError } {
+    PostgresAuditDriver.migrate(POSTGRES_AUDIT_ADVISORY_LOCK_SQL, postgres_audit_migration_statements())?
+    sink.migrated = true
+    sink.migration_runs += 1
+}
+
+/// Returns whether `migrate()` has succeeded on this sink.
+pub fn PostgresAuditSink.is_migrated(sink: PostgresAuditSink) -> bool {
+    sink.migrated
+}
+
+/// Returns how many times `migrate()` has been executed.
+pub fn PostgresAuditSink.migration_runs(sink: PostgresAuditSink) -> u64 {
+    sink.migration_runs
+}
+
+/// Returns the most recently built `PostgresQueryPlan`, if any.
+pub fn PostgresAuditSink.last_query_plan(sink: PostgresAuditSink) -> Option<PostgresQueryPlan> {
+    sink.last_query_plan.clone()
+}
+
+/// Queries events matching `filter` in descending timestamp order (matching `ORDER BY timestamp DESC`),
+/// recording the generated SQL plan and validating BIGINT limit/offset bounds.
+pub fn PostgresAuditSink.query_events(
+    mut sink: PostgresAuditSink,
+    filter: AuditFilter,
+) -> Vec<AuditEvent> fails { AuthError } {
+    let plan = build_postgres_audit_query(filter)?
+    sink.last_query_plan = .Some(plan)
+    let matched: Vec<AuditEvent> = []
+    let i: u64 = 0
+    while i < sink.rows.len() {
+        let ev = sink.rows[i]
+        if filter.matches(ev) {
+            matched.push(ev.clone())
+        }
+        i += 1
+    }
+    matched.sort_by { a, b =>
+        if a.timestamp.millis > b.timestamp.millis {
+            .Less
+        } else if a.timestamp.millis < b.timestamp.millis {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let off = filter.offset ?? 0u64
+    let lim = filter.limit ?? 1000u64
+    let start = if off < matched.len() { off } else { matched.len() }
+    let end = std.num.min(start + lim, matched.len())
+    let out: Vec<AuditEvent> = Vec.with_capacity(end - start)
+    let j = start
+    while j < end {
+        out.push(matched[j].clone())
+        j += 1
+    }
+    out
+}
+
+impl AuditSink for PostgresAuditSink {
+    fn log(mut me: PostgresAuditSink, move event: AuditEvent) -> () fails { AuthError } {
+        me.rows.push(move event)
+    }
+
+    fn log_batch(mut me: PostgresAuditSink, move events: Vec<AuditEvent>) -> () fails { AuthError } {
+        for ev in events {
+            me.rows.push(ev.clone())
+        }
+    }
+
+    fn query(me: PostgresAuditSink, filter: AuditFilter) -> Vec<AuditEvent> fails { AuthError } {
+        let _ = build_postgres_audit_query(filter)?
+        let matched: Vec<AuditEvent> = []
+        let i: u64 = 0
+        while i < me.rows.len() {
+            let ev = me.rows[i]
+            if filter.matches(ev) {
+                matched.push(ev.clone())
+            }
+            i += 1
+        }
+        matched.sort_by { a, b =>
+            if a.timestamp.millis > b.timestamp.millis {
+                .Less
+            } else if a.timestamp.millis < b.timestamp.millis {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let off = filter.offset ?? 0u64
+        let lim = filter.limit ?? 1000u64
+        let start = if off < matched.len() { off } else { matched.len() }
+        let end = std.num.min(start + lim, matched.len())
+        let out: Vec<AuditEvent> = Vec.with_capacity(end - start)
+        let j = start
+        while j < end {
+            out.push(matched[j].clone())
+            j += 1
+        }
+        out
+    }
+
+    fn purge_before(
+        mut me: PostgresAuditSink,
+        cutoff: badk_core.UtcTimestamp,
+    ) -> u64 fails { AuthError } {
+        let kept: Vec<AuditEvent> = []
+        let purged: u64 = 0
+        let i: u64 = 0
+        while i < me.rows.len() {
+            let ev = me.rows[i]
+            if ev.timestamp.millis >= cutoff.millis {
+                kept.push(ev.clone())
+            } else {
+                purged += 1
+            }
+            i += 1
+        }
+        me.rows = kept
+        purged
+    }
+
+    fn flush(mut me: PostgresAuditSink) -> () fails { AuthError } {
+        let _ = me
+    }
+}

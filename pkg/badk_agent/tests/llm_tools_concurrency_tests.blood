@@ -1,0 +1,463 @@
+/// Comprehensive tests for tool dispatch (`Sequential`, `Parallel`, `Auto`, `ParallelDelegations`),
+/// ordered `BatchGroup` halting, `ToolEffect` retry rules, `ToolResultStatus` & error redaction,
+/// long-running async tools & `max_pending_tool_calls`, progress bounds, circuit breaker,
+/// dynamic toolsets (`strict_toolsets`), and `SubagentTools`.
+/// Ports upstream: `parallel_concurrency_tests.rs`, `ordered_batch_tests.rs`, `resource_lane_tests.rs`,
+/// `async_tool_tests.rs`, `tool_effect_tests.rs`, `tool_outcome_tests.rs`, `tool_result_status_tests.rs`,
+/// `tool_progress_bounds_tests.rs`, `tool_name_uniqueness_tests.rs`, `mcp_integration_test.rs`,
+/// `agent_tool_delegation_tests.rs`, `client_executed_call_tests.rs`.
+namespace badk_agent_llm_tools_tests
+
+priv fn tools_take_fail(c: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    let cur = std.sync.Shared.with(c) { a => a.load(.SeqCst) }
+    if cur > 0 {
+        let _ = std.sync.Shared.with(c) { a => a.fetch_sub(1, .SeqCst) }
+        true
+    } else {
+        false
+    }
+}
+
+layer ToolsDummyLlm: badk_core.LlmService {
+    fn model_name() -> str { "tools-dummy" }
+    fn generate(_req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, "ok"))
+    }
+    fn generate_stream(_req: badk_core.LlmRequest, _sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, "ok"))
+    }
+}
+
+layer ToolsTestRegistry(move fail_budget: std.sync.Shared<std.sync.Atomic<u64>>): badk_core.ToolRegistry {
+    fn list_descriptors(_ctx: badk_core.ExecutionContext) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError } { [] }
+    fn execute_tool(_ctx: badk_core.ExecutionContext, name: str, args: badk_core.JsonValue) -> badk_core.ToolOutcome fails { badk_core.AdkError } {
+        if name == "flaky_read" {
+            if tools_take_fail(fail_budget) {
+                return .Failed { error: badk_core.AdkError.new(.Tool, .Unavailable, "tool.temp", "transient secret=abc") }
+            }
+            return .Ok { value: badk_core.JsonValue.from_str("recovered") }
+        }
+        if name == "always_fail" {
+            return .Failed { error: badk_core.AdkError.new(.Tool, .Internal, "tool.internal", "db_password=supersecret") }
+        }
+        if name == "invalid_args_tool" {
+            return .Failed { error: badk_core.AdkError.invalid_input(.Tool, badk_core.TOOL_INVALID_ARGUMENTS_CODE, "field `x` must be positive") }
+        }
+        if name == "unknown_write" {
+            return .OutcomeUnknown { call_id: "c-u", reason: "timed out after send" }
+        }
+        if name == "long_render" {
+            return .Ok { value: badk_core.PendingToolResult.running_answer("job-77") }
+        }
+        .Ok { value: badk_core.JsonValue.from_entries(["ran", "args"], [badk_core.JsonValue.from_str(name), args.clone()]) }
+    }
+}
+
+layer ToolsExtraService(fail_toolset: bool): badk_agent.LlmAgentExtraService {
+    fn provide_instruction(_k: str, _ctx: badk_core.ExecutionContext, _st: Map<str, badk_core.JsonValue>) -> str fails { badk_core.AdkError } { "" }
+    fn process_history(_k: str, _ctx: badk_core.ExecutionContext, h: Vec<badk_core.Content>) -> Vec<badk_core.Content> fails { badk_core.AdkError } { h.clone() }
+    fn resolve_toolset(key: str, _ctx: badk_core.ExecutionContext) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError } {
+        if fail_toolset && key == "broken_mcp" {
+            fail badk_core.AdkError.new(.Tool, .Unavailable, "mcp.down", "mcp server offline")
+        }
+        [badk_core.ToolDescriptor {
+            name: "mcp_search"
+            description: "MCP search"
+            parameters_schema: badk_core.empty_object_schema()
+            effect: .ReadOnly
+            effect_class: .Read
+            concurrency_safe: true
+            batch_group: .None
+            origin: .None
+        }]
+    }
+    fn after_tool_full(_k: str, _c: badk_core.ToolCallbackContext, _t: str, _a: badk_core.JsonValue, _r: badk_core.JsonValue) -> Option<badk_core.JsonValue> fails { badk_core.AdkError } { .None }
+    fn check_post_condition(_k: str, _c: badk_core.ExecutionContext, _t: str, _a: badk_core.JsonValue, _r: badk_core.JsonValue) -> Option<str> fails { badk_core.AdkError } { .None }
+}
+
+priv fn tools_sample_subagent_record(scope: badk_core.SubagentScope) -> badk_core.SubagentRecord {
+    let long_res: str = ""
+    let i: u64 = 0
+    while i < 70 { long_res.push("0123456789"); i += 1 }
+    badk_core.SubagentRecord {
+        id: "sa-1"
+        name: "worker"
+        target: "researcher"
+        status: .Completed
+        run_id: "run-1"
+        session_id: "sub-sess-1"
+        parent: badk_core.SubagentParent.in_scope(scope.clone(), "lead")
+        mode: .Fresh
+        depth: 1
+        task: "research"
+        result: .Some(long_res)
+        error: .None
+        runs: 1
+        budget: badk_core.RunBudget.new()
+        created_at: badk_core.UtcTimestamp.from_millis(100)
+        updated_at: badk_core.UtcTimestamp.from_millis(200)
+    }
+}
+
+layer ToolsSubagentHost: badk_core.SubagentHost {
+    fn start(start: badk_core.SubagentStart) -> badk_core.SubagentRecord fails { badk_core.AdkError } {
+        badk_core.SubagentRecord {
+            id: "sa-1"
+            name: start.request.name.clone() ?? "worker"
+            target: start.request.target.clone() ?? "default"
+            status: .Queued
+            run_id: "run-1"
+            session_id: "sub-sess-1"
+            parent: start.parent.clone()
+            mode: start.request.mode
+            depth: 1
+            task: start.request.task.clone()
+            result: .None
+            error: .None
+            runs: 1
+            budget: start.request.budget.clone() ?? badk_core.RunBudget.new()
+            created_at: badk_core.UtcTimestamp.from_millis(100)
+            updated_at: badk_core.UtcTimestamp.from_millis(100)
+        }
+    }
+    fn get(scope: badk_core.SubagentScope, id: str) -> Option<badk_core.SubagentRecord> fails { badk_core.AdkError } {
+        if id != "sa-1" { return .None }
+        .Some(tools_sample_subagent_record(scope))
+    }
+    fn list(scope: badk_core.SubagentScope) -> Vec<badk_core.SubagentRecord> fails { badk_core.AdkError } {
+        [tools_sample_subagent_record(scope)]
+    }
+    fn send(_scope: badk_core.SubagentScope, _id: str, _message: str) -> badk_core.FollowUp fails { badk_core.AdkError } {
+        .Steered { steer_id: "st-1", run_id: "run-1" }
+    }
+    fn cancel(scope: badk_core.SubagentScope, _id: str) -> badk_core.SubagentRecord fails { badk_core.AdkError } {
+        badk_core.SubagentRecord {
+            id: "sa-1"
+            name: "worker"
+            target: "researcher"
+            status: .Cancelled
+            run_id: "run-1"
+            session_id: "sub-sess-1"
+            parent: badk_core.SubagentParent.in_scope(scope.clone(), "lead")
+            mode: .Fresh
+            depth: 1
+            task: "research"
+            result: .None
+            error: .None
+            runs: 1
+            budget: badk_core.RunBudget.new()
+            created_at: badk_core.UtcTimestamp.from_millis(100)
+            updated_at: badk_core.UtcTimestamp.from_millis(250)
+        }
+    }
+    fn targets() -> Vec<badk_core.SubagentTarget> {
+        [badk_core.SubagentTarget.new("researcher", "Deep web & doc researcher")]
+    }
+}
+
+priv fn tools_desc(name: view str, eff: badk_core.ToolEffect, safe: bool, bg: Option<badk_core.BatchGroup>) -> badk_core.ToolDescriptor {
+    badk_core.ToolDescriptor {
+        name: name.to_owned()
+        description: ""
+        parameters_schema: badk_core.empty_object_schema()
+        effect: eff
+        effect_class: if eff.is_read_only() { .Read } else { .SendExternal }
+        concurrency_safe: safe
+        batch_group: bg.clone()
+        origin: .None
+    }
+}
+
+priv fn tools_ctx() -> badk_core.ExecutionContext fails { badk_core.IdentityError } {
+    let adk = badk_core.AdkIdentity.from_parts("app", "u1", "s1")?
+    let inv = badk_core.InvocationId.from_str("inv-tools-1")?
+    badk_core.ExecutionContext.new(
+        badk_core.ExecutionIdentity { adk, invocation_id: inv, branch: "", agent_name: "tool_ag" }
+        true
+    )
+}
+
+test "Auto strategy overlaps adjacent read-only safe calls and serializes writes" {
+    let descs: Map<str, badk_core.ToolDescriptor> = Map.new()
+    descs.insert("r1", tools_desc("r1", .ReadOnly, true, .None))
+    descs.insert("r2", tools_desc("r2", .ReadOnly, true, .None))
+    descs.insert("w1", tools_desc("w1", .NonIdempotent, false, .None))
+
+    let agent = badk_agent.LlmAgentBuilder.new("auto_ag")
+        .model("m")
+        .tool_execution_strategy(.Auto)
+        .build()?
+    let calls: Vec<badk_agent.LlmPendingToolCall> = [
+        badk_agent.LlmPendingToolCall { index: 0, name: "r1", args: badk_core.JsonValue.empty_object(), id: .Some("c0"), function_call_id: "c0", resumes: .None, held_window_ms: .None },
+        badk_agent.LlmPendingToolCall { index: 1, name: "r2", args: badk_core.JsonValue.empty_object(), id: .Some("c1"), function_call_id: "c1", resumes: .None, held_window_ms: .None },
+        badk_agent.LlmPendingToolCall { index: 2, name: "w1", args: badk_core.JsonValue.empty_object(), id: .Some("c2"), function_call_id: "c2", resumes: .None, held_window_ms: .None },
+    ]
+    let rs = badk_agent.LlmToolRunState.new(.None)
+    let bud: Option<badk_core.BudgetTracker> = .None
+    let ctx = tools_ctx()?
+    let results = provide {
+        ToolsTestRegistry(std.sync.Shared.new(std.sync.Atomic.new(0u64)))
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.AgentCallbacksService.Noop
+        badk_agent.AgentGuardrailService.Noop
+        badk_agent.LlmAgentExtraService.Noop
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+        std.tasks.PoolTasks
+    } {
+        badk_agent.dispatch_tool_calls(agent, descs, ctx, badk_core.RunConfig.default(), calls, mut rs, mut bud)?
+    }
+    assert results.len() == 3
+    assert badk_agent.tool_result_completed(results[0])
+    assert badk_agent.tool_result_completed(results[1])
+    assert badk_agent.tool_result_completed(results[2])
+}
+
+test "ordered BatchGroup halts remaining calls in group after first failure" {
+    let bg = badk_core.BatchGroup.new("browser", "earlier browser step failed")
+    let descs: Map<str, badk_core.ToolDescriptor> = Map.new()
+    descs.insert("always_fail", tools_desc("always_fail", .NonIdempotent, false, .Some(bg.clone())))
+    descs.insert("step2", tools_desc("step2", .NonIdempotent, false, .Some(bg)))
+
+    let agent = badk_agent.LlmAgentBuilder.new("batch_ag")
+        .model("m")
+        .tool_execution_strategy(.Parallel)
+        .build()?
+    let calls: Vec<badk_agent.LlmPendingToolCall> = [
+        badk_agent.LlmPendingToolCall { index: 0, name: "always_fail", args: badk_core.JsonValue.empty_object(), id: .Some("c0"), function_call_id: "c0", resumes: .None, held_window_ms: .None },
+        badk_agent.LlmPendingToolCall { index: 1, name: "step2", args: badk_core.JsonValue.empty_object(), id: .Some("c1"), function_call_id: "c1", resumes: .None, held_window_ms: .None },
+    ]
+    let rs = badk_agent.LlmToolRunState.new(.None)
+    let bud: Option<badk_core.BudgetTracker> = .None
+    let ctx = tools_ctx()?
+    let results = provide {
+        ToolsTestRegistry(std.sync.Shared.new(std.sync.Atomic.new(0u64)))
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.AgentCallbacksService.Noop
+        badk_agent.AgentGuardrailService.Noop
+        badk_agent.LlmAgentExtraService.Noop
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+        std.tasks.PoolTasks
+    } {
+        badk_agent.dispatch_tool_calls(agent, descs, ctx, badk_core.RunConfig.default(), calls, mut rs, mut bud)?
+    }
+    assert results.len() == 2
+    assert results[0].executed
+    assert !results[1].executed
+    assert results[1].content.parts[0].tool_result_status() == .Some(.NotRun)
+}
+
+test "ToolEffect retries ReadOnly transient failure, redacts internal errors, and keeps invalid_arguments" {
+    let descs: Map<str, badk_core.ToolDescriptor> = Map.new()
+    descs.insert("flaky_read", tools_desc("flaky_read", .ReadOnly, true, .None))
+    descs.insert("always_fail", tools_desc("always_fail", .NonIdempotent, false, .None))
+    descs.insert("invalid_args_tool", tools_desc("invalid_args_tool", .ReadOnly, true, .None))
+    descs.insert("unknown_write", tools_desc("unknown_write", .NonIdempotent, false, .None))
+
+    let agent = badk_agent.LlmAgentBuilder.new("retry_ag")
+        .model("m")
+        .default_retry_budget(badk_core.RetryBudget.new(2, 0))
+        .circuit_breaker_threshold(2)
+        .build()?
+    let rs = badk_agent.LlmToolRunState.new(agent.circuit_breaker_threshold)
+    let bt = badk_core.BatchGroupTracker.new()
+    let bud: Option<badk_core.BudgetTracker> = .None
+    let ctx = tools_ctx()?
+    let r_ok = provide {
+        ToolsTestRegistry(std.sync.Shared.new(std.sync.Atomic.new(1u64)))
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.AgentCallbacksService.Noop
+        badk_agent.AgentGuardrailService.Noop
+        badk_agent.LlmAgentExtraService.Noop
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        let c = badk_agent.LlmPendingToolCall { index: 0, name: "flaky_read", args: badk_core.JsonValue.empty_object(), id: .Some("c0"), function_call_id: "c0", resumes: .None, held_window_ms: .None }
+        badk_agent.execute_tool_call_governed(agent, descs, ctx, badk_core.RunConfig.default(), c, mut rs, mut bt, mut bud)?
+    }
+    assert badk_agent.tool_result_completed(r_ok)
+
+    // Internal error message is redacted when expose_tool_error_messages is false
+    let r_redacted = provide {
+        ToolsTestRegistry(std.sync.Shared.new(std.sync.Atomic.new(0u64)))
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.AgentCallbacksService.Noop
+        badk_agent.AgentGuardrailService.Noop
+        badk_agent.LlmAgentExtraService.Noop
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        let c = badk_agent.LlmPendingToolCall { index: 1, name: "always_fail", args: badk_core.JsonValue.empty_object(), id: .Some("c1"), function_call_id: "c1", resumes: .None, held_window_ms: .None }
+        badk_agent.execute_tool_call_governed(agent, descs, ctx, badk_core.RunConfig.default(), c, mut rs, mut bt, mut bud)?
+    }
+    if r_redacted.content.parts[0] is .FunctionResponse { function_response, .. } {
+        assert !function_response.response.encode().contains("db_password")
+    } else {
+        assert false
+    }
+
+    // TOOL_INVALID_ARGUMENTS_CODE always exposes its message
+    let r_inv = provide {
+        ToolsTestRegistry(std.sync.Shared.new(std.sync.Atomic.new(0u64)))
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.AgentCallbacksService.Noop
+        badk_agent.AgentGuardrailService.Noop
+        badk_agent.LlmAgentExtraService.Noop
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        let c = badk_agent.LlmPendingToolCall { index: 2, name: "invalid_args_tool", args: badk_core.JsonValue.empty_object(), id: .Some("c2"), function_call_id: "c2", resumes: .None, held_window_ms: .None }
+        badk_agent.execute_tool_call_governed(agent, descs, ctx, badk_core.RunConfig.default(), c, mut rs, mut bt, mut bud)?
+    }
+    if r_inv.content.parts[0] is .FunctionResponse { function_response, .. } {
+        assert function_response.response.encode().contains("must be positive")
+    } else {
+        assert false
+    }
+
+    // OutcomeUnknown sets ToolResultStatus.OutcomeUnknown
+    let r_unk = provide {
+        ToolsTestRegistry(std.sync.Shared.new(std.sync.Atomic.new(0u64)))
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.AgentCallbacksService.Noop
+        badk_agent.AgentGuardrailService.Noop
+        badk_agent.LlmAgentExtraService.Noop
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        let c = badk_agent.LlmPendingToolCall { index: 3, name: "unknown_write", args: badk_core.JsonValue.empty_object(), id: .Some("c3"), function_call_id: "c3", resumes: .None, held_window_ms: .None }
+        badk_agent.execute_tool_call_governed(agent, descs, ctx, badk_core.RunConfig.default(), c, mut rs, mut bt, mut bud)?
+    }
+    assert r_unk.content.parts[0].tool_result_status() == .Some(.OutcomeUnknown)
+}
+
+test "long-running tool marks pending and respects max_pending_tool_calls cap" {
+    let descs: Map<str, badk_core.ToolDescriptor> = Map.new()
+    descs.insert("long_render", tools_desc("long_render", .NonIdempotent, false, .None))
+    let agent = badk_agent.LlmAgentBuilder.new("lr_ag")
+        .model("m")
+        .mark_long_running_tool("long_render")
+        .max_pending_tool_calls(1)
+        .build()?
+    let rs = badk_agent.LlmToolRunState.new(.None)
+    let bt = badk_core.BatchGroupTracker.new()
+    let bud: Option<badk_core.BudgetTracker> = .None
+    let ctx = tools_ctx()?
+    let r1 = provide {
+        ToolsTestRegistry(std.sync.Shared.new(std.sync.Atomic.new(0u64)))
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.AgentCallbacksService.Noop
+        badk_agent.AgentGuardrailService.Noop
+        badk_agent.LlmAgentExtraService.Noop
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        let c = badk_agent.LlmPendingToolCall { index: 0, name: "long_render", args: badk_core.JsonValue.empty_object(), id: .Some("c1"), function_call_id: "c1", resumes: .None, held_window_ms: .None }
+        badk_agent.execute_tool_call_governed(agent, descs, ctx, badk_core.RunConfig.default(), c, mut rs, mut bt, mut bud)?
+    }
+    assert badk_agent.is_pending_part(r1.content.parts[0])
+    assert rs.pending_calls == 1
+
+    let r2 = provide {
+        ToolsTestRegistry(std.sync.Shared.new(std.sync.Atomic.new(0u64)))
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.AgentCallbacksService.Noop
+        badk_agent.AgentGuardrailService.Noop
+        badk_agent.LlmAgentExtraService.Noop
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+    } {
+        let c = badk_agent.LlmPendingToolCall { index: 1, name: "long_render", args: badk_core.JsonValue.empty_object(), id: .Some("c2"), function_call_id: "c2", resumes: .None, held_window_ms: .None }
+        badk_agent.execute_tool_call_governed(agent, descs, ctx, badk_core.RunConfig.default(), c, mut rs, mut bt, mut bud)?
+    }
+    assert !r2.executed
+    assert r2.content.parts[0].tool_result_status() == .Some(.NotRun)
+}
+
+test "LlmProgressTracker enforces capacity and emits truncation marker" {
+    let pt = badk_agent.LlmProgressTracker.new()
+    let i: u64 = 0
+    while i < 260 {
+        pt.emit_progress(badk_core.ToolProgressChunk {
+            invocation_id: "inv-1"
+            author: "ag"
+            function_call_id: "c1"
+            stream: "stdout"
+            chunk: "line"
+        })
+        i += 1
+    }
+    assert pt.truncated
+    let last = pt.events[pt.events.len() - 1]
+    assert badk_agent.content_text(last.llm_response.content ?? badk_core.Content.new(.Tool), "") == badk_agent.TOOL_PROGRESS_TRUNCATION_MARKER
+}
+
+test "LlmAgentBuilder rejects duplicate static tool names and strict_toolsets fails on broken toolset" {
+    let dup = try badk_agent.LlmAgentBuilder.new("dup_ag")
+        .model("m")
+        .tool(tools_desc("same", .ReadOnly, true, .None))
+        .tool(tools_desc("same", .ReadOnly, true, .None))
+        .build()
+    assert dup.is_err()
+
+    let strict_ag = badk_agent.LlmAgentBuilder.new("strict_ts")
+        .model("m")
+        .toolset("broken_mcp")
+        .strict_toolsets(true)
+        .build()?
+    let hist = badk_core.HistoryLog.new()
+    let st: Map<str, badk_core.JsonValue> = Map.new()
+    let ctx = tools_ctx()?
+    let res = provide {
+        ToolsTestRegistry(std.sync.Shared.new(std.sync.Atomic.new(0u64)))
+        badk_core.InvocationHooks.PassThrough
+        badk_agent.AgentCallbacksService.Noop
+        badk_agent.AgentGuardrailService.Noop
+        ToolsExtraService(true)
+        badk_plugin.PassThroughEnhancedPluginHandler
+        badk_plugin.PassThroughPluginHook
+        std.tasks.PoolTasks
+        ToolsDummyLlm
+    } {
+        try strict_ag.run_turn(mut hist, ctx, badk_core.RunConfig.default(), .Some(badk_core.Content.with_text(.User, "hi")), mut st, Map.new(), .None, 1)
+    }
+    assert res.is_err()
+}
+
+test "SubagentTools start, status (single full vs list truncated), message, and cancel" {
+    let ctx = tools_ctx()?
+    provide { ToolsSubagentHost } {
+        let descs = badk_agent.subagent_tool_descriptors()
+        assert descs.len() == 4
+        assert descs[0].name == "start_subagent"
+        assert descs[0].description.contains("researcher")
+        assert descs[1].name == "subagent_status"
+        assert descs[1].concurrency_safe
+
+        let started = badk_agent.execute_subagent_tool(
+            ctx,
+            "start_subagent",
+            badk_core.JsonValue.parse("{\"task\":\"analyze logs\",\"agent\":\"researcher\",\"mode\":\"fork\",\"maxModelCalls\":5}")?,
+            ["read_file"],
+        )?
+        assert (badk_agent.json_str_field(started, "id") ?? "") == "sa-1"
+        assert (badk_agent.json_str_field(started, "mode") ?? "") == "fork"
+
+        let single = badk_agent.execute_subagent_tool(ctx, "subagent_status", badk_core.JsonValue.from_entries(["id"], [badk_core.JsonValue.from_str("sa-1")]), [])?
+        let full_res = badk_agent.json_str_field(single, "result") ?? ""
+        assert full_res.len() == 700
+
+        let listed = badk_agent.execute_subagent_tool(ctx, "subagent_status", badk_core.JsonValue.empty_object(), [])?
+        let arr = badk_agent.json_items(listed.get_cloned("subagents") ?? badk_core.JsonValue.null())
+        assert arr.len() == 1
+        let short_res = badk_agent.json_str_field(arr[0], "result") ?? ""
+        assert short_res.len() < 700
+
+        let sent = badk_agent.execute_subagent_tool(ctx, "message_subagent", badk_core.JsonValue.from_entries(["id", "message"], [badk_core.JsonValue.from_str("sa-1"), badk_core.JsonValue.from_str("hurry")]), [])?
+        assert (badk_agent.json_str_field(sent, "delivery") ?? "") == "steered"
+
+        let cancelled = badk_agent.execute_subagent_tool(ctx, "cancel_subagent", badk_core.JsonValue.from_entries(["id"], [badk_core.JsonValue.from_str("sa-1")]), [])?
+        assert (badk_agent.json_str_field(cancelled, "status") ?? "") == "cancelled"
+    }
+}

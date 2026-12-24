@@ -1,0 +1,207 @@
+/// Pure role parser, environment schema, report codec, and swappable `GateWorkerExecutor`
+/// seam for the `adk-durability-gate` multi-role worker binary (`payment-worker`, `scheduler`, `replica`).
+namespace badk_runner
+
+/// Role executed by an `adk-durability-gate` worker instance.
+@derive(Copy, Eq, Hash)
+pub enum GateRole {
+    PaymentWorker
+    Scheduler
+    Replica
+}
+
+/// Returns the canonical wire role name (`"payment-worker"`, `"scheduler"`, `"replica"`).
+pub fn GateRole.as_str_view(role: GateRole) -> view str {
+    match role {
+        .PaymentWorker => "payment-worker"
+        .Scheduler => "scheduler"
+        .Replica => "replica"
+    }
+}
+
+/// Parses `ADK_GATE_ROLE` into a `GateRole`.
+pub fn parse_gate_role(raw: view str) -> GateRole fails { badk_core.AdkError } {
+    match raw {
+        "payment-worker" => .PaymentWorker
+        "scheduler" => .Scheduler
+        "replica" => .Replica
+        _ => fail badk_core.AdkError.invalid_input(.Agent, "gate.unknown_role", "unknown gate role '${raw}'")
+    }
+}
+
+/// Parses `ADK_GATE_AFTER_CHARGE` (`"return"`, `"hang"`, or `"wait:<signal_key>"`).
+pub fn parse_after_charge(raw: view str) -> AfterCharge fails { badk_core.AdkError } {
+    match raw {
+        "return" => .Return
+        "hang" => .Hang
+        _ => {
+            if raw.starts_with("wait:") {
+                let tail: view str = raw[5..raw.len()]
+                if tail.is_empty() {
+                    fail badk_core.AdkError.invalid_input(.Agent, "gate.invalid_after_charge", "wait: requires a signal key")
+                }
+                .WaitFor { signal_key: tail.to_owned() }
+            } else {
+                fail badk_core.AdkError.invalid_input(.Agent, "gate.invalid_after_charge", "expected return, hang, or wait:<key>, got '${raw}'")
+            }
+        }
+    }
+}
+
+/// Parsed configuration for a single `adk-durability-gate` worker/scheduler/replica invocation.
+@derive(Eq)
+pub struct GateProcessEnv {
+    pub role: GateRole
+    pub backend: GateBackend
+    pub queue: str
+    pub run_id: Option<str>
+    pub worker_id: Option<str>
+    pub after_charge: AfterCharge
+    pub lease_ms: u64
+    pub tick_ms: u64
+    pub replica_index: u64
+    pub tenant: Option<str>
+    pub poll_ms: u64
+    pub staleness_ms: u64
+    pub hold_signal: Option<str>
+    pub stall_at_heartbeat: bool
+}
+
+priv fn parse_env_u64_or(env: Map<str, str>, key: view str, default_val: u64) -> u64 fails { badk_core.AdkError } {
+    let .Some(raw) = env.get_view(key) else {
+        return default_val
+    }
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => fail badk_core.AdkError.invalid_input(.Agent, "gate.invalid_u64", "${key} must be a non-negative integer")
+    }
+}
+
+/// Parses a `Map<str, str>` of `ADK_GATE_*` environment variables into a validated `GateProcessEnv`.
+pub fn parse_gate_process_env(env: Map<str, str>) -> GateProcessEnv fails { badk_core.AdkError } {
+    let .Some(role_raw) = env.get_view("ADK_GATE_ROLE") else {
+        fail badk_core.AdkError.invalid_input(.Agent, "gate.missing_role", "ADK_GATE_ROLE is not set")
+    }
+    let role = parse_gate_role(role_raw)?
+    let backend = GateBackend.from_process_env_map(env)?
+    let queue = env.get_cloned("ADK_GATE_QUEUE") ?? ""
+    let run_id = env.get_cloned("ADK_GATE_RUN")
+    let worker_id = env.get_cloned("ADK_GATE_WORKER")
+    let after_charge: AfterCharge = match env.get_view("ADK_GATE_AFTER_CHARGE") {
+        .Some(raw) => parse_after_charge(raw)?
+        .None => AfterCharge.Return
+    }
+    let lease_ms = parse_env_u64_or(env, "ADK_GATE_LEASE_MS", 2000)?
+    let tick_ms = parse_env_u64_or(env, "ADK_GATE_TICK_MS", 10)?
+    let replica_index = parse_env_u64_or(env, "ADK_GATE_INDEX", 0)?
+    let tenant = env.get_cloned("ADK_GATE_TENANT")
+    let poll_ms = parse_env_u64_or(env, "ADK_GATE_POLL_MS", 100)?
+    let staleness_ms = parse_env_u64_or(env, "ADK_GATE_STALENESS_MS", 1000)?
+    let hold_signal = env.get_cloned("ADK_GATE_HOLD")
+    let stall_at_heartbeat = env.contains("ADK_GATE_STALL_REACHED") && env.contains("ADK_GATE_STALL_RESUME")
+
+    GateProcessEnv {
+        role
+        backend
+        queue
+        run_id
+        worker_id
+        after_charge
+        lease_ms
+        tick_ms
+        replica_index
+        tenant
+        poll_ms
+        staleness_ms
+        hold_signal
+        stall_at_heartbeat
+    }
+}
+
+/// Summary report emitted when a durability gate role finishes.
+@derive(Eq)
+pub struct GateRoleReport {
+    pub role: GateRole
+    pub exit_code: u8
+    pub summary: str
+    pub metrics: Map<str, u64>
+}
+
+/// Formats a scheduler report line matching `ticks=T enqueued=E existing=X lost=L`.
+pub fn format_scheduler_report(stats: SchedulerTickStats) -> str {
+    "ticks=${stats.ticks} enqueued=${stats.enqueued} existing=${stats.existing} lost=${stats.lost_race}"
+}
+
+/// Parses a `ticks=T enqueued=E existing=X lost=L` scheduler report line into a metric map.
+pub fn parse_scheduler_report(line: view str) -> Map<str, u64> fails { badk_core.AdkError } {
+    let out: Map<str, u64> = Map.new()
+    let fields = line.to_owned().split(" ")
+    for field in fields {
+        if field.is_empty() {
+            continue
+        }
+        let eq_pos = try {
+            field.find("=")?
+        } catch {
+            NotFound { .. } => fail badk_core.AdkError.invalid_input(.Agent, "gate.bad_report", "expected key=value in '${field}'")
+        }
+        let k_view: view str = field[0..eq_pos]
+        let v_view: view str = field[(eq_pos + 1)..field.len()]
+        let v = try {
+            std.num.parse_u64(v_view.to_owned())?
+        } catch {
+            _ => fail badk_core.AdkError.invalid_input(.Agent, "gate.bad_report", "expected u64 value in '${field}'")
+        }
+        out.insert(k_view.to_owned(), v)
+    }
+    out
+}
+
+/// Swappable service seam executing one `adk-durability-gate` role process.
+pub shareable service GateWorkerExecutor {
+    fn execute_role(env: GateProcessEnv) -> GateRoleReport fails { badk_core.AdkError }
+}
+
+/// Dispatches `env` through the active `GateWorkerExecutor` service seam.
+pub fn dispatch_gate_role(env: GateProcessEnv) -> GateRoleReport needs { GateWorkerExecutor } fails { badk_core.AdkError } {
+    GateWorkerExecutor.execute_role(env)?
+}
+
+/// Deterministic in-memory `GateWorkerExecutor` layer executing each role cleanly without OS processes.
+pub layer InMemoryGateWorkerLayer: GateWorkerExecutor {
+    fn execute_role(env: GateProcessEnv) -> GateRoleReport fails { badk_core.AdkError } {
+        let metrics: Map<str, u64> = Map.new()
+        match env.role {
+            .PaymentWorker => {
+                metrics.insert("lease_ms", env.lease_ms)
+                GateRoleReport {
+                    role: .PaymentWorker
+                    exit_code: 0
+                    summary: "payment-worker:${env.worker_id ?? "worker"}:${env.queue}"
+                    metrics
+                }
+            }
+            .Scheduler => {
+                metrics.insert("tick_ms", env.tick_ms)
+                GateRoleReport {
+                    role: .Scheduler
+                    exit_code: 0
+                    summary: format_scheduler_report(SchedulerTickStats.zero())
+                    metrics
+                }
+            }
+            .Replica => {
+                metrics.insert("index", env.replica_index)
+                metrics.insert("poll_ms", env.poll_ms)
+                metrics.insert("staleness_ms", env.staleness_ms)
+                GateRoleReport {
+                    role: .Replica
+                    exit_code: 0
+                    summary: "replica-${env.replica_index}:${env.queue}"
+                    metrics
+                }
+            }
+        }
+    }
+}

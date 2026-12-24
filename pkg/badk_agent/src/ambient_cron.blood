@@ -1,0 +1,381 @@
+/// `CronTrigger` and `MissedTickPolicy`: 5/6/7-field cron parsing, next-fire calculation,
+/// bounded missed-tick catch-up, and at-most-once watermark persistence (`caps: []`).
+namespace badk_agent
+
+/// Ticks a catch-up pass will replay before the remainder of the gap is discarded.
+pub const DEFAULT_MAX_CATCH_UP: u64 = 64
+
+/// What a `CronTrigger` does about ticks that came due while it was not watching.
+@derive(Copy, Eq, Hash)
+pub enum MissedTickPolicy {
+    /// Discard elapsed ticks and wait for the next scheduled one (default).
+    Skip
+    /// Emit one coalesced event covering the whole elapsed span, then resume.
+    CoalesceOne
+    /// Alias of `CoalesceOne`: emit one event covering the elapsed span, then resume.
+    FireOnce
+    /// Emit one event per elapsed tick, oldest first, bounded by `max_catch_up`.
+    All
+    /// Emit up to `max` elapsed ticks oldest first, then discard the remainder.
+    CatchUp { max: u64 }
+}
+
+/// Returns the default `MissedTickPolicy` (`Skip`).
+pub fn MissedTickPolicy.default() -> MissedTickPolicy {
+    .Skip
+}
+
+/// Returns true when the policy discards elapsed ticks without replaying them.
+pub fn MissedTickPolicy.is_skip(me: MissedTickPolicy) -> bool {
+    me == .Skip
+}
+
+/// Returns true when the policy coalesces all elapsed ticks into one event.
+pub fn MissedTickPolicy.is_coalesce(me: MissedTickPolicy) -> bool {
+    me == .CoalesceOne || me == .FireOnce
+}
+
+/// Result of one catch-up evaluation pass on a `CronTrigger`.
+@derive(Eq)
+pub struct CronCatchUpPlan {
+    pub events: Vec<TriggerEvent>
+    pub next_cursor: badk_core.UtcTimestamp
+    pub truncated: bool
+    pub stopped_on_watermark_error: bool
+}
+
+/// Emits trigger events on a 5-, 6-, or 7-field UTC cron schedule with optional missed-tick
+/// replay and durable `TickWatermarkService` persistence.
+@derive(Eq)
+pub struct CronTrigger {
+    priv expression_val: str
+    priv spec: badk_core.ScheduleSpec
+    priv name_val: str
+    priv missed_tick_policy_val: MissedTickPolicy
+    priv watermark_enabled: bool
+    priv max_catch_up_val: u64
+}
+
+impl std.Show for CronTrigger {
+    fn show(t: CronTrigger, mut s: str) {
+        s.push("CronTrigger { expression: \"")
+        s.push(t.expression_val)
+        s.push("\", watermark: ")
+        if t.watermark_enabled { s.push("true") } else { s.push("false") }
+        s.push(", max_catch_up: ")
+        std.text.push_u64(mut s, t.max_catch_up_val)
+        s.push(" }")
+    }
+}
+
+/// Creates a `CronTrigger` from a 5-, 6-, or 7-field cron expression.
+/// Fails with `AdkError.agent` if the expression is invalid.
+pub fn CronTrigger.new(expression: view str) -> CronTrigger fails { badk_core.AdkError } {
+    let spec: badk_core.ScheduleSpec = .Cron { expr: expression.to_owned(), timezone: "UTC" }
+    let _ = try {
+        spec.next_after(badk_core.UtcTimestamp.epoch())?
+    } catch {
+        err => fail badk_core.AdkError.agent("invalid cron expression: ${err.message}")
+    }
+    CronTrigger {
+        expression_val: expression.to_owned()
+        spec
+        name_val: "cron:${expression}"
+        missed_tick_policy_val: .Skip
+        watermark_enabled: false
+        max_catch_up_val: DEFAULT_MAX_CATCH_UP
+    }
+}
+
+/// Returns the trigger source name (`"cron:<expression>"`).
+pub fn CronTrigger.name(me: CronTrigger) -> view str {
+    me.name_val
+}
+
+/// Returns the configured cron expression string.
+pub fn CronTrigger.expression(me: CronTrigger) -> view str {
+    me.expression_val
+}
+
+/// Sets what happens to ticks that came due while the trigger was not watching.
+pub fn CronTrigger.with_missed_tick_policy(
+    move me: CronTrigger,
+    policy: MissedTickPolicy,
+) -> CronTrigger {
+    let out = me
+    out.missed_tick_policy_val = policy
+    out
+}
+
+/// Enables durable watermark persistence through `TickWatermarkService`.
+/// Has no effect under `MissedTickPolicy.Skip`.
+pub fn CronTrigger.with_watermark(move me: CronTrigger) -> CronTrigger {
+    let out = me
+    out.watermark_enabled = true
+    out
+}
+
+/// Caps how many ticks one catch-up pass replays (defaults to 64; 0 is treated as 1).
+pub fn CronTrigger.with_max_catch_up(move me: CronTrigger, max_catch_up: u64) -> CronTrigger {
+    let out = me
+    out.max_catch_up_val = if max_catch_up == 0 { 1 } else { max_catch_up }
+    out
+}
+
+/// Returns the configured `MissedTickPolicy`.
+pub fn CronTrigger.missed_tick_policy(me: CronTrigger) -> MissedTickPolicy {
+    me.missed_tick_policy_val
+}
+
+/// Returns the configured catch-up cap (always `>= 1`).
+pub fn CronTrigger.max_catch_up(me: CronTrigger) -> u64 {
+    me.max_catch_up_val
+}
+
+/// Returns true when durable watermark persistence is enabled on this trigger.
+pub fn CronTrigger.has_watermark(me: CronTrigger) -> bool {
+    me.watermark_enabled
+}
+
+/// Returns the first scheduled tick strictly after `after`.
+pub fn CronTrigger.next_after(
+    me: CronTrigger,
+    after: badk_core.UtcTimestamp,
+) -> Option<badk_core.UtcTimestamp> fails { badk_core.AdkError } {
+    me.spec.next_after(after)?
+}
+
+/// Enumerates ticks strictly in `(cursor, now]`, capped at `cap` (clamped to `>= 1`).
+/// Returns `(ticks, truncated)`.
+pub fn CronTrigger.elapsed_ticks(
+    me: CronTrigger,
+    cursor: badk_core.UtcTimestamp,
+    now: badk_core.UtcTimestamp,
+    cap: u64,
+) -> (Vec<badk_core.UtcTimestamp>, bool) fails { badk_core.AdkError } {
+    let eff_cap = if cap == 0 { 1 } else { cap }
+    let ticks: Vec<badk_core.UtcTimestamp> = []
+    let truncated = false
+    let cur = cursor
+    loop () {
+        let .Some(next_tick) = me.spec.next_after(cur)? else {
+            break
+        }
+        if next_tick.millis > now.millis {
+            break
+        }
+        if ticks.len() == eff_cap {
+            truncated = true
+            break
+        }
+        ticks.push(next_tick)
+        cur = next_tick
+    }
+    (ticks, truncated)
+}
+
+priv fn amb_cron_effective_cap(trigger: CronTrigger) -> u64 {
+    match trigger.missed_tick_policy_val {
+        .CatchUp { max } => if max == 0 { 1 } else { max }
+        _ => trigger.max_catch_up_val
+    }
+}
+
+priv fn amb_build_coalesced_event(
+    source_name: view str,
+    expression: view str,
+    emitted_at: badk_core.UtcTimestamp,
+    scheduled_for: badk_core.UtcTimestamp,
+    missed_count: u64,
+    truncated: bool,
+) -> TriggerEvent {
+    let payload = badk_core.JsonValue.from_entries(
+        [
+            "expression",
+            "tick",
+            "scheduled_for",
+            "catch_up",
+            "missed_count",
+            "missed_count_truncated",
+        ],
+        [
+            badk_core.JsonValue.from_str(expression),
+            badk_core.JsonValue.from_str(emitted_at.to_rfc3339()),
+            badk_core.JsonValue.from_str(scheduled_for.to_rfc3339()),
+            badk_core.JsonValue.from_bool(true),
+            badk_core.JsonValue.from_u64(missed_count),
+            badk_core.JsonValue.from_bool(truncated),
+        ],
+    )
+    TriggerEvent.new(source_name, move payload)
+}
+
+priv fn amb_build_tick_event(
+    source_name: view str,
+    expression: view str,
+    emitted_at: badk_core.UtcTimestamp,
+    scheduled_for: badk_core.UtcTimestamp,
+    catch_up: bool,
+) -> TriggerEvent {
+    let payload = badk_core.JsonValue.from_entries(
+        ["expression", "tick", "scheduled_for", "catch_up"],
+        [
+            badk_core.JsonValue.from_str(expression),
+            badk_core.JsonValue.from_str(emitted_at.to_rfc3339()),
+            badk_core.JsonValue.from_str(scheduled_for.to_rfc3339()),
+            badk_core.JsonValue.from_bool(catch_up),
+        ],
+    )
+    TriggerEvent.new(source_name, move payload)
+}
+
+/// Evaluates missed ticks up to `now`, persisting the durable watermark BEFORE each emitted tick.
+///
+/// Follows the at-most-once delivery contract: if `TickWatermarkService.write` fails, the stream
+/// stops immediately before emitting the affected tick (`stopped_on_watermark_error == true`).
+pub fn CronTrigger.plan_catch_up(
+    me: CronTrigger,
+    now: badk_core.UtcTimestamp,
+) -> CronCatchUpPlan needs { TickWatermarkService } fails { badk_core.AdkError } {
+    let policy = me.missed_tick_policy_val
+    let restored: Option<badk_core.UtcTimestamp> = if me.watermark_enabled && !policy.is_skip() {
+        TickWatermarkService.read()?
+    } else {
+        .None
+    }
+    let cursor = restored ?? now
+    if policy.is_skip() {
+        return CronCatchUpPlan {
+            events: []
+            next_cursor: now
+            truncated: false
+            stopped_on_watermark_error: false
+        }
+    }
+
+    let cap = amb_cron_effective_cap(me)
+    let (missed, truncated) = me.elapsed_ticks(cursor, now, cap)?
+    if missed.is_empty() {
+        return CronCatchUpPlan {
+            events: []
+            next_cursor: cursor
+            truncated: false
+            stopped_on_watermark_error: false
+        }
+    }
+
+    let events: Vec<TriggerEvent> = []
+    let missed_count = missed.len()
+
+    if policy.is_coalesce() {
+        let scheduled_for = missed[missed_count - 1]
+        let accounted_through = if truncated { now } else { scheduled_for }
+        if me.watermark_enabled {
+            let ok = try {
+                TickWatermarkService.write(accounted_through)?
+                true
+            } catch {
+                badk_core.AdkError { .. } => false
+            }
+            if !ok {
+                return CronCatchUpPlan {
+                    events: []
+                    next_cursor: cursor
+                    truncated
+                    stopped_on_watermark_error: true
+                }
+            }
+        }
+        events.push(amb_build_coalesced_event(
+            me.name_val,
+            me.expression_val,
+            now,
+            scheduled_for,
+            missed_count,
+            truncated,
+        ))
+    } else {
+        let idx: u64 = 0
+        while idx < missed_count {
+            let scheduled_for = missed[idx]
+            let accounted_through = if truncated && idx + 1 == missed_count {
+                now
+            } else {
+                scheduled_for
+            }
+            if me.watermark_enabled {
+                let ok = try {
+                    TickWatermarkService.write(accounted_through)?
+                    true
+                } catch {
+                    badk_core.AdkError { .. } => false
+                }
+                if !ok {
+                    let prev_cursor = if idx == 0 { cursor } else { missed[idx - 1] }
+                    return CronCatchUpPlan {
+                        events
+                        next_cursor: prev_cursor
+                        truncated
+                        stopped_on_watermark_error: true
+                    }
+                }
+            }
+            events.push(amb_build_tick_event(
+                me.name_val,
+                me.expression_val,
+                now,
+                scheduled_for,
+                true,
+            ))
+            idx += 1
+        }
+    }
+
+    let next_cursor = if truncated { now } else { missed[missed_count - 1] }
+    CronCatchUpPlan {
+        events
+        next_cursor
+        truncated
+        stopped_on_watermark_error: false
+    }
+}
+
+/// Emits one fresh scheduled tick (`catch_up: false`), persisting its watermark beforehand when
+/// enabled and `policy != Skip`. Returns `.None` if watermark persistence fails.
+pub fn CronTrigger.emit_scheduled_tick(
+    me: CronTrigger,
+    scheduled_for: badk_core.UtcTimestamp,
+    emitted_at: badk_core.UtcTimestamp,
+) -> Option<TriggerEvent> needs { TickWatermarkService } {
+    if me.watermark_enabled && !me.missed_tick_policy_val.is_skip() {
+        let ok = try {
+            TickWatermarkService.write(scheduled_for)?
+            true
+        } catch {
+            badk_core.AdkError { .. } => false
+        }
+        if !ok {
+            return .None
+        }
+    }
+    .Some(amb_build_tick_event(me.name_val, me.expression_val, emitted_at, scheduled_for, false))
+}
+
+/// Evaluates catch-up at `badk_core.ClockService.now()` and returns all immediate events.
+pub fn CronTrigger.subscribe_now(
+    me: CronTrigger,
+) -> CronCatchUpPlan needs { badk_core.ClockService, TickWatermarkService } fails { badk_core.AdkError } {
+    let now = badk_core.ClockService.now()
+    me.plan_catch_up(now)?
+}
+
+impl EventSource for CronTrigger {
+    fn name(me: CronTrigger) -> str {
+        me.name_val.clone()
+    }
+
+    fn subscribe(me: CronTrigger) -> Vec<TriggerEvent> fails { badk_core.AdkError } {
+        let _ = me
+        []
+    }
+}

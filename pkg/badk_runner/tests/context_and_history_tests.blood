@@ -1,0 +1,428 @@
+/// Tests for `MutableSession`, `InvocationContext`, `HistoryControl`, `SessionActivity`,
+/// branch isolation, tool-call normalization, long-running call rearrangement, and bug conditions.
+///
+/// Covers upstream: `context_tests.rs`, `history_control_tests.rs`, `branch_isolation_tests.rs`,
+/// `bug_condition_session_clone_test.rs`, `bug_condition_string_ids_test.rs`.
+namespace badk_runner_context_history_tests
+
+priv fn make_text_event(
+    id: view str,
+    ts: i64,
+    inv: view str,
+    branch: view str,
+    author: view str,
+    role: badk_core.Role,
+    text: view str,
+) -> badk_core.Event {
+    let resp = badk_core.LlmResponse.empty()
+    resp.content = .Some(badk_core.Content.with_text(role, text))
+    badk_core.Event.new(id, ts, inv, branch, author, move resp)
+}
+
+priv fn extract_texts(contents: [badk_core.Content]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < contents.len {
+        let s = ""
+        for p in contents[i].parts {
+            if p.text_view() is .Some(t) {
+                s.push(t)
+            }
+        }
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+priv fn make_snapshot(
+    move events: Vec<badk_core.Event>,
+    move state: Map<str, badk_core.JsonValue>,
+) -> badk_session.SessionSnapshot fails { badk_core.IdentityError } {
+    let id = badk_core.AdkIdentity.from_parts("app", "u1", "s1")?
+    badk_session.SessionSnapshot.new(move id, move state, move events, badk_core.UtcTimestamp.epoch())
+}
+
+test "MutableSession moves events from owned snapshot and tracks events_len in O(1)" {
+    let evs: Vec<badk_core.Event> = []
+    let i: u64 = 0
+    while i < 12 {
+        evs.push(make_text_event("e-${i}", i.to_i64(), "inv-1", "", "user", .User, "msg-${i}"))
+        i += 1
+    }
+    let st: Map<str, badk_core.JsonValue> = Map.new()
+    st.insert("topic", badk_core.JsonValue.from_str("billing"))
+    let snap = make_snapshot(move evs, move st)?
+    let ms = badk_runner.MutableSession.new(move snap)
+    assert ms.events_len() == 12
+    assert (ms.state_get("topic") ?? badk_core.JsonValue.null()) == badk_core.JsonValue.from_str("billing")
+
+    ms.append_event(make_text_event("e-12", 12, "inv-1", "", "agent", .Model, "reply"))
+    assert ms.events_len() == 13
+    assert ms.records_invocation_events()
+}
+
+test "MutableSession state delta preserves temp keys and rejects invalid state keys" {
+    let ms = badk_runner.MutableSession.from_parts("s1", "app", "u1", Map.new(), [])
+    let delta: Map<str, badk_core.JsonValue> = Map.new()
+    delta.insert("temp:scratch", badk_core.JsonValue.from_str("ephemeral"))
+    delta.insert("output", badk_core.JsonValue.from_i64(7))
+    ms.apply_state_delta(delta)
+    assert (ms.state_get("temp:scratch") ?? badk_core.JsonValue.null()) == badk_core.JsonValue.from_str("ephemeral")
+    assert (ms.state_get("output") ?? badk_core.JsonValue.null()) == badk_core.JsonValue.from_i64(7)
+
+    // Invalid empty key is rejected silently without corrupting state.
+    ms.state_set("", badk_core.JsonValue.from_str("bad"))
+    assert ms.state_get("").is_none()
+    ms.state_set("valid_key", badk_core.JsonValue.from_bool(true))
+    assert (ms.state_get("valid_key") ?? badk_core.JsonValue.null()) == badk_core.JsonValue.from_bool(true)
+}
+
+test "branch isolation excludes sibling and descendant branches while keeping ancestors and unbranched events" {
+    let evs: Vec<badk_core.Event> = [
+        make_text_event("e0", 0, "inv-1", "", "user", .User, "question")
+        make_text_event("e1", 1, "inv-1", "", "legacy", .Model, "legacy-output")
+        make_text_event("e2", 2, "inv-1", "parallel", "supervisor", .Model, "framing")
+        make_text_event("e3", 3, "inv-1", "parallel.a", "analyst_a", .Model, "from-A")
+        make_text_event("e4", 4, "inv-1", "parallel.b", "analyst_b", .Model, "from-B")
+        make_text_event("e5", 5, "inv-1", "parallel.a.inner.x", "inner", .Model, "deep-output")
+    ]
+    let ms = badk_runner.MutableSession.from_parts("s1", "app", "u1", Map.new(), move evs)
+
+    let seen_a = extract_texts(ms.conversation_history_scoped(.None, "parallel.a").view_of())
+    assert seen_a.contains("question")
+    assert seen_a.contains("legacy-output")
+    assert seen_a.contains("framing")
+    assert seen_a.contains("from-A")
+    assert !seen_a.contains("from-B")
+    assert !seen_a.contains("deep-output")
+
+    let seen_b = extract_texts(ms.conversation_history_scoped(.None, "parallel.b").view_of())
+    assert seen_b.contains("from-B")
+    assert !seen_b.contains("from-A")
+
+    // Unscoped read sees all 6 events.
+    assert ms.conversation_history().len() == 6
+    assert ms.conversation_history_scoped(.None, "").len() == 6
+}
+
+test "MutableSession excludes partial events, tool_confirmation notices, and other agents when scoped" {
+    let partial_ev = make_text_event("p1", 1, "inv-1", "", "a1", .Model, "chunk")
+    partial_ev.set_partial(true)
+    let confirm_ev = make_text_event("c1", 2, "inv-1", "", "a1", .Model, "confirm please")
+    confirm_ev.actions.tool_confirmation = .Some(badk_core.ToolConfirmationRequest {
+        agent_id: "a1"
+        tool_name: "refund"
+        function_call_id: .Some("tc-1")
+        args: badk_core.JsonValue.empty_object()
+        origin: .None
+        evidence: []
+    })
+    let evs: Vec<badk_core.Event> = [
+        make_text_event("u1", 0, "inv-1", "", "user", .User, "hi")
+        partial_ev
+        confirm_ev
+        make_text_event("m1", 3, "inv-1", "", "a1", .Model, "from-a1")
+        make_text_event("m2", 4, "inv-1", "", "a2", .Model, "from-a2")
+    ]
+    let ms = badk_runner.MutableSession.from_parts("s1", "app", "u1", Map.new(), move evs)
+    let for_a1 = extract_texts(ms.conversation_history_for_agent("a1").view_of())
+    assert for_a1.len() == 2
+    assert for_a1[0] == "hi"
+    assert for_a1[1] == "from-a1"
+
+    let with_ctx = ms.conversation_history_with_context("a1", "")
+    assert with_ctx.len() == 3
+    assert with_ctx[2].role == .User
+}
+
+test "MutableSession supersedes confirmation-pending response, drops orphan responses, and closes unmatched calls" {
+    // Turn 1: model issues call c1 (matched later), c2 (unmatched before user turn 2), and orphan resp r99.
+    let call_resp = badk_core.LlmResponse.empty()
+    call_resp.content = .Some(badk_core.Content {
+        role: .Model
+        parts: [
+            .FunctionCall { name: "pay", args: badk_core.JsonValue.empty_object(), id: .Some("c1"), thought_signature: .None }
+            .FunctionCall { name: "lost", args: badk_core.JsonValue.empty_object(), id: .Some("c2"), thought_signature: .None }
+        ]
+    })
+    let held_resp = badk_core.LlmResponse.empty()
+    held_resp.content = .Some(badk_core.Content {
+        role: .Tool
+        parts: [
+            .FunctionResponse {
+                function_response: badk_core.FunctionResponseData.new("pay", badk_core.JsonValue.from_entries(["status"], [badk_core.JsonValue.from_str("confirmation_pending")]))
+                id: .Some("c1")
+                annotations: .None
+            }
+            .FunctionResponse {
+                function_response: badk_core.FunctionResponseData.new("ghost", badk_core.JsonValue.from_str("orphan"))
+                id: .Some("r99")
+                annotations: .None
+            }
+        ]
+    })
+    let real_resp = badk_core.LlmResponse.empty()
+    real_resp.content = .Some(badk_core.Content {
+        role: .Tool
+        parts: [
+            .FunctionResponse {
+                function_response: badk_core.FunctionResponseData.new("pay", badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_bool(true)]))
+                id: .Some("c1")
+                annotations: .None
+            }
+        ]
+    })
+    let evs: Vec<badk_core.Event> = [
+        make_text_event("u1", 0, "inv-1", "", "user", .User, "pay invoice")
+        badk_core.Event.new("m1", 1, "inv-1", "", "agent", move call_resp)
+        badk_core.Event.new("f1", 2, "inv-1", "", "agent", move held_resp)
+        make_text_event("u2", 3, "inv-2", "", "user", .User, "approved")
+        badk_core.Event.new("f2", 4, "inv-2", "", "agent", move real_resp)
+    ]
+    let ms = badk_runner.MutableSession.from_parts("s1", "app", "u1", Map.new(), move evs)
+    let hist = ms.conversation_history()
+
+    // c2 (unmatched before u2) is omitted; orphan r99 is omitted; c1's held response is superseded by real_resp!
+    assert hist.len() == 4
+    assert hist[1].parts.len() == 1
+    match hist[1].parts[0] {
+        .FunctionCall { id: .Some(cid), .. } => assert cid == "c1"
+        _ => assert false
+    }
+    assert hist[2].parts.len() == 1
+    match hist[2].parts[0] {
+        .FunctionResponse { function_response, id: .Some(cid), .. } => {
+            assert cid == "c1"
+            assert function_response.response.get_cloned("ok").is_some()
+        }
+        _ => assert false
+    }
+}
+
+test "MutableSession rearranges history when newest turn completes a long-running tool call" {
+    let lr_call = badk_core.LlmResponse.empty()
+    lr_call.content = .Some(badk_core.Content {
+        role: .Model
+        parts: [.FunctionCall { name: "render_video", args: badk_core.JsonValue.empty_object(), id: .Some("lr-1"), thought_signature: .None }]
+    })
+    let lr_ev = badk_core.Event.new("m1", 1, "inv-1", "", "agent", move lr_call)
+    lr_ev.long_running_tool_ids.push("lr-1")
+
+    let interim_resp = badk_core.LlmResponse.empty()
+    interim_resp.content = .Some(badk_core.Content {
+        role: .Tool
+        parts: [badk_core.PendingToolResult.new("lr-1", "render_video", "job-1").to_part()]
+    })
+    let final_resp = badk_core.LlmResponse.empty()
+    final_resp.content = .Some(badk_core.Content {
+        role: .User
+        parts: [badk_core.PendingToolResult.new("lr-1", "render_video", "job-1").complete(badk_core.JsonValue.from_str("https://vid.mp4"))]
+    })
+
+    let evs: Vec<badk_core.Event> = [
+        make_text_event("u1", 0, "inv-1", "", "user", .User, "render it")
+        lr_ev
+        badk_core.Event.new("f1", 2, "inv-1", "", "agent", move interim_resp)
+        make_text_event("m2", 3, "inv-1", "", "agent", .Model, "working on it")
+        badk_core.Event.new("f2", 4, "inv-2", "", "user", move final_resp)
+    ]
+    let ms = badk_runner.MutableSession.from_parts("s1", "app", "u1", Map.new(), move evs)
+    let hist = ms.conversation_history()
+    // Intervening interim + "working on it" are collapsed so history ends on [call, final_resp].
+    assert hist.len() == 3
+    assert hist[2].role == .Tool
+    match hist[2].parts[0] {
+        .FunctionResponse { function_response, id: .Some(cid), .. } => {
+            assert cid == "lr-1"
+            assert function_response.response == badk_core.JsonValue.from_str("https://vid.mp4")
+        }
+        _ => assert false
+    }
+}
+
+test "HistoryControl refuses fork/rewind/edit while turn is active and audits BeforeInvocation rewind" {
+    let sessions = badk_session.InMemorySessionService.new()
+    let alice = badk_core.AdkIdentity.from_parts("history", "alice", "s")?
+    let bob = badk_core.AdkIdentity.from_parts("history", "bob", "s")?
+    let _ = sessions.create(badk_session.CreateRequest.new("history", "alice", .Some("s")))?
+    let _ = sessions.create(badk_session.CreateRequest.new("history", "bob", .Some("s")))?
+
+    let _ = sessions.append_event_for_identity(badk_session.AppendEventRequest.new(
+        alice.clone()
+        make_text_event("e1", 1, "inv-1", "", "user", .User, "keep this")
+    ))?
+    let _ = sessions.append_event_for_identity(badk_session.AppendEventRequest.new(
+        alice.clone()
+        make_text_event("e2", 2, "inv-1", "", "agent", .Model, "echo: keep this")
+    ))?
+    let _ = sessions.append_event_for_identity(badk_session.AppendEventRequest.new(
+        alice.clone()
+        make_text_event("e3", 3, "inv-2", "", "user", .User, "my card is 4111")
+    ))?
+    let _ = sessions.append_event_for_identity(badk_session.AppendEventRequest.new(
+        alice.clone()
+        make_text_event("e4", 4, "inv-2", "", "agent", .Model, "echo: 4111")
+    ))?
+
+    let trail = badk_core.AuditTrail.new(badk_core.InMemoryAuditRecorder.new())
+        .with_failure_mode(.Block)
+    let ctrl = badk_runner.HistoryControl.new().with_audit(move trail)
+    let actor = badk_core.AuditActor.subject(badk_core.SubjectRef.human("alice"))
+
+    // Active turn blocks fork, rewind, and edit on alice but not bob.
+    let guard = ctrl.activity.enter(alice.clone())
+    let fork_err = try {
+        let _ = ctrl.fork_in_memory(mut sessions, actor, badk_session.ForkRequest.new(alice.clone()))?
+        ""
+    } catch {
+        err => err.code
+    }
+    assert fork_err == badk_runner.HISTORY_RUN_ACTIVE_CODE
+    let rewind_err = try {
+        let _ = ctrl.rewind_in_memory(mut sessions, actor, alice, .Steps { steps: 1 }, .None)?
+        ""
+    } catch {
+        err => err.code
+    }
+    assert rewind_err == badk_runner.HISTORY_RUN_ACTIVE_CODE
+    let edit_err = try {
+        let _ = ctrl.edit_in_memory(mut sessions, actor, alice, [.Remove { event_id: "e1" }], .None)?
+        ""
+    } catch {
+        err => err.code
+    }
+    assert edit_err == badk_runner.HISTORY_RUN_ACTIVE_CODE
+
+    // Bob's session is unaffected.
+    let bob_actor = badk_core.AuditActor.subject(badk_core.SubjectRef.human("bob"))
+    let bob_out = ctrl.rewind_in_memory(mut sessions, bob_actor, bob, .Steps { steps: 0 }, .None)?
+    assert bob_out.session.events_len() == 0
+
+    // Release guard; rewind before inv-2 undoes events e3 and e4 and records decision + outcome.
+    ctrl.activity.leave(mut guard)
+    let hist_before = ctrl.history_in_memory(sessions, alice)?
+    let rewound = ctrl.rewind_in_memory(
+        mut sessions
+        actor
+        alice
+        .BeforeInvocation { invocation_id: "inv-2" }
+        .Some(hist_before.version())
+    )?
+    assert rewound.session.events_len() == 2
+
+    // Rewinding before inv-2 again fails with session.invocation_not_found.
+    let missing_code = try {
+        let _ = ctrl.rewind_in_memory(mut sessions, actor, alice, .BeforeInvocation { invocation_id: "inv-2" }, .None)?
+        ""
+    } catch {
+        err => err.code
+    }
+    assert missing_code == badk_runner.INVOCATION_NOT_FOUND_CODE
+}
+
+test "HistoryControl refuses mutations when audit recorder fails under AuditFailureMode.Block" {
+    let sessions = badk_session.InMemorySessionService.new()
+    let alice = badk_core.AdkIdentity.from_parts("history", "alice", "s")?
+    let _ = sessions.create(badk_session.CreateRequest.new("history", "alice", .Some("s")))?
+    let _ = sessions.append_event_for_identity(badk_session.AppendEventRequest.new(
+        alice.clone()
+        make_text_event("e1", 1, "inv-1", "", "user", .User, "one")
+    ))?
+    let failing_trail = badk_core.AuditTrail.new(badk_core.InMemoryAuditRecorder.new())
+        .with_failure_mode(.Block)
+        .with_failing_recorder("audit log down")
+    let ctrl = badk_runner.HistoryControl.new().with_audit(move failing_trail)
+    let actor = badk_core.AuditActor.subject(badk_core.SubjectRef.human("alice"))
+    let code = try {
+        let _ = ctrl.rewind_in_memory(mut sessions, actor, alice, .Steps { steps: 1 }, .None)?
+        ""
+    } catch {
+        err => err.code
+    }
+    assert code == "audit.record_failed"
+    assert sessions.history(alice)?.events.len() == 1
+}
+
+test "typed IDs reject empty strings at the boundary" {
+    let bad_user = try {
+        let _ = badk_core.UserId.from_str("")?
+        false
+    } catch {
+        badk_core.IdentityError { .. } => true
+    }
+    let bad_sess = try {
+        let _ = badk_core.SessionId.from_str("")?
+        false
+    } catch {
+        badk_core.IdentityError { .. } => true
+    }
+    assert bad_user
+    assert bad_sess
+}
+
+test "MutableSession compaction boundary replaces older turns and strips pre-compaction thinking" {
+    let old_u = make_text_event("u0", 10, "inv-0", "", "user", .User, "old question")
+    let think_resp = badk_core.LlmResponse.empty()
+    think_resp.content = .Some(badk_core.Content {
+        role: .Model
+        parts: [.Thinking { thinking: "secret thought", signature: .None }, .Text { text: "kept answer" }]
+    })
+    let kept_m = badk_core.Event.new("m1", 25, "inv-1", "", "agent", move think_resp)
+
+    let comp_ev = badk_core.Event.new("comp-1", 30, "inv-1", "", "system", badk_core.LlmResponse.empty())
+    comp_ev.actions.compaction = .Some(badk_core.EventCompaction {
+        start_timestamp_ms: 0
+        end_timestamp_ms: 15
+        compacted_content: badk_core.Content.with_text(.User, "[summary of old turn]")
+    })
+    let after_u = make_text_event("u2", 40, "inv-2", "", "user", .User, "follow up")
+
+    let ms = badk_runner.MutableSession.from_parts("s1", "app", "u1", Map.new(), [old_u, kept_m, comp_ev, after_u])
+    let hist = ms.conversation_history()
+    // [summary], kept_m (with thinking stripped since ts=25 < compacted_at=30), after_u.
+    assert hist.len() == 3
+    assert (hist[0].parts[0].text_view() ?? "") == "[summary of old turn]"
+    assert hist[1].parts.len() == 1
+    assert (hist[1].parts[0].text_view() ?? "") == "kept answer"
+    assert (hist[2].parts[0].text_view() ?? "") == "follow up"
+}
+
+test "MutableSession preserves system notices, filters tool branches, and tracks held_tool_calls and workflow_resume_positions" {
+    let call_r = badk_core.LlmResponse.empty()
+    call_r.content = .Some(badk_core.Content {
+        role: .Model
+        parts: [.FunctionCall { name: "search", args: badk_core.JsonValue.empty_object(), id: .Some("fc-1"), thought_signature: .None }]
+    })
+    let call_ev = badk_core.Event.new("e1", 1, "inv-1", "", "agent", move call_r)
+    let tb = badk_core.tool_branch("", "search", "fc-1")
+    let tb_ev = make_text_event("e2", 2, "inv-1", tb, "tool_sub", .Model, "internal tool progress")
+    let notice_ev = badk_core.system_notice_event("inv-1", "maintenance window")
+    let held_ev = make_text_event("e3", 3, "inv-1", "", "agent", .Model, "waiting")
+    held_ev.actions.tool_confirmation = .Some(badk_core.ToolConfirmationRequest {
+        agent_id: "agent"
+        tool_name: "delete_all"
+        function_call_id: .Some("fc-hold")
+        args: badk_core.JsonValue.empty_object()
+        origin: .None
+        evidence: []
+    })
+    held_ev.actions.workflow_positions.insert("wf1", badk_core.WorkflowPosition.new(2, "step_b"))
+
+    let ms = badk_runner.MutableSession.from_parts("s1", "app", "u1", Map.new(), [call_ev, tb_ev, notice_ev, held_ev])
+    let for_agent = ms.conversation_history_for_agent("agent")
+    let texts = extract_texts(for_agent.view_of())
+    assert !texts.contains("internal tool progress")
+    // System notice stays visible even when scoped to "agent" (while unmatched call before user notice is closed).
+    assert for_agent.len() == 1
+    assert badk_core.is_system_notice(for_agent[0])
+
+    let held = ms.held_tool_calls("agent", "")
+    assert held.len() == 1
+    assert held[0].function_call_id == .Some("fc-hold")
+
+    let pos = ms.workflow_resume_positions("wf1", "")
+    assert pos.len() == 1
+    assert pos[0].iteration == 2
+    assert pos[0].sub_agent == "step_b"
+}

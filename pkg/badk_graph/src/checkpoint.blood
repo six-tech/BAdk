@@ -1,0 +1,1875 @@
+/// Checkpointing contract, retention policies, `GraphCheckpointer` service seam,
+/// `MemoryCheckpointer`, and pure `SqliteCheckpointer` with SQLite 2.3/SQLx 0.8 upgrade support
+/// (`adk-graph/src/checkpoint.rs`).
+namespace badk_graph
+
+/// Maximum version representable in signed 64-bit SQL/database columns (`i64::MAX`).
+pub const MAX_CHECKPOINT_VERSION: u64 = 9223372036854775807u64
+
+/// Busy timeout applied by `SqliteCheckpointer.new` (30 seconds).
+pub const SQLITE_BUSY_TIMEOUT_MS: u64 = 30000u64
+
+/// SQLite `CREATE TABLE` DDL for `graph_checkpoints`.
+pub const SQLITE_CREATE_TABLE_SQL: str = "CREATE TABLE IF NOT EXISTS graph_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, state TEXT NOT NULL, step INTEGER NOT NULL, pending_nodes TEXT NOT NULL, metadata TEXT, created_at TEXT NOT NULL, cleared_interrupt TEXT, attempts TEXT, child_ledger TEXT, version INTEGER NOT NULL DEFAULT 0, pending_writes TEXT)"
+
+/// SQLite backfill statement numbering legacy `version = 0` rows in creation order.
+pub const SQLITE_BACKFILL_VERSIONS_SQL: str = "UPDATE graph_checkpoints SET version = (SELECT COUNT(*) FROM graph_checkpoints AS earlier WHERE earlier.thread_id = graph_checkpoints.thread_id AND (earlier.created_at < graph_checkpoints.created_at OR (earlier.created_at = graph_checkpoints.created_at AND earlier.id <= graph_checkpoints.id))) WHERE version = 0"
+
+/// SQLite unique index enforcing monotonic `(thread_id, version)`.
+pub const SQLITE_CREATE_UNIQUE_INDEX_SQL: str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_checkpoints_thread_version ON graph_checkpoints(thread_id, version)"
+
+/// SQLite statement dropping the pre-version timestamp index.
+pub const SQLITE_DROP_LEGACY_INDEX_SQL: str = "DROP INDEX IF EXISTS idx_graph_checkpoints_thread"
+
+/// SQLite guarded insert enforcing `(thread_id, version)` monotonicity.
+pub const SQLITE_SAVE_SQL: str = "INSERT INTO graph_checkpoints (id, thread_id, state, step, pending_nodes, metadata, created_at, cleared_interrupt, attempts, child_ledger, version, pending_writes) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM graph_checkpoints WHERE thread_id = ? AND version >= ?)"
+
+/// SQLite statement loading the newest checkpoint of a thread.
+pub const SQLITE_LOAD_SQL: str = "SELECT id, thread_id, state, step, pending_nodes, metadata, created_at, cleared_interrupt, attempts, child_ledger, version, pending_writes FROM graph_checkpoints WHERE thread_id = ? ORDER BY version DESC LIMIT 1"
+
+/// SQLite statement loading a checkpoint by ID.
+pub const SQLITE_LOAD_BY_ID_SQL: str = "SELECT id, thread_id, state, step, pending_nodes, metadata, created_at, cleared_interrupt, attempts, child_ledger, version, pending_writes FROM graph_checkpoints WHERE id = ?"
+
+/// SQLite statement listing a thread's checkpoints ascending by version.
+pub const SQLITE_LIST_SQL: str = "SELECT id, thread_id, state, step, pending_nodes, metadata, created_at, cleared_interrupt, attempts, child_ledger, version, pending_writes FROM graph_checkpoints WHERE thread_id = ? ORDER BY version ASC"
+
+/// SQLite statement paging a thread's checkpoints descending below `before`.
+pub const SQLITE_LIST_PAGE_SQL: str = "SELECT id, thread_id, state, step, pending_nodes, metadata, created_at, cleared_interrupt, attempts, child_ledger, version, pending_writes FROM graph_checkpoints WHERE thread_id = ? AND version < ? ORDER BY version DESC LIMIT ?"
+
+/// SQLite statement deleting all checkpoints for a thread.
+pub const SQLITE_DELETE_SQL: str = "DELETE FROM graph_checkpoints WHERE thread_id = ?"
+
+/// SQLite statement pruning one checkpoint of a thread.
+pub const SQLITE_PRUNE_ROW_SQL: str = "DELETE FROM graph_checkpoints WHERE id = ? AND thread_id = ?"
+
+/// SQLite statement reading the highest stored version of a thread.
+pub const SQLITE_HEAD_SQL: str = "SELECT MAX(version) FROM graph_checkpoints WHERE thread_id = ?"
+
+/// Returns the 5 late-added SQLite `ALTER TABLE` statements in migration order.
+pub fn sqlite_alter_column_statements() -> Vec<str> {
+    [
+        "ALTER TABLE graph_checkpoints ADD COLUMN cleared_interrupt TEXT",
+        "ALTER TABLE graph_checkpoints ADD COLUMN attempts TEXT",
+        "ALTER TABLE graph_checkpoints ADD COLUMN child_ledger TEXT",
+        "ALTER TABLE graph_checkpoints ADD COLUMN version INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE graph_checkpoints ADD COLUMN pending_writes TEXT",
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp helpers (microsecond-fidelity RFC 3339)
+// ---------------------------------------------------------------------------
+
+priv fn cp_push_pad(mut out: str, n: i64, width: u64) {
+    let val = if n < 0 { -n } else { n }
+    let digits: str = ""
+    std.text.push_i64(mut digits, val)
+    let pad = if digits.len() < width { width - digits.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits)
+}
+
+/// Formats Unix epoch microseconds as RFC 3339 UTC with microsecond fidelity (`YYYY-MM-DDTHH:MM:SS.uuuuuuZ`).
+pub fn format_rfc3339_us(epoch_us: i64) -> str {
+    let us_per_day: i64 = 86400000000i64
+    let day_idx = if epoch_us >= 0 {
+        epoch_us / us_per_day
+    } else {
+        (epoch_us - (us_per_day - 1)) / us_per_day
+    }
+    if day_idx < std.time.CIVIL_MIN_DAY || day_idx > std.time.CIVIL_MAX_DAY {
+        let fb: str = ""
+        std.text.push_i64(mut fb, epoch_us)
+        return fb
+    }
+    let civil = std.time.civil_from_days(day_idx)
+    let rem_us = epoch_us - day_idx * us_per_day
+    let total_secs = rem_us / 1000000i64
+    let micros = rem_us % 1000000i64
+    let hour = total_secs / 3600i64
+    let minute = (total_secs % 3600i64) / 60i64
+    let second = total_secs % 60i64
+    let out: str = ""
+    if civil.year < 0 {
+        out.push("-")
+    }
+    cp_push_pad(mut out, civil.year.to_i64(), 4)
+    out.push("-")
+    cp_push_pad(mut out, civil.month.to_i64(), 2)
+    out.push("-")
+    cp_push_pad(mut out, civil.day.to_i64(), 2)
+    out.push("T")
+    cp_push_pad(mut out, hour, 2)
+    out.push(":")
+    cp_push_pad(mut out, minute, 2)
+    out.push(":")
+    cp_push_pad(mut out, second, 2)
+    out.push(".")
+    cp_push_pad(mut out, micros, 6)
+    out.push("Z")
+    out
+}
+
+/// Parses an RFC 3339 timestamp string into whole Unix epoch microseconds.
+pub fn parse_rfc3339_us(raw: view str) -> Option<i64> {
+    let ts = try {
+        std.time.parse_rfc3339(raw.to_owned())?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(ts.ns / 1000i64)
+}
+
+// ---------------------------------------------------------------------------
+// RetentionPolicy & needed_to_resume
+// ---------------------------------------------------------------------------
+
+/// How many checkpoints to keep for a thread, and for how long.
+///
+/// Whatever the limits say, a policy never selects a checkpoint a resume still
+/// needs (`needed_to_resume`) or one it pins in `pinned`.
+@derive(Eq)
+pub struct RetentionPolicy {
+    /// Keep at most this many checkpoints per thread, newest first.
+    pub max_per_thread: Option<u64>
+    /// Remove checkpoints older than this age in milliseconds.
+    pub max_age_ms: Option<u64>
+    /// Checkpoint IDs kept whatever the limits say.
+    pub pinned: Set<str>
+}
+
+/// Default unlimited retention policy (removes nothing).
+pub fn RetentionPolicy.default() -> RetentionPolicy {
+    RetentionPolicy {
+        max_per_thread: .None
+        max_age_ms: .None
+        pinned: Set.new()
+    }
+}
+
+/// Keeps the newest `count` checkpoints for a thread (`0` is raised to `1`).
+pub fn RetentionPolicy.keep_last(count: u64) -> RetentionPolicy {
+    let clamped = if count == 0 { 1u64 } else { count }
+    RetentionPolicy {
+        max_per_thread: .Some(clamped)
+        max_age_ms: .None
+        pinned: Set.new()
+    }
+}
+
+/// Removes checkpoints older than `age_ms` milliseconds.
+pub fn RetentionPolicy.max_age_ms(age_ms: u64) -> RetentionPolicy {
+    RetentionPolicy {
+        max_per_thread: .None
+        max_age_ms: .Some(age_ms)
+        pinned: Set.new()
+    }
+}
+
+/// Adds an age limit (in milliseconds) to a policy.
+pub fn RetentionPolicy.with_max_age_ms(move me: RetentionPolicy, age_ms: u64) -> RetentionPolicy {
+    me.max_age_ms = .Some(age_ms)
+    me
+}
+
+/// Adds a count limit to a policy (`0` is raised to `1`).
+pub fn RetentionPolicy.with_max_per_thread(move me: RetentionPolicy, count: u64) -> RetentionPolicy {
+    let clamped = if count == 0 { 1u64 } else { count }
+    me.max_per_thread = .Some(clamped)
+    me
+}
+
+/// Pins the given checkpoint IDs so retention never selects them for removal.
+pub fn RetentionPolicy.pinning(move me: RetentionPolicy, ids: Vec<str>) -> RetentionPolicy {
+    for id in ids {
+        let _ = me.pinned.insert(id.clone())
+    }
+    me
+}
+
+/// Pins a single checkpoint ID so retention never selects it for removal.
+pub fn RetentionPolicy.pin(move me: RetentionPolicy, id: view str) -> RetentionPolicy {
+    let _ = me.pinned.insert(id.to_owned())
+    me
+}
+
+/// Returns whether this policy removes nothing.
+pub fn RetentionPolicy.is_unlimited(me: RetentionPolicy) -> bool {
+    me.max_per_thread.is_none() && me.max_age_ms.is_none()
+}
+
+priv fn cp_cmp_version_desc(a: Checkpoint, b: Checkpoint) -> Ordering {
+    if a.version > b.version {
+        .Less
+    } else if a.version < b.version {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cp_cmp_version_asc(a: Checkpoint, b: Checkpoint) -> Ordering {
+    if a.version < b.version {
+        .Less
+    } else if a.version > b.version {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Selects the checkpoint IDs this policy discards from one thread's checkpoints at `now_us`.
+///
+/// Nothing in `needed_to_resume(checkpoints)` or `me.pinned` is selected.
+pub fn RetentionPolicy.expired_at(
+    me: RetentionPolicy,
+    checkpoints: Vec<Checkpoint>,
+    now_us: i64,
+) -> Vec<str> {
+    if me.is_unlimited() || checkpoints.len() <= 1 {
+        return []
+    }
+    let needed = needed_to_resume(checkpoints)
+    let ordered = checkpoints.clone()
+    ordered.sort_by { a, b => cp_cmp_version_desc(a, b) }
+
+    let cutoff_us: Option<i64> = match me.max_age_ms {
+        .Some(ms) => {
+            let max_ms_in_i64_us: u64 = 9223372036854775u64
+            let age_us: i64 = if ms > max_ms_in_i64_us {
+                9223372036854775807i64
+            } else {
+                (ms * 1000u64).to_i64()
+            }
+            let min_i64: i64 = -9223372036854775807i64 - 1i64
+            if now_us < 0 && age_us > 0 && now_us - min_i64 < age_us {
+                .Some(min_i64)
+            } else {
+                .Some(now_us - age_us)
+            }
+        }
+        .None => .None
+    }
+
+    let out: Vec<str> = []
+    let idx: u64 = 0
+    while idx < ordered.len() {
+        let cp = ordered[idx]
+        if !needed.contains(cp.checkpoint_id) && !me.pinned.contains(cp.checkpoint_id) {
+            let over_count = match me.max_per_thread {
+                .Some(max_n) => idx >= max_n
+                .None => false
+            }
+            let too_old = match cutoff_us {
+                .Some(cut) => cp.created_at_us < cut
+                .None => false
+            }
+            if over_count || too_old {
+                out.push(cp.checkpoint_id.clone())
+            }
+        }
+        idx += 1
+    }
+    out
+}
+
+/// Returns the IDs of one thread's checkpoints that a resume still needs:
+/// - the newest checkpoint by `version`
+/// - every checkpoint ID listed in the newest checkpoint's `OPEN_PAUSES_METADATA_KEY`
+/// - every checkpoint carrying `EFFECT_METADATA_KEY`
+pub fn needed_to_resume(checkpoints: Vec<Checkpoint>) -> Set<str> {
+    let needed: Set<str> = Set.new()
+    if checkpoints.is_empty() {
+        return needed
+    }
+    let newest_idx: u64 = 0
+    let i: u64 = 1
+    while i < checkpoints.len() {
+        if checkpoints[i].version >= checkpoints[newest_idx].version {
+            newest_idx = i
+        }
+        i += 1
+    }
+    let newest = checkpoints[newest_idx]
+    let _ = needed.insert(newest.checkpoint_id.clone())
+    let open_res = try newest.open_pauses()
+    let open_pauses = match open_res {
+        .Ok(ps) => ps
+        .Err(err) => {
+            let _ = err
+            []
+        }
+    }
+    for pid in open_pauses {
+        let _ = needed.insert(pid.clone())
+    }
+    for cp in checkpoints {
+        if cp.metadata.contains(EFFECT_METADATA_KEY) {
+            let _ = needed.insert(cp.checkpoint_id.clone())
+        }
+    }
+    needed
+}
+
+// ---------------------------------------------------------------------------
+// Shared contract validation helpers
+// ---------------------------------------------------------------------------
+
+/// Checks a checkpoint's version against the highest version stored for its thread.
+///
+/// Fails with `GraphError.CheckpointError` for version `0` and
+/// `GraphError.CheckpointConflict` when `head >= checkpoint.version`.
+pub fn ensure_newer(checkpoint: Checkpoint, head: Option<u64>) -> () fails { GraphError } {
+    if checkpoint.version == 0 {
+        fail GraphError.CheckpointError {
+            message: "checkpoint '${checkpoint.checkpoint_id}' has version 0; versions start at 1. Set it with Checkpoint.with_version(newest version + 1)"
+        }
+    }
+    if head is .Some(h) {
+        if h >= checkpoint.version {
+            fail conflict(checkpoint, h)
+        }
+    }
+}
+
+/// Builds the conflict error a refused stale save reports.
+pub fn conflict(checkpoint: Checkpoint, head: u64) -> GraphError {
+    GraphError.CheckpointConflict {
+        thread_id: checkpoint.thread_id.clone()
+        version: checkpoint.version
+        head
+    }
+}
+
+/// Builds the error a save reports when `checkpoint_id` is already stored.
+pub fn duplicate_id(checkpoint_id: view str) -> GraphError {
+    GraphError.CheckpointError {
+        message: "checkpoint id '${checkpoint_id}' is already stored; every checkpoint needs a unique id"
+    }
+}
+
+/// Shared default `list_page` implementation: filters `version < before`, orders
+/// descending by version, and truncates to `limit`.
+pub fn default_list_page(
+    checkpoints: Vec<Checkpoint>,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> {
+    if limit == 0 {
+        return []
+    }
+    let filtered: Vec<Checkpoint> = []
+    for cp in checkpoints {
+        let ok = match before {
+            .Some(b) => cp.version < b
+            .None => true
+        }
+        if ok {
+            filtered.push(cp.clone())
+        }
+    }
+    filtered.sort_by { a, b => cp_cmp_version_desc(a, b) }
+    if filtered.len() > limit {
+        filtered.slice(0, limit)
+    } else {
+        filtered
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `GraphCheckpointer` shareable service seam
+// ---------------------------------------------------------------------------
+
+/// Versioned, conformance-checked persistence seam for graph `Checkpoint`s.
+///
+/// Kept separate from the legacy `Checkpointer` seam in `graph.blood`.
+pub shareable service GraphCheckpointer {
+    fn save(checkpoint: Checkpoint) -> str fails { GraphError }
+    fn load(thread_id: str) -> Option<Checkpoint> fails { GraphError }
+    fn load_by_id(checkpoint_id: str) -> Option<Checkpoint> fails { GraphError }
+    fn list(thread_id: str) -> Vec<Checkpoint> fails { GraphError }
+    fn list_page(thread_id: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError }
+    fn delete(thread_id: str) -> () fails { GraphError }
+    fn prune(thread_id: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError }
+}
+
+// ---------------------------------------------------------------------------
+// `MemoryCheckpointer` & `MemoryCheckpointerLayer`
+// ---------------------------------------------------------------------------
+
+/// In-memory checkpointer upholding the full checkpointer contract:
+/// monotonic versions >= 1, unique IDs across all threads, thread isolation,
+/// `list_page`, `delete`, and `prune`.
+@derive(Eq)
+pub struct MemoryCheckpointer {
+    /// Each thread's checkpoints, ascending by version.
+    priv threads: Map<str, Vec<Checkpoint>>
+    /// Checkpoint ID -> thread ID.
+    priv ids: Map<str, str>
+}
+
+/// Creates a new empty `MemoryCheckpointer`.
+pub fn MemoryCheckpointer.new() -> MemoryCheckpointer {
+    MemoryCheckpointer {
+        threads: Map.new()
+        ids: Map.new()
+    }
+}
+
+/// Saves `checkpoint`, enforcing version >= 1, strictly monotonic per-thread versions, and unique IDs.
+pub fn MemoryCheckpointer.save(mut me: MemoryCheckpointer, checkpoint: Checkpoint) -> str fails { GraphError } {
+    let head: Option<u64> = match me.threads.get_view(checkpoint.thread_id) {
+        .Some(thread) => {
+            if thread.is_empty() {
+                .None
+            } else {
+                .Some(thread[thread.len() - 1].version)
+            }
+        }
+        .None => .None
+    }
+    ensure_newer(checkpoint, head)?
+    if me.ids.contains(checkpoint.checkpoint_id) {
+        fail duplicate_id(checkpoint.checkpoint_id)
+    }
+    let cid = checkpoint.checkpoint_id.clone()
+    let tid = checkpoint.thread_id.clone()
+    me.ids.insert(cid.clone(), tid.clone())
+    let thread = me.threads.remove(tid.clone()) ?? []
+    thread.push(checkpoint.clone())
+    me.threads.insert(move tid, move thread)
+    cid
+}
+
+/// Loads the newest checkpoint (highest version) for `thread_id`.
+pub fn MemoryCheckpointer.load(me: MemoryCheckpointer, thread_id: view str) -> Option<Checkpoint> {
+    match me.threads.get_view(thread_id.to_owned()) {
+        .Some(thread) => {
+            if thread.is_empty() {
+                .None
+            } else {
+                .Some(thread[thread.len() - 1].clone())
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Loads a checkpoint by `checkpoint_id` across all threads.
+pub fn MemoryCheckpointer.load_by_id(me: MemoryCheckpointer, checkpoint_id: view str) -> Option<Checkpoint> {
+    let tid = me.ids.get_cloned(checkpoint_id.to_owned()) ?? return .None
+    let thread = me.threads.get_cloned(tid) ?? return .None
+    for cp in thread {
+        if cp.checkpoint_id == checkpoint_id {
+            return .Some(cp.clone())
+        }
+    }
+    .None
+}
+
+/// Lists all checkpoints of `thread_id` in ascending version order.
+pub fn MemoryCheckpointer.list(me: MemoryCheckpointer, thread_id: view str) -> Vec<Checkpoint> {
+    me.threads.get_cloned(thread_id.to_owned()) ?? []
+}
+
+/// Lists at most `limit` checkpoints of `thread_id` newest-first with `version < before`.
+pub fn MemoryCheckpointer.list_page(
+    me: MemoryCheckpointer,
+    thread_id: view str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> {
+    default_list_page(me.list(thread_id), before, limit)
+}
+
+/// Deletes every checkpoint of `thread_id` and its ID index entries.
+pub fn MemoryCheckpointer.delete(mut me: MemoryCheckpointer, thread_id: view str) {
+    if me.threads.remove(thread_id.to_owned()) is .Some(thread) {
+        for cp in thread {
+            let _ = me.ids.remove(cp.checkpoint_id)
+        }
+    }
+}
+
+/// Prunes checkpoints selected by `policy.expired_at(thread, now_us)` for `thread_id`.
+pub fn MemoryCheckpointer.prune(
+    mut me: MemoryCheckpointer,
+    thread_id: view str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 {
+    let tid = thread_id.to_owned()
+    let thread = me.threads.remove(tid.clone()) ?? return 0
+    let expired = policy.expired_at(thread, now_us)
+    if expired.is_empty() {
+        me.threads.insert(move tid, move thread)
+        return 0
+    }
+    let exp_set: Set<str> = Set.new()
+    for id in expired {
+        let _ = exp_set.insert(id.clone())
+    }
+    let kept: Vec<Checkpoint> = Vec.with_capacity(thread.len())
+    let removed: u64 = 0
+    for cp in thread {
+        if exp_set.contains(cp.checkpoint_id) {
+            let _ = me.ids.remove(cp.checkpoint_id)
+            removed += 1
+        } else {
+            kept.push(cp.clone())
+        }
+    }
+    me.threads.insert(move tid, move kept)
+    removed
+}
+
+priv fn cp_mem_save(
+    store: std.sync.Shared<std.sync.Mutex<MemoryCheckpointer>>,
+    checkpoint: Checkpoint,
+) -> str fails { GraphError } {
+    let res: Result<str, GraphError> = std.sync.Shared.with_mutex(store) { mut st =>
+        try st.save(checkpoint.clone())
+    }
+    res?
+}
+
+priv fn cp_mem_load(
+    store: std.sync.Shared<std.sync.Mutex<MemoryCheckpointer>>,
+    thread_id: str,
+) -> Option<Checkpoint> {
+    std.sync.Shared.with_mutex(store) { mut st =>
+        st.load(thread_id)
+    }
+}
+
+priv fn cp_mem_load_by_id(
+    store: std.sync.Shared<std.sync.Mutex<MemoryCheckpointer>>,
+    checkpoint_id: str,
+) -> Option<Checkpoint> {
+    std.sync.Shared.with_mutex(store) { mut st =>
+        st.load_by_id(checkpoint_id)
+    }
+}
+
+priv fn cp_mem_list(
+    store: std.sync.Shared<std.sync.Mutex<MemoryCheckpointer>>,
+    thread_id: str,
+) -> Vec<Checkpoint> {
+    std.sync.Shared.with_mutex(store) { mut st =>
+        st.list(thread_id)
+    }
+}
+
+priv fn cp_mem_list_page(
+    store: std.sync.Shared<std.sync.Mutex<MemoryCheckpointer>>,
+    thread_id: str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> {
+    std.sync.Shared.with_mutex(store) { mut st =>
+        st.list_page(thread_id, before, limit)
+    }
+}
+
+priv fn cp_mem_delete(
+    store: std.sync.Shared<std.sync.Mutex<MemoryCheckpointer>>,
+    thread_id: str,
+) {
+    std.sync.Shared.with_mutex(store) { mut st =>
+        st.delete(thread_id)
+    }
+}
+
+priv fn cp_mem_prune(
+    store: std.sync.Shared<std.sync.Mutex<MemoryCheckpointer>>,
+    thread_id: str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 {
+    std.sync.Shared.with_mutex(store) { mut st =>
+        st.prune(thread_id, policy.clone(), now_us)
+    }
+}
+
+/// Shareable `GraphCheckpointer` layer backed by a fresh `MemoryCheckpointer`.
+pub layer MemoryCheckpointerLayer: GraphCheckpointer {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryCheckpointer>> = std.sync.Shared.new_mutex(MemoryCheckpointer.new())
+    fn save(checkpoint: Checkpoint) -> str fails { GraphError } { cp_mem_save(store, checkpoint)? }
+    fn load(thread_id: str) -> Option<Checkpoint> fails { GraphError } { cp_mem_load(store, thread_id) }
+    fn load_by_id(checkpoint_id: str) -> Option<Checkpoint> fails { GraphError } { cp_mem_load_by_id(store, checkpoint_id) }
+    fn list(thread_id: str) -> Vec<Checkpoint> fails { GraphError } { cp_mem_list(store, thread_id) }
+    fn list_page(thread_id: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cp_mem_list_page(store, thread_id, before, limit) }
+    fn delete(thread_id: str) -> () fails { GraphError } { cp_mem_delete(store, thread_id) }
+    fn prune(thread_id: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cp_mem_prune(store, thread_id, policy, now_us) }
+}
+
+/// Shareable `GraphCheckpointer` layer borrowing a caller-owned `Shared<Mutex<MemoryCheckpointer>>`
+/// (supports restart simulation and multiple handles over one store).
+pub layer SharedMemoryCheckpointerLayer(store: std.sync.Shared<std.sync.Mutex<MemoryCheckpointer>>): GraphCheckpointer {
+    fn save(checkpoint: Checkpoint) -> str fails { GraphError } { cp_mem_save(store, checkpoint)? }
+    fn load(thread_id: str) -> Option<Checkpoint> fails { GraphError } { cp_mem_load(store, thread_id) }
+    fn load_by_id(checkpoint_id: str) -> Option<Checkpoint> fails { GraphError } { cp_mem_load_by_id(store, checkpoint_id) }
+    fn list(thread_id: str) -> Vec<Checkpoint> fails { GraphError } { cp_mem_list(store, thread_id) }
+    fn list_page(thread_id: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cp_mem_list_page(store, thread_id, before, limit) }
+    fn delete(thread_id: str) -> () fails { GraphError } { cp_mem_delete(store, thread_id) }
+    fn prune(thread_id: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cp_mem_prune(store, thread_id, policy, now_us) }
+}
+
+// ---------------------------------------------------------------------------
+// `SqliteCheckpointer`: SQL codecs, pure relational table engine, SQLx 0.8 upgrade
+// ---------------------------------------------------------------------------
+
+/// SQLite journal mode configured on a database.
+@derive(Copy, Eq, Hash)
+pub enum SqliteJournalMode {
+    Wal
+    Delete
+    Memory
+}
+
+/// Returns the lowercase SQLite `PRAGMA journal_mode` name.
+pub fn SqliteJournalMode.as_str_view(me: SqliteJournalMode) -> view str {
+    match me {
+        .Wal => "wal"
+        .Delete => "delete"
+        .Memory => "memory"
+    }
+}
+
+/// SQLite connection open mode parsed from URL query parameters (`mode=rwc|rw|ro`).
+@derive(Copy, Eq, Hash)
+pub enum SqliteOpenMode {
+    ReadWriteCreate
+    ReadWrite
+    ReadOnly
+}
+
+/// Parsed SQLite connection configuration (`new` / `connect_config`).
+@derive(Eq)
+pub struct SqliteConnectConfig {
+    pub database_url: str
+    pub is_memory: bool
+    pub open_mode: SqliteOpenMode
+    pub busy_timeout_ms: u64
+    pub synchronous_full: bool
+    pub request_wal: bool
+}
+
+/// Parses a SQLite database URL (`:memory:`, `sqlite::memory:`, `sqlite://path?mode=rwc|rw|ro`).
+pub fn SqliteConnectConfig.parse(database_url: view str) -> SqliteConnectConfig fails { GraphError } {
+    if database_url.is_empty() {
+        fail GraphError.CheckpointError { message: "sqlite database_url cannot be empty" }
+    }
+    let is_mem = database_url == ":memory:"
+        || database_url == "sqlite::memory:"
+        || database_url.starts_with("sqlite::memory:?")
+    if !is_mem && !database_url.starts_with("sqlite:") {
+        fail GraphError.CheckpointError { message: "invalid sqlite database URL '${database_url}'" }
+    }
+    let open_mode: SqliteOpenMode = if database_url.contains("mode=ro") {
+        .ReadOnly
+    } else if database_url.contains("mode=rwc") {
+        .ReadWriteCreate
+    } else if database_url.contains("mode=rw") {
+        .ReadWrite
+    } else {
+        .ReadWriteCreate
+    }
+    SqliteConnectConfig {
+        database_url: database_url.to_owned()
+        is_memory: is_mem
+        open_mode
+        busy_timeout_ms: SQLITE_BUSY_TIMEOUT_MS
+        synchronous_full: true
+        request_wal: !is_mem && open_mode != .ReadOnly
+    }
+}
+
+/// Parameterized SQL statement codec produced by SQLite helpers.
+@derive(Eq)
+pub struct SqliteStatementSpec {
+    pub sql: str
+    pub params: Vec<str>
+}
+
+/// Encodes a `Checkpoint` as one row of the `graph_checkpoints` SQLite table.
+@derive(Eq)
+pub struct SqliteRow {
+    pub id: str
+    pub thread_id: str
+    pub state_json: str
+    pub step: i64
+    pub pending_nodes_json: str
+    pub metadata_json: str
+    pub created_at: str
+    pub cleared_interrupt: Option<str>
+    pub attempts_json: Option<str>
+    pub child_ledger_json: Option<str>
+    pub version: i64
+    pub pending_writes_json: Option<str>
+}
+
+priv fn cp_json_map_to_str(m: Map<str, badk_core.JsonValue>) -> str {
+    let ks: Vec<str> = []
+    let vs: Vec<badk_core.JsonValue> = []
+    m.for_each { k, v =>
+        ks.push(k.clone())
+        vs.push(v.clone())
+    }
+    badk_core.JsonValue.from_entries(move ks, move vs).encode()
+}
+
+priv fn cp_parse_json_map(raw: view str, field: view str) -> Map<str, badk_core.JsonValue> fails { GraphError } {
+    let v = try {
+        badk_core.JsonValue.parse(raw)?
+    } catch {
+        err => fail GraphError.SerializationError { message: "sqlite column '${field}' invalid JSON: ${err.expected}" }
+    }
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    match v.inner {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                out.insert(
+                    std.buf.get(keys, i).clone(),
+                    badk_core.JsonValue.from_raw(std.buf.get(values, i).clone()),
+                )
+                i += 1
+            }
+        }
+        _ => fail GraphError.SerializationError { message: "sqlite column '${field}' must be a JSON object" }
+    }
+    out
+}
+
+priv fn cp_parse_str_list(raw: view str, field: view str) -> Vec<str> fails { GraphError } {
+    let v = try {
+        badk_core.JsonValue.parse(raw)?
+    } catch {
+        err => fail GraphError.SerializationError { message: "sqlite column '${field}' invalid JSON: ${err.expected}" }
+    }
+    if !v.is_array() {
+        fail GraphError.SerializationError { message: "sqlite column '${field}' must be a JSON array" }
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v.at_cloned(i) is .Some(el) {
+            if el.as_str() is .Some(s) {
+                out.push(move s)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Converts a `Checkpoint` into a `SqliteRow` using exact upstream column codecs.
+pub fn SqliteRow.from_checkpoint(cp: Checkpoint) -> SqliteRow fails { GraphError } {
+    if cp.version > MAX_CHECKPOINT_VERSION {
+        fail GraphError.CheckpointError { message: "sqlite checkpointer: version ${cp.version} exceeds i64" }
+    }
+    let pnodes: Vec<badk_core.JsonValue> = []
+    for n in cp.pending_nodes {
+        pnodes.push(badk_core.JsonValue.from_str(n))
+    }
+    let ak: Vec<str> = []
+    let av: Vec<badk_core.JsonValue> = []
+    cp.attempts.for_each { k, c =>
+        ak.push(k.clone())
+        av.push(badk_core.JsonValue.from_u64(c.to_u64()))
+    }
+    let pwk: Vec<str> = []
+    let pwv: Vec<badk_core.JsonValue> = []
+    cp.pending_writes.for_each { k, pw =>
+        pwk.push(k.clone())
+        pwv.push(pw.to_json_value())
+    }
+    SqliteRow {
+        id: cp.checkpoint_id.clone()
+        thread_id: cp.thread_id.clone()
+        state_json: cp_json_map_to_str(cp.state)
+        step: cp.step.to_i64()
+        pending_nodes_json: badk_core.JsonValue.from_list(move pnodes).encode()
+        metadata_json: cp_json_map_to_str(cp.metadata)
+        created_at: format_rfc3339_us(cp.created_at_us)
+        cleared_interrupt: cp.cleared_interrupt.clone()
+        attempts_json: .Some(badk_core.JsonValue.from_entries(move ak, move av).encode())
+        child_ledger_json: .Some(cp_json_map_to_str(cp.child_ledger))
+        version: cp.version.to_i64()
+        pending_writes_json: .Some(badk_core.JsonValue.from_entries(move pwk, move pwv).encode())
+    }
+}
+
+/// Decodes a `SqliteRow` back into a `Checkpoint` (defaults nullable late-added columns).
+pub fn SqliteRow.to_checkpoint(row: SqliteRow) -> Checkpoint fails { GraphError } {
+    let state = cp_parse_json_map(row.state_json, "state")?
+    let pending_nodes = cp_parse_str_list(row.pending_nodes_json, "pending_nodes")?
+    let metadata = if row.metadata_json.is_empty() {
+        Map.new()
+    } else {
+        cp_parse_json_map(row.metadata_json, "metadata")?
+    }
+    let created_at_us = match parse_rfc3339_us(row.created_at) {
+        .Some(us) => us
+        .None => fail GraphError.CheckpointError { message: "sqlite row '${row.id}' has invalid RFC 3339 created_at '${row.created_at}'" }
+    }
+    let attempts: Map<str, u32> = Map.new()
+    if row.attempts_json is .Some(raw_a) {
+        if !raw_a.is_empty() {
+            let m = cp_parse_json_map(raw_a, "attempts")?
+            m.for_each { k, v =>
+                attempts.insert(k.clone(), (v.as_u64() ?? 0).to_u32())
+            }
+        }
+    }
+    let child_ledger: Map<str, badk_core.JsonValue> = match row.child_ledger_json {
+        .Some(raw_c) => {
+            if raw_c.is_empty() { Map.new() } else { cp_parse_json_map(raw_c, "child_ledger")? }
+        }
+        .None => Map.new()
+    }
+    let pending_writes: Map<str, PendingWrite> = Map.new()
+    if row.pending_writes_json is .Some(raw_pw) {
+        if !raw_pw.is_empty() {
+            let m = cp_parse_json_map(raw_pw, "pending_writes")?
+            m.for_each { k, v =>
+                let pw = try { PendingWrite.from_json_value(v)? } catch { e => fail e }
+                pending_writes.insert(k.clone(), move pw)
+            }
+        }
+    }
+    Checkpoint {
+        thread_id: row.thread_id.clone()
+        checkpoint_id: row.id.clone()
+        state
+        step: if row.step < 0 { 0u64 } else { row.step.to_u64() }
+        pending_nodes
+        metadata
+        created_at_us
+        cleared_interrupt: row.cleared_interrupt.clone()
+        attempts
+        child_ledger
+        version: if row.version < 0 { 0u64 } else { row.version.to_u64() }
+        pending_writes
+    }
+}
+
+/// Builds the exact SQLite guarded `INSERT` statement codec for `cp`.
+pub fn sqlite_save_statement(cp: Checkpoint) -> SqliteStatementSpec fails { GraphError } {
+    let row = SqliteRow.from_checkpoint(cp)?
+    SqliteStatementSpec {
+        sql: SQLITE_SAVE_SQL.clone()
+        params: [
+            row.id,
+            row.thread_id.clone(),
+            row.state_json,
+            "${row.step}",
+            row.pending_nodes_json,
+            row.metadata_json,
+            row.created_at,
+            row.cleared_interrupt ?? "NULL",
+            row.attempts_json ?? "{}",
+            row.child_ledger_json ?? "{}",
+            "${row.version}",
+            row.pending_writes_json ?? "{}",
+            row.thread_id,
+            "${row.version}",
+        ]
+    }
+}
+
+/// Builds the SQLite `SELECT ... LIMIT 1` statement codec for `load(thread_id)`.
+pub fn sqlite_load_statement(thread_id: view str) -> SqliteStatementSpec {
+    SqliteStatementSpec { sql: SQLITE_LOAD_SQL.clone(), params: [thread_id.to_owned()] }
+}
+
+/// Builds the SQLite `SELECT ... WHERE id = ?` statement codec for `load_by_id`.
+pub fn sqlite_load_by_id_statement(checkpoint_id: view str) -> SqliteStatementSpec {
+    SqliteStatementSpec { sql: SQLITE_LOAD_BY_ID_SQL.clone(), params: [checkpoint_id.to_owned()] }
+}
+
+/// Builds the SQLite `SELECT ... ORDER BY version ASC` statement codec for `list`.
+pub fn sqlite_list_statement(thread_id: view str) -> SqliteStatementSpec {
+    SqliteStatementSpec { sql: SQLITE_LIST_SQL.clone(), params: [thread_id.to_owned()] }
+}
+
+/// Builds the SQLite `list_page` statement codec.
+pub fn sqlite_list_page_statement(thread_id: view str, before: Option<u64>, limit: u64) -> SqliteStatementSpec {
+    let b: i64 = match before {
+        .Some(v) => if v > MAX_CHECKPOINT_VERSION { MAX_CHECKPOINT_VERSION.to_i64() } else { v.to_i64() }
+        .None => MAX_CHECKPOINT_VERSION.to_i64()
+    }
+    let lim: i64 = if limit > MAX_CHECKPOINT_VERSION { MAX_CHECKPOINT_VERSION.to_i64() } else { limit.to_i64() }
+    SqliteStatementSpec {
+        sql: SQLITE_LIST_PAGE_SQL.clone()
+        params: [thread_id.to_owned(), "${b}", "${lim}"]
+    }
+}
+
+/// Builds the SQLite `DELETE` statement codec for `delete(thread_id)`.
+pub fn sqlite_delete_statement(thread_id: view str) -> SqliteStatementSpec {
+    SqliteStatementSpec { sql: SQLITE_DELETE_SQL.clone(), params: [thread_id.to_owned()] }
+}
+
+// ---------------------------------------------------------------------------
+// SQLx 0.8 / adk-graph 2.3.0 SQL dump parser
+// ---------------------------------------------------------------------------
+
+priv enum SqlLiteral {
+    Null
+    Int { value: i64 }
+    Text { value: str }
+}
+
+priv fn cp_sql_literal_text(lit: SqlLiteral, col: view str) -> str fails { GraphError } {
+    match lit {
+        .Text { value } => value.clone()
+        _ => fail GraphError.CheckpointError { message: "SQL dump column '${col}' expected TEXT literal" }
+    }
+}
+
+priv fn cp_sql_literal_opt_text(lit: SqlLiteral) -> Option<str> {
+    match lit {
+        .Text { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn cp_sql_literal_int(lit: SqlLiteral, col: view str) -> i64 fails { GraphError } {
+    match lit {
+        .Int { value } => value
+        _ => fail GraphError.CheckpointError { message: "SQL dump column '${col}' expected INTEGER literal" }
+    }
+}
+
+priv fn cp_parse_values_tuple(raw: view str) -> Vec<SqlLiteral> fails { GraphError } {
+    let out: Vec<SqlLiteral> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        // Skip whitespace and commas.
+        while i < n {
+            let ch = raw.byte(i)
+            if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ',' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            break
+        }
+        let ch = raw.byte(i)
+        if ch == '\'' {
+            // SQL single-quoted string with '' escape -> '.
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = raw.byte(i)
+                if c == '\'' {
+                    if i + 1 < n && raw.byte(i + 1) == '\'' {
+                        buf.push_byte('\'')
+                        i += 2
+                    } else {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    buf.push_byte(c)
+                    i += 1
+                }
+            }
+            if !closed {
+                fail GraphError.CheckpointError { message: "unterminated SQL string literal in dump" }
+            }
+            let text = try { buf.to_str()? } catch { _ => fail GraphError.CheckpointError { message: "invalid UTF-8 in SQL dump string" } }
+            out.push(.Text { value: move text })
+        } else {
+            let start = i
+            while i < n {
+                let c = raw.byte(i)
+                if c == ',' || c == ')' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+                    break
+                }
+                i += 1
+            }
+            let tok: view str = raw[start..i]
+            if tok == "NULL" || tok == "null" {
+                out.push(.Null)
+            } else {
+                let num = try {
+                    std.num.parse_i64(tok.to_owned())?
+                } catch {
+                    _ => fail GraphError.CheckpointError { message: "unexpected SQL literal '${tok}'" }
+                }
+                out.push(.Int { value: num })
+            }
+        }
+    }
+    out
+}
+
+priv fn cp_extract_insert_tuple(stmt: view str) -> Option<str> {
+    let needle = "VALUES("
+    let idx = try { stmt.find(needle)? } catch { std.NotFound { .. } => return .None }
+    let start = idx + needle.len()
+    // Find matching closing ')' outside single-quoted SQL strings.
+    let i = start
+    let in_quote = false
+    while i < stmt.len() {
+        let c = stmt.byte(i)
+        if in_quote {
+            if c == '\'' {
+                if i + 1 < stmt.len() && stmt.byte(i + 1) == '\'' {
+                    i += 2
+                } else {
+                    in_quote = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+        } else if c == '\'' {
+            in_quote = true
+            i += 1
+        } else if c == ')' {
+            let inner: view str = stmt[start..i]
+            return .Some(inner.to_owned())
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn cp_parse_sqlite_dump_rows(dump_sql: view str) -> Vec<SqliteRow> fails { GraphError } {
+    let rows: Vec<SqliteRow> = []
+    let lines = dump_sql.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("INSERT INTO graph_checkpoints") {
+            continue
+        }
+        let .Some(tuple_str) = cp_extract_insert_tuple(trimmed) else {
+            fail GraphError.CheckpointError { message: "malformed INSERT INTO graph_checkpoints statement" }
+        }
+        let vals = cp_parse_values_tuple(tuple_str)?
+        if vals.len() < 7 {
+            fail GraphError.CheckpointError { message: "expected at least 7 columns in graph_checkpoints INSERT, got ${vals.len()}" }
+        }
+        let id = cp_sql_literal_text(vals[0], "id")?
+        let thread_id = cp_sql_literal_text(vals[1], "thread_id")?
+        let state_json = cp_sql_literal_text(vals[2], "state")?
+        let step = cp_sql_literal_int(vals[3], "step")?
+        let pending_nodes_json = cp_sql_literal_text(vals[4], "pending_nodes")?
+        let metadata_json = cp_sql_literal_opt_text(vals[5]) ?? "{}"
+        let created_at = cp_sql_literal_text(vals[6], "created_at")?
+        let cleared_interrupt: Option<str> = if vals.len() > 7 { cp_sql_literal_opt_text(vals[7]) } else { .None }
+        let attempts_json: Option<str> = if vals.len() > 8 { cp_sql_literal_opt_text(vals[8]) } else { .None }
+        let child_ledger_json: Option<str> = if vals.len() > 9 { cp_sql_literal_opt_text(vals[9]) } else { .None }
+        let version: i64 = if vals.len() > 10 {
+            match vals[10] {
+                .Int { value } => value
+                _ => 0
+            }
+        } else {
+            0
+        }
+        let pending_writes_json: Option<str> = if vals.len() > 11 { cp_sql_literal_opt_text(vals[11]) } else { .None }
+        rows.push(SqliteRow {
+            id
+            thread_id
+            state_json
+            step
+            pending_nodes_json
+            metadata_json
+            created_at
+            cleared_interrupt
+            attempts_json
+            child_ledger_json
+            version
+            pending_writes_json
+        })
+    }
+    rows
+}
+
+priv fn cp_cmp_str_asc(a: view str, b: view str) -> Ordering {
+    let m = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < m {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn cp_backfill_row_versions(mut rows: Vec<SqliteRow>) {
+    let needs_backfill = for r in rows {
+        if r.version == 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_backfill {
+        return
+    }
+    let snapshot = rows.clone()
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].version == 0 {
+            let cur = rows[i]
+            let count: i64 = 0
+            for other in snapshot {
+                if other.thread_id == cur.thread_id {
+                    let cmp_time = cp_cmp_str_asc(other.created_at, cur.created_at)
+                    let earlier = match cmp_time {
+                        .Less => true
+                        .Equal => cp_cmp_str_asc(other.id, cur.id) != .Greater
+                        .Greater => false
+                    }
+                    if earlier {
+                        count += 1
+                    }
+                }
+            }
+            let updated = cur.clone()
+            updated.version = count
+            rows[i] = updated
+        }
+        i += 1
+    }
+}
+
+/// Parses an adk-graph 2.3.0 / SQLx 0.8 SQLite `.sql` dump (`checkpoints_sqlite.sql`),
+/// migrates `version = 0` rows in creation order starting at `1`, defaults missing
+/// `pending_writes`, preserves SQL-escaped JSON strings (e.g. `O''Brien` -> `O'Brien`),
+/// and returns the upgraded `Checkpoint`s.
+pub fn parse_sqlx_0_8_dump(dump_sql: view str) -> Vec<Checkpoint> fails { GraphError } {
+    let rows = cp_parse_sqlite_dump_rows(dump_sql)?
+    cp_backfill_row_versions(mut rows)
+    let out: Vec<Checkpoint> = Vec.with_capacity(rows.len())
+    for row in rows {
+        out.push(row.to_checkpoint()?)
+    }
+    out.sort_by { a, b => cp_cmp_version_asc(a, b) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure in-memory SQLite relational table engine & `SqliteCheckpointer`
+// ---------------------------------------------------------------------------
+
+/// Pure in-memory SQLite database state modeling `graph_checkpoints` table/view metadata,
+/// indexes, journal mode, read-only guards, and row storage.
+@derive(Eq)
+pub struct SqlitePoolState {
+    pub has_table: bool
+    pub is_view: bool
+    pub columns: Vec<str>
+    pub indexes: Vec<str>
+    pub journal_mode: SqliteJournalMode
+    pub read_only: bool
+    pub rows: Vec<SqliteRow>
+}
+
+/// Creates a fresh empty in-memory `SqlitePoolState`.
+pub fn SqlitePoolState.in_memory() -> SqlitePoolState {
+    SqlitePoolState {
+        has_table: false
+        is_view: false
+        columns: []
+        indexes: []
+        journal_mode: .Memory
+        read_only: false
+        rows: []
+    }
+}
+
+/// Creates a fresh file-mode `SqlitePoolState` (initially rollback `Delete` journal mode).
+pub fn SqlitePoolState.file_default() -> SqlitePoolState {
+    SqlitePoolState {
+        has_table: false
+        is_view: false
+        columns: []
+        indexes: []
+        journal_mode: .Delete
+        read_only: false
+        rows: []
+    }
+}
+
+priv fn cp_vec_contains(xs: Vec<str>, target: view str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cp_remove_str(mut xs: Vec<str>, target: view str) {
+    let kept: Vec<str> = Vec.with_capacity(xs.len())
+    for x in xs {
+        if x != target {
+            kept.push(x.clone())
+        }
+    }
+    xs = kept
+}
+
+/// Applies a legacy 7-column table definition (predating `cleared_interrupt`, `attempts`,
+/// `child_ledger`, `version`, `pending_writes`) to simulate upgrades from older releases.
+pub fn SqlitePoolState.create_legacy_table(mut me: SqlitePoolState) -> () fails { GraphError } {
+    if me.read_only {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    me.has_table = true
+    me.is_view = false
+    me.columns = ["id", "thread_id", "state", "step", "pending_nodes", "metadata", "created_at"]
+    if !cp_vec_contains(me.indexes, "idx_graph_checkpoints_thread") {
+        me.indexes.push("idx_graph_checkpoints_thread")
+    }
+}
+
+/// Creates a view named `graph_checkpoints` (satisfies `CREATE TABLE IF NOT EXISTS`
+/// but refuses `ALTER TABLE ... ADD COLUMN`).
+pub fn SqlitePoolState.create_blocking_view(mut me: SqlitePoolState) -> () fails { GraphError } {
+    if me.read_only {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    me.has_table = true
+    me.is_view = true
+    me.columns = ["id"]
+}
+
+/// Inserts a raw legacy row (`version = 0`) directly into the table.
+pub fn SqlitePoolState.insert_legacy_row(
+    mut me: SqlitePoolState,
+    id: view str,
+    thread_id: view str,
+    state_json: view str,
+    step: i64,
+    pending_nodes_json: view str,
+    metadata_json: view str,
+    created_at: view str,
+) -> () fails { GraphError } {
+    if me.read_only {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    for r in me.rows {
+        if r.id == id {
+            fail duplicate_id(id)
+        }
+    }
+    me.rows.push(SqliteRow {
+        id: id.to_owned()
+        thread_id: thread_id.to_owned()
+        state_json: state_json.to_owned()
+        step
+        pending_nodes_json: pending_nodes_json.to_owned()
+        metadata_json: metadata_json.to_owned()
+        created_at: created_at.to_owned()
+        cleared_interrupt: .None
+        attempts_json: .None
+        child_ledger_json: .None
+        version: 0
+        pending_writes_json: .None
+    })
+}
+
+/// Imports an SQLx 0.8 / adk-graph 2.3.0 SQLite dump directly into this pool (pre-migration).
+pub fn SqlitePoolState.import_sqlx_0_8_dump(mut me: SqlitePoolState, dump_sql: view str) -> u64 fails { GraphError } {
+    if me.read_only {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    me.has_table = true
+    me.is_view = false
+    me.columns = [
+        "id", "thread_id", "state", "step", "pending_nodes", "metadata",
+        "created_at", "cleared_interrupt", "attempts", "child_ledger",
+    ]
+    if !cp_vec_contains(me.indexes, "idx_graph_checkpoints_thread") {
+        me.indexes.push("idx_graph_checkpoints_thread")
+    }
+    let parsed_rows = cp_parse_sqlite_dump_rows(dump_sql)?
+    let count = parsed_rows.len()
+    for row in parsed_rows {
+        me.rows.push(row.clone())
+    }
+    count
+}
+
+/// Applies the full SQLite schema migration (`CREATE TABLE IF NOT EXISTS`, 5 `ALTER TABLE ADD COLUMN`,
+/// conditional `version = 0` backfill, unique index creation, legacy index removal).
+///
+/// Mirrors upstream `SqliteCheckpointer::from_pool`: on a read-only database whose schema is
+/// already up to date, writes nothing and succeeds!
+pub fn SqlitePoolState.apply_schema(mut me: SqlitePoolState) -> () fails { GraphError } {
+    if !me.has_table {
+        if me.read_only {
+            fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+        }
+        me.has_table = true
+        me.is_view = false
+        me.columns = [
+            "id", "thread_id", "state", "step", "pending_nodes", "metadata",
+            "created_at", "cleared_interrupt", "attempts", "child_ledger",
+            "version", "pending_writes",
+        ]
+    }
+    let late_cols: Vec<str> = [
+        "cleared_interrupt", "attempts", "child_ledger", "version", "pending_writes",
+    ]
+    for col in late_cols {
+        if !cp_vec_contains(me.columns, col) {
+            if me.is_view {
+                fail GraphError.CheckpointError {
+                    message: "cannot add a column to view graph_checkpoints"
+                }
+            }
+            if me.read_only {
+                fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+            }
+            me.columns.push(col.clone())
+        }
+    }
+    let has_unnumbered = for r in me.rows {
+        if r.version == 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_unnumbered {
+        if me.read_only {
+            fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+        }
+        cp_backfill_row_versions(mut me.rows)
+    }
+    if !cp_vec_contains(me.indexes, "idx_graph_checkpoints_thread_version") {
+        if me.read_only {
+            fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+        }
+        me.indexes.push("idx_graph_checkpoints_thread_version")
+    }
+    if cp_vec_contains(me.indexes, "idx_graph_checkpoints_thread") {
+        if !me.read_only {
+            cp_remove_str(mut me.indexes, "idx_graph_checkpoints_thread")
+        }
+    }
+}
+
+/// Switches journal mode to WAL when not in-memory and not read-only.
+pub fn SqlitePoolState.enable_wal_if_writable(mut me: SqlitePoolState) {
+    if me.journal_mode != .Memory && !me.read_only {
+        me.journal_mode = .Wal
+    }
+}
+
+/// Returns sorted column names of `graph_checkpoints` (mirrors `pragma_table_info`).
+pub fn SqlitePoolState.table_columns(me: SqlitePoolState) -> Vec<str> {
+    let cols = me.columns.clone()
+    cols.sort()
+    cols
+}
+
+/// Returns index names on `graph_checkpoints` (mirrors `sqlite_master WHERE type = 'index'`).
+pub fn SqlitePoolState.index_names(me: SqlitePoolState) -> Vec<str> {
+    me.indexes.clone()
+}
+
+/// Queries `(id, step)` directly for `thread_id` (simulates caller SQL query on shared pool).
+pub fn SqlitePoolState.query_id_step(me: SqlitePoolState, thread_id: view str) -> Option<(str, i64)> {
+    for r in me.rows {
+        if r.thread_id == thread_id {
+            return .Some((r.id.clone(), r.step))
+        }
+    }
+    .None
+}
+
+priv fn cp_sqlite_head(me: SqlitePoolState, thread_id: view str) -> Option<u64> {
+    let found = false
+    let best: u64 = 0
+    for r in me.rows {
+        if r.thread_id == thread_id {
+            let v = if r.version < 0 { 0u64 } else { r.version.to_u64() }
+            if !found || v > best {
+                found = true
+                best = v
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+/// Executes guarded `INSERT` enforcing monotonic versions and unique IDs.
+pub fn SqlitePoolState.save(mut me: SqlitePoolState, checkpoint: Checkpoint) -> str fails { GraphError } {
+    if me.read_only {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    ensure_newer(checkpoint, .None)?
+    let head = cp_sqlite_head(me, checkpoint.thread_id)
+    ensure_newer(checkpoint, head)?
+    for r in me.rows {
+        if r.id == checkpoint.checkpoint_id {
+            fail duplicate_id(checkpoint.checkpoint_id)
+        }
+    }
+    let row = SqliteRow.from_checkpoint(checkpoint)?
+    let cid = row.id.clone()
+    me.rows.push(move row)
+    cid
+}
+
+/// Loads the newest checkpoint of `thread_id`.
+pub fn SqlitePoolState.load(me: SqlitePoolState, thread_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    let best_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < me.rows.len() {
+        if me.rows[i].thread_id == thread_id {
+            best_idx = match best_idx {
+                .Some(bi) => if me.rows[i].version > me.rows[bi].version { .Some(i) } else { .Some(bi) }
+                .None => .Some(i)
+            }
+        }
+        i += 1
+    }
+    match best_idx {
+        .Some(idx) => .Some(me.rows[idx].to_checkpoint()?)
+        .None => .None
+    }
+}
+
+/// Loads a checkpoint by ID.
+pub fn SqlitePoolState.load_by_id(me: SqlitePoolState, checkpoint_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    for r in me.rows {
+        if r.id == checkpoint_id {
+            return .Some(r.to_checkpoint()?)
+        }
+    }
+    .None
+}
+
+/// Lists all checkpoints of `thread_id` ascending by version.
+pub fn SqlitePoolState.list(me: SqlitePoolState, thread_id: view str) -> Vec<Checkpoint> fails { GraphError } {
+    let out: Vec<Checkpoint> = []
+    for r in me.rows {
+        if r.thread_id == thread_id {
+            out.push(r.to_checkpoint()?)
+        }
+    }
+    out.sort_by { a, b => cp_cmp_version_asc(a, b) }
+    out
+}
+
+/// Pages checkpoints of `thread_id` descending below `before`, up to `limit`.
+pub fn SqlitePoolState.list_page(
+    me: SqlitePoolState,
+    thread_id: view str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> fails { GraphError } {
+    default_list_page(me.list(thread_id)?, before, limit)
+}
+
+/// Deletes all checkpoints of `thread_id`.
+pub fn SqlitePoolState.delete(mut me: SqlitePoolState, thread_id: view str) -> () fails { GraphError } {
+    if me.read_only {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    let kept: Vec<SqliteRow> = Vec.with_capacity(me.rows.len())
+    for r in me.rows {
+        if r.thread_id != thread_id {
+            kept.push(r.clone())
+        }
+    }
+    me.rows = kept
+}
+
+/// Prunes checkpoints of `thread_id` according to `policy` at `now_us`.
+pub fn SqlitePoolState.prune(
+    mut me: SqlitePoolState,
+    thread_id: view str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 fails { GraphError } {
+    if me.read_only {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    let all = me.list(thread_id)?
+    let expired = policy.expired_at(all, now_us)
+    if expired.is_empty() {
+        return 0
+    }
+    let exp_set: Set<str> = Set.new()
+    for id in expired {
+        let _ = exp_set.insert(id.clone())
+    }
+    let kept: Vec<SqliteRow> = Vec.with_capacity(me.rows.len())
+    let removed: u64 = 0
+    for r in me.rows {
+        if r.thread_id == thread_id && exp_set.contains(r.id) {
+            removed += 1
+        } else {
+            kept.push(r.clone())
+        }
+    }
+    me.rows = kept
+    removed
+}
+
+priv fn cp_sql_save(
+    pool: std.sync.Shared<std.sync.Mutex<SqlitePoolState>>,
+    read_only_handle: bool,
+    checkpoint: Checkpoint,
+) -> str fails { GraphError } {
+    if read_only_handle {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    let res: Result<str, GraphError> = std.sync.Shared.with_mutex(pool) { mut st =>
+        try st.save(checkpoint.clone())
+    }
+    res?
+}
+
+priv fn cp_sql_load(
+    pool: std.sync.Shared<std.sync.Mutex<SqlitePoolState>>,
+    thread_id: str,
+) -> Option<Checkpoint> fails { GraphError } {
+    let res: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(pool) { mut st =>
+        try st.load(thread_id)
+    }
+    res?
+}
+
+priv fn cp_sql_load_by_id(
+    pool: std.sync.Shared<std.sync.Mutex<SqlitePoolState>>,
+    checkpoint_id: str,
+) -> Option<Checkpoint> fails { GraphError } {
+    let res: Result<Option<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(pool) { mut st =>
+        try st.load_by_id(checkpoint_id)
+    }
+    res?
+}
+
+priv fn cp_sql_list(
+    pool: std.sync.Shared<std.sync.Mutex<SqlitePoolState>>,
+    thread_id: str,
+) -> Vec<Checkpoint> fails { GraphError } {
+    let res: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(pool) { mut st =>
+        try st.list(thread_id)
+    }
+    res?
+}
+
+priv fn cp_sql_list_page(
+    pool: std.sync.Shared<std.sync.Mutex<SqlitePoolState>>,
+    thread_id: str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> fails { GraphError } {
+    let res: Result<Vec<Checkpoint>, GraphError> = std.sync.Shared.with_mutex(pool) { mut st =>
+        try st.list_page(thread_id, before, limit)
+    }
+    res?
+}
+
+priv fn cp_sql_delete(
+    pool: std.sync.Shared<std.sync.Mutex<SqlitePoolState>>,
+    read_only_handle: bool,
+    thread_id: str,
+) -> () fails { GraphError } {
+    if read_only_handle {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    let res: Result<(), GraphError> = std.sync.Shared.with_mutex(pool) { mut st =>
+        try st.delete(thread_id)
+    }
+    res?
+}
+
+priv fn cp_sql_prune(
+    pool: std.sync.Shared<std.sync.Mutex<SqlitePoolState>>,
+    read_only_handle: bool,
+    thread_id: str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 fails { GraphError } {
+    if read_only_handle {
+        fail GraphError.CheckpointError { message: "attempt to write a readonly database" }
+    }
+    let res: Result<u64, GraphError> = std.sync.Shared.with_mutex(pool) { mut st =>
+        try st.prune(thread_id, policy.clone(), now_us)
+    }
+    res?
+}
+
+/// Shareable handle to a `SqlitePoolState` (allows sharing one pool between caller queries
+/// and one or more `SqliteCheckpointer` instances).
+pub linear struct SqlitePool {
+    pub inner: std.sync.Shared<std.sync.Mutex<SqlitePoolState>>
+}
+
+/// Opens a new in-memory `SqlitePool`.
+pub fn SqlitePool.in_memory() -> SqlitePool {
+    SqlitePool { inner: std.sync.Shared.new_mutex(SqlitePoolState.in_memory()) }
+}
+
+/// Opens a new file-mode `SqlitePool` (initial journal mode `delete`).
+pub fn SqlitePool.file_default() -> SqlitePool {
+    SqlitePool { inner: std.sync.Shared.new_mutex(SqlitePoolState.file_default()) }
+}
+
+/// Clones a shared handle to the same underlying SQLite pool.
+pub fn SqlitePool.share(me: SqlitePool) -> SqlitePool {
+    SqlitePool { inner: me.inner.share() }
+}
+
+/// Releases this `SqlitePool` handle.
+pub fn SqlitePool.release(move me: SqlitePool) {
+    let SqlitePool { inner } = me
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns the sorted column names of `graph_checkpoints`.
+pub fn SqlitePool.table_columns(me: SqlitePool) -> Vec<str> {
+    std.sync.Shared.with_mutex(me.inner) { mut st => st.table_columns() }
+}
+
+/// Returns index names on `graph_checkpoints`.
+pub fn SqlitePool.index_names(me: SqlitePool) -> Vec<str> {
+    std.sync.Shared.with_mutex(me.inner) { mut st => st.index_names() }
+}
+
+/// Returns the current SQLite journal mode string (`"wal"`, `"delete"`, `"memory"`).
+pub fn SqlitePool.journal_mode(me: SqlitePool) -> str {
+    std.sync.Shared.with_mutex(me.inner) { mut st => st.journal_mode.as_str_view().to_owned() }
+}
+
+/// Queries `(id, step)` for `thread_id` directly through the caller's pool.
+pub fn SqlitePool.query_id_step(me: SqlitePool, thread_id: view str) -> Option<(str, i64)> {
+    let tid = thread_id.to_owned()
+    std.sync.Shared.with_mutex(me.inner) { mut st => st.query_id_step(tid) }
+}
+
+/// Creates a legacy 7-column `graph_checkpoints` table directly on the pool.
+pub fn SqlitePool.create_legacy_table(me: SqlitePool) -> () fails { GraphError } {
+    let res: Result<(), GraphError> = std.sync.Shared.with_mutex(me.inner) { mut st =>
+        try st.create_legacy_table()
+    }
+    res?
+}
+
+/// Creates a `graph_checkpoints` view directly on the pool.
+pub fn SqlitePool.create_blocking_view(me: SqlitePool) -> () fails { GraphError } {
+    let res: Result<(), GraphError> = std.sync.Shared.with_mutex(me.inner) { mut st =>
+        try st.create_blocking_view()
+    }
+    res?
+}
+
+/// Inserts a raw legacy row (`version = 0`) directly on the pool.
+pub fn SqlitePool.insert_legacy_row(
+    me: SqlitePool,
+    id: view str,
+    thread_id: view str,
+    state_json: view str,
+    step: i64,
+    pending_nodes_json: view str,
+    metadata_json: view str,
+    created_at: view str,
+) -> () fails { GraphError } {
+    let id_o = id.to_owned()
+    let tid_o = thread_id.to_owned()
+    let st_o = state_json.to_owned()
+    let pn_o = pending_nodes_json.to_owned()
+    let md_o = metadata_json.to_owned()
+    let ca_o = created_at.to_owned()
+    let res: Result<(), GraphError> = std.sync.Shared.with_mutex(me.inner) { mut st =>
+        try st.insert_legacy_row(id_o, tid_o, st_o, step, pn_o, md_o, ca_o)
+    }
+    res?
+}
+
+/// Imports an SQLx 0.8 `.sql` dump directly into the pool (pre-upgrade).
+pub fn SqlitePool.import_sqlx_0_8_dump(me: SqlitePool, dump_sql: view str) -> u64 fails { GraphError } {
+    let sql_o = dump_sql.to_owned()
+    let res: Result<u64, GraphError> = std.sync.Shared.with_mutex(me.inner) { mut st =>
+        try st.import_sqlx_0_8_dump(sql_o)
+    }
+    res?
+}
+
+/// Pure SQLite checkpointer over a shared `SqlitePool` (`caps: []`).
+pub linear struct SqliteCheckpointer {
+    pub pool: SqlitePool
+    pub config: SqliteConnectConfig
+    pub read_only_handle: bool
+}
+
+/// Opens a new `SqliteCheckpointer` from `database_url`, switches file databases to WAL
+/// when writable, and applies the schema.
+pub fn SqliteCheckpointer.new(database_url: view str) -> SqliteCheckpointer fails { GraphError } {
+    let cfg = SqliteConnectConfig.parse(database_url)?
+    let pool = if cfg.is_memory { SqlitePool.in_memory() } else { SqlitePool.file_default() }
+    SqliteCheckpointer.open_on_pool(move pool, move cfg)?
+}
+
+/// Opens a `SqliteCheckpointer` over an existing `SqlitePool` with `config` (switching to WAL
+/// if `config.request_wal` and enforcing `config.open_mode == .ReadOnly`).
+pub fn SqliteCheckpointer.open_on_pool(
+    move pool: SqlitePool,
+    move config: SqliteConnectConfig,
+) -> SqliteCheckpointer fails { GraphError } {
+    let ro = config.open_mode == .ReadOnly
+    let req_wal = config.request_wal
+    let init_res: Result<(), GraphError> = std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        let prev_ro = st.read_only
+        if ro {
+            st.read_only = true
+        }
+        if req_wal {
+            st.enable_wal_if_writable()
+        }
+        let r = try st.apply_schema()
+        st.read_only = prev_ro
+        r
+    }
+    match init_res {
+        .Ok(_) => SqliteCheckpointer { pool, config, read_only_handle: ro }
+        .Err(e) => {
+            pool.release()
+            fail e
+        }
+    }
+}
+
+/// Adopts an existing `SqlitePool` without changing its journal mode and applies the schema.
+pub fn SqliteCheckpointer.from_pool(move pool: SqlitePool) -> SqliteCheckpointer fails { GraphError } {
+    let cfg = SqliteConnectConfig {
+        database_url: "sqlite::memory:"
+        is_memory: true
+        open_mode: .ReadWriteCreate
+        busy_timeout_ms: SQLITE_BUSY_TIMEOUT_MS
+        synchronous_full: true
+        request_wal: false
+    }
+    let init_res: Result<(), GraphError> = std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        try st.apply_schema()
+    }
+    match init_res {
+        .Ok(_) => SqliteCheckpointer { pool, config: cfg, read_only_handle: false }
+        .Err(e) => {
+            pool.release()
+            fail e
+        }
+    }
+}
+
+/// Opens an in-memory `SqliteCheckpointer`.
+pub fn SqliteCheckpointer.in_memory() -> SqliteCheckpointer fails { GraphError } {
+    SqliteCheckpointer.new(":memory:")?
+}
+
+/// Opens a `SqliteCheckpointer` upgraded from an SQLx 0.8 `.sql` dump.
+pub fn SqliteCheckpointer.from_sqlx_0_8_dump(dump_sql: view str) -> SqliteCheckpointer fails { GraphError } {
+    let cfg = SqliteConnectConfig.parse("sqlite://upgrade.db?mode=rwc")?
+    let pool = SqlitePool.file_default()
+    let imp = try pool.import_sqlx_0_8_dump(dump_sql)
+    match imp {
+        .Ok(_) => SqliteCheckpointer.open_on_pool(move pool, move cfg)?
+        .Err(e) => {
+            pool.release()
+            fail e
+        }
+    }
+}
+
+/// Clones a handle sharing the same underlying SQLite pool.
+pub fn SqliteCheckpointer.share(me: SqliteCheckpointer) -> SqliteCheckpointer {
+    SqliteCheckpointer {
+        pool: me.pool.share()
+        config: me.config.clone()
+        read_only_handle: me.read_only_handle
+    }
+}
+
+/// Releases this `SqliteCheckpointer` handle.
+pub fn SqliteCheckpointer.release(move me: SqliteCheckpointer) {
+    let SqliteCheckpointer { pool, .. } = me
+    pool.release()
+}
+
+/// Returns the current SQLite journal mode string (`"wal"`, `"delete"`, `"memory"`).
+pub fn SqliteCheckpointer.journal_mode(me: SqliteCheckpointer) -> str {
+    me.pool.journal_mode()
+}
+
+/// Saves `checkpoint` through this SQLite checkpointer.
+pub fn SqliteCheckpointer.save(me: SqliteCheckpointer, checkpoint: Checkpoint) -> str fails { GraphError } {
+    cp_sql_save(me.pool.inner, me.read_only_handle, checkpoint)?
+}
+
+/// Loads the newest checkpoint of `thread_id`.
+pub fn SqliteCheckpointer.load(me: SqliteCheckpointer, thread_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    cp_sql_load(me.pool.inner, thread_id.to_owned())?
+}
+
+/// Loads a checkpoint by ID.
+pub fn SqliteCheckpointer.load_by_id(me: SqliteCheckpointer, checkpoint_id: view str) -> Option<Checkpoint> fails { GraphError } {
+    cp_sql_load_by_id(me.pool.inner, checkpoint_id.to_owned())?
+}
+
+/// Lists all checkpoints of `thread_id` ascending by version.
+pub fn SqliteCheckpointer.list(me: SqliteCheckpointer, thread_id: view str) -> Vec<Checkpoint> fails { GraphError } {
+    cp_sql_list(me.pool.inner, thread_id.to_owned())?
+}
+
+/// Pages checkpoints of `thread_id` descending below `before`, up to `limit`.
+pub fn SqliteCheckpointer.list_page(
+    me: SqliteCheckpointer,
+    thread_id: view str,
+    before: Option<u64>,
+    limit: u64,
+) -> Vec<Checkpoint> fails { GraphError } {
+    cp_sql_list_page(me.pool.inner, thread_id.to_owned(), before, limit)?
+}
+
+/// Deletes all checkpoints of `thread_id`.
+pub fn SqliteCheckpointer.delete(me: SqliteCheckpointer, thread_id: view str) -> () fails { GraphError } {
+    cp_sql_delete(me.pool.inner, me.read_only_handle, thread_id.to_owned())?
+}
+
+/// Prunes checkpoints of `thread_id` according to `policy` at `now_us`.
+pub fn SqliteCheckpointer.prune(
+    me: SqliteCheckpointer,
+    thread_id: view str,
+    policy: RetentionPolicy,
+    now_us: i64,
+) -> u64 fails { GraphError } {
+    cp_sql_prune(me.pool.inner, me.read_only_handle, thread_id.to_owned(), policy, now_us)?
+}
+
+/// Shareable `GraphCheckpointer` layer backed by a caller-owned `SqlitePoolState` handle.
+pub layer SqliteCheckpointerLayer(pool: std.sync.Shared<std.sync.Mutex<SqlitePoolState>>): GraphCheckpointer {
+    fn save(checkpoint: Checkpoint) -> str fails { GraphError } { cp_sql_save(pool, false, checkpoint)? }
+    fn load(thread_id: str) -> Option<Checkpoint> fails { GraphError } { cp_sql_load(pool, thread_id)? }
+    fn load_by_id(checkpoint_id: str) -> Option<Checkpoint> fails { GraphError } { cp_sql_load_by_id(pool, checkpoint_id)? }
+    fn list(thread_id: str) -> Vec<Checkpoint> fails { GraphError } { cp_sql_list(pool, thread_id)? }
+    fn list_page(thread_id: str, before: Option<u64>, limit: u64) -> Vec<Checkpoint> fails { GraphError } { cp_sql_list_page(pool, thread_id, before, limit)? }
+    fn delete(thread_id: str) -> () fails { GraphError } { cp_sql_delete(pool, false, thread_id)? }
+    fn prune(thread_id: str, policy: RetentionPolicy, now_us: i64) -> u64 fails { GraphError } { cp_sql_prune(pool, false, thread_id, policy, now_us)? }
+}

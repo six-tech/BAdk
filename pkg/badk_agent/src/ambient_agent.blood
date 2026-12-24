@@ -1,0 +1,494 @@
+/// `AmbientAgent`, `AmbientAgentStatus`, `TriggerHandler`, and bounded concurrent event dispatch
+/// with pause/resume/stop lifecycle control and output/error delivery (`caps: []`).
+namespace badk_agent
+
+/// Default number of triggers handled concurrently when `with_max_concurrent_triggers` is not set.
+pub const DEFAULT_MAX_CONCURRENT_TRIGGERS: u64 = 4
+
+/// Lifecycle status of an `AmbientAgent`.
+@derive(Copy, Eq, Hash)
+pub enum AmbientAgentStatus {
+    /// Actively processing events.
+    Running
+    /// Subscription stays alive while event processing is paused.
+    Paused
+    /// Stopped — no event loop is running.
+    Stopped
+}
+
+/// Shareable service seam invoked when an `AmbientAgent` receives a `TriggerEvent`.
+pub shareable service TriggerHandler {
+    /// Processes `event` for `agent_name` and returns the produced `badk_core.Event` stream.
+    fn handle(event: TriggerEvent, agent_name: str) -> Vec<badk_core.Event> fails { badk_core.AdkError }
+}
+
+/// Configured execution binding on an `AmbientAgent`.
+@derive(Eq)
+pub enum AmbientTriggerBinding {
+    None
+    HandlerService
+    Invoker { config: RunnerTriggerConfig }
+}
+
+/// Producer handle pushing ambient agent outputs and errors to a caller.
+pub linear struct AmbientOutputSink {
+    priv tx: std.sync.Sink<Result<badk_core.Event, badk_core.AdkError>>
+}
+
+/// Clones a shared producer handle to the same output channel.
+pub fn AmbientOutputSink.share(me: AmbientOutputSink) -> AmbientOutputSink {
+    AmbientOutputSink { tx: std.sync.Sink.share(me.tx) }
+}
+
+/// Sends an event or error to the output channel, returning false if the receiver closed.
+pub fn AmbientOutputSink.send(
+    me: AmbientOutputSink,
+    move item: Result<badk_core.Event, badk_core.AdkError>,
+) -> bool {
+    match me.tx.send(move item) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Releases this producer handle (closing the channel when the last sink is released).
+pub fn AmbientOutputSink.release(move me: AmbientOutputSink) {
+    let AmbientOutputSink { tx } = me
+    std.sync.Sink.release(move tx)
+}
+
+/// Receiver handle delivering every `Event` and `AdkError` produced by an `AmbientAgent`.
+pub linear struct AmbientOutput {
+    priv rx: std.sync.Channel<Result<badk_core.Event, badk_core.AdkError>>
+}
+
+/// Creates a bounded `(AmbientOutputSink, AmbientOutput)` pair (capacity clamped to `>= 1`).
+pub fn AmbientOutput.channel(capacity: u64) -> (AmbientOutputSink, AmbientOutput) {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    let ch: std.sync.Channel<Result<badk_core.Event, badk_core.AdkError>> = std.sync.Channel.new(cap)
+    let sink = ch.sink()
+    (AmbientOutputSink { tx: move sink }, AmbientOutput { rx: move ch })
+}
+
+/// Receives the next produced `Result<Event, AdkError>`, returning `.None` when closed and empty.
+pub fn AmbientOutput.recv(me: AmbientOutput) -> Option<Result<badk_core.Event, badk_core.AdkError>> {
+    try {
+        .Some(me.rx.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => .None
+    }
+}
+
+/// Non-blocking receive of the next produced `Result<Event, AdkError>`.
+pub fn AmbientOutput.try_recv(me: AmbientOutput) -> Option<Result<badk_core.Event, badk_core.AdkError>> {
+    match me.rx.try_recv() {
+        .Ok(v) => .Some(move v)
+        .Err(_) => .None
+    }
+}
+
+/// Closes and releases the output receiver channel.
+pub fn AmbientOutput.close(move me: AmbientOutput) {
+    let AmbientOutput { rx } = me
+    std.sync.Channel.close(rx)
+    std.sync.Channel.release(move rx)
+}
+
+/// Lock-free atomic lifecycle controller for concurrent `AmbientAgent` loops.
+/// Encodes `0 = Stopped`, `1 = Running`, `2 = Paused`.
+pub linear struct AmbientLifecycle {
+    priv state: std.sync.Shared<std.sync.Atomic<u8>>
+    priv wake: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn amb_status_to_u8(s: AmbientAgentStatus) -> u8 {
+    match s {
+        .Stopped => 0
+        .Running => 1
+        .Paused => 2
+    }
+}
+
+priv fn amb_u8_to_status(code: u8) -> AmbientAgentStatus {
+    if code == 1 {
+        .Running
+    } else if code == 2 {
+        .Paused
+    } else {
+        .Stopped
+    }
+}
+
+/// Creates a new `AmbientLifecycle` starting in `Stopped`.
+pub fn AmbientLifecycle.new() -> AmbientLifecycle {
+    AmbientLifecycle {
+        state: std.sync.Shared.new_atomic(0u8)
+        wake: std.sync.Shared.new(std.sync.WaitFlag.new())
+    }
+}
+
+/// Clones a shared handle to the same lifecycle state.
+pub fn AmbientLifecycle.share(me: AmbientLifecycle) -> AmbientLifecycle {
+    AmbientLifecycle {
+        state: me.state.share()
+        wake: me.wake.share()
+    }
+}
+
+/// Reads the current `AmbientAgentStatus` atomically.
+pub fn AmbientLifecycle.status(me: AmbientLifecycle) -> AmbientAgentStatus {
+    let code = me.state.with { a => a.load(.SeqCst) }
+    amb_u8_to_status(code)
+}
+
+/// Returns a cloned handle to the underlying atomic status word for cross-thread signaling.
+pub fn AmbientLifecycle.state_handle(me: AmbientLifecycle) -> std.sync.Shared<std.sync.Atomic<u8>> {
+    me.state.share()
+}
+
+/// Returns a cloned handle to the underlying wake flag for cross-thread signaling.
+pub fn AmbientLifecycle.wake_handle(me: AmbientLifecycle) -> std.sync.Shared<std.sync.WaitFlag> {
+    me.wake.share()
+}
+
+/// Transitions lifecycle status through raw `Shareable` handles (usable inside `fork { ... }`).
+pub fn AmbientLifecycle.set_status_handles(
+    state: std.sync.Shared<std.sync.Atomic<u8>>,
+    wake: std.sync.Shared<std.sync.WaitFlag>,
+    next: AmbientAgentStatus,
+) {
+    state.with { a => a.store(amb_status_to_u8(next), .SeqCst) }
+    wake.with { w => w.notify_all() }
+}
+
+/// Transitions the lifecycle status and wakes any paused loop.
+pub fn AmbientLifecycle.set_status(me: AmbientLifecycle, next: AmbientAgentStatus) {
+    AmbientLifecycle.set_status_handles(me.state, me.wake, next)
+}
+
+/// Waits while `Paused`, returning true when `Running` and false when `Stopped`.
+pub fn AmbientLifecycle.wait_until_running(me: AmbientLifecycle) -> bool {
+    loop () {
+        match me.status() {
+            .Running => return true
+            .Stopped => return false
+            .Paused => {
+                let _ = me.wake.with { w => w.wait_timeout(10000000) }
+            }
+        }
+    }
+}
+
+/// Releases this lifecycle handle.
+pub fn AmbientLifecycle.release(move me: AmbientLifecycle) {
+    let AmbientLifecycle { state, wake } = me
+    std.sync.Shared.release_atomic(move state)
+    std.sync.Shared.release(move wake)
+}
+
+/// A background agent triggered by an event source with explicit lifecycle control
+/// (`Stopped -> Running <-> Paused -> Stopped`), bounded concurrent trigger dispatch,
+/// and caller-observable event/error delivery.
+@derive(Eq)
+pub struct AmbientAgent {
+    priv agent_name_val: str
+    priv source_name_val: str
+    priv binding: AmbientTriggerBinding
+    priv status_val: AmbientAgentStatus
+    priv max_concurrent_triggers_val: u64
+}
+
+impl std.Show for AmbientAgent {
+    fn show(a: AmbientAgent, mut s: str) {
+        s.push("AmbientAgent { agent: \"")
+        s.push(a.agent_name_val)
+        s.push("\", source: \"")
+        s.push(a.source_name_val)
+        s.push("\" }")
+    }
+}
+
+/// Creates a new `AmbientAgent` in `AmbientAgentStatus.Stopped` with no trigger handler yet.
+pub fn AmbientAgent.new(agent_name: view str, source_name: view str) -> AmbientAgent {
+    AmbientAgent {
+        agent_name_val: agent_name.to_owned()
+        source_name_val: source_name.to_owned()
+        binding: .None
+        status_val: .Stopped
+        max_concurrent_triggers_val: DEFAULT_MAX_CONCURRENT_TRIGGERS
+    }
+}
+
+/// Bounds how many triggers are handled concurrently (defaults to 4; 0 is treated as 1).
+pub fn AmbientAgent.with_max_concurrent_triggers(
+    move me: AmbientAgent,
+    max_concurrent_triggers: u64,
+) -> AmbientAgent {
+    let out = me
+    out.max_concurrent_triggers_val = if max_concurrent_triggers == 0 { 1 } else { max_concurrent_triggers }
+    out
+}
+
+/// Attaches the `TriggerHandler` service seam to handle incoming trigger events.
+pub fn AmbientAgent.with_trigger_handler(move me: AmbientAgent) -> AmbientAgent {
+    let out = me
+    out.binding = .HandlerService
+    out
+}
+
+/// Returns the agent name used for diagnostics and invocation.
+pub fn AmbientAgent.agent_name(me: AmbientAgent) -> view str { me.agent_name_val }
+/// Returns the event source name.
+pub fn AmbientAgent.source_name(me: AmbientAgent) -> view str { me.source_name_val }
+/// Returns the configured maximum concurrent triggers bound.
+pub fn AmbientAgent.max_concurrent_triggers(me: AmbientAgent) -> u64 { me.max_concurrent_triggers_val }
+/// Returns the current lifecycle status.
+pub fn AmbientAgent.status(me: AmbientAgent) -> AmbientAgentStatus { me.status_val }
+/// Returns true if a trigger handler or invoker is configured.
+pub fn AmbientAgent.has_handler(me: AmbientAgent) -> bool { !(me.binding is .None) }
+
+/// Validates configuration and transitions from `Stopped` to `Running`.
+///
+/// Fails if the agent is already running/paused or if no trigger handler/invoker is configured.
+pub fn AmbientAgent.start(mut me: AmbientAgent) -> () fails { badk_core.AdkError } {
+    if me.status_val != .Stopped {
+        fail badk_core.AdkError.agent("agent already running")
+    }
+    if me.binding is .None {
+        fail badk_core.AdkError.agent(
+            "AmbientAgent has no trigger handler, so starting it would log trigger events without ever invoking the agent. Call `with_trigger_handler` or `with_invoker`.",
+        )
+    }
+    me.status_val = .Running
+}
+
+/// Transitions from `Running` or `Paused` to `Stopped`.
+/// Fails if already stopped.
+pub fn AmbientAgent.stop(mut me: AmbientAgent) -> () fails { badk_core.AdkError } {
+    if me.status_val == .Stopped {
+        fail badk_core.AdkError.agent("agent already stopped")
+    }
+    me.status_val = .Stopped
+}
+
+/// Transitions from `Running` to `Paused`.
+/// Fails if not currently running.
+pub fn AmbientAgent.pause(mut me: AmbientAgent) -> () fails { badk_core.AdkError } {
+    if me.status_val != .Running {
+        fail badk_core.AdkError.agent("can only pause a running agent")
+    }
+    me.status_val = .Paused
+}
+
+/// Transitions from `Paused` to `Running`.
+/// Fails if not currently paused.
+pub fn AmbientAgent.resume(mut me: AmbientAgent) -> () fails { badk_core.AdkError } {
+    if me.status_val != .Paused {
+        fail badk_core.AdkError.agent("can only resume a paused agent")
+    }
+    me.status_val = .Running
+}
+
+priv fn amb_send_raw(
+    tx: std.sync.Sink<Result<badk_core.Event, badk_core.AdkError>>,
+    move item: Result<badk_core.Event, badk_core.AdkError>,
+) -> bool {
+    match tx.send(move item) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn amb_dispatch_one_handler_raw(
+    event: TriggerEvent,
+    agent_name: str,
+    tx: std.sync.Sink<Result<badk_core.Event, badk_core.AdkError>>,
+) needs { TriggerHandler } {
+    let res = try TriggerHandler.handle(event, agent_name)
+    match res {
+        .Ok(events) => {
+            for ev in events {
+                if !amb_send_raw(tx, .Ok(ev.clone())) {
+                    break
+                }
+            }
+        }
+        .Err(err) => {
+            let _ = amb_send_raw(tx, .Err(err))
+        }
+    }
+}
+
+priv fn amb_dispatch_one_invoker_raw(
+    event: TriggerEvent,
+    config: RunnerTriggerConfig,
+    tx: std.sync.Sink<Result<badk_core.Event, badk_core.AdkError>>,
+) needs { badk_core.AgentInvoker } {
+    let res = try invoke_trigger_with_config(config, event)
+    match res {
+        .Ok(events) => {
+            for ev in events {
+                if !amb_send_raw(tx, .Ok(ev.clone())) {
+                    break
+                }
+            }
+        }
+        .Err(err) => {
+            let _ = amb_send_raw(tx, .Err(err))
+        }
+    }
+}
+
+/// Starts (if `Stopped`) and dispatches `events` concurrently via `TriggerHandler`,
+/// respecting `max_concurrent_triggers`, delivering every produced event and error to `sink`.
+pub fn AmbientAgent.run_with_handler_sink(
+    mut me: AmbientAgent,
+    events: Vec<TriggerEvent>,
+    move sink: AmbientOutputSink,
+) -> () needs { TriggerHandler, std.tasks.Tasks } fails { badk_core.AdkError } {
+    defer AmbientOutputSink.release(move sink)
+    if me.status_val == .Stopped {
+        me.start()?
+    }
+    if events.is_empty() {
+        return ()
+    }
+    let agent_name = me.agent_name_val.clone()
+    let workers = std.num.min(me.max_concurrent_triggers_val, events.len())
+    let work_ch: std.sync.Channel<TriggerEvent> = std.sync.Channel.new(events.len())
+    defer std.sync.Channel.release(move work_ch)
+    for ev in events {
+        let _ = work_ch.try_send(ev.clone())
+    }
+    std.sync.Channel.close(work_ch)
+    let out_tx = sink.tx
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let wi: u64 = 0
+        while wi < workers {
+            let t = fork {
+                loop () {
+                    let ev_res = try work_ch.recv()
+                    match ev_res {
+                        .Ok(ev) => amb_dispatch_one_handler_raw(ev, agent_name.clone(), out_tx)
+                        .Err(_) => break
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+            wi += 1
+        }
+        tasks.drain_with { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+/// Starts (if `Stopped`) and dispatches `events` concurrently via `badk_core.AgentInvoker`.
+///
+/// For `TriggerSessionPolicy.Shared`, invocations for the shared session are strictly serialized
+/// (`max_active == 1`); for `TriggerSessionPolicy.PerTrigger`, independent sessions run concurrently
+/// up to `max_concurrent_triggers`.
+pub fn AmbientAgent.run_with_invoker_sink(
+    mut me: AmbientAgent,
+    events: Vec<TriggerEvent>,
+    move sink: AmbientOutputSink,
+) -> () needs { badk_core.AgentInvoker, std.tasks.Tasks } fails { badk_core.AdkError } {
+    defer AmbientOutputSink.release(move sink)
+    let config: RunnerTriggerConfig = match me.binding {
+        .Invoker { config } => config.clone()
+        _ => fail badk_core.AdkError.agent("AmbientAgent is not bound to an AgentInvoker; call `with_invoker` first")
+    }
+    if me.status_val == .Stopped {
+        me.start()?
+    }
+    if events.is_empty() {
+        return ()
+    }
+    let is_shared = match config.session_policy() {
+        .Shared { .. } => true
+        .PerTrigger => false
+    }
+    let bound = if is_shared { 1u64 } else { me.max_concurrent_triggers_val }
+    let workers = std.num.min(bound, events.len())
+    let work_ch: std.sync.Channel<TriggerEvent> = std.sync.Channel.new(events.len())
+    defer std.sync.Channel.release(move work_ch)
+    for ev in events {
+        let _ = work_ch.try_send(ev.clone())
+    }
+    std.sync.Channel.close(work_ch)
+    let out_tx = sink.tx
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let wi: u64 = 0
+        while wi < workers {
+            let t = fork {
+                loop () {
+                    let ev_res = try work_ch.recv()
+                    match ev_res {
+                        .Ok(ev) => amb_dispatch_one_invoker_raw(ev, config.clone(), out_tx)
+                        .Err(_) => break
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+            wi += 1
+        }
+        tasks.drain_with { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+/// Streams events from `source_stream` while respecting `lifecycle` (`Running` / `Paused` / `Stopped`),
+/// dispatching each event concurrently through `TriggerHandler` up to `max_concurrent_triggers`.
+pub fn AmbientAgent.pump_handler_stream(
+    me: AmbientAgent,
+    move source_stream: TriggerStream,
+    move lifecycle: AmbientLifecycle,
+    move sink: AmbientOutputSink,
+) -> () needs { TriggerHandler, std.tasks.Tasks } fails { badk_core.AdkError } {
+    defer TriggerStream.close(move source_stream)
+    defer AmbientLifecycle.release(move lifecycle)
+    defer AmbientOutputSink.release(move sink)
+    if me.binding is .None {
+        fail badk_core.AdkError.agent(
+            "AmbientAgent has no trigger handler, so starting it would log trigger events without ever invoking the agent. Call `with_trigger_handler` or `with_invoker`.",
+        )
+    }
+    let agent_name = me.agent_name_val.clone()
+    let workers = me.max_concurrent_triggers_val
+    let work_ch: std.sync.Channel<TriggerEvent> = std.sync.Channel.new(workers * 4)
+    defer std.sync.Channel.release(move work_ch)
+    let out_tx = sink.tx
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let wi: u64 = 0
+        while wi < workers {
+            let t = fork {
+                loop () {
+                    let ev_res = try work_ch.recv()
+                    match ev_res {
+                        .Ok(ev) => amb_dispatch_one_handler_raw(ev, agent_name.clone(), out_tx)
+                        .Err(_) => break
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+            wi += 1
+        }
+        loop () {
+            if !lifecycle.wait_until_running() {
+                break
+            }
+            let .Some(ev) = source_stream.next() else {
+                break
+            }
+            let _ = work_ch.send(move ev)
+        }
+        std.sync.Channel.close(work_ch)
+        tasks.drain_with { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}

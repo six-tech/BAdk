@@ -1,0 +1,526 @@
+/// Forking, rewinding, and editing session history under the runtime's rules.
+///
+/// Mirrors `adk-runner/src/history.rs`:
+/// - Refuses history operations (`session.history.run_active`, `Conflict`) while a turn runs
+///   in `SessionActivity` or in an attached `DurableRunStore`.
+/// - Records the planned decision in `AuditTrail` BEFORE applying the mutation (refusing
+///   the operation under `AuditFailureMode.Block` when recording fails) and records the
+///   outcome AFTER applying.
+namespace badk_runner
+
+/// Error code returned when a history operation is attempted on an active session.
+pub const HISTORY_RUN_ACTIVE_CODE: str = "session.history.run_active"
+
+/// Error code returned when `RewindTarget.BeforeInvocation` names an unknown invocation.
+pub const INVOCATION_NOT_FOUND_CODE: str = "session.invocation_not_found"
+
+priv fn activity_key(id: badk_core.AdkIdentity) -> str {
+    "${id.app_name.as_str_view()}\u{0}${id.user_id.as_str_view()}\u{0}${id.session_id.as_str_view()}"
+}
+
+/// Token representing one active turn recorded inside `SessionActivity`.
+@derive(Eq)
+pub struct ActivityGuard {
+    pub identity: badk_core.AdkIdentity
+    priv released: bool
+}
+
+/// Returns true if this guard has already been released.
+pub fn ActivityGuard.is_released(g: ActivityGuard) -> bool {
+    g.released
+}
+
+/// Tracks sessions with one or more turns currently in flight.
+@derive(Eq)
+pub struct SessionActivity {
+    priv runs: Map<str, u64>
+}
+
+/// Creates an empty `SessionActivity` registry.
+pub fn SessionActivity.new() -> SessionActivity {
+    SessionActivity { runs: Map.new() }
+}
+
+/// Records an active turn on `identity` and returns its `ActivityGuard`.
+pub fn SessionActivity.enter(mut act: SessionActivity, move identity: badk_core.AdkIdentity) -> ActivityGuard {
+    let key = activity_key(identity)
+    let cur = act.runs.get_cloned(key) ?? 0
+    act.runs.insert(key, cur + 1)
+    ActivityGuard { identity, released: false }
+}
+
+/// Atomically claims an idle session, returning `.None` if any turn is already active on it.
+pub fn SessionActivity.try_enter(mut act: SessionActivity, move identity: badk_core.AdkIdentity) -> Option<ActivityGuard> {
+    let key = activity_key(identity)
+    if (act.runs.get_cloned(key) ?? 0) > 0 {
+        return .None
+    }
+    act.runs.insert(key, 1)
+    .Some(ActivityGuard { identity, released: false })
+}
+
+/// Releases an `ActivityGuard`, decrementing the active turn count for its identity.
+pub fn SessionActivity.leave(mut act: SessionActivity, mut guard: ActivityGuard) {
+    if guard.released {
+        return
+    }
+    guard.released = true
+    let key = activity_key(guard.identity)
+    let cur = act.runs.get_cloned(key) ?? 0
+    if cur <= 1 {
+        let _ = act.runs.remove(key)
+    } else {
+        act.runs.insert(key, cur - 1)
+    }
+}
+
+/// Returns true when at least one turn is active on `identity`.
+pub fn SessionActivity.is_active(act: SessionActivity, identity: badk_core.AdkIdentity) -> bool {
+    let key = activity_key(identity)
+    (act.runs.get_cloned(key) ?? 0) > 0
+}
+
+/// Returns the number of distinct sessions currently active.
+pub fn SessionActivity.active_session_count(act: SessionActivity) -> u64 {
+    act.runs.len()
+}
+
+/// Where a session rewind stops.
+@derive(Eq)
+pub enum RewindTarget {
+    /// Keep events up to and including `event_id`.
+    Event { event_id: str }
+    /// Remove `steps` events from the end.
+    Steps { steps: u64 }
+    /// Remove `invocation_id` and every event after it.
+    BeforeInvocation { invocation_id: str }
+}
+
+/// Session fork, rewind, and edit coordinator enforcing active-run refusal and audit logging.
+@derive(Eq)
+pub struct HistoryControl {
+    pub activity: SessionActivity
+    pub audit: Option<badk_core.AuditTrail>
+    pub check_durable_runs: bool
+    priv fork_seq: u64
+}
+
+/// Creates a `HistoryControl` with empty activity tracking and no audit trail.
+pub fn HistoryControl.new() -> HistoryControl {
+    HistoryControl {
+        activity: SessionActivity.new()
+        audit: .None
+        check_durable_runs: false
+        fork_seq: 0
+    }
+}
+
+/// Attaches a `SessionActivity` registry to refuse edits while turns run.
+pub fn HistoryControl.with_activity(move me: HistoryControl, move activity: SessionActivity) -> HistoryControl {
+    me.activity = activity
+    me
+}
+
+/// Attaches an `AuditTrail` to record every history decision and outcome.
+pub fn HistoryControl.with_audit(move me: HistoryControl, move audit: badk_core.AuditTrail) -> HistoryControl {
+    me.audit = .Some(audit)
+    me
+}
+
+/// Enables checking `DurableRunStore` for running durable turns before history mutations.
+pub fn HistoryControl.with_durable_run_check(move me: HistoryControl, enabled: bool) -> HistoryControl {
+    me.check_durable_runs = enabled
+    me
+}
+
+priv fn run_active_error(identity: badk_core.AdkIdentity) -> badk_core.AdkError {
+    badk_core.AdkError.new(
+        .Session
+        .Conflict
+        HISTORY_RUN_ACTIVE_CODE
+        "a turn is running on session '${identity.session_id.as_str_view()}'; wait for it to finish, or interrupt it, before forking, rewinding, or editing the session"
+    )
+}
+
+priv fn build_history_draft(
+    actor: badk_core.AuditActor,
+    identity: badk_core.AdkIdentity,
+    change: badk_session.HistoryChange,
+    args: badk_core.JsonValue,
+    trail: badk_core.AuditTrail,
+) -> badk_core.AuditRecordDraft {
+    let draft = badk_core.AuditRecordDraft.new(.SessionHistory, change.operation.action())
+        .actor(actor.clone())
+        .args_digest(trail.digest(args))
+        .decision(.Allowed)
+        .ext("app", badk_core.JsonValue.from_str(identity.app_name.as_str_view()))
+        .ext("user", badk_core.JsonValue.from_str(identity.user_id.as_str_view()))
+        .ext("session", badk_core.JsonValue.from_str(identity.session_id.as_str_view()))
+        .ext("versionBefore", badk_core.JsonValue.from_str(change.version_before))
+        .ext("eventsAfter", badk_core.JsonValue.from_u64(change.events_after))
+    if change.session_id != identity.session_id.as_str_view() {
+        draft = draft.ext("fork", badk_core.JsonValue.from_str(change.session_id))
+    }
+    if !change.removed.is_empty() {
+        let arr: Vec<badk_core.JsonValue> = []
+        for id in change.removed {
+            arr.push(badk_core.JsonValue.from_str(id))
+        }
+        draft = draft.ext("removed", badk_core.JsonValue.from_list(move arr))
+    }
+    if !change.replaced.is_empty() {
+        let arr: Vec<badk_core.JsonValue> = []
+        for id in change.replaced {
+            arr.push(badk_core.JsonValue.from_str(id))
+        }
+        draft = draft.ext("replaced", badk_core.JsonValue.from_list(move arr))
+    }
+    if change.changed_digest is .Some(digest) {
+        draft = draft.payload_ref(digest)
+    }
+    draft
+}
+
+priv fn HistoryControl.decide(
+    mut me: HistoryControl,
+    actor: badk_core.AuditActor,
+    identity: badk_core.AdkIdentity,
+    change: badk_session.HistoryChange,
+    args: badk_core.JsonValue,
+) -> () fails { badk_core.AdkError } {
+    if std.mem.take(mut me.audit) is .Some(trail) {
+        let draft = build_history_draft(actor, identity, change, args, trail)
+        let res: Result<(), badk_core.AdkError> = try {
+            trail.record(move draft)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        me.audit = .Some(trail)
+        match res {
+            .Ok(()) => ()
+            .Err(err) => fail err
+        }
+    }
+}
+
+priv fn HistoryControl.record_outcome(
+    mut me: HistoryControl,
+    actor: badk_core.AuditActor,
+    identity: badk_core.AdkIdentity,
+    planned: badk_session.HistoryChange,
+    args: badk_core.JsonValue,
+    outcome: Result<badk_session.HistoryOutcome, badk_core.AdkError>,
+) {
+    if std.mem.take(mut me.audit) is .Some(trail) {
+        let draft = match outcome {
+            .Ok(done) => build_history_draft(actor, identity, done.change, args, trail)
+                .outcome(.Succeeded)
+                .ext("versionAfter", badk_core.JsonValue.from_str(done.change.version_after))
+            .Err(err) => build_history_draft(actor, identity, planned, args, trail)
+                .outcome(.Failed)
+                .ext("error", badk_core.JsonValue.from_str(err.code))
+        }
+        let _ = try { trail.record(move draft)?; true } catch { badk_core.AdkError { .. } => false }
+        me.audit = .Some(trail)
+    }
+}
+
+priv fn HistoryControl.refuse_running_local(
+    me: HistoryControl,
+    identity: badk_core.AdkIdentity,
+) -> () fails { badk_core.AdkError } {
+    if me.activity.is_active(identity) {
+        fail run_active_error(identity)
+    }
+}
+
+priv fn HistoryControl.refuse_running_durable(
+    me: HistoryControl,
+    identity: badk_core.AdkIdentity,
+) -> () needs { badk_core.DurableRunStore } fails { badk_core.AdkError } {
+    me.refuse_running_local(identity)?
+    if me.check_durable_runs {
+        let filter = badk_core.RunFilter {
+            queue: .None
+            states: [.Running]
+            app_name: .Some(identity.app_name.as_str_view().to_owned())
+            user_id: .Some(identity.user_id.as_str_view().to_owned())
+            session_id: .Some(identity.session_id.as_str_view().to_owned())
+            concurrency_key: .None
+            limit: .Some(1)
+        }
+        let active = badk_core.DurableRunStore.list(filter)?
+        if !active.is_empty() {
+            fail run_active_error(identity)
+        }
+    }
+}
+
+priv fn build_rewind_rewrite(
+    identity: badk_core.AdkIdentity,
+    history: badk_session.SessionHistory,
+    target: RewindTarget,
+) -> (badk_session.HistoryRewrite, badk_core.JsonValue) fails { badk_core.AdkError } {
+    match target {
+        .Event { event_id } => {
+            let args = badk_core.JsonValue.from_entries(["eventId"], [badk_core.JsonValue.from_str(event_id)])
+            (.RewindTo { event_id: event_id.clone() }, args)
+        }
+        .Steps { steps } => {
+            let args = badk_core.JsonValue.from_entries(["steps"], [badk_core.JsonValue.from_u64(steps)])
+            (.RewindSteps { steps }, args)
+        }
+        .BeforeInvocation { invocation_id } => {
+            let first: Option<u64> = .None
+            let i: u64 = 0
+            while i < history.events.len() {
+                if history.events[i].invocation_id == invocation_id {
+                    first = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            let pos = match first {
+                .Some(idx) => idx
+                .None => fail badk_core.AdkError.new(
+                    .Session
+                    .NotFound
+                    INVOCATION_NOT_FOUND_CODE
+                    "invocation '${invocation_id}' has no events in session '${identity.session_id.as_str_view()}'"
+                )
+            }
+            let rw = if pos == 0 {
+                badk_session.HistoryRewrite.RewindSteps { steps: history.events.len() }
+            } else {
+                badk_session.HistoryRewrite.RewindTo { event_id: history.events[pos - 1].id.clone() }
+            }
+            let args = badk_core.JsonValue.from_entries(
+                ["beforeInvocationId"]
+                [badk_core.JsonValue.from_str(invocation_id)]
+            )
+            (rw, args)
+        }
+    }
+}
+
+priv fn build_edit_args(edits: [badk_session.HistoryEdit]) -> badk_core.JsonValue {
+    let rep: Vec<badk_core.JsonValue> = []
+    let rem: Vec<badk_core.JsonValue> = []
+    let i: u64 = 0
+    while i < edits.len {
+        match edits[i] {
+            .Replace { event } => rep.push(badk_core.JsonValue.from_str(event.id))
+            .Remove { event_id } => rem.push(badk_core.JsonValue.from_str(event_id))
+        }
+        i += 1
+    }
+    badk_core.JsonValue.from_entries(
+        ["replace", "remove"]
+        [badk_core.JsonValue.from_list(move rep), badk_core.JsonValue.from_list(move rem)]
+    )
+}
+
+/// Reads the current `SessionHistory` from an `InMemorySessionService`.
+pub fn HistoryControl.history_in_memory(
+    me: HistoryControl,
+    sessions: badk_session.InMemorySessionService,
+    identity: badk_core.AdkIdentity,
+) -> badk_session.SessionHistory fails { badk_core.AdkError } {
+    let _ = me
+    sessions.history(identity)?
+}
+
+/// Forks a session in `InMemorySessionService` with active-run refusal and audit logging.
+pub fn HistoryControl.fork_in_memory(
+    mut me: HistoryControl,
+    mut sessions: badk_session.InMemorySessionService,
+    actor: badk_core.AuditActor,
+    move req: badk_session.ForkRequest,
+) -> badk_session.HistoryOutcome fails { badk_core.AdkError } {
+    me.refuse_running_local(req.source)?
+    if req.session_id.is_none() {
+        me.fork_seq += 1
+        req.session_id = .Some("fork-${req.source.session_id.as_str_view()}-${me.fork_seq}")
+    }
+    let hist = sessions.history(req.source)?
+    let plan = hist.fork(req)?
+    let at_val = match req.at_event_id {
+        .Some(eid) => badk_core.JsonValue.from_str(eid)
+        .None => badk_core.JsonValue.null()
+    }
+    let sid_val = match req.session_id {
+        .Some(sid) => badk_core.JsonValue.from_str(sid)
+        .None => badk_core.JsonValue.null()
+    }
+    let args = badk_core.JsonValue.from_entries(
+        ["source", "atEventId", "sessionId"]
+        [badk_core.JsonValue.from_str(req.source.session_id.as_str_view()), at_val, sid_val]
+    )
+    me.decide(actor, req.source, plan.change, args)?
+    let outcome: Result<badk_session.HistoryOutcome, badk_core.AdkError> = try {
+        .Ok(sessions.fork(req)?)
+    } catch {
+        err => .Err(err)
+    }
+    me.record_outcome(actor, req.source, plan.change, args, outcome.clone())
+    match outcome {
+        .Ok(done) => done
+        .Err(err) => fail err
+    }
+}
+
+/// Rewinds a session in `InMemorySessionService` to `target`.
+pub fn HistoryControl.rewind_in_memory(
+    mut me: HistoryControl,
+    mut sessions: badk_session.InMemorySessionService,
+    actor: badk_core.AuditActor,
+    identity: badk_core.AdkIdentity,
+    target: RewindTarget,
+    expected_version: Option<str>,
+) -> badk_session.HistoryOutcome fails { badk_core.AdkError } {
+    me.refuse_running_local(identity)?
+    let history = sessions.history(identity)?
+    let (rewrite, args) = build_rewind_rewrite(identity, history, target)?
+    let rewritten = history.rewrite(identity, rewrite, expected_version)?
+    me.decide(actor, identity, rewritten.change, args)?
+    let req = badk_session.RewriteHistoryRequest.new(identity.clone(), rewrite).expect_version(history.version())
+    let outcome: Result<badk_session.HistoryOutcome, badk_core.AdkError> = try {
+        .Ok(sessions.rewrite_history(req)?)
+    } catch {
+        err => .Err(err)
+    }
+    me.record_outcome(actor, identity, rewritten.change, args, outcome.clone())
+    match outcome {
+        .Ok(done) => done
+        .Err(err) => fail err
+    }
+}
+
+/// Applies `edits` to a session in `InMemorySessionService`.
+pub fn HistoryControl.edit_in_memory(
+    mut me: HistoryControl,
+    mut sessions: badk_session.InMemorySessionService,
+    actor: badk_core.AuditActor,
+    identity: badk_core.AdkIdentity,
+    move edits: Vec<badk_session.HistoryEdit>,
+    expected_version: Option<str>,
+) -> badk_session.HistoryOutcome fails { badk_core.AdkError } {
+    me.refuse_running_local(identity)?
+    let history = sessions.history(identity)?
+    let args = build_edit_args(edits.view_of())
+    let rewrite = badk_session.HistoryRewrite.Edit { edits }
+    let rewritten = history.rewrite(identity, rewrite, expected_version)?
+    me.decide(actor, identity, rewritten.change, args)?
+    let req = badk_session.RewriteHistoryRequest.new(identity.clone(), rewrite).expect_version(history.version())
+    let outcome: Result<badk_session.HistoryOutcome, badk_core.AdkError> = try {
+        .Ok(sessions.rewrite_history(req)?)
+    } catch {
+        err => .Err(err)
+    }
+    me.record_outcome(actor, identity, rewritten.change, args, outcome.clone())
+    match outcome {
+        .Ok(done) => done
+        .Err(err) => fail err
+    }
+}
+
+/// Forks a session through the `FullSessionService` and `DurableRunStore` service seams.
+pub fn HistoryControl.fork_service(
+    mut me: HistoryControl,
+    actor: badk_core.AuditActor,
+    move req: badk_session.ForkRequest,
+) -> badk_session.HistoryOutcome needs {
+    badk_session.FullSessionService,
+    badk_core.DurableRunStore
+} fails { badk_core.AdkError } {
+    me.refuse_running_durable(req.source)?
+    if req.session_id.is_none() {
+        me.fork_seq += 1
+        req.session_id = .Some("fork-${req.source.session_id.as_str_view()}-${me.fork_seq}")
+    }
+    let hist = badk_session.FullSessionService.history(req.source)?
+    let plan = hist.fork(req)?
+    let at_val = match req.at_event_id {
+        .Some(eid) => badk_core.JsonValue.from_str(eid)
+        .None => badk_core.JsonValue.null()
+    }
+    let sid_val = match req.session_id {
+        .Some(sid) => badk_core.JsonValue.from_str(sid)
+        .None => badk_core.JsonValue.null()
+    }
+    let args = badk_core.JsonValue.from_entries(
+        ["source", "atEventId", "sessionId"]
+        [badk_core.JsonValue.from_str(req.source.session_id.as_str_view()), at_val, sid_val]
+    )
+    me.decide(actor, req.source, plan.change, args)?
+    let outcome: Result<badk_session.HistoryOutcome, badk_core.AdkError> = try {
+        .Ok(badk_session.FullSessionService.fork(req)?)
+    } catch {
+        err => .Err(err)
+    }
+    me.record_outcome(actor, req.source, plan.change, args, outcome.clone())
+    match outcome {
+        .Ok(done) => done
+        .Err(err) => fail err
+    }
+}
+
+/// Rewinds a session through `FullSessionService` and `DurableRunStore`.
+pub fn HistoryControl.rewind_service(
+    mut me: HistoryControl,
+    actor: badk_core.AuditActor,
+    identity: badk_core.AdkIdentity,
+    target: RewindTarget,
+    expected_version: Option<str>,
+) -> badk_session.HistoryOutcome needs {
+    badk_session.FullSessionService,
+    badk_core.DurableRunStore
+} fails { badk_core.AdkError } {
+    me.refuse_running_durable(identity)?
+    let history = badk_session.FullSessionService.history(identity)?
+    let (rewrite, args) = build_rewind_rewrite(identity, history, target)?
+    let rewritten = history.rewrite(identity, rewrite, expected_version)?
+    me.decide(actor, identity, rewritten.change, args)?
+    let req = badk_session.RewriteHistoryRequest.new(identity.clone(), rewrite).expect_version(history.version())
+    let outcome: Result<badk_session.HistoryOutcome, badk_core.AdkError> = try {
+        .Ok(badk_session.FullSessionService.rewrite_history(req)?)
+    } catch {
+        err => .Err(err)
+    }
+    me.record_outcome(actor, identity, rewritten.change, args, outcome.clone())
+    match outcome {
+        .Ok(done) => done
+        .Err(err) => fail err
+    }
+}
+
+/// Edits a session through `FullSessionService` and `DurableRunStore`.
+pub fn HistoryControl.edit_service(
+    mut me: HistoryControl,
+    actor: badk_core.AuditActor,
+    identity: badk_core.AdkIdentity,
+    move edits: Vec<badk_session.HistoryEdit>,
+    expected_version: Option<str>,
+) -> badk_session.HistoryOutcome needs {
+    badk_session.FullSessionService,
+    badk_core.DurableRunStore
+} fails { badk_core.AdkError } {
+    me.refuse_running_durable(identity)?
+    let history = badk_session.FullSessionService.history(identity)?
+    let args = build_edit_args(edits.view_of())
+    let rewrite = badk_session.HistoryRewrite.Edit { edits }
+    let rewritten = history.rewrite(identity, rewrite, expected_version)?
+    me.decide(actor, identity, rewritten.change, args)?
+    let req = badk_session.RewriteHistoryRequest.new(identity.clone(), rewrite).expect_version(history.version())
+    let outcome: Result<badk_session.HistoryOutcome, badk_core.AdkError> = try {
+        .Ok(badk_session.FullSessionService.rewrite_history(req)?)
+    } catch {
+        err => .Err(err)
+    }
+    me.record_outcome(actor, identity, rewritten.change, args, outcome.clone())
+    match outcome {
+        .Ok(done) => done
+        .Err(err) => fail err
+    }
+}

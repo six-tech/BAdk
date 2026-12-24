@@ -1,0 +1,570 @@
+/// Parity tests for `FileTickWatermark`, `InMemoryTickWatermark`, `SharedTickWatermark`,
+/// `CronTrigger`, and `MissedTickPolicy` (upstream `watermark.rs`, `cron_trigger.rs`,
+/// and `tests/ambient_missed_tick_tests.rs`).
+namespace badk_agent_ambient_cron_tests
+
+priv fn amb_ts(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> badk_core.UtcTimestamp {
+    badk_core.UtcTimestamp.from_ymd_hms(year, month, day, hour, minute, second)
+        ?? badk_core.UtcTimestamp.epoch()
+}
+
+priv fn amb_fs_write_atomic_synced(
+    write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    path: str,
+    contents: str,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() {
+            let mk_res = try std.sys.Fs.make_dir_all(parent.clone())
+            if mk_res is .Err(ioe) {
+                fail badk_core.AdkError.agent("failed to create tick watermark directory ${parent}: ${ioe}")
+            }
+        }
+    }
+    let tmp_id = std.sync.next_unique_id()
+    let tmp_path = "${path}.tmp-${tmp_id}"
+    let raw = std.bytes.of_str(contents)
+    let open_res = try std.sys.Fs.open(tmp_path, .CreateNew)
+    let fd = match open_res {
+        .Ok(f) => f
+        .Err(ioe) => fail badk_core.AdkError.agent("failed to create temporary tick watermark beside ${path}: ${ioe}")
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, raw.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch {
+        ioe => .Err(ioe)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_res is .Err(ioe) {
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        fail badk_core.AdkError.agent("failed to write tick watermark for ${path}: ${ioe}")
+    }
+
+    // Serialize publication across clones on Windows where replacing while another replace
+    // is in flight raises a sharing violation.
+    let _seq = write_lock.with_mutex { mut n =>
+        n += 1
+        n
+    }
+    let pub_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(tmp_path, path)?
+        .Ok(())
+    } catch {
+        ioe => .Err(ioe)
+    }
+    if pub_res is .Err(_) {
+        // Fallback overwrite if destination already exists on Windows rename semantics.
+        let copy_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write(path, raw)?
+            .Ok(())
+        } catch {
+            ioe => .Err(ioe)
+        }
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        if copy_res is .Err(ioe) {
+            fail badk_core.AdkError.agent("failed to publish tick watermark to ${path}: ${ioe}")
+        }
+    }
+}
+
+priv layer AmbHostWatermarkFs(write_lock: std.sync.Shared<std.sync.Mutex<u64>>): badk_agent.WatermarkFs needs { std.sys.Fs } {
+    fn read_file(path: str) -> Option<str> fails { badk_core.AdkError } {
+        let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return .None
+        }
+        let raw = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail badk_core.AdkError.agent("failed to read tick watermark at ${path}")
+            std.Malformed { .. } => fail badk_core.AdkError.agent("tick watermark at ${path} is not valid UTF-8")
+        }
+        .Some(raw)
+    }
+
+    fn write_atomic(path: str, contents: str) -> () fails { badk_core.AdkError } {
+        amb_fs_write_atomic_synced(write_lock, path, contents)?
+    }
+}
+
+priv fn amb_contended_write(
+    attempts: std.sync.Shared<std.sync.Atomic<u64>>,
+    fail_until: u64,
+    stored: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+    path: str,
+    contents: str,
+) -> () fails { badk_core.AdkError } {
+    let pause_ms = badk_agent.WATERMARK_PUBLISH_INITIAL_PAUSE_MS
+    let elapsed_ms: u64 = 0
+    loop () {
+        let attempt = attempts.with { a => a.fetch_add(1, .SeqCst) } + 1
+        if attempt > fail_until {
+            let val = contents.clone()
+            stored.with_mutex { mut slot =>
+                slot = .Some(val.clone())
+            }
+            return ()
+        }
+        if elapsed_ms + pause_ms <= badk_agent.WATERMARK_PUBLISH_RETRY_MS {
+            elapsed_ms += pause_ms
+            pause_ms = badk_agent.watermark_next_retry_pause_ms(pause_ms)
+            continue
+        }
+        fail badk_agent.watermark_publish_conflict_error(path, "sharing violation")
+    }
+}
+
+priv fn amb_contended_read(
+    stored: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+) -> Option<str> {
+    stored.with_mutex { slot => slot.clone() }
+}
+
+priv layer AmbContendedWatermarkFs(
+    attempts: std.sync.Shared<std.sync.Atomic<u64>>,
+    fail_until: u64,
+    stored: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+): badk_agent.WatermarkFs {
+    fn read_file(_path: str) -> Option<str> fails { badk_core.AdkError } {
+        amb_contended_read(stored)
+    }
+    fn write_atomic(path: str, contents: str) -> () fails { badk_core.AdkError } {
+        amb_contended_write(attempts, fail_until, stored, path, contents)?
+    }
+}
+
+priv layer AmbFailingWriteWatermark(seeded: badk_core.UtcTimestamp): badk_agent.TickWatermarkService {
+    fn read() -> Option<badk_core.UtcTimestamp> fails { badk_core.AdkError } {
+        .Some(seeded)
+    }
+    fn write(_cursor: badk_core.UtcTimestamp) -> () fails { badk_core.AdkError } {
+        fail badk_core.AdkError.agent("simulated watermark failure")
+    }
+}
+
+// ── FileTickWatermark unit tests (watermark.rs) ─────────────────────────
+
+test "watermark read returns none when the file is absent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-wm-absent")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let wm = badk_agent.FileTickWatermark.new(std.path.join(tmp.path(), "missing.tick"))
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            assert wm.read_via_fs()? == .None
+        }
+    }
+}
+
+test "watermark write then read round trips the tick" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-wm-rt")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let wm = badk_agent.FileTickWatermark.new(std.path.join(tmp.path(), "sweep.tick"))
+        let tick = amb_ts(2026, 8, 22, 13, 45, 0)
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            wm.write_via_fs(tick)?
+            assert wm.read_via_fs()? == .Some(tick)
+        }
+    }
+}
+
+test "watermark write creates missing parent directories" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-wm-nested")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let wm = badk_agent.FileTickWatermark.new(std.path.join(tmp.path(), "nested/deeper/sweep.tick"))
+        let tick = amb_ts(2026, 1, 2, 3, 4, 5)
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            wm.write_via_fs(tick)?
+            assert wm.read_via_fs()? == .Some(tick)
+        }
+    }
+}
+
+test "watermark write overwrites a previous tick" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-wm-overwrite")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let wm = badk_agent.FileTickWatermark.new(std.path.join(tmp.path(), "sweep.tick"))
+        let first = amb_ts(2026, 8, 22, 10, 0, 0)
+        let second = amb_ts(2026, 8, 22, 11, 0, 0)
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            wm.write_via_fs(first)?
+            wm.write_via_fs(second)?
+            assert wm.read_via_fs()? == .Some(second)
+        }
+    }
+}
+
+test "watermark concurrent writes use independent temporary files" {
+    provide { std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-wm-conc2")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let wm = badk_agent.FileTickWatermark.new(std.path.join(tmp.path(), "sweep.tick"))
+        let first = amb_ts(2026, 8, 22, 10, 0, 0)
+        let second = amb_ts(2026, 8, 22, 11, 0, 0)
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            let wm1 = wm.clone()
+            let wm2 = wm.clone()
+            scope {
+                let t1 = fork { wm1.write_via_fs(first)? }
+                let t2 = fork { wm2.write_via_fs(second)? }
+                let r1 = std.tasks.Task.join(move t1)
+                let r2 = std.tasks.Task.join(move t2)
+                assert r1.is_ok()
+                assert r2.is_ok()
+            }
+            let stored = wm.read_via_fs()?
+            assert stored == .Some(first) || stored == .Some(second)
+        }
+    }
+}
+
+test "watermark many concurrent writes through clones all land" {
+    provide { std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-wm-conc16")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let wm = badk_agent.FileTickWatermark.new(std.path.join(tmp.path(), "sweep.tick"))
+        let ticks: Vec<badk_core.UtcTimestamp> = []
+        let h: u8 = 0
+        while h < 16 {
+            ticks.push(amb_ts(2026, 8, 22, h, 0, 0))
+            h += 1
+        }
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            scope {
+                let tasks: Vec<std.tasks.Task<(), badk_core.AdkError>> = Vec.new_linear()
+                let idx: u64 = 0
+                while idx < ticks.len() {
+                    let i = idx
+                    let t = fork { wm.write_via_fs(ticks[i])? }
+                    tasks.push_linear(move t)
+                    idx += 1
+                }
+                tasks.drain_with { move t =>
+                    let res = std.tasks.Task.join(move t)
+                    assert res.is_ok()
+                }
+            }
+            let stored = wm.read_via_fs()?
+            assert stored is .Some(val) && ticks.contains(val)
+        }
+    }
+}
+
+test "watermark write waits out sharing violation and fails boundedly past retry window" {
+    let wm = badk_agent.FileTickWatermark.new("sweep.tick")
+    let tick = amb_ts(2026, 8, 22, 11, 0, 0)
+
+    // Held briefly (3 retries), then released -> succeeds.
+    let attempts1 = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move attempts1)
+    let stored1: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex(.None)
+    defer std.sync.Shared.release_mutex(move stored1)
+    provide { AmbContendedWatermarkFs(attempts1, 3, stored1) } {
+        wm.write_via_fs(tick)?
+        assert wm.read_via_fs()? == .Some(tick)
+    }
+
+    // Held past PUBLISH_RETRY -> fails with actionable remedy message.
+    let attempts2 = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move attempts2)
+    let stored2: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex(.None)
+    defer std.sync.Shared.release_mutex(move stored2)
+    provide { AmbContendedWatermarkFs(attempts2, 100, stored2) } {
+        let res = try wm.write_via_fs(tick)
+        assert res is .Err(err) && err.message.contains("its own watermark file")
+    }
+}
+
+test "watermark read treats an empty file as no watermark" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-wm-empty")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let path = std.path.join(tmp.path(), "empty.tick")
+        std.sys.Fs.write(path, std.bytes.of_str("   \n"))?
+        let wm = badk_agent.FileTickWatermark.new(path)
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            assert wm.read_via_fs()? == .None
+        }
+    }
+}
+
+test "watermark read rejects a corrupt watermark" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-wm-corrupt")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let path = std.path.join(tmp.path(), "corrupt.tick")
+        std.sys.Fs.write(path, std.bytes.of_str("not-a-timestamp"))?
+        let wm = badk_agent.FileTickWatermark.new(path)
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            let res = try wm.read_via_fs()
+            assert res.is_err()
+        }
+    }
+}
+
+test "in-memory and shared tick watermarks round-trip cursors" {
+    let mem = badk_agent.InMemoryTickWatermark.new()
+    assert mem.get() == .None
+    let t1 = amb_ts(2026, 8, 22, 10, 0, 0)
+    mem.set(t1)
+    assert mem.get() == .Some(t1)
+
+    let shared = badk_agent.SharedTickWatermark.new()
+    defer badk_agent.SharedTickWatermark.release(move shared)
+    assert shared.read() == .None
+    shared.write(t1)
+    assert shared.read() == .Some(t1)
+}
+
+// ── CronTrigger unit tests (cron_trigger.rs) ────────────────────────────
+
+test "cron policy defaults to skip and invalid expressions are rejected" {
+    let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+    assert trigger.missed_tick_policy() == .Skip
+    assert trigger.name() == "cron:0 * * * * *"
+
+    // 5-field Unix cron and 7-field extended cron are also accepted.
+    let five = badk_agent.CronTrigger.new("*/5 * * * *")?
+    let next5 = five.next_after(amb_ts(2026, 8, 22, 10, 0, 0))?
+    assert next5 == .Some(amb_ts(2026, 8, 22, 10, 5, 0))
+
+    let bad = try badk_agent.CronTrigger.new("not a cron expression")
+    assert bad.is_err()
+}
+
+test "cron max_catch_up of zero is treated as one" {
+    let trigger = badk_agent.CronTrigger.new("0 * * * * *")?.with_max_catch_up(0)
+    assert trigger.max_catch_up() == 1
+}
+
+test "cron elapsed_ticks finds every tick in the gap" {
+    let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+    let cursor = amb_ts(2026, 8, 22, 10, 0, 0)
+    let now = amb_ts(2026, 8, 22, 10, 5, 0)
+
+    let (ticks, truncated) = trigger.elapsed_ticks(cursor, now, 64)?
+    assert ticks.len() == 5
+    assert !truncated
+    assert ticks[0] == amb_ts(2026, 8, 22, 10, 1, 0)
+    assert ticks[4] == now
+}
+
+test "cron elapsed_ticks is empty when no tick has come due" {
+    let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+    let cursor = amb_ts(2026, 8, 22, 10, 0, 0)
+    let now = amb_ts(2026, 8, 22, 10, 0, 30)
+
+    let (ticks, truncated) = trigger.elapsed_ticks(cursor, now, 64)?
+    assert ticks.is_empty()
+    assert !truncated
+}
+
+test "cron elapsed_ticks reports truncation at the cap" {
+    let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+    let cursor = amb_ts(2026, 8, 22, 10, 0, 0)
+    let now = amb_ts(2026, 8, 22, 20, 0, 0)
+
+    let (ticks, truncated) = trigger.elapsed_ticks(cursor, now, 10)?
+    assert ticks.len() == 10
+    assert truncated
+}
+
+test "cron elapsed_ticks excludes the cursor itself" {
+    let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+    let cursor = amb_ts(2026, 8, 22, 10, 0, 0)
+    let now = amb_ts(2026, 8, 22, 10, 1, 0)
+
+    let (ticks, _) = trigger.elapsed_ticks(cursor, now, 64)?
+    assert ticks.len() == 1
+    assert ticks[0] == now
+}
+
+// ── MissedTickPolicy integration tests (ambient_missed_tick_tests.rs) ──
+
+test "coalesce_one and fire_once replay a gap as a single immediate event" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-cron-coal")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let wm = badk_agent.FileTickWatermark.new(std.path.join(tmp.path(), "sweep.tick"))
+        let seeded = amb_ts(2026, 8, 22, 10, 0, 0)
+        let now = amb_ts(2026, 8, 22, 10, 5, 10)
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            wm.write_via_fs(seeded)?
+            provide { badk_agent.FileTickWatermarkLayer(wm.clone()) } {
+                let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+                    .with_missed_tick_policy(.CoalesceOne)
+                    .with_watermark()
+                let plan = trigger.plan_catch_up(now)?
+                assert plan.events.len() == 1
+                let ev = plan.events[0]
+                assert ev.principal == .None
+                assert badk_agent.json_bool_field(ev.payload, "catch_up") == .Some(true)
+                let missed_count = (ev.payload.get_cloned("missed_count") ?? badk_core.JsonValue.null()).as_u64() ?? 0
+                assert missed_count == 5
+                assert badk_agent.json_bool_field(ev.payload, "missed_count_truncated") == .Some(false)
+            }
+
+            // Re-seed and verify FireOnce alias behaves identically.
+            wm.write_via_fs(seeded)?
+            provide { badk_agent.FileTickWatermarkLayer(wm) } {
+                let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+                    .with_missed_tick_policy(.FireOnce)
+                    .with_watermark()
+                let plan = trigger.plan_catch_up(now)?
+                assert plan.events.len() == 1
+                assert badk_agent.json_bool_field(plan.events[0].payload, "catch_up") == .Some(true)
+            }
+        }
+    }
+}
+
+test "all replays one event per missed tick" {
+    let wm = badk_agent.SharedTickWatermark.seeded(amb_ts(2026, 8, 22, 10, 0, 0))
+    defer badk_agent.SharedTickWatermark.release(move wm)
+    let handle = wm.atomic_handle()
+    defer std.sync.Shared.release_atomic(move handle)
+    let now = amb_ts(2026, 8, 22, 10, 3, 5)
+    provide { badk_agent.SharedTickWatermarkLayer(handle) } {
+        let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+            .with_missed_tick_policy(.All)
+            .with_watermark()
+        let plan = trigger.plan_catch_up(now)?
+        assert plan.events.len() == 3
+        for ev in plan.events {
+            assert badk_agent.json_bool_field(ev.payload, "catch_up") == .Some(true)
+            assert badk_agent.json_str_field(ev.payload, "scheduled_for").is_some()
+        }
+    }
+}
+
+test "all and catch_up respect the catch-up cap and advance durable cursor past discarded gap" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("badk-cron-cap")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let wm = badk_agent.FileTickWatermark.new(std.path.join(tmp.path(), "sweep.tick"))
+        let seeded = amb_ts(2026, 8, 22, 10, 0, 0)
+        let now = amb_ts(2026, 8, 22, 11, 30, 15)
+        let lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move lock)
+        provide { AmbHostWatermarkFs(lock) } {
+            wm.write_via_fs(seeded)?
+            provide { badk_agent.FileTickWatermarkLayer(wm.clone()) } {
+                let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+                    .with_missed_tick_policy(.All)
+                    .with_max_catch_up(3)
+                    .with_watermark()
+                let plan = trigger.plan_catch_up(now)?
+                assert plan.events.len() == 3
+                assert plan.truncated
+
+                // Discarding the remainder advanced the durable watermark to `now`.
+                let accounted = wm.read_via_fs()?
+                assert accounted == .Some(now)
+
+                // A restart immediately afterwards must not replay the discarded remainder.
+                let restarted = badk_agent.CronTrigger.new("0 * * * * *")?
+                    .with_missed_tick_policy(.All)
+                    .with_max_catch_up(3)
+                    .with_watermark()
+                let restart_plan = restarted.plan_catch_up(now)?
+                assert restart_plan.events.is_empty()
+            }
+
+            // CatchUp { max: 2 } bounds replay directly too.
+            wm.write_via_fs(seeded)?
+            provide { badk_agent.FileTickWatermarkLayer(wm) } {
+                let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+                    .with_missed_tick_policy(.CatchUp { max: 2 })
+                    .with_watermark()
+                let plan = trigger.plan_catch_up(now)?
+                assert plan.events.len() == 2
+                assert plan.truncated
+            }
+        }
+    }
+}
+
+test "skip ignores the gap entirely" {
+    let wm = badk_agent.SharedTickWatermark.seeded(amb_ts(2026, 8, 22, 10, 0, 0))
+    defer badk_agent.SharedTickWatermark.release(move wm)
+    let handle = wm.atomic_handle()
+    defer std.sync.Shared.release_atomic(move handle)
+    let now = amb_ts(2026, 8, 22, 10, 30, 0)
+    provide { badk_agent.SharedTickWatermarkLayer(handle) } {
+        let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+            .with_missed_tick_policy(.Skip)
+            .with_watermark()
+        let plan = trigger.plan_catch_up(now)?
+        assert plan.events.is_empty()
+        // Fresh scheduled tick emits catch_up: false.
+        let fresh = trigger.emit_scheduled_tick(amb_ts(2026, 8, 22, 10, 31, 0), amb_ts(2026, 8, 22, 10, 31, 0))
+        assert fresh is .Some(ev) && badk_agent.json_bool_field(ev.payload, "catch_up") == .Some(false)
+    }
+}
+
+test "a policy without a watermark sees no gap across restarts" {
+    let now = amb_ts(2026, 8, 22, 10, 30, 0)
+    provide { badk_agent.NoTickWatermark } {
+        let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+            .with_missed_tick_policy(.CoalesceOne)
+        let plan = trigger.plan_catch_up(now)?
+        assert plan.events.is_empty()
+    }
+}
+
+test "a replayed tick advances the watermark" {
+    let seeded = amb_ts(2026, 8, 22, 10, 0, 0)
+    let now = amb_ts(2026, 8, 22, 10, 5, 0)
+    let wm = badk_agent.SharedTickWatermark.seeded(seeded)
+    defer badk_agent.SharedTickWatermark.release(move wm)
+    let handle = wm.atomic_handle()
+    defer std.sync.Shared.release_atomic(move handle)
+    provide { badk_agent.SharedTickWatermarkLayer(handle) } {
+        let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+            .with_missed_tick_policy(.CoalesceOne)
+            .with_watermark()
+        let plan = trigger.plan_catch_up(now)?
+        assert plan.events.len() == 1
+    }
+    let advanced = wm.read()
+    assert advanced is .Some(adv) && adv.millis > seeded.millis
+}
+
+test "persistence failure stops before emitting a tick" {
+    let seeded = amb_ts(2026, 8, 22, 10, 0, 0)
+    let now = amb_ts(2026, 8, 22, 10, 5, 0)
+    provide { AmbFailingWriteWatermark(seeded) } {
+        let trigger = badk_agent.CronTrigger.new("0 * * * * *")?
+            .with_missed_tick_policy(.CoalesceOne)
+            .with_watermark()
+        let plan = trigger.plan_catch_up(now)?
+        assert plan.events.is_empty()
+        assert plan.stopped_on_watermark_error
+
+        let fresh = trigger.emit_scheduled_tick(amb_ts(2026, 8, 22, 10, 6, 0), amb_ts(2026, 8, 22, 10, 6, 0))
+        assert fresh == .None
+    }
+}

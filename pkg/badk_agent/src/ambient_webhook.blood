@@ -1,0 +1,574 @@
+/// `WebhookTrigger`, `WebhookRequest`, `WebhookVerifier`, `StandardWebhookVerifier`,
+/// trust-boundary enforcement (loopback default, fail-closed non-loopback without verifier),
+/// payload size limits, JSON body policy, and explicit listener lifecycle (`caps: []`).
+///
+/// Security note: Blood `0.0.19`'s `std.crypto` is pre-alpha and unaudited. Keep cryptographic
+/// verification behind swappable `WebhookVerifier` / `WebhookVerifierService` seams.
+namespace badk_agent
+
+/// Maximum webhook request body size in bytes before rejection with HTTP 413 (1 MiB).
+pub const DEFAULT_WEBHOOK_MAX_BODY_BYTES: u64 = 1048576
+
+/// Bind address for a `WebhookTrigger` (defaults to loopback `127.0.0.1`).
+@derive(Eq)
+pub struct WebhookBindAddress {
+    pub host: str
+    pub port: u16
+}
+
+/// Constructs a loopback `127.0.0.1:<port>` bind address.
+pub fn WebhookBindAddress.localhost(port: u16) -> WebhookBindAddress {
+    WebhookBindAddress { host: "127.0.0.1", port }
+}
+
+/// Constructs a wildcard `0.0.0.0:<port>` bind address (non-loopback; requires a verifier).
+pub fn WebhookBindAddress.unspecified(port: u16) -> WebhookBindAddress {
+    WebhookBindAddress { host: "0.0.0.0", port }
+}
+
+/// Constructs a bind address for an explicit `host` and `port`.
+pub fn WebhookBindAddress.new(host: view str, port: u16) -> WebhookBindAddress {
+    WebhookBindAddress { host: host.to_owned(), port }
+}
+
+/// Returns true when the bind host targets only the local loopback interface.
+pub fn WebhookBindAddress.is_loopback(me: WebhookBindAddress) -> bool {
+    let h = me.host.trim()
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]" || h.starts_with("127.")
+}
+
+/// Formats this bind address as `"<host>:<port>"`.
+pub fn WebhookBindAddress.to_addr_str(me: WebhookBindAddress) -> str {
+    let out: str = ""
+    out.push(me.host)
+    out.push(":")
+    std.text.push_u64(mut out, me.port.to_u64())
+    out
+}
+
+impl std.Show for WebhookBindAddress {
+    fn show(a: WebhookBindAddress, mut s: str) {
+        s.push(a.to_addr_str())
+    }
+}
+
+priv fn amb_ascii_lower(s: view str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1
+    }
+    b.to_str() ?? s.to_owned()
+}
+
+priv fn amb_lossy_utf8(raw: [u8]) -> str {
+    let res = try std.text.from_utf8_slice(raw)
+    match res {
+        .Ok(s) => s
+        .Err(_) => {
+            let out = std.bytes.Bytes.with_capacity(raw.len)
+            let i: u64 = 0
+            while i < raw.len {
+                let b = raw[i]
+                if b < 128 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte('?')
+                }
+                i += 1
+            }
+            out.to_str() ?? ""
+        }
+    }
+}
+
+priv fn amb_secure_header_map() -> std.SecureMap<str, str> {
+    let key = std.crypto.SipKey.from_bytes([71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86])
+    std.SecureMap.with_key(key)
+}
+
+/// An inbound webhook request presented to a `WebhookVerifier`.
+///
+/// Header names are normalized to lowercase ASCII and stored in `std.SecureMap` for
+/// HashDoS safety against untrusted HTTP headers. `std.Show` reports only shape and never
+/// prints credentials or body bytes.
+pub struct WebhookRequest {
+    priv headers: std.SecureMap<str, str>
+    priv body: Vec<u8>
+}
+
+impl std.Show for WebhookRequest {
+    fn show(r: WebhookRequest, mut s: str) {
+        s.push("WebhookRequest { header_count: ")
+        std.text.push_u64(mut s, r.headers.len())
+        s.push(", body_bytes: ")
+        std.text.push_u64(mut s, r.body.len())
+        s.push(" }")
+    }
+}
+
+/// Constructs a `WebhookRequest` from `(header_name, header_value)` pairs and raw `body` bytes.
+pub fn WebhookRequest.new(headers: [(str, str)], move body: Vec<u8>) -> WebhookRequest {
+    let map = amb_secure_header_map()
+    let i: u64 = 0
+    while i < headers.len {
+        let (k, v) = headers[i]
+        map.insert(amb_ascii_lower(k), v.clone())
+        i += 1
+    }
+    WebhookRequest { headers: map, body }
+}
+
+/// Constructs a `WebhookRequest` from header pairs and a UTF-8 text body.
+pub fn WebhookRequest.from_text(headers: [(str, str)], body: view str) -> WebhookRequest {
+    WebhookRequest.new(headers, std.bytes.of_str(body.to_owned()))
+}
+
+/// Looks up a header value case-insensitively.
+pub fn WebhookRequest.header(me: WebhookRequest, name: view str) -> Option<str> {
+    me.headers.get_cloned_str(amb_ascii_lower(name))
+}
+
+/// Borrows the raw unparsed request body bytes.
+pub fn WebhookRequest.body_view(me: WebhookRequest) -> [u8] {
+    me.body.view_of()
+}
+
+/// Returns the length of the raw request body in bytes.
+pub fn WebhookRequest.body_len(me: WebhookRequest) -> u64 {
+    me.body.len()
+}
+
+/// Returns the number of headers in this request.
+pub fn WebhookRequest.header_count(me: WebhookRequest) -> u64 {
+    me.headers.len()
+}
+
+/// Decides whether an inbound webhook request is allowed to trigger agent work.
+///
+/// Returns `.Ok(principal)` when accepted, or `.Err(reason)` when rejected. Rejection reasons
+/// are for internal diagnostics only — callers always receive a bare HTTP `401`.
+pub trait WebhookVerifier {
+    fn verify(mut me: Self, request: WebhookRequest) -> Result<str, str>
+}
+
+/// Shareable service seam for inbound webhook verification.
+pub shareable service WebhookVerifierService {
+    fn verify(request: WebhookRequest) -> Result<str, str>
+}
+
+/// Verifies Standard Webhooks signatures (`webhook-id`, `webhook-timestamp`, `webhook-signature`)
+/// via `badk_core.WebhookVerifier` and refuses replays within `2 * tolerance_secs`.
+pub struct StandardWebhookVerifier {
+    priv principal_val: str
+    priv verifier: badk_core.WebhookVerifier
+    priv replays: badk_core.InMemoryWebhookReplayGuard
+}
+
+impl std.Show for StandardWebhookVerifier {
+    fn show(v: StandardWebhookVerifier, mut s: str) {
+        s.push("StandardWebhookVerifier { principal: \"")
+        s.push(v.principal_val)
+        s.push("\" }")
+    }
+}
+
+/// Creates a `StandardWebhookVerifier` whose accepted requests speak for `principal`.
+pub fn StandardWebhookVerifier.new(
+    principal: view str,
+    move verifier: badk_core.WebhookVerifier,
+) -> StandardWebhookVerifier {
+    StandardWebhookVerifier {
+        principal_val: principal.to_owned()
+        verifier
+        replays: badk_core.InMemoryWebhookReplayGuard.new()
+    }
+}
+
+/// Sets the verification and replay-guard clock timestamp.
+pub fn StandardWebhookVerifier.with_clock_at(
+    move me: StandardWebhookVerifier,
+    at: badk_core.UtcTimestamp,
+) -> StandardWebhookVerifier {
+    me.verifier.set_clock(at)
+    me.replays.set_clock(at)
+    me
+}
+
+/// Updates the verification and replay-guard clock timestamp in place.
+pub fn StandardWebhookVerifier.set_clock(
+    mut me: StandardWebhookVerifier,
+    at: badk_core.UtcTimestamp,
+) {
+    me.verifier.set_clock(at)
+    me.replays.set_clock(at)
+}
+
+/// Returns the principal assigned to verified requests.
+pub fn StandardWebhookVerifier.principal(me: StandardWebhookVerifier) -> view str {
+    me.principal_val
+}
+
+/// Verifies `request` at explicit timestamp `now`, recording accepted IDs in the replay guard.
+pub fn StandardWebhookVerifier.verify_at(
+    mut me: StandardWebhookVerifier,
+    request: WebhookRequest,
+    now: badk_core.UtcTimestamp,
+) -> Result<str, str> {
+    let headers_res = try badk_core.WebhookHeaders.from_lookup { name => request.header(name) }
+    let headers = match headers_res {
+        .Ok(h) => h
+        .Err(err) => return .Err(err.message())
+    }
+    let verified_res = try me.verifier.verify_at(headers, request.body_view(), now.as_secs())
+    let verified = match verified_res {
+        .Ok(v) => v
+        .Err(err) => return .Err(err.message())
+    }
+    let window_secs = badk_core.replay_window_secs(me.verifier.tolerance_secs())
+    let keep_until = now.add_secs_saturating(window_secs)
+    if !me.replays.record_at(verified.id, keep_until, now) {
+        let rep_err: badk_core.WebhookError = .Replayed { id: verified.id }
+        return .Err(rep_err.message())
+    }
+    .Ok(me.principal_val.clone())
+}
+
+/// Verifies `request` using `badk_core.ClockService.now()`.
+pub fn StandardWebhookVerifier.verify_with_clock(
+    mut me: StandardWebhookVerifier,
+    request: WebhookRequest,
+) -> Result<str, str> needs { badk_core.ClockService } {
+    me.verify_at(request, badk_core.ClockService.now())
+}
+
+impl WebhookVerifier for StandardWebhookVerifier {
+    fn verify(mut me: StandardWebhookVerifier, request: WebhookRequest) -> Result<str, str> {
+        let now = me.replays.now()
+        me.verify_at(request, now)
+    }
+}
+
+/// Outcome of processing one inbound HTTP POST webhook request.
+@derive(Eq)
+pub struct WebhookResponse {
+    /// HTTP status code (`200`, `400`, `401`, `413`, or `503`).
+    pub status: u16
+    /// Produced trigger event on `200`, or `.None` on any rejection.
+    pub event: Option<TriggerEvent>
+}
+
+/// Swappable HTTP listener seam for binding and releasing webhook ports (`caps: []`).
+pub shareable service WebhookListenerService {
+    /// Binds `address` for POST requests on `path`, returning a listener handle ID.
+    /// Reports port conflicts immediately at subscribe time.
+    fn bind(address: WebhookBindAddress, path: str) -> u64 fails { badk_core.AdkError }
+    /// Releases `listener_id` and unbinds its port immediately.
+    fn unbind(listener_id: u64)
+}
+
+/// Emits trigger events when authorized HTTP POST requests arrive on the configured path.
+///
+/// Binds loopback (`127.0.0.1`) by default. Serving any non-loopback address requires a
+/// verifier (`with_verifier`); otherwise subscribing fails closed with
+/// `agent.ambient.webhook_unauthenticated`.
+@derive(Eq)
+pub struct WebhookTrigger {
+    priv path_val: str
+    priv name_val: str
+    priv bind_addr: WebhookBindAddress
+    priv verifier_configured: bool
+    priv accept_non_json_val: bool
+    priv max_body_bytes_val: u64
+}
+
+impl std.Show for WebhookTrigger {
+    fn show(t: WebhookTrigger, mut s: str) {
+        s.push("WebhookTrigger { bind_address: ")
+        s.push(t.bind_addr.to_addr_str())
+        s.push(", path: \"")
+        s.push(t.path_val)
+        s.push("\", accept_non_json: ")
+        if t.accept_non_json_val { s.push("true") } else { s.push("false") }
+        s.push(", max_body_bytes: ")
+        std.text.push_u64(mut s, t.max_body_bytes_val)
+        s.push(" }")
+    }
+}
+
+/// Creates a `WebhookTrigger` on loopback (`127.0.0.1:<port>`) at `path`.
+/// Automatically prefixes `path` with `/` if missing.
+pub fn WebhookTrigger.new(port: u16, path: view str) -> WebhookTrigger {
+    let normalized = if path.starts_with("/") {
+        path.to_owned()
+    } else {
+        "/${path}"
+    }
+    WebhookTrigger {
+        name_val: "webhook:${normalized}"
+        path_val: normalized
+        bind_addr: WebhookBindAddress.localhost(port)
+        verifier_configured: false
+        accept_non_json_val: false
+        max_body_bytes_val: DEFAULT_WEBHOOK_MAX_BODY_BYTES
+    }
+}
+
+/// Serves on `address` instead of loopback.
+/// Non-loopback addresses require `with_verifier()`; subscribing without one fails closed.
+pub fn WebhookTrigger.with_bind_address(
+    move me: WebhookTrigger,
+    move address: WebhookBindAddress,
+) -> WebhookTrigger {
+    let out = me
+    out.bind_addr = address
+    out
+}
+
+/// Marks this trigger as protected by a verifier (enforced on every incoming request).
+pub fn WebhookTrigger.with_verifier(move me: WebhookTrigger) -> WebhookTrigger {
+    let out = me
+    out.verifier_configured = true
+    out
+}
+
+/// Opts in to wrapping non-JSON bodies as JSON strings instead of rejecting with HTTP `400`.
+pub fn WebhookTrigger.accept_non_json(move me: WebhookTrigger) -> WebhookTrigger {
+    let out = me
+    out.accept_non_json_val = true
+    out
+}
+
+/// Sets the maximum accepted request body size in bytes (defaults to 1 MiB).
+pub fn WebhookTrigger.with_max_body_bytes(
+    move me: WebhookTrigger,
+    max_body_bytes: u64,
+) -> WebhookTrigger {
+    let out = me
+    out.max_body_bytes_val = max_body_bytes
+    out
+}
+
+/// Returns the trigger source name (`"webhook:<path>"`).
+pub fn WebhookTrigger.name(me: WebhookTrigger) -> view str { me.name_val }
+/// Returns the normalized HTTP path (always starting with `'/'`).
+pub fn WebhookTrigger.path(me: WebhookTrigger) -> view str { me.path_val }
+/// Returns the configured bind address.
+pub fn WebhookTrigger.bind_address(me: WebhookTrigger) -> WebhookBindAddress { me.bind_addr.clone() }
+/// Returns the maximum accepted body size in bytes.
+pub fn WebhookTrigger.max_body_bytes(me: WebhookTrigger) -> u64 { me.max_body_bytes_val }
+/// Returns whether malformed non-JSON bodies are wrapped as JSON strings.
+pub fn WebhookTrigger.accepts_non_json(me: WebhookTrigger) -> bool { me.accept_non_json_val }
+/// Returns true if a verifier is attached to this trigger.
+pub fn WebhookTrigger.has_verifier(me: WebhookTrigger) -> bool { me.verifier_configured }
+
+/// Enforces the fail-closed trust boundary before binding any listener.
+pub fn WebhookTrigger.validate_trust_boundary(me: WebhookTrigger) -> () fails { badk_core.AdkError } {
+    if !me.bind_addr.is_loopback() && !me.verifier_configured {
+        fail badk_core.AdkError.new(
+            .Agent,
+            .InvalidInput,
+            "agent.ambient.webhook_unauthenticated",
+            "WebhookTrigger is set to serve ${me.bind_addr.to_addr_str()}, which is reachable beyond this host, with no verifier. Any caller able to reach the port could start agent work. Call `with_verifier`, or leave the default loopback bind.",
+        )
+    }
+}
+
+priv fn amb_parse_webhook_payload(
+    trigger: WebhookTrigger,
+    body: [u8],
+) -> Option<badk_core.JsonValue> {
+    let res = try badk_core.JsonValue.parse_bytes(body)
+    match res {
+        .Ok(val) => .Some(move val)
+        .Err(_) => if trigger.accept_non_json_val {
+            .Some(badk_core.JsonValue.from_str(amb_lossy_utf8(body)))
+        } else {
+            .None
+        }
+    }
+}
+
+/// Processes one inbound `WebhookRequest` through size limit, verifier, body policy, and subscriber liveness.
+pub fn WebhookTrigger.handle_request<V: WebhookVerifier>(
+    me: WebhookTrigger,
+    mut verifier: V,
+    request: WebhookRequest,
+    subscriber_open: bool,
+) -> WebhookResponse {
+    if request.body_len() > me.max_body_bytes_val {
+        return WebhookResponse { status: 413, event: .None }
+    }
+    let principal: str = match verifier.verify(request) {
+        .Ok(p) => p
+        .Err(_) => return WebhookResponse { status: 401, event: .None }
+    }
+    let .Some(payload) = amb_parse_webhook_payload(me, request.body_view()) else {
+        return WebhookResponse { status: 400, event: .None }
+    }
+    if !subscriber_open {
+        return WebhookResponse { status: 503, event: .None }
+    }
+    let ev = TriggerEvent.new(me.name_val, move payload).with_principal(principal)
+    WebhookResponse { status: 200, event: .Some(move ev) }
+}
+
+/// Processes one inbound `WebhookRequest` without a verifier (only valid for loopback triggers).
+pub fn WebhookTrigger.handle_request_anonymous(
+    me: WebhookTrigger,
+    request: WebhookRequest,
+    subscriber_open: bool,
+) -> WebhookResponse {
+    if request.body_len() > me.max_body_bytes_val {
+        return WebhookResponse { status: 413, event: .None }
+    }
+    if me.verifier_configured {
+        return WebhookResponse { status: 401, event: .None }
+    }
+    let .Some(payload) = amb_parse_webhook_payload(me, request.body_view()) else {
+        return WebhookResponse { status: 400, event: .None }
+    }
+    if !subscriber_open {
+        return WebhookResponse { status: 503, event: .None }
+    }
+    let ev = TriggerEvent.new(me.name_val, move payload)
+    WebhookResponse { status: 200, event: .Some(move ev) }
+}
+
+/// Processes one inbound `WebhookRequest` using `WebhookVerifierService` when a verifier is configured.
+pub fn WebhookTrigger.handle_request_via_service(
+    me: WebhookTrigger,
+    request: WebhookRequest,
+    subscriber_open: bool,
+) -> WebhookResponse needs { WebhookVerifierService } {
+    if request.body_len() > me.max_body_bytes_val {
+        return WebhookResponse { status: 413, event: .None }
+    }
+    let principal_opt: Option<str> = if me.verifier_configured {
+        match WebhookVerifierService.verify(request) {
+            .Ok(p) => .Some(p)
+            .Err(_) => return WebhookResponse { status: 401, event: .None }
+        }
+    } else {
+        .None
+    }
+    let .Some(payload) = amb_parse_webhook_payload(me, request.body_view()) else {
+        return WebhookResponse { status: 400, event: .None }
+    }
+    if !subscriber_open {
+        return WebhookResponse { status: 503, event: .None }
+    }
+    let ev = match principal_opt {
+        .Some(p) => TriggerEvent.new(me.name_val, move payload).with_principal(p)
+        .None => TriggerEvent.new(me.name_val, move payload)
+    }
+    WebhookResponse { status: 200, event: .Some(move ev) }
+}
+
+/// Active linear subscription holding a bound listener and bounded event channel.
+/// Closing releases the port immediately through `WebhookListenerService.unbind`.
+pub linear struct WebhookSubscription {
+    priv listener_id: u64
+    priv trigger: WebhookTrigger
+    priv events: std.sync.Channel<TriggerEvent>
+    priv open: bool
+}
+
+/// Validates the trust boundary and binds the listener via `WebhookListenerService`.
+pub fn WebhookTrigger.subscribe_listener(
+    me: WebhookTrigger,
+) -> WebhookSubscription needs { WebhookListenerService } fails { badk_core.AdkError } {
+    me.validate_trust_boundary()?
+    let lid = WebhookListenerService.bind(me.bind_addr, me.path_val)?
+    let ch: std.sync.Channel<TriggerEvent> = std.sync.Channel.new(256)
+    WebhookSubscription {
+        listener_id: lid
+        trigger: me.clone()
+        events: move ch
+        open: true
+    }
+}
+
+/// Returns the bound listener ID.
+pub fn WebhookSubscription.listener_id(me: WebhookSubscription) -> u64 {
+    me.listener_id
+}
+
+/// Delivers an inbound verified request to this subscription, returning the HTTP status code.
+pub fn WebhookSubscription.deliver<V: WebhookVerifier>(
+    me: WebhookSubscription,
+    mut verifier: V,
+    request: WebhookRequest,
+) -> u16 {
+    let resp = me.trigger.handle_request(mut verifier, request, me.open)
+    if resp.event is .Some(ev) {
+        match me.events.try_send(move ev) {
+            .Ok(_) => 200
+            .Err(_) => 503
+        }
+    } else {
+        resp.status
+    }
+}
+
+/// Delivers an anonymous inbound request to a loopback subscription, returning the HTTP status code.
+pub fn WebhookSubscription.deliver_anonymous(
+    me: WebhookSubscription,
+    request: WebhookRequest,
+) -> u16 {
+    let resp = me.trigger.handle_request_anonymous(request, me.open)
+    if resp.event is .Some(ev) {
+        match me.events.try_send(move ev) {
+            .Ok(_) => 200
+            .Err(_) => 503
+        }
+    } else {
+        resp.status
+    }
+}
+
+/// Non-blocking read of the next accepted `TriggerEvent`.
+pub fn WebhookSubscription.try_next(me: WebhookSubscription) -> Option<TriggerEvent> {
+    match me.events.try_recv() {
+        .Ok(ev) => .Some(move ev)
+        .Err(_) => .None
+    }
+}
+
+/// Blocking read of the next accepted `TriggerEvent` until the subscription closes.
+pub fn WebhookSubscription.next(me: WebhookSubscription) -> Option<TriggerEvent> {
+    try {
+        .Some(me.events.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => .None
+    }
+}
+
+/// Closes the subscription, drains/releases the channel, and unbinds the listener port.
+pub fn WebhookSubscription.close(move me: WebhookSubscription) needs { WebhookListenerService } {
+    let WebhookSubscription { listener_id, trigger, events, open } = me
+    let _ = trigger
+    std.sync.Channel.close(events)
+    std.sync.Channel.release(move events)
+    if open {
+        WebhookListenerService.unbind(listener_id)
+    }
+}
+
+impl EventSource for WebhookTrigger {
+    fn name(me: WebhookTrigger) -> str {
+        me.name_val.clone()
+    }
+
+    fn subscribe(me: WebhookTrigger) -> Vec<TriggerEvent> fails { badk_core.AdkError } {
+        me.validate_trust_boundary()?
+        []
+    }
+}

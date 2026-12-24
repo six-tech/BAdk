@@ -1,0 +1,324 @@
+/// Comprehensive runner tests: transfer tree routing (`find_agent_to_run`, `allowed_transfer_targets`,
+/// `compute_transfer_context`, `describe_agents`), strict transfer policy & `TransferGovernor`,
+/// `RunnerConfigBuilder` property round-trips, `ToolConcurrencyManager`, `LlmSpendEstimate`,
+/// `cancel_durable_runs`, and `@budget(max_heap_allocs: 0)` hot-path proofs.
+///
+/// Covers upstream: `runner_tests.rs`, `runner_config_property_tests.rs`,
+/// `preservation_runner_test.rs`, `preservation_session_test.rs`.
+namespace badk_runner_full_tests
+
+priv fn build_transfer_arena(allows_parent: bool, allows_peers: bool) -> badk_agent.AgentArena {
+    let arena = badk_agent.AgentArena.new()
+    let w_cfg = badk_agent.LlmAgentConfig.new("worker", "m1")
+    w_cfg.description = "executes tasks"
+    w_cfg.disallow_transfer_to_parent = !allows_parent
+    w_cfg.disallow_transfer_to_peers = !allows_peers
+    let w_id = arena.insert(.Llm { config: w_cfg })
+
+    let a_cfg = badk_agent.LlmAgentConfig.new("auditor", "m1")
+    a_cfg.description = "audits results"
+    let a_id = arena.insert(.Llm { config: a_cfg })
+
+    let c_cfg = badk_agent.LlmAgentConfig.new("coordinator", "m1")
+    c_cfg.description = "routes requests"
+    c_cfg.sub_agents.push(w_id)
+    c_cfg.sub_agents.push(a_id)
+    let _ = arena.insert(.Llm { config: c_cfg })
+    arena
+}
+
+layer MockDurableRuns: badk_core.DurableRunStore {
+    fn enqueue(run: badk_core.NewRun) -> badk_core.Enqueued fails { badk_core.AdkError } {
+        .Created {
+            record: badk_core.RunRecord {
+                run_id: "run-1"
+                queue: run.queue.clone()
+                app_name: run.app_name.clone()
+                user_id: run.user_id.clone()
+                session_id: run.session_id.clone()
+                target: run.target.clone()
+                input: run.input.clone()
+                idempotency_key: run.idempotency_key.clone()
+                concurrency_key: run.concurrency_key.clone()
+                on_conflict: run.on_conflict
+                not_before: run.not_before
+                max_attempts: run.max_attempts
+                principal: run.principal.clone()
+                authenticated: run.authenticated
+                state: .Running
+                attempt: 1
+                lease_owner: .Some("w1")
+                lease_epoch: 1
+                lease_expires_at: .None
+                heartbeat_at: .None
+                checkpoint: .None
+                cancel_requested: false
+                wake_pending: false
+                result: .None
+                error: .None
+                created_at: badk_core.UtcTimestamp.epoch()
+                updated_at: badk_core.UtcTimestamp.epoch()
+                revision: 1
+            }
+        }
+    }
+    fn claim(_queue: str, _worker: str, _ttl_ms: u64) -> Option<badk_core.ClaimedRun> fails { badk_core.AdkError } { .None }
+    fn heartbeat(_run_id: str, _epoch: u64, _ttl_ms: u64) -> bool fails { badk_core.AdkError } { true }
+    fn set_checkpoint(_run_id: str, _epoch: u64, _checkpoint: badk_core.RunCheckpointRef) fails { badk_core.AdkError } {}
+    fn wait(_run_id: str, _epoch: u64, _until: Option<badk_core.UtcTimestamp>) fails { badk_core.AdkError } {}
+    fn wake(_run_id: str) fails { badk_core.AdkError } {}
+    fn finish(_run_id: str, _epoch: u64, _outcome: badk_core.RunOutcome) -> badk_core.RunRecord fails { badk_core.AdkError } {
+        fail badk_core.AdkError.new(.Session, .NotFound, "run.not_found", "not found")
+    }
+    fn request_cancel(_run_id: str) fails { badk_core.AdkError } {}
+    fn get(_run_id: str) -> Option<badk_core.RunRecord> fails { badk_core.AdkError } { .None }
+    fn list(filter: badk_core.RunFilter) -> Vec<badk_core.RunRecord> fails { badk_core.AdkError } {
+        if (filter.session_id ?? "") == "s-durable" {
+            let rec = badk_core.RunRecord {
+                run_id: "run-99"
+                queue: "q"
+                app_name: filter.app_name.clone() ?? "ops"
+                user_id: filter.user_id.clone() ?? "u1"
+                session_id: .Some("s-durable")
+                target: "agent"
+                input: badk_core.JsonValue.null()
+                idempotency_key: .None
+                concurrency_key: .None
+                on_conflict: .Enqueue
+                not_before: .None
+                max_attempts: 3
+                principal: .None
+                authenticated: false
+                state: .Running
+                attempt: 1
+                lease_owner: .Some("w1")
+                lease_epoch: 1
+                lease_expires_at: .None
+                heartbeat_at: .None
+                checkpoint: .None
+                cancel_requested: false
+                wake_pending: false
+                result: .None
+                error: .None
+                created_at: badk_core.UtcTimestamp.epoch()
+                updated_at: badk_core.UtcTimestamp.epoch()
+                revision: 1
+            }
+            return [rec]
+        }
+        []
+    }
+    fn prune(_finished_before: badk_core.UtcTimestamp) -> u64 fails { badk_core.AdkError } { 0 }
+}
+
+test "allowed_transfer_targets, compute_transfer_context, and describe_agents follow tree restrictions" {
+    let arena = build_transfer_arena(false, false)
+    let coord_targets = badk_runner.allowed_transfer_targets(arena, "coordinator", "coordinator", Map.new()) ?? []
+    assert coord_targets.len() == 2
+    assert coord_targets[0] == "worker"
+    assert coord_targets[1] == "auditor"
+
+    // Worker disallows both parent and peers -> empty allowed targets.
+    let worker_targets = badk_runner.allowed_transfer_targets(arena, "coordinator", "worker", Map.new()) ?? ["bad"]
+    assert worker_targets.is_empty()
+
+    // Auditor allows parent ("coordinator") and peer ("worker").
+    let auditor_targets = badk_runner.allowed_transfer_targets(arena, "coordinator", "auditor", Map.new()) ?? []
+    assert auditor_targets.len() == 2
+    assert auditor_targets.contains("coordinator")
+    assert auditor_targets.contains("worker")
+
+    // Unknown agent returns .None.
+    assert badk_runner.allowed_transfer_targets(arena, "coordinator", "nobody", Map.new()).is_none()
+
+    // compute_transfer_context for root vs child.
+    let (rp, rpeers) = badk_runner.compute_transfer_context(arena, "coordinator", "coordinator")
+    assert rp.is_none()
+    assert rpeers.is_empty()
+    let (wp, wpeers) = badk_runner.compute_transfer_context(arena, "coordinator", "worker")
+    assert wp == .Some("coordinator")
+    assert wpeers.len() == 1
+    assert wpeers[0] == "auditor"
+
+    // describe_agents skips unknown names.
+    let names: Vec<str> = ["worker", "auditor", "ghost"]
+    let descs = badk_runner.describe_agents(arena, "coordinator", names.view_of())
+    assert descs.len() == 2
+    assert (descs.get_cloned("worker") ?? "") == "executes tasks"
+    assert (descs.get_cloned("auditor") ?? "") == "audits results"
+}
+
+test "find_agent_to_run resumes transferable sub-agent but restarts from workflow root under SequentialAgent" {
+    let arena = build_transfer_arena(true, true)
+    let ev1 = badk_core.Event.new("e1", 1, "inv-1", "", "worker", badk_core.LlmResponse.empty())
+    let evs1: Vec<badk_core.Event> = [ev1]
+    assert badk_runner.find_agent_to_run(arena, "coordinator", evs1.view_of()) == "worker"
+
+    // Explicit transfer_to_agent takes precedence.
+    let ev2 = badk_core.Event.new("e2", 2, "inv-1", "", "worker", badk_core.LlmResponse.empty())
+    ev2.actions.transfer_to_agent = .Some("auditor")
+    let evs2: Vec<badk_core.Event> = [ev2]
+    assert badk_runner.find_agent_to_run(arena, "coordinator", evs2.view_of()) == "auditor"
+
+    // Under a Sequential workflow root, sub-agent is not directly resumable -> falls back to root!
+    let wf_arena = badk_agent.AgentArena.new()
+    let step_id = wf_arena.insert(.Llm { config: badk_agent.LlmAgentConfig.new("step1", "m1") })
+    let _ = wf_arena.insert(.Sequential { name: "pipeline", description: "seq", children: [step_id] })
+    let step_ev = badk_core.Event.new("s1", 1, "inv-1", "", "step1", badk_core.LlmResponse.empty())
+    let wf_evs: Vec<badk_core.Event> = [step_ev]
+    assert !badk_runner.is_agent_transferable(wf_arena, "pipeline", "step1")
+    assert badk_runner.find_agent_to_run(wf_arena, "pipeline", wf_evs.view_of()) == "pipeline"
+}
+
+test "RunnerConfigBuilder validates required fields, narrows egress policies, and merges budget" {
+    // Missing app_name fails.
+    let missing_app = try {
+        let _ = badk_runner.Runner.builder().build_config()?
+        ""
+    } catch {
+        err => err.code
+    }
+    assert missing_app == "runner.builder.missing_app_name"
+
+    // Valid build merges budget and narrows egress_policy across repeated calls.
+    let arena = build_transfer_arena(true, true)
+    let p1 = badk_core.EgressPolicy.allowlist(["api.github.com:443", "api.openai.com:443"])?
+    let p2 = badk_core.EgressPolicy.allowlist(["api.github.com:443"])?
+    let budget = badk_core.RunBudget.new().max_model_calls(50).max_tool_calls(100)
+    let est = badk_runner.llm_spend_estimate_with_output(5000, 15000)
+
+    let r = badk_runner.Runner.builder()
+        .app_name("ops")
+        .session("alice", "s1")
+        .agent(move arena, "coordinator")
+        .budget(move budget)
+        .egress_policy(move p1)
+        .egress_policy(move p2)
+        .llm_spend_estimate(est)
+        .strict_transfer_policy(true)
+        .compaction(5, 2)
+        .build()?
+
+    assert r.app_name_view() == "ops"
+    assert r.strict_transfer_policy
+    assert r.compaction_interval == .Some(5)
+    assert r.compaction_overlap == 2
+    assert r.llm_spend_estimate == est
+    assert r.run_budget(.None).is_some()
+    match r.run_config.egress_policy {
+        .Some(ep) => {
+            let gh_code = try { let _ = ep.check_url("https://api.github.com/")?; "" } catch { d => d.code().to_owned() }
+            let oa_code = try { let _ = ep.check_url("https://api.openai.com/")?; "" } catch { d => d.code().to_owned() }
+            assert gh_code == ""
+            assert !oa_code.is_empty()
+        }
+        .None => assert false
+    }
+}
+
+test "cancel_durable_runs cancels matching unfinished runs via DurableRunStore seam" {
+    let arena = build_transfer_arena(true, true)
+    let r = badk_runner.Runner.builder().app_name("ops").agent(move arena, "coordinator").build()?
+    let cancelled = provide { MockDurableRuns } {
+        r.cancel_durable_runs("u1", "s-durable")?
+    }
+    assert cancelled == 1
+    let none_cancelled = provide { MockDurableRuns } {
+        r.cancel_durable_runs("u1", "other-sess")?
+    }
+    assert none_cancelled == 0
+}
+
+test "ToolConcurrencyManager and spend helpers round-trip cleanly" {
+    let cfg = badk_runner.tool_concurrency_config(.Some(4), .Fail)
+    cfg = badk_runner.with_per_tool_limit(move cfg, "web_scraper", 2)
+    let mgr = badk_runner.new_tool_concurrency_manager(cfg)
+    assert mgr.has_limits()
+    assert mgr.available_permits("web_scraper") == .Some(2)
+    let p1 = match mgr.try_acquire("web_scraper") {
+        .Some(p) => p
+        .None => {
+            badk_core.ToolConcurrencyManager.release(move mgr)
+            assert false
+            return
+        }
+    }
+    let p2 = match mgr.try_acquire("web_scraper") {
+        .Some(p) => p
+        .None => {
+            badk_core.ConcurrencyPermit.release(move p1)
+            badk_core.ToolConcurrencyManager.release(move mgr)
+            assert false
+            return
+        }
+    }
+    assert mgr.available_permits("web_scraper") == .Some(0)
+    match mgr.try_acquire("web_scraper") {
+        .Some(p3) => {
+            badk_core.ConcurrencyPermit.release(move p3)
+            assert false
+        }
+        .None => ()
+    }
+    badk_core.ConcurrencyPermit.release(move p1)
+    badk_core.ConcurrencyPermit.release(move p2)
+    badk_core.ToolConcurrencyManager.release(move mgr)
+
+    let def_est = badk_runner.default_llm_spend_estimate()
+    let custom_est = badk_runner.llm_spend_estimate_per_call(2500)
+    assert def_est.per_call_micro_usd > 0
+    assert custom_est.per_call_micro_usd == 2500
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_run_config_default_and_estimate() -> u64 {
+    let cfg = badk_runner.RunConfig.default()
+    let est = badk_runner.llm_spend_estimate_per_call(1000)
+    cfg.event_channel_cap + est.per_call_micro_usd
+}
+
+test "zero-alloc budget proof on RunConfig.default and llm_spend_estimate_per_call" {
+    assert zero_alloc_run_config_default_and_estimate() == 1064
+}
+
+test "format_launcher_event renders text, thinking, non-partial tool calls, and skips partial tool calls" {
+    let ev = badk_core.Event.new("e1", 1, "inv-1", "", "agent", badk_core.LlmResponse.empty())
+    ev.llm_response.content = .Some(badk_core.Content {
+        role: .Model
+        parts: [
+            .Text { text: "hello" }
+            .Thinking { thinking: "plan", signature: .None }
+            .FunctionCall { name: "calc", args: badk_core.JsonValue.from_entries(["x"], [badk_core.JsonValue.from_i64(2)]), id: .Some("c1"), thought_signature: .None }
+        ]
+    })
+    let full = badk_runner.format_launcher_event(ev)
+    assert full.contains("hello")
+    assert full.contains("[thinking] plan")
+    assert full.contains("[tool] calc(")
+
+    ev.set_partial(true)
+    let partial_out = badk_runner.format_launcher_event(ev)
+    assert partial_out.contains("hello")
+    assert !partial_out.contains("[tool]")
+}
+
+test "record_run_spend and budget_exceeded_stop_event produce durable metadata and stop event" {
+    let budget = badk_core.RunBudget.new().max_model_calls(1)
+    let tracker = badk_core.BudgetTracker.new(move budget)
+    let ev = badk_core.Event.new("e1", 10, "inv-1", "", "worker", badk_core.LlmResponse.empty())
+    badk_runner.record_run_spend(.Some("run-42"), .Some(tracker), mut ev)
+    match ev.llm_response.provider_metadata {
+        .Some(pm) => assert pm.get_cloned(badk_core.RUN_SPEND_KEY).is_some()
+        .None => assert false
+    }
+
+    let err = badk_core.AdkError.new(.Agent, .ResourceExhausted, "budget.model_calls", "budget exhausted")
+    let stop = badk_runner.budget_exceeded_stop_event("inv-1", "worker", err, 20)
+    match stop {
+        .Some(sev) => {
+            assert sev.author == "worker"
+            assert (sev.event_metadata.get_cloned(badk_core.BUDGET_LIMIT_KEY) ?? "") == "budget.model_calls"
+        }
+        .None => assert false
+    }
+}

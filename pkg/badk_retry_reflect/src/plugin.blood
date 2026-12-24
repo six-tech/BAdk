@@ -1,0 +1,329 @@
+/// Core `RetryReflectPlugin` intercepting tool call failures, tracking per-invocation
+/// and global circuit-breaker state, sleeping via `RetrySleep`, and emitting privacy-safe logs.
+namespace badk_retry_reflect
+
+/// Placeholder logged instead of raw error text when `record_payloads` is `false`.
+pub const PAYLOAD_OMITTED: str = "[omitted: set RetryReflectPluginBuilder::record_payloads to log error text]"
+
+/// Structured log event emitted by `RetryReflectPlugin`.
+@derive(Eq)
+pub struct RetryLogEvent {
+    pub level: str
+    pub event_name: str
+    pub tool_name: str
+    pub error: str
+    pub error_message: str
+    pub attempt: Option<u32>
+    pub max_retries: Option<u32>
+    pub backoff_ms: Option<u64>
+    pub total_attempts: Option<u32>
+    pub threshold: Option<u32>
+}
+
+/// Service seam receiving structured retry-reflect log events.
+pub shareable service RetryLogSink {
+    fn record(event: RetryLogEvent)
+}
+
+/// Default no-op `RetryLogSink` layer.
+pub layer NoopRetryLogSink: RetryLogSink {
+    fn record(_event: RetryLogEvent) {}
+}
+
+/// Service seam performing backoff waits (pure/testable under `caps: []`).
+pub shareable service RetrySleep {
+    fn sleep_ms(ms: u64)
+}
+
+/// Default no-op `RetrySleep` layer for deterministic pure execution and tests.
+pub layer NoopRetrySleep: RetrySleep {
+    fn sleep_ms(_ms: u64) {}
+}
+
+/// Optional detailed outcome context carried from tool execution for classification and logging.
+///
+/// The model-facing tool response typically omits raw error messages; `ToolFailureInfo` lets
+/// `RetryReflectPlugin` classify authorization denials and non-idempotent timeouts on the
+/// full message while quoting only the safe model-facing response in reflection prompts.
+@derive(Eq)
+pub struct ToolFailureInfo {
+    pub error_message: Option<str>
+    pub error: Option<badk_core.AdkError>
+}
+
+/// Creates a `ToolFailureInfo` carrying only a local error message.
+pub fn ToolFailureInfo.with_message(message: view str) -> ToolFailureInfo {
+    ToolFailureInfo { error_message: .Some(message.to_owned()), error: .None }
+}
+
+/// Creates a `ToolFailureInfo` carrying a structured `badk_core.AdkError`.
+pub fn ToolFailureInfo.from_error(move error: badk_core.AdkError) -> ToolFailureInfo {
+    let msg = error.message.clone()
+    ToolFailureInfo { error_message: .Some(msg), error: .Some(error) }
+}
+
+/// Result returned by `RetryReflectPlugin.after_tool_call`.
+@derive(Eq)
+pub enum AfterToolReflectResult {
+    Continue { value: badk_core.JsonValue }
+}
+
+/// Extracts the inner `JsonValue` from `AfterToolReflectResult`.
+pub fn AfterToolReflectResult.into_value(move r: AfterToolReflectResult) -> badk_core.JsonValue {
+    match r {
+        .Continue { value } => value
+    }
+}
+
+/// Stateful Retry & Reflect plugin matching upstream `adk_retry_reflect::RetryReflectPlugin`.
+@derive(Eq)
+pub struct RetryReflectPlugin {
+    priv config: RetryReflectConfig
+    priv tracker: RetryTracker
+    priv global_tracker: GlobalRetryTracker
+}
+
+/// Creates a `RetryReflectPlugin` from a validated `RetryReflectConfig`.
+pub fn RetryReflectPlugin.from_config(move config: RetryReflectConfig) -> RetryReflectPlugin {
+    let cap = config.max_tracked_invocations
+    RetryReflectPlugin {
+        config
+        tracker: RetryTracker.with_capacity(cap)
+        global_tracker: GlobalRetryTracker.new()
+    }
+}
+
+/// Returns the canonical plugin name (`"retry-reflect"`).
+pub fn RetryReflectPlugin.name(_p: RetryReflectPlugin) -> view str {
+    "retry-reflect"
+}
+
+/// Returns the plugin execution priority as `i32`.
+pub fn RetryReflectPlugin.priority(p: RetryReflectPlugin) -> i32 {
+    p.config.priority.to_i32()
+}
+
+/// Returns a borrowed view of the plugin's immutable configuration.
+pub fn RetryReflectPlugin.config(p: RetryReflectPlugin) -> view RetryReflectConfig {
+    p.config
+}
+
+/// Clears per-invocation retry counts across all tracked invocations.
+/// Does NOT reset the global circuit-breaker tracker.
+pub fn RetryReflectPlugin.reset(mut p: RetryReflectPlugin) {
+    p.tracker.reset()
+}
+
+/// Returns the effective retry limit for `tool_name`.
+pub fn RetryReflectPlugin.effective_limit(p: RetryReflectPlugin, tool_name: view str) -> u32 {
+    p.config.limit_for_tool(tool_name)
+}
+
+@overflow(wrap)
+priv fn hash_args_hex(args: badk_core.JsonValue) -> str {
+    let text = args.encode()
+    let h: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i < text.len() {
+        h = h ^ text.byte(i).to_u64()
+        h = h * 1099511628211
+        i += 1
+    }
+    let hex = "0123456789abcdef"
+    let out: str = ""
+    let shift: u64 = 60
+    loop {
+        let nib = (h >> shift) & 15
+        let digit: view str = hex[nib..(nib + 1)]
+        out.push(digit)
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+/// Intercepts a tool call result after execution, injecting a structured reflection
+/// prompt when eligible or passing the result through unchanged.
+pub fn RetryReflectPlugin.after_tool_call(
+    mut p: RetryReflectPlugin,
+    invocation_id: view str,
+    tool_name: view str,
+    effect: badk_core.ToolEffect,
+    args: badk_core.JsonValue,
+    move result: badk_core.JsonValue,
+    outcome_info: Option<ToolFailureInfo>,
+) -> AfterToolReflectResult needs { RetryLogSink, RetrySleep } {
+    // Step 1: A success clears the tool's counts and closes its global circuit breaker.
+    if !is_error_result(result) {
+        p.tracker.reset_tool(invocation_id, tool_name)
+        if p.config.global_tracking {
+            p.global_tracker.record_success(tool_name)
+        }
+        return .Continue { value: result }
+    }
+
+    // Extract response error text and optional full local error message for classification.
+    let error_msg = extract_error_message(result)
+    let local_msg: Option<str> = match outcome_info {
+        .Some(info) => info.error_message.clone()
+        .None => .None
+    }
+    let failure: str = match local_msg {
+        .Some(m) => m
+        .None => error_msg.clone()
+    }
+    let diagnostics: str = match outcome_info {
+        .Some(info) => match info.error {
+            .Some(err) => err.diagnostics_str()
+            .None => "tool error"
+        }
+        .None => "tool error"
+    }
+    let logged_msg: str = if p.config.record_payloads {
+        error_msg.clone()
+    } else {
+        PAYLOAD_OMITTED.clone()
+    }
+
+    // Never suggest retrying authorization/approval refusals.
+    if is_authorization_denial(failure) {
+        RetryLogSink.record(RetryLogEvent {
+            level: "info"
+            event_name: "retry_reflect.skipped_authorization_denial"
+            tool_name: tool_name.to_owned()
+            error: diagnostics
+            error_message: logged_msg
+            attempt: .None
+            max_retries: .None
+            backoff_ms: .None
+            total_attempts: .None
+            threshold: .None
+        })
+        return .Continue { value: result }
+    }
+
+    // Never suggest retrying timed-out non-idempotent tools.
+    if effect == .NonIdempotent && is_timeout(failure) {
+        RetryLogSink.record(RetryLogEvent {
+            level: "warn"
+            event_name: "retry_reflect.skipped_non_idempotent_timeout"
+            tool_name: tool_name.to_owned()
+            error: diagnostics
+            error_message: logged_msg
+            attempt: .None
+            max_retries: .None
+            backoff_ms: .None
+            total_attempts: .None
+            threshold: .None
+        })
+        return .Continue { value: result }
+    }
+
+    // Step 2: Check tool eligibility filter.
+    if !is_tool_eligible(p.config.tool_filter, tool_name) {
+        return .Continue { value: result }
+    }
+
+    // Step 3: Check global circuit breaker (if enabled).
+    if p.config.global_tracking && p.global_tracker.is_circuit_broken(tool_name, p.config.global_failure_threshold) {
+        RetryLogSink.record(RetryLogEvent {
+            level: "warn"
+            event_name: "retry_reflect.circuit_broken"
+            tool_name: tool_name.to_owned()
+            error: diagnostics
+            error_message: logged_msg
+            attempt: .None
+            max_retries: .None
+            backoff_ms: .None
+            total_attempts: .None
+            threshold: .Some(p.config.global_failure_threshold)
+        })
+        return .Continue { value: result }
+    }
+
+    // Step 4: Check per-tool and per-invocation global retry limits.
+    let call_id = hash_args_hex(args)
+    let limit = p.effective_limit(tool_name)
+    let current_count = p.tracker.get(invocation_id, tool_name, call_id)
+    if current_count >= limit {
+        RetryLogSink.record(RetryLogEvent {
+            level: "warn"
+            event_name: "retry_reflect.exhausted"
+            tool_name: tool_name.to_owned()
+            error: diagnostics
+            error_message: logged_msg
+            attempt: .None
+            max_retries: .None
+            backoff_ms: .None
+            total_attempts: .Some(current_count)
+            threshold: .None
+        })
+        return .Continue { value: result }
+    }
+
+    if p.config.global_limit is .Some(gl) {
+        let total = p.tracker.total(invocation_id)
+        if total >= gl {
+            RetryLogSink.record(RetryLogEvent {
+                level: "warn"
+                event_name: "retry_reflect.global_limit_exhausted"
+                tool_name: tool_name.to_owned()
+                error: diagnostics
+                error_message: logged_msg
+                attempt: .None
+                max_retries: .None
+                backoff_ms: .None
+                total_attempts: .Some(total)
+                threshold: .None
+            })
+            return .Continue { value: result }
+        }
+    }
+
+    // Step 5: Increment per-invocation and optional global failure counters.
+    let attempt = p.tracker.increment(invocation_id, tool_name, call_id)
+    if p.config.global_tracking {
+        let _ = p.global_tracker.record_failure(tool_name)
+    }
+
+    // Step 6: Compute backoff and sleep via `RetrySleep` seam.
+    let backoff_ms = compute_backoff_ms(p.config.backoff, attempt, p.config.max_backoff_ms)
+    if backoff_ms > 0 {
+        RetrySleep.sleep_ms(backoff_ms)
+    }
+
+    // Step 7: Render reflection prompt quoting only the model-facing response error text.
+    let args_str = args.encode()
+    let reflection = render_reflection(
+        p.config.template
+        ReflectionContext {
+            tool_name: tool_name.to_owned()
+            args: args_str
+            error: error_msg
+            attempt
+            max_retries: limit
+            guidance: ""
+        }
+    )
+
+    // Step 8: Emit retry log event.
+    RetryLogSink.record(RetryLogEvent {
+        level: "info"
+        event_name: "retry_reflect.retry"
+        tool_name: tool_name.to_owned()
+        error: diagnostics
+        error_message: logged_msg
+        attempt: .Some(attempt)
+        max_retries: .Some(limit)
+        backoff_ms: .Some(backoff_ms)
+        total_attempts: .None
+        threshold: .None
+    })
+
+    // Step 9: Return modified result carrying the reflection prompt.
+    let reflection_val = badk_core.JsonValue.from_entries(
+        ["reflection"]
+        [badk_core.JsonValue.from_str(reflection)]
+    )
+    .Continue { value: reflection_val }
+}

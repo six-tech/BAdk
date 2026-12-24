@@ -1,0 +1,1238 @@
+/// Supervised session loop driving durable managed agent turns (`caps: []`).
+///
+/// Orchestrates `SequenceCounter`, `CheckpointManager`, `ManagedStores`, `GovernanceControl`,
+/// `ManagedToolPolicyService`, `SharedActionLedger`, `ManagedBuiltinExecutor`,
+/// `ManagedMcpExecutor`, and `ManagedProviderTransport` cleanly with zero `unsafe`.
+namespace badk_managed
+
+/// Maximum runs claimed in a single drain pass.
+priv const MAX_CLAIMS_PER_DRAIN: u64 = 64
+
+/// Swappable tool policy service seam evaluated before every managed tool call.
+pub shareable service ManagedToolPolicyService default ManagedToolPolicyService.AllowAll {
+    fn evaluate(request: badk_core.ToolPolicyRequest) -> badk_core.PolicyDecision
+}
+
+/// Default permissive tool policy layer returning `PolicyDecision.Allow`.
+pub layer ManagedToolPolicyService.AllowAll: ManagedToolPolicyService {
+    fn evaluate(request: badk_core.ToolPolicyRequest) -> badk_core.PolicyDecision {
+        let _ = request
+        .Allow
+    }
+}
+
+/// Swappable MCP tool execution seam keeping `session_loop` pure (`caps: []`).
+pub shareable service ManagedMcpExecutor default ManagedMcpExecutor.Simulated {
+    fn call_tool(server_name: str, tool_name: str, input: badk_core.JsonValue) -> badk_core.JsonValue fails { badk_core.AdkError }
+}
+
+/// Default simulated MCP executor returning a deterministic JSON acknowledgement.
+pub layer ManagedMcpExecutor.Simulated: ManagedMcpExecutor {
+    fn call_tool(server_name: str, tool_name: str, input: badk_core.JsonValue) -> badk_core.JsonValue fails { badk_core.AdkError } {
+        badk_core.JsonValue.from_entries(
+            ["server", "tool", "status", "input"],
+            [
+                badk_core.JsonValue.from_str(server_name),
+                badk_core.JsonValue.from_str(tool_name),
+                badk_core.JsonValue.from_str("ok"),
+                input.clone(),
+            ],
+        )
+    }
+}
+
+/// Internal answer payload from client to session loop.
+priv enum ClientAnswerPayload {
+    Result { response: badk_core.JsonValue }
+    Decision { approval: badk_core.ToolApproval }
+}
+
+/// Converts custom tool result `ContentBlock`s into a function response JSON value.
+/// Text-only blocks become `{"result": "<joined>"}`; multimodal blocks preserve `{"content": [...]}`.
+pub fn custom_tool_response_value(content: Vec<ContentBlock>) -> badk_core.JsonValue {
+    let all_text = true
+    let texts: Vec<str> = []
+    for block in content {
+        match block {
+            .Text { text } => texts.push(text.clone())
+            _ => { all_text = false }
+        }
+    }
+    if all_text {
+        badk_core.JsonValue.from_entries(
+            ["result"],
+            [badk_core.JsonValue.from_str(std.text.join(texts, "\n"))],
+        )
+    } else {
+        badk_core.JsonValue.from_entries(
+            ["content"],
+            [content_blocks_to_json(content)],
+        )
+    }
+}
+
+/// Converts managed `ContentBlock`s into a `badk_core.Content` with `Role.User`.
+pub fn build_user_content(blocks: Vec<ContentBlock>) -> badk_core.Content {
+    let parts: Vec<badk_core.Part> = []
+    for block in blocks {
+        match block {
+            .Text { text } => parts.push(.Text { text: text.clone() })
+            .Image { source } => {
+                if source.get_cloned("url") is .Some(uv) {
+                    if uv.as_str() is .Some(url) {
+                        let mt = match source.get_cloned("media_type") {
+                            .Some(mv) => mv.as_str() ?? "image/png"
+                            .None => "image/png"
+                        }
+                        parts.push(.FileData { mime_type: mt, file_uri: url, annotations: .None })
+                    }
+                }
+            }
+            .File { file_id } => {
+                parts.push(.FileData {
+                    mime_type: "application/octet-stream"
+                    file_uri: file_id.clone()
+                    annotations: .None
+                })
+            }
+        }
+    }
+    badk_core.Content { role: .User, parts }
+}
+
+/// Extracts `Vec<ContentBlock>` from a durable run input `{"kind": "message", "content": [...]}`.
+priv fn message_content_from_input(input: badk_core.JsonValue) -> Option<Vec<ContentBlock>> {
+    let .Some(kv) = input.get_cloned("kind") else { return .None }
+    if (kv.as_str() ?? "") != "message" { return .None }
+    let .Some(cv) = input.get_cloned("content") else { return .None }
+    let parsed: Result<Vec<ContentBlock>, RuntimeError> = try content_blocks_from_json(cv)
+    match parsed {
+        .Ok(blocks) => .Some(blocks)
+        .Err(_) => .None
+    }
+}
+
+/// Supervised per-session execution engine.
+///
+/// Drives turns under durable runs, enforces `GovernanceControl`, `ManagedToolPolicyService`,
+/// `SharedActionLedger`, custom tool parking, confirmation holding, approval service routing,
+/// checkpoint flush-before-broadcast, pause/resume, and interrupt handling.
+pub linear struct SessionLoop {
+    pub session_id: str
+    priv owner_app: str
+    priv owner_user: str
+    priv agent: BuiltManagedAgent
+    priv conversations: SharedConversationStore
+    priv stores: ManagedStores
+    priv durable: DurableConfig
+    priv governance: SharedGovernanceControl
+    priv action_ledger: Option<SharedActionLedger>
+    priv seq: SequenceCounter
+    pub checkpoint: CheckpointManager
+    pub broadcaster: EventBroadcaster
+    pub usage_tracker: SessionUsageTracker
+    priv status_val: SessionStatus
+    priv paused: bool
+    priv cancelled: bool
+    priv queued_while_paused: Vec<UserEvent>
+    priv custom_tools: Option<Set<str>>
+    priv invocation_seq: u64
+    priv event_id_seq: u64
+}
+
+/// Creates a new `SessionLoop` for `session_id`.
+pub fn SessionLoop.new(
+    session_id: view str,
+    move agent: BuiltManagedAgent,
+    move conversations: SharedConversationStore,
+    move stores: ManagedStores,
+    move durable: DurableConfig,
+    move governance: SharedGovernanceControl,
+    move checkpoint: CheckpointManager,
+    initial_status: SessionStatus,
+) -> SessionLoop {
+    let initial_seq = checkpoint.run_state().seq
+    SessionLoop {
+        session_id: session_id.to_owned()
+        owner_app: "managed"
+        owner_user: "managed_user"
+        agent
+        conversations
+        stores
+        durable
+        governance
+        action_ledger: .None
+        seq: SequenceCounter.new(initial_seq)
+        checkpoint
+        broadcaster: EventBroadcaster.new()
+        usage_tracker: SessionUsageTracker.new()
+        status_val: initial_status
+        paused: initial_status == .Paused
+        cancelled: false
+        queued_while_paused: []
+        custom_tools: .None
+        invocation_seq: 0
+        event_id_seq: 0
+    }
+}
+
+/// Configures the owner identity (`app_name`, `user_id`) for this session loop.
+pub fn SessionLoop.with_owner(move me: SessionLoop, app_name: view str, user_id: view str) -> SessionLoop {
+    me.owner_app = app_name.to_owned()
+    me.owner_user = user_id.to_owned()
+    me
+}
+
+/// Configures explicit client-executed custom tool names.
+pub fn SessionLoop.with_custom_tools(move me: SessionLoop, move names: Set<str>) -> SessionLoop {
+    me.custom_tools = .Some(names)
+    me
+}
+
+/// Attaches a `SharedActionLedger` to record non-idempotent tool calls.
+pub fn SessionLoop.with_action_ledger(move me: SessionLoop, move ledger: SharedActionLedger) -> SessionLoop {
+    let SessionLoop {
+        session_id, owner_app, owner_user, agent, conversations, stores, durable, governance,
+        action_ledger: old_ledger, seq, checkpoint, broadcaster, usage_tracker, status_val,
+        paused, cancelled, queued_while_paused, custom_tools, invocation_seq, event_id_seq
+    } = me
+    match old_ledger {
+        .Some(old) => old.release()
+        .None => ()
+    }
+    SessionLoop {
+        session_id, owner_app, owner_user, agent, conversations, stores, durable, governance,
+        action_ledger: .Some(ledger), seq, checkpoint, broadcaster, usage_tracker, status_val,
+        paused, cancelled, queued_while_paused, custom_tools, invocation_seq, event_id_seq
+    }
+}
+
+/// Returns the current `SessionStatus`.
+pub fn SessionLoop.status(me: SessionLoop) -> SessionStatus {
+    me.status_val
+}
+
+/// Sets the session status (e.g. `Archived`).
+pub fn SessionLoop.set_status(mut me: SessionLoop, status: SessionStatus) {
+    me.status_val = status
+}
+
+/// Returns `true` if the session has been cancelled/interrupted.
+pub fn SessionLoop.is_cancelled(me: SessionLoop) -> bool {
+    me.cancelled
+}
+
+/// Returns `true` if the session is currently paused.
+pub fn SessionLoop.is_paused(me: SessionLoop) -> bool {
+    me.paused
+}
+
+/// Pauses event execution until `resume` is called.
+pub fn SessionLoop.pause(mut me: SessionLoop) {
+    me.paused = true
+    me.status_val = .Paused
+}
+
+/// Classifies a tool call by name into `Builtin`, `Mcp`, or `Custom`.
+pub fn SessionLoop.classify_tool(me: SessionLoop, name: view str) -> ToolKind {
+    if me.custom_tools is .Some(custom) {
+        if custom.contains(name.to_owned()) {
+            return .Custom
+        }
+        if name.starts_with("mcp_") || name.contains("::") {
+            return .Mcp
+        }
+        let is_builtin = name == "bash" || name == "filesystem" || name == "web_search"
+            || name == "web_fetch" || name == "code_execution"
+        if !is_builtin && !me.agent.mcp_servers.is_empty() {
+            return .Mcp
+        }
+        return .Builtin
+    }
+    if name == "bash" || name == "filesystem" || name == "web_search"
+        || name == "web_fetch" || name == "code_execution"
+    {
+        return .Builtin
+    }
+    if name.starts_with("mcp_") || name.contains("::") {
+        return .Mcp
+    }
+    if !me.agent.mcp_servers.is_empty() {
+        return .Mcp
+    }
+    .Custom
+}
+
+/// Emits a session event: checkpoints and flushes to `stores.state` BEFORE broadcasting.
+priv fn SessionLoop.emit_event(mut me: SessionLoop, move event: SessionEvent) {
+    let pending_ids: Vec<str> = []
+    for p in me.checkpoint.pending() {
+        pending_ids.push(p.id.clone())
+    }
+    let rs = RunState {
+        seq: me.seq.current()
+        pending_tool_ids: pending_ids
+        status: me.status_val
+    }
+    me.checkpoint.checkpoint(event.clone(), move rs)
+    me.checkpoint.flush()
+    me.broadcaster.send(event)
+}
+
+/// Emits an `error` session event.
+priv fn SessionLoop.emit_error(mut me: SessionLoop, code: view str, message: view str) {
+    let ev: SessionEvent = .Error {
+        code: code.to_owned()
+        message: message.to_owned()
+        seq: me.seq.next()
+    }
+    me.emit_event(move ev)
+}
+
+/// Emits a `status.idle` session event and transitions status to `Idle` (unless `Archived`).
+priv fn SessionLoop.emit_idle(mut me: SessionLoop, move stop_reason: Option<StopReason>, move usage: Option<UsageReport>) {
+    if me.status_val != .Archived {
+        me.status_val = .Idle
+    }
+    let ev: SessionEvent = .StatusIdle {
+        seq: me.seq.next()
+        stop_reason
+        usage
+    }
+    me.emit_event(move ev)
+}
+
+/// Reloads state from `stores.state` if another runtime instance advanced the session's sequence.
+pub fn SessionLoop.refresh_from_store(mut me: SessionLoop) {
+    if me.stores.state.load(me.session_id) is .Some(stored) {
+        if stored.run_state.seq > me.checkpoint.run_state().seq {
+            me.seq.set(stored.run_state.seq)
+            me.status_val = stored.run_state.status
+            me.checkpoint.replace(move stored)
+        }
+    }
+}
+
+/// Computes the expiry timestamp (Unix ms) for a pending action created now.
+priv fn SessionLoop.compute_expiry_ms(me: SessionLoop) -> Option<i64> {
+    match me.durable.pending_expiry_ms {
+        .Some(exp_ms) => .Some(me.stores.now_ms() + exp_ms)
+        .None => .None
+    }
+}
+
+/// Handles an interrupt: cancels any active durable run, clears pending actions, and emits `status.idle`.
+pub fn SessionLoop.interrupt(mut me: SessionLoop) {
+    me.cancelled = true
+    let run_id = me.checkpoint.durable_run_id()
+    me.checkpoint.set_pending([], .None)
+    me.checkpoint.flush()
+    if run_id is .Some(rid) {
+        let _ = try { me.stores.runs.request_cancel(rid)?; true } catch { badk_core.AdkError { .. } => false }
+    }
+    me.emit_idle(.Some(.EndTurn), .None)
+}
+
+/// Resumes a paused session, draining any events queued while paused.
+pub fn SessionLoop.resume(
+    mut me: SessionLoop,
+) -> () needs { ManagedProviderTransport, ManagedBuiltinExecutor, ManagedToolPolicyService, ManagedMcpExecutor } {
+    me.paused = false
+    me.status_val = .Running
+    let queued = std.mem.replace(mut me.queued_while_paused, [])
+    for ev in queued {
+        me.handle_event(ev.clone())
+    }
+    me.poll()
+}
+
+/// Dispatches a `UserEvent` into the session loop.
+pub fn SessionLoop.handle_event(
+    mut me: SessionLoop,
+    move event: UserEvent,
+) -> () needs { ManagedProviderTransport, ManagedBuiltinExecutor, ManagedToolPolicyService, ManagedMcpExecutor } {
+    if me.cancelled {
+        return
+    }
+    if event is .Interrupt {
+        me.interrupt()
+        return
+    }
+    if me.paused {
+        me.queued_while_paused.push(move event)
+        return
+    }
+    match event {
+        .Message { content } => me.on_message(move content)
+        .CustomToolResult { custom_tool_use_id, content } => {
+            let response = custom_tool_response_value(content)
+            me.on_answer(custom_tool_use_id, .CustomTool, .Result { response })
+        }
+        .ToolConfirmation { tool_use_id, result, deny_message } => {
+            let approval = match result {
+                .Allow => badk_core.ToolApproval.approve()
+                .Deny => badk_core.ToolApproval.deny().with_message(deny_message ?? "denied by the user")
+            }
+            me.on_answer(tool_use_id, .Confirmation, .Decision { approval })
+        }
+        .ToolResult { .. } => ()
+        .DefineOutcome { .. } => ()
+        .Interrupt => me.interrupt()
+    }
+}
+
+/// Polls the durable run queue for woken or expired runs and releases runs finished by other replicas.
+pub fn SessionLoop.poll(
+    mut me: SessionLoop,
+) -> () needs { ManagedProviderTransport, ManagedBuiltinExecutor, ManagedToolPolicyService, ManagedMcpExecutor } {
+    if me.cancelled || me.paused {
+        return
+    }
+    me.drain()
+    if me.checkpoint.durable_run_id() is .Some(run_id) {
+        let finished = match me.stores.runs.get(run_id) {
+            .Some(rec) => rec.state.is_terminal()
+            .None => true
+        }
+        if finished {
+            me.refresh_from_store()
+            if me.checkpoint.durable_run_id() == .Some(run_id) {
+                me.checkpoint.set_pending([], .None)
+                me.checkpoint.flush()
+            }
+        }
+    }
+}
+
+priv fn SessionLoop.on_message(
+    mut me: SessionLoop,
+    move content: Vec<ContentBlock>,
+) -> () needs { ManagedProviderTransport, ManagedBuiltinExecutor, ManagedToolPolicyService, ManagedMcpExecutor } {
+    let pending = me.checkpoint.pending()
+    if !pending.is_empty() {
+        me.emit_error("requires_action", "the session waits on the client; send custom_tool_result or tool_confirmation first")
+        return
+    }
+    let input = badk_core.JsonValue.from_entries(
+        ["kind", "content"],
+        [badk_core.JsonValue.from_str("message"), content_blocks_to_json(content)],
+    )
+    let target = badk_core.RunTarget.new(me.owner_app, me.owner_user, me.agent.name)
+    let new_run = badk_core.NewRun.new(me.durable.queue(me.session_id), move target, move input)
+        .with_session_id(me.session_id)
+        .with_concurrency_key(me.session_id, .Enqueue)
+    let enq_ok = try {
+        let _ = me.stores.runs.enqueue(new_run)?
+        true
+    } catch {
+        badk_core.AdkError { message, .. } => {
+            me.emit_error("durable_store", "could not queue the turn: ${message}")
+            false
+        }
+    }
+    if enq_ok {
+        me.drain()
+    }
+}
+
+priv fn SessionLoop.on_answer(
+    mut me: SessionLoop,
+    id: view str,
+    kind: PendingKind,
+    move answer: ClientAnswerPayload,
+) -> () needs { ManagedProviderTransport, ManagedBuiltinExecutor, ManagedToolPolicyService, ManagedMcpExecutor } {
+    me.refresh_from_store()
+    let found: Option<StoredPendingAction> = .None
+    for a in me.checkpoint.pending() {
+        if a.id == id && a.kind == kind {
+            found = .Some(a.clone())
+            break
+        }
+    }
+    let .Some(action) = found else {
+        me.emit_error("unknown_tool_use", "the session is not waiting on '${id}'")
+        return
+    }
+    if kind == .Confirmation && me.stores.approval_service.is_some() {
+        me.emit_error("approval_service", "'${id}' is decided through the runtime's approval service")
+        return
+    }
+    let approval = match answer {
+        .Result { response } => badk_core.ToolApproval.approve().with_message(response.encode())
+        .Decision { approval } => approval
+    }
+    let scope = decision_scope(me.owner_app, me.owner_user, me.session_id)
+    me.stores.decisions.decide(scope, action.decision_key, approval)
+    if me.checkpoint.durable_run_id() is .Some(run_id) {
+        let _ = try { me.stores.runs.wake(run_id)?; true } catch { badk_core.AdkError { .. } => false }
+    }
+    me.drain()
+}
+
+priv fn SessionLoop.drain(
+    mut me: SessionLoop,
+) -> () needs { ManagedProviderTransport, ManagedBuiltinExecutor, ManagedToolPolicyService, ManagedMcpExecutor } {
+    let queue = me.durable.queue(me.session_id)
+    let ttl_ms = if me.durable.lease_ttl_ms > 0 { me.durable.lease_ttl_ms.to_u64() } else { 30000u64 }
+    let iter: u64 = 0
+    while iter < MAX_CLAIMS_PER_DRAIN {
+        if me.cancelled {
+            return
+        }
+        let claimed: Option<badk_core.ClaimedRun> = try {
+            me.stores.runs.claim(queue, me.durable.worker_id, ttl_ms)?
+        } catch {
+            badk_core.AdkError { message, .. } => {
+                me.emit_error("durable_store", "could not claim the session's run: ${message}")
+                return
+            }
+        }
+        match claimed {
+            .Some(c) => me.execute_claimed(c)
+            .None => return
+        }
+        iter += 1
+    }
+}
+
+priv fn SessionLoop.execute_claimed(
+    mut me: SessionLoop,
+    claimed: badk_core.ClaimedRun,
+) -> () needs { ManagedProviderTransport, ManagedBuiltinExecutor, ManagedToolPolicyService, ManagedMcpExecutor } {
+    me.refresh_from_store()
+    let pending = me.checkpoint.pending()
+    me.checkpoint.set_pending(move pending, .Some(claimed.record.run_id.clone()))
+    match claimed.record.checkpoint {
+        .Some(.AwaitingApproval { .. }) => me.resume_parked(claimed)
+        _ => match message_content_from_input(claimed.record.input) {
+            .Some(blocks) => {
+                let user_content = build_user_content(blocks)
+                me.run_turn(claimed, .Some(user_content), [])
+            }
+            .None => {
+                let _ = try {
+                    let _ = me.stores.runs.finish(
+                        claimed.record.run_id,
+                        claimed.epoch,
+                        .Failed { error: "run input is not a managed turn", retryable: false, backoff_ms: .None },
+                    )?
+                    true
+                } catch { badk_core.AdkError { .. } => false }
+            }
+        }
+    }
+}
+
+/// Checks whether a live decision exists in either `approval_service` or `decisions`.
+priv fn SessionLoop.has_live_decision(me: SessionLoop, scope: badk_core.ApprovalScope, key: view str, now_ms: i64) -> bool {
+    if me.stores.approval_service is .Some(svc) {
+        if svc.has_decision(scope, key, now_ms) {
+            return true
+        }
+    }
+    me.stores.decisions.has_decision(scope, key, now_ms)
+}
+
+/// Takes a live approval decision from `approval_service` (if present) or `decisions`.
+priv fn SessionLoop.take_live_approval(me: SessionLoop, scope: badk_core.ApprovalScope, key: view str, now_ms: i64) -> Option<badk_core.ToolApproval> {
+    if me.stores.approval_service is .Some(svc) {
+        if svc.take_approval(scope, key, now_ms) is .Some(ap) {
+            return .Some(ap)
+        }
+    }
+    me.stores.decisions.take_approval(scope, key, now_ms)
+}
+
+priv fn SessionLoop.resume_parked(
+    mut me: SessionLoop,
+    claimed: badk_core.ClaimedRun,
+) -> () needs { ManagedProviderTransport, ManagedBuiltinExecutor, ManagedToolPolicyService, ManagedMcpExecutor } {
+    let scope = decision_scope(me.owner_app, me.owner_user, me.session_id)
+    let now_ms = me.stores.now_ms()
+    let pending = me.checkpoint.pending()
+    let still_waiting_exp: Vec<Option<i64>> = []
+    let confirmed_actions: Vec<(StoredPendingAction, badk_core.ToolApproval)> = []
+
+    let i: u64 = 0
+    while i < pending.len() {
+        let expired = match pending[i].expires_at_ms {
+            .Some(exp) => exp <= now_ms
+            .None => false
+        }
+        match pending[i].kind {
+            .CustomTool => {
+                if pending[i].resolution.is_none() {
+                    match me.stores.decisions.take_approval(scope, pending[i].decision_key, now_ms) {
+                        .Some(ap) => {
+                            let parsed = match ap.message {
+                                .Some(msg) => try { badk_core.JsonValue.parse(msg)? } catch { std.json.Bad { .. } => badk_core.JsonValue.null() }
+                                .None => badk_core.JsonValue.null()
+                            }
+                            pending[i].resolution = .Some(parsed)
+                        }
+                        .None => {
+                            if expired {
+                                pending[i].resolution = .Some(badk_core.JsonValue.from_entries(
+                                    ["error", "status"],
+                                    [
+                                        badk_core.JsonValue.from_str("the client did not return a result for custom tool '${pending[i].tool_name}' before it expired"),
+                                        badk_core.JsonValue.from_str("expired"),
+                                    ],
+                                ))
+                            } else {
+                                still_waiting_exp.push(pending[i].expires_at_ms)
+                            }
+                        }
+                    }
+                }
+            }
+            .Confirmation => {
+                if me.has_live_decision(scope, pending[i].decision_key, now_ms) {
+                    if me.take_live_approval(scope, pending[i].decision_key, now_ms) is .Some(ap) {
+                        confirmed_actions.push((pending[i].clone(), ap))
+                    }
+                } else if expired {
+                    let denial = badk_core.ToolApproval.deny().with_message(
+                        "the confirmation for '${pending[i].tool_name}' expired before the client decided"
+                    )
+                    confirmed_actions.push((pending[i].clone(), denial))
+                } else {
+                    still_waiting_exp.push(pending[i].expires_at_ms)
+                }
+            }
+        }
+        i += 1
+    }
+
+    let run_id = claimed.record.run_id.clone()
+    me.checkpoint.set_pending(pending.clone(), .Some(run_id.clone()))
+    me.checkpoint.flush()
+
+    if !still_waiting_exp.is_empty() {
+        let min_exp: Option<badk_core.UtcTimestamp> = .None
+        for maybe_ts in still_waiting_exp {
+            if maybe_ts is .Some(ms) {
+                let ts = badk_core.UtcTimestamp { millis: ms }
+                min_exp = match min_exp {
+                    .Some(prev) => if ms < prev.millis { .Some(ts) } else { .Some(prev) }
+                    .None => .Some(ts)
+                }
+            }
+        }
+        let _ = try { me.stores.runs.wait(run_id, claimed.epoch, min_exp)?; true } catch { badk_core.AdkError { .. } => false }
+        return
+    }
+
+    // Append custom tool results to conversation (superseding pending responses).
+    let custom_parts: Vec<badk_core.Part> = []
+    for a in pending {
+        if a.kind == .CustomTool {
+            if a.resolution is .Some(res) {
+                custom_parts.push(.FunctionResponse {
+                    function_response: badk_core.FunctionResponseData.new(a.tool_name, res.clone())
+                    id: a.function_call_id.clone()
+                    annotations: .None
+                })
+            }
+        }
+    }
+    if !custom_parts.is_empty() {
+        me.append_conv_event("user", "managed-result", .Some(badk_core.Content { role: .User, parts: custom_parts }))
+    }
+
+    me.checkpoint.set_pending([], .Some(run_id))
+    me.checkpoint.flush()
+
+    me.run_turn(claimed, .None, move confirmed_actions)
+}
+
+priv fn SessionLoop.append_conv_event(
+    mut me: SessionLoop,
+    author: view str,
+    invocation_id: view str,
+    move content: Option<badk_core.Content>,
+) {
+    me.event_id_seq += 1
+    let ev = ConversationEvent {
+        id: "ev-${me.event_id_seq}"
+        invocation_id: invocation_id.to_owned()
+        author: author.to_owned()
+        content
+        state_delta: Map.new()
+    }
+    let res: Result<(), RuntimeError> = try me.conversations.append_event(me.owner_app, me.owner_user, me.session_id, ev)
+    match res {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+/// Builds the conversation history sent to the LLM, superseding any confirmation-pending
+/// function response when a real response for the same call ID exists later in history.
+priv fn SessionLoop.build_llm_contents(me: SessionLoop) -> Vec<badk_core.Content> {
+    let .Some(sess) = me.conversations.get(me.owner_app, me.owner_user, me.session_id) else {
+        return []
+    }
+    let resolved_ids: Set<str> = Set.new()
+    for ev in sess.events {
+        if ev.content is .Some(c) {
+            for p in c.parts {
+                match p {
+                    .FunctionResponse { function_response, id: .Some(cid), .. } => {
+                        if !is_confirmation_pending_value(function_response.response) {
+                            let _ = resolved_ids.insert(cid.clone())
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    let out: Vec<badk_core.Content> = []
+    for ev in sess.events {
+        if ev.content is .Some(c) {
+            let kept: Vec<badk_core.Part> = []
+            for p in c.parts {
+                let drop_part = match p {
+                    .FunctionResponse { function_response, id: .Some(cid), .. } => {
+                        is_confirmation_pending_value(function_response.response) && resolved_ids.contains(cid.clone())
+                    }
+                    _ => false
+                }
+                if !drop_part {
+                    kept.push(p.clone())
+                }
+            }
+            if !kept.is_empty() {
+                out.push(badk_core.Content { role: c.role, parts: kept })
+            }
+        }
+    }
+    out
+}
+
+/// Runs a single turn (which may loop across built-in/MCP tool calls until the model finishes or parks).
+priv fn SessionLoop.run_turn(
+    mut me: SessionLoop,
+    claimed: badk_core.ClaimedRun,
+    move user_content: Option<badk_core.Content>,
+    move confirmed_actions: Vec<(StoredPendingAction, badk_core.ToolApproval)>,
+) -> () needs { ManagedProviderTransport, ManagedBuiltinExecutor, ManagedToolPolicyService, ManagedMcpExecutor } {
+    me.status_val = .Running
+    me.emit_event(.StatusRunning { seq: me.seq.next() })
+
+    let run_id = claimed.record.run_id.clone()
+    let epoch = claimed.epoch
+    me.invocation_seq += 1
+    let invocation_id = "inv-${me.invocation_seq}"
+
+    let _ = try {
+        me.stores.runs.set_checkpoint(
+            run_id,
+            epoch,
+            .Session { session_id: me.session_id.clone(), invocation_id: .Some(invocation_id.clone()) },
+        )?
+        true
+    } catch { badk_core.AdkError { .. } => false }
+
+    if user_content is .Some(uc) {
+        me.append_conv_event("user", invocation_id, .Some(uc))
+    }
+
+    let turn_usage = UsageReport.default()
+    let pending_to_park: Vec<StoredPendingAction> = []
+
+    // First, execute any held confirmation actions that were just decided!
+    if !confirmed_actions.is_empty() {
+        let resp_parts: Vec<badk_core.Part> = []
+        for item in confirmed_actions {
+            let (action, approval) = item
+            // Check governance freeze before executing approved tool.
+            let freeze_err: Option<str> = try {
+                me.governance.check()?
+                .None
+            } catch {
+                badk_core.AdkError { message, .. } => .Some(message)
+            }
+            if freeze_err is .Some(fmsg) {
+                me.emit_error(badk_core.GOVERNANCE_FROZEN_CODE, fmsg)
+                me.finish_run(claimed, .Failed { error: fmsg, retryable: false, backoff_ms: .None })
+                me.emit_idle(.Some(.EndTurn), .None)
+                return
+            }
+
+            if approval.decision == .Deny {
+                let reason = approval.message ?? "denied by the user"
+                let denied_val = badk_core.JsonValue.from_entries(
+                    ["error", "denied"],
+                    [badk_core.JsonValue.from_str(reason), badk_core.JsonValue.from_bool(true)],
+                )
+                resp_parts.push(.FunctionResponse {
+                    function_response: badk_core.FunctionResponseData.new(action.tool_name, move denied_val)
+                    id: action.function_call_id.clone()
+                    annotations: .None
+                })
+            } else {
+                let effective_args = match approval.edited_args {
+                    .Some(ea) => ea.clone()
+                    .None => action.input.clone()
+                }
+                let kind = me.classify_tool(action.tool_name)
+                if kind == .Custom {
+                    // Approved custom tool now parks awaiting client result!
+                    let (pending_resp, _) = match me.agent.find_custom(action.tool_name) {
+                        .Some(ct) => ct.execute()
+                        .None => ManagedCustomTool.new(action.tool_name, "", badk_core.JsonValue.empty_object()).execute()
+                    }
+                    resp_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(action.tool_name, move pending_resp)
+                        id: action.function_call_id.clone()
+                        annotations: .None
+                    })
+                    let ctu_id = action.function_call_id.clone() ?? action.id.clone()
+                    me.emit_event(map_runner_output(
+                        .CustomToolCall { custom_tool_use_id: ctu_id.clone(), name: action.tool_name.clone(), input: effective_args.clone() },
+                        me.seq.next(),
+                    ))
+                    pending_to_park.push(StoredPendingAction {
+                        id: ctu_id.clone()
+                        kind: .CustomTool
+                        tool_name: action.tool_name.clone()
+                        function_call_id: action.function_call_id.clone()
+                        decision_key: custom_result_key(ctu_id)
+                        input: effective_args
+                        expires_at_ms: me.compute_expiry_ms()
+                        resolution: .None
+                    })
+                } else {
+                    let result_val = me.execute_server_tool(kind, action.tool_name, effective_args, action.function_call_id.clone() ?? action.id.clone())
+                    resp_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(action.tool_name, move result_val)
+                        id: action.function_call_id.clone()
+                        annotations: .None
+                    })
+                }
+            }
+        }
+        if !resp_parts.is_empty() {
+            me.append_conv_event("user", invocation_id, .Some(badk_core.Content { role: .User, parts: resp_parts }))
+        }
+        if !pending_to_park.is_empty() {
+            me.park_turn(claimed, invocation_id, move pending_to_park, move turn_usage)
+            return
+        }
+    }
+
+    // Main agentic model-tool loop (capped to avoid infinite cycles).
+    let step: u64 = 0
+    while step < 32 {
+        step += 1
+        if me.cancelled {
+            me.finish_run(claimed, .Cancelled)
+            me.emit_idle(.Some(.EndTurn), .None)
+            return
+        }
+
+        // Check governance freeze BEFORE calling the model.
+        let freeze_before_model: Option<str> = try {
+            me.governance.check()?
+            .None
+        } catch {
+            badk_core.AdkError { message, .. } => .Some(message)
+        }
+        if freeze_before_model is .Some(fmsg) {
+            me.emit_error(badk_core.GOVERNANCE_FROZEN_CODE, fmsg)
+            me.finish_run(claimed, .Failed { error: fmsg, retryable: false, backoff_ms: .None })
+            me.emit_idle(.Some(.EndTurn), .None)
+            return
+        }
+
+        let req = badk_core.LlmRequest.new(me.agent.model.model_name, me.build_llm_contents())
+        req.agent_instruction = me.agent.system_instruction.clone()
+
+        let llm_resp_res: Result<badk_core.LlmResponse, badk_core.AdkError> = try {
+            ManagedProviderTransport.generate(me.agent.model, req)?
+        }
+        let llm_resp = match llm_resp_res {
+            .Ok(r) => r
+            .Err(err) => {
+                me.emit_error("runner_error", err.message)
+                me.finish_run(claimed, .Failed { error: err.message, retryable: false, backoff_ms: .None })
+                me.emit_idle(.Some(.EndTurn), .None)
+                return
+            }
+        }
+
+        if llm_resp.usage_metadata is .Some(um) {
+            turn_usage.accumulate(UsageReport.from_usage_metadata(um))
+        }
+
+        let .Some(content) = llm_resp.content else {
+            break
+        }
+
+        // Persist model response to conversation history under agent's name!
+        me.append_conv_event(me.agent.name, invocation_id, .Some(content.clone()))
+
+        // Coalesce adjacent text parts and collect tool calls in order.
+        let text_acc: str = ""
+        let tool_calls: Vec<(str, str, badk_core.JsonValue)> = []
+        for part in content.parts {
+            match part {
+                .Text { text } => {
+                    text_acc.push(text)
+                }
+                .FunctionCall { name, args, id, .. } => {
+                    if !text_acc.is_empty() {
+                        me.emit_event(map_runner_output(.TextContent { text: text_acc.clone() }, me.seq.next()))
+                        text_acc = ""
+                    }
+                    let cid = match id {
+                        .Some(explicit) => explicit.clone()
+                        .None => {
+                            me.event_id_seq += 1
+                            "tu_${me.event_id_seq}"
+                        }
+                    }
+                    tool_calls.push((cid, name.clone(), args.clone()))
+                }
+                _ => ()
+            }
+        }
+        if !text_acc.is_empty() {
+            me.emit_event(map_runner_output(.TextContent { text: text_acc }, me.seq.next()))
+        }
+
+        if tool_calls.is_empty() {
+            let stop_reason: StopReason = match llm_resp.finish_reason {
+                .Some(.MaxTokens) => .MaxTokens
+                _ => .EndTurn
+            }
+            let result = badk_core.JsonValue.from_entries(
+                ["sessionId", "invocationId"],
+                [badk_core.JsonValue.from_str(me.session_id), badk_core.JsonValue.from_str(invocation_id)],
+            )
+            me.finish_run(claimed, .Completed { result })
+            let out_usage: Option<UsageReport> = if turn_usage.is_empty() {
+                .None
+            } else {
+                me.usage_tracker.record_turn(turn_usage)
+                .Some(move turn_usage)
+            }
+            me.emit_idle(.Some(stop_reason), move out_usage)
+            return
+        }
+
+        // Process each tool call.
+        let response_parts: Vec<badk_core.Part> = []
+        for tc in tool_calls {
+            let (call_id, tool_name, args) = tc
+
+            // Check governance freeze BEFORE executing any tool call.
+            let freeze_before_tool: Option<str> = try {
+                me.governance.check()?
+                .None
+            } catch {
+                badk_core.AdkError { message, .. } => .Some(message)
+            }
+            if freeze_before_tool is .Some(fmsg) {
+                me.emit_error(badk_core.GOVERNANCE_FROZEN_CODE, fmsg)
+                me.finish_run(claimed, .Failed { error: fmsg, retryable: false, backoff_ms: .None })
+                me.emit_idle(.Some(.EndTurn), .None)
+                return
+            }
+
+            // Evaluate operator ToolPolicy.
+            let pol_req = badk_core.ToolPolicyRequest.new(tool_name, args.clone())
+                .with_agent_name(me.agent.name)
+            let decision = ManagedToolPolicyService.evaluate(pol_req)
+            match decision {
+                .Deny { reason } => {
+                    let denied_val = badk_core.JsonValue.from_entries(
+                        ["error", "denied"],
+                        [badk_core.JsonValue.from_str(reason), badk_core.JsonValue.from_bool(true)],
+                    )
+                    response_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(tool_name, move denied_val)
+                        id: .Some(call_id.clone())
+                        annotations: .None
+                    })
+                    continue
+                }
+                .RequireApproval { reason } => {
+                    let _ = reason
+                    let pa = me.hold_for_confirmation(run_id, call_id, tool_name, args)
+                    pending_to_park.push(move pa)
+                    continue
+                }
+                .Allow => ()
+            }
+
+            // Check agent permission policy (confirmation required?).
+            if me.agent.confirmation_policy.requires_confirmation(tool_name) {
+                let pa = me.hold_for_confirmation(run_id, call_id, tool_name, args)
+                pending_to_park.push(move pa)
+                continue
+            }
+
+            // Classify and execute tool.
+            let kind = me.classify_tool(tool_name)
+            match kind {
+                .Custom => {
+                    let (pending_resp, _) = match me.agent.find_custom(tool_name) {
+                        .Some(ct) => ct.execute()
+                        .None => ManagedCustomTool.new(tool_name, "", badk_core.JsonValue.empty_object()).execute()
+                    }
+                    response_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(tool_name, move pending_resp)
+                        id: .Some(call_id.clone())
+                        annotations: .None
+                    })
+                    me.emit_event(map_runner_output(
+                        .CustomToolCall { custom_tool_use_id: call_id.clone(), name: tool_name.clone(), input: args.clone() },
+                        me.seq.next(),
+                    ))
+                    pending_to_park.push(StoredPendingAction {
+                        id: call_id.clone()
+                        kind: .CustomTool
+                        tool_name: tool_name.clone()
+                        function_call_id: .Some(call_id.clone())
+                        decision_key: custom_result_key(call_id)
+                        input: args.clone()
+                        expires_at_ms: me.compute_expiry_ms()
+                        resolution: .None
+                    })
+                }
+                .Builtin => {
+                    me.emit_event(map_runner_output(
+                        .BuiltinToolCall { tool_use_id: call_id.clone(), name: tool_name.clone(), input: args.clone() },
+                        me.seq.next(),
+                    ))
+                    let result_val = me.execute_server_tool(.Builtin, tool_name, args, call_id.clone())
+                    response_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(tool_name, move result_val)
+                        id: .Some(call_id.clone())
+                        annotations: .None
+                    })
+                }
+                .Mcp => {
+                    me.emit_event(map_runner_output(
+                        .McpToolCall { tool_use_id: call_id.clone(), name: tool_name.clone(), input: args.clone() },
+                        me.seq.next(),
+                    ))
+                    let result_val = me.execute_server_tool(.Mcp, tool_name, args, call_id.clone())
+                    response_parts.push(.FunctionResponse {
+                        function_response: badk_core.FunctionResponseData.new(tool_name, move result_val)
+                        id: .Some(call_id.clone())
+                        annotations: .None
+                    })
+                }
+            }
+        }
+
+        if !response_parts.is_empty() {
+            me.append_conv_event("user", invocation_id, .Some(badk_core.Content { role: .User, parts: response_parts }))
+        }
+
+        if !pending_to_park.is_empty() {
+            me.park_turn(claimed, invocation_id, move pending_to_park, move turn_usage)
+            return
+        }
+    }
+
+    let result = badk_core.JsonValue.from_entries(
+        ["sessionId", "invocationId"],
+        [badk_core.JsonValue.from_str(me.session_id), badk_core.JsonValue.from_str(invocation_id)],
+    )
+    me.finish_run(claimed, .Completed { result })
+    let out_usage: Option<UsageReport> = if turn_usage.is_empty() {
+        .None
+    } else {
+        me.usage_tracker.record_turn(turn_usage)
+        .Some(move turn_usage)
+    }
+    me.emit_idle(.Some(.EndTurn), move out_usage)
+}
+
+/// Holds a tool call for confirmation, emitting `agent.tool_use` and submitting to `approval_service` if configured.
+priv fn SessionLoop.hold_for_confirmation(
+    mut me: SessionLoop,
+    run_id: view str,
+    call_id: view str,
+    tool_name: view str,
+    args: badk_core.JsonValue,
+) -> StoredPendingAction {
+    me.emit_event(map_runner_output(
+        .BuiltinToolCall { tool_use_id: call_id.to_owned(), name: tool_name.to_owned(), input: args.clone() },
+        me.seq.next(),
+    ))
+    let conf_req = badk_core.ToolConfirmationRequest {
+        agent_id: me.agent.name.clone()
+        tool_name: tool_name.to_owned()
+        function_call_id: .Some(call_id.to_owned())
+        args: args.clone()
+        origin: .None
+        evidence: []
+    }
+    let fp = conf_req.fingerprint()
+    let expires_at_ms: Option<i64> = if me.stores.approval_service.is_some() {
+        .None
+    } else {
+        me.compute_expiry_ms()
+    }
+    if me.stores.approval_service is .Some(svc) {
+        let scope = decision_scope(me.owner_app, me.owner_user, me.session_id)
+        let ac = badk_core.ApprovalCall.new(scope, conf_req, "tool '${tool_name}' requires confirmation")
+            .with_run_id(run_id)
+            .with_fingerprint(fp.clone())
+        let _ = try {
+            let _ = svc.submit_call(ac, me.stores.now_ms())?
+            true
+        } catch {
+            badk_core.AdkError { .. } => false
+        }
+    }
+    StoredPendingAction {
+        id: call_id.to_owned()
+        kind: .Confirmation
+        tool_name: tool_name.to_owned()
+        function_call_id: .Some(call_id.to_owned())
+        decision_key: fp
+        input: args.clone()
+        expires_at_ms
+        resolution: .None
+    }
+}
+
+/// Executes a server-side built-in or MCP tool, recording non-idempotent calls in `action_ledger` if present.
+priv fn SessionLoop.execute_server_tool(
+    me: SessionLoop,
+    kind: ToolKind,
+    tool_name: view str,
+    args: badk_core.JsonValue,
+    call_id: view str,
+) -> badk_core.JsonValue needs { ManagedBuiltinExecutor, ManagedMcpExecutor } {
+    let now_ms = me.stores.now_ms()
+    let ledger_key = "${me.session_id}:${call_id}:${tool_name}"
+    if me.action_ledger is .Some(ledger) {
+        let rec = badk_core.ActionRecord.new(ledger_key, tool_name, args, .NonIdempotent, now_ms)
+        let _ = try { ledger.begin(rec)?; true } catch { badk_core.AdkError { .. } => false }
+    }
+    let res: Result<badk_core.JsonValue, badk_core.AdkError> = match kind {
+        .Builtin => match me.agent.find_builtin(tool_name) {
+            .Some(bt) => try bt.execute(me.session_id, args)
+            .None => try ManagedBuiltinTool.new(tool_name, "", BuiltinTools.default()).execute(me.session_id, args)
+        }
+        .Mcp => {
+            let server_name = if !me.agent.mcp_servers.is_empty() {
+                me.agent.mcp_servers[0].name.clone()
+            } else {
+                "mcp"
+            }
+            try ManagedMcpExecutor.call_tool(server_name, tool_name.to_owned(), args)
+        }
+        .Custom => .Ok(badk_core.JsonValue.null())
+    }
+    match res {
+        .Ok(val) => {
+            if me.action_ledger is .Some(ledger) {
+                let digest = badk_core.json_digest(val.clone())
+                let _ = try {
+                    ledger.complete(ledger_key, badk_core.ActionOutcome.succeeded(digest), me.stores.now_ms())?
+                    true
+                } catch { badk_core.AdkError { .. } => false }
+            }
+            val
+        }
+        .Err(err) => {
+            if me.action_ledger is .Some(ledger) {
+                let _ = try {
+                    ledger.complete(ledger_key, badk_core.ActionOutcome.failed(err.message), me.stores.now_ms())?
+                    true
+                } catch { badk_core.AdkError { .. } => false }
+            }
+            badk_core.JsonValue.from_entries(
+                ["error", "code"],
+                [badk_core.JsonValue.from_str(err.message), badk_core.JsonValue.from_str(err.code)],
+            )
+        }
+    }
+}
+
+/// Parks the durable run waiting on `pending` client actions and emits `status.idle(RequiresAction)`.
+priv fn SessionLoop.park_turn(
+    mut me: SessionLoop,
+    claimed: badk_core.ClaimedRun,
+    invocation_id: view str,
+    move pending: Vec<StoredPendingAction>,
+    move turn_usage: UsageReport,
+) {
+    let run_id = claimed.record.run_id.clone()
+    let ids: Vec<str> = Vec.with_capacity(pending.len())
+    let fingerprints: Vec<str> = Vec.with_capacity(pending.len())
+    let until: Option<badk_core.UtcTimestamp> = .None
+    for p in pending {
+        ids.push(p.id.clone())
+        fingerprints.push(p.decision_key.clone())
+        if p.expires_at_ms is .Some(ms) {
+            let ts = badk_core.UtcTimestamp { millis: ms }
+            until = match until {
+                .Some(prev) => if ms < prev.millis { .Some(ts) } else { .Some(prev) }
+                .None => .Some(ts)
+            }
+        }
+    }
+    me.checkpoint.set_pending(move pending, .Some(run_id.clone()))
+    me.checkpoint.flush()
+    let _ = try {
+        me.stores.runs.set_checkpoint(
+            run_id.clone(),
+            claimed.epoch,
+            .AwaitingApproval {
+                session_id: me.session_id.clone()
+                invocation_id: .Some(invocation_id.to_owned())
+                fingerprints
+                expires_at: until
+            },
+        )?
+        me.stores.runs.wait(run_id, claimed.epoch, until)?
+        true
+    } catch { badk_core.AdkError { .. } => false }
+
+    let out_usage: Option<UsageReport> = if turn_usage.is_empty() {
+        .None
+    } else {
+        me.usage_tracker.record_turn(turn_usage)
+        .Some(move turn_usage)
+    }
+    me.emit_idle(.Some(.RequiresAction { event_ids: ids }), move out_usage)
+}
+
+/// Finishes `claimed` with `outcome` and clears the session's active `durable_run_id`.
+priv fn SessionLoop.finish_run(mut me: SessionLoop, claimed: badk_core.ClaimedRun, move outcome: badk_core.RunOutcome) {
+    let run_id = claimed.record.run_id.clone()
+    let _ = try {
+        let _ = me.stores.runs.finish(run_id, claimed.epoch, outcome)?
+        true
+    } catch { badk_core.AdkError { .. } => false }
+    if me.checkpoint.durable_run_id() == .Some(run_id) {
+        let pending = me.checkpoint.pending()
+        me.checkpoint.set_pending(move pending, .None)
+    }
+    me.checkpoint.flush()
+}
+
+/// Releases all shared handles held by this `SessionLoop`.
+pub fn SessionLoop.release(move me: SessionLoop) {
+    let SessionLoop {
+        conversations, stores, governance, action_ledger, checkpoint, ..
+    } = me
+    conversations.release()
+    stores.release()
+    governance.release()
+    match action_ledger {
+        .Some(al) => al.release()
+        .None => ()
+    }
+    checkpoint.release()
+}

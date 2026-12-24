@@ -1,0 +1,476 @@
+/// Tests for `Runner.steer`, `InFlightCalls`, crash recovery (`recover_unanswered_calls`),
+/// `PluginManager` lifecycle hooks, `Runner.close`, `preserve_streamed_content`, receipts,
+/// and `LateToolResultScreener` / `deliver_tool_result`.
+///
+/// Covers upstream: `steering_tests.rs`, `lifecycle_tests.rs`, `receipt_tests.rs`,
+/// `recovery_audit_tests.rs`, and `late_results.rs` / `agent_invoker.rs` / `launcher.rs`.
+namespace badk_runner_steering_lifecycle_tests
+
+priv fn echo_llm_reply(req: badk_core.LlmRequest) -> badk_core.LlmResponse {
+    let last = if req.contents.is_empty() {
+        ""
+    } else {
+        let c = req.contents[req.contents.len() - 1]
+        let s = ""
+        for p in c.parts {
+            if p.text_view() is .Some(t) { s.push(t) }
+        }
+        s
+    }
+    let r = badk_core.LlmResponse.empty()
+    r.content = .Some(badk_core.Content.with_text(.Model, "echo:${last}"))
+    r.turn_complete = true
+    r
+}
+
+layer EchoLlm: badk_core.LlmService {
+    fn model_name() -> str { "echo" }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        echo_llm_reply(req)
+    }
+    fn generate_stream(req: badk_core.LlmRequest, _sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        echo_llm_reply(req)
+    }
+}
+
+layer NoopTools: badk_core.ToolRegistry {
+    fn list_descriptors(_ctx: badk_core.ExecutionContext) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError } { [] }
+    fn execute_tool(_ctx: badk_core.ExecutionContext, _name: str, _args: badk_core.JsonValue) -> badk_core.ToolOutcome fails { badk_core.AdkError } {
+        .Ok { value: badk_core.JsonValue.null() }
+    }
+}
+
+layer RedactingSteerScreener: badk_runner.InputScreener {
+    fn screen_user_input(content: badk_core.Content) -> Option<badk_core.Content> fails { badk_core.AdkError } {
+        let txt = ""
+        for p in content.parts {
+            if p.text_view() is .Some(t) { txt.push(t) }
+        }
+        if txt.contains("blocked") {
+            fail badk_core.AdkError.invalid_input(.Guardrail, "test.blocked", "blocked")
+        }
+        .Some(badk_core.Content.with_text(content.role, txt.replace("secret", "[R]")))
+    }
+}
+
+layer MemoryBackedSession: badk_core.SessionService {
+    fn create(id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        badk_core.SessionRecord { identity: id.clone(), state: initial_state.clone(), events: badk_core.HistoryLog.new(), updated_at_ms: 0 }
+    }
+    fn get(id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        let log = badk_core.HistoryLog.new()
+        let issued = badk_core.LlmResponse.empty()
+        issued.content = .Some(badk_core.Content {
+            role: .Model
+            parts: [
+                .FunctionCall { name: "pay_invoice", args: badk_core.JsonValue.from_entries(["amount"], [badk_core.JsonValue.from_i64(300)]), id: .Some("c1"), thought_signature: .None }
+                .FunctionCall { name: "list_due", args: badk_core.JsonValue.empty_object(), id: .Some("c2"), thought_signature: .None }
+            ]
+        })
+        log.append(badk_core.Event.new("ev-1", 1, "inv-1", "", "clerk", move issued))
+        badk_core.SessionRecord { identity: id.clone(), state: Map.new(), events: log, updated_at_ms: 1 }
+    }
+    fn list(_app: badk_core.AppName, _user: badk_core.UserId) -> Vec<badk_core.SessionSummary> fails { badk_core.AdkError } { [] }
+    fn delete(_id: badk_core.AdkIdentity) fails { badk_core.AdkError } {}
+    fn append_event(_id: badk_core.AdkIdentity, move _ev: badk_core.Event) fails { badk_core.AdkError } {}
+}
+
+layer PendingLateSession: badk_core.SessionService {
+    fn create(id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        badk_core.SessionRecord { identity: id.clone(), state: initial_state.clone(), events: badk_core.HistoryLog.new(), updated_at_ms: 0 }
+    }
+    fn get(id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        let log = badk_core.HistoryLog.new()
+        let call_r = badk_core.LlmResponse.empty()
+        call_r.content = .Some(badk_core.Content {
+            role: .Model
+            parts: [.FunctionCall { name: "render", args: badk_core.JsonValue.empty_object(), id: .Some("call_7"), thought_signature: .None }]
+        })
+        let ev1 = badk_core.Event.new("e1", 1, "inv-1", "", "worker", move call_r)
+        ev1.long_running_tool_ids.push("call_7")
+        log.append(move ev1)
+
+        let pend_r = badk_core.LlmResponse.empty()
+        pend_r.content = .Some(badk_core.Content {
+            role: .Tool
+            parts: [badk_core.PendingToolResult.new("call_7", "render", "h-7").to_part()]
+        })
+        log.append(badk_core.Event.new("e2", 2, "inv-1", "", "worker", move pend_r))
+        badk_core.SessionRecord { identity: id.clone(), state: Map.new(), events: log, updated_at_ms: 2 }
+    }
+    fn list(_app: badk_core.AppName, _user: badk_core.UserId) -> Vec<badk_core.SessionSummary> fails { badk_core.AdkError } { [] }
+    fn delete(_id: badk_core.AdkIdentity) fails { badk_core.AdkError } {}
+    fn append_event(_id: badk_core.AdkIdentity, move _ev: badk_core.Event) fails { badk_core.AdkError } {}
+}
+
+layer MissingThenCreateSession: badk_core.SessionService {
+    fn create(id: badk_core.AdkIdentity, initial_state: Map<str, badk_core.JsonValue>) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        badk_core.SessionRecord { identity: id.clone(), state: initial_state.clone(), events: badk_core.HistoryLog.new(), updated_at_ms: 0 }
+    }
+    fn get(_id: badk_core.AdkIdentity) -> badk_core.SessionRecord fails { badk_core.AdkError } {
+        fail badk_core.AdkError.new(.Session, .NotFound, "session.not_found", "not found")
+    }
+    fn list(_app: badk_core.AppName, _user: badk_core.UserId) -> Vec<badk_core.SessionSummary> fails { badk_core.AdkError } { [] }
+    fn delete(_id: badk_core.AdkIdentity) fails { badk_core.AdkError } {}
+    fn append_event(_id: badk_core.AdkIdentity, move _ev: badk_core.Event) fails { badk_core.AdkError } {}
+}
+
+layer ScriptedLauncherIo: badk_runner.LauncherIo {
+    fn read_line() -> Option<str> {
+        .Some("quit")
+    }
+    fn write_out(_text: str) {}
+    fn write_err(_text: str) {}
+}
+
+test "Runner.steer validates messages, routes by exact identity, screens input, delivers or returns on drop" {
+    let arena = badk_agent.AgentArena.new()
+    let _ = arena.insert(.Llm { config: badk_agent.LlmAgentConfig.new("agent", "m1") })
+    let r = badk_runner.Runner.builder().app_name("steering").agent(move arena, "agent").build()?
+
+    let alice = badk_core.AdkIdentity.from_parts("steering", "alice", "s")?
+    let bob = badk_core.AdkIdentity.from_parts("steering", "bob", "s")?
+
+    // Steering with no active run fails with STEER_NO_ACTIVE_RUN_CODE.
+    let no_run_code = provide {
+        RedactingSteerScreener
+        badk_plugin.PassThroughPluginHook
+        badk_plugin.NoopReceiptSink
+    } {
+        try {
+            let _ = r.steer(alice, badk_core.Content.with_text(.User, "hello"))?
+            ""
+        } catch {
+            err => err.code
+        }
+    }
+    assert no_run_code == badk_core.STEER_NO_ACTIVE_RUN_CODE
+
+    // Non-user message fails validation with STEER_INVALID_MESSAGE_CODE.
+    let (inv, g) = r.register_active_run(alice.clone())?
+    let invalid_code = provide {
+        RedactingSteerScreener
+        badk_plugin.PassThroughPluginHook
+        badk_plugin.NoopReceiptSink
+    } {
+        try {
+            let _ = r.steer(alice, badk_core.Content.with_text(.Model, "not user"))?
+            ""
+        } catch {
+            err => err.code
+        }
+    }
+    assert invalid_code == badk_core.STEER_INVALID_MESSAGE_CODE
+
+    // Bob shares session_id "s" but not identity -> rejected.
+    let bob_code = provide {
+        RedactingSteerScreener
+        badk_plugin.PassThroughPluginHook
+        badk_plugin.NoopReceiptSink
+    } {
+        try {
+            let _ = r.steer(bob, badk_core.Content.with_text(.User, "hijack"))?
+            ""
+        } catch {
+            err => err.code
+        }
+    }
+    assert bob_code == badk_core.STEER_NO_ACTIVE_RUN_CODE
+
+    // Valid steering message is screened ("secret" -> "[R]") and drained as a user event with SteeringMarker.
+    let receipt = provide {
+        RedactingSteerScreener
+        badk_plugin.PassThroughPluginHook
+        badk_plugin.NoopReceiptSink
+    } {
+        r.steer(alice, badk_core.Content.with_text(.User, "use secret staging db"))?
+    }
+    assert receipt.sequence == 1
+    let (steer_evs, delivered) = r.drain_steers(inv.run_id, inv.invocation_id.as_str_view(), "", 100)
+    assert steer_evs.len() == 1
+    assert steer_evs[0].author == "user"
+    assert steer_evs[0].actions.input_screened
+    assert steer_evs[0].actions.steering.is_some()
+    match steer_evs[0].llm_response.content {
+        .Some(c) => assert (c.parts[0].text_view() ?? "") == "use [R] staging db"
+        .None => assert false
+    }
+    assert delivered.len() == 1
+    match delivered[0].1 {
+        .Delivered { event_id } => assert event_id == steer_evs[0].id
+        .Returned { .. } => assert false
+    }
+
+    // Undrained steering message is returned unscreened when run deregisters.
+    let orig = badk_core.Content.with_text(.User, "keep secret intact")
+    let _ = provide {
+        RedactingSteerScreener
+        badk_plugin.PassThroughPluginHook
+        badk_plugin.NoopReceiptSink
+    } {
+        r.steer(alice, orig.clone())?
+    }
+    let returned = r.deregister_active_run(inv.run_id, mut g)
+    assert returned.len() == 1
+    assert returned[0].1 == .Returned { content: orig }
+}
+
+test "InFlightCalls answers each unanswered call once with status annotations and recovered_call_response matches ledger" {
+    let inf = badk_runner.InFlightCalls.new()
+    let call_ev = badk_core.Event.new("e1", 1, "inv-1", "", "agent", badk_core.LlmResponse.empty())
+    call_ev.llm_response.content = .Some(badk_core.Content {
+        role: .Model
+        parts: [
+            .FunctionCall { name: "pay", args: badk_core.JsonValue.empty_object(), id: .Some("c1"), thought_signature: .None }
+            .FunctionCall { name: "ship", args: badk_core.JsonValue.empty_object(), id: .Some("c2"), thought_signature: .None }
+            .FunctionCall { name: "notify", args: badk_core.JsonValue.empty_object(), id: .None, thought_signature: .None }
+        ]
+    })
+    let ship_resp = badk_core.Event.new("e2", 2, "inv-1", "", "agent", badk_core.LlmResponse.empty())
+    ship_resp.llm_response.content = .Some(badk_core.Content {
+        role: .Tool
+        parts: [.FunctionResponse { function_response: badk_core.FunctionResponseData.new("ship", badk_core.JsonValue.from_bool(true)), id: .Some("c2"), annotations: .None }]
+    })
+    let partial_ev = badk_core.Event.new("e3", 3, "inv-1", "", "agent", badk_core.LlmResponse.empty())
+    partial_ev.set_partial(true)
+    partial_ev.llm_response.content = .Some(badk_core.Content {
+        role: .Model
+        parts: [.FunctionCall { name: "refund", args: badk_core.JsonValue.empty_object(), id: .Some("c3"), thought_signature: .None }]
+    })
+
+    inf.observe(call_ev)
+    inf.observe(ship_resp)
+    inf.observe(partial_ev)
+    let answered = inf.answer_interrupted(10)
+    assert answered.len() == 1
+    match answered[0].llm_response.content {
+        .Some(c) => {
+            assert c.parts.len() == 2
+            assert c.parts[0].tool_result_status() == .Some(.OutcomeUnknown)
+            assert c.parts[1].tool_result_status() == .Some(.OutcomeUnknown)
+        }
+        .None => assert false
+    }
+    // Second call drains nothing.
+    assert inf.answer_interrupted(11).is_empty()
+
+    // Check recovered_call_response across Succeeded, Failed, NotRun, and None.
+    let succ_rec = badk_core.ActionRecord.new("k", "pay", badk_core.JsonValue.empty_object(), .NonIdempotent, 0)
+    succ_rec.outcome = .Some(.Succeeded { result_digest: "fnv1a128:01" })
+    let (sr_val, sr_status) = badk_runner.recovered_call_response("pay", .Some(succ_rec))
+    assert sr_status == .Succeeded
+    match sr_val.get_cloned("status") {
+        .Some(sv) => assert (sv.as_str() ?? "") == "already_succeeded"
+        .None => assert false
+    }
+
+    let frozen_msg = badk_core.not_run_text(badk_core.AdkError.agent("execution is frozen"))
+    let nr_rec = badk_core.ActionRecord.new("k", "pay", badk_core.JsonValue.empty_object(), .NonIdempotent, 0)
+    nr_rec.outcome = .Some(.Failed { error: frozen_msg })
+    let (_, nr_status) = badk_runner.recovered_call_response("pay", .Some(nr_rec))
+    assert nr_status == .NotRun
+
+    let (unk_val, unk_status) = badk_runner.recovered_call_response("pay", .None)
+    assert unk_status == .OutcomeUnknown
+    assert badk_core.is_outcome_unknown(unk_val)
+}
+
+test "recover_unanswered_calls audits each recovered call with its ledger outcome" {
+    let arena = badk_agent.AgentArena.new()
+    let _ = arena.insert(.Llm { config: badk_agent.LlmAgentConfig.new("clerk", "m1") })
+    let ledger = badk_core.InMemoryActionLedger.new()
+    let key = "ap/controller/s/inv-1/c1"
+    let rec = badk_core.ActionRecord.new(
+        key
+        "pay_invoice"
+        badk_core.JsonValue.from_entries(["amount"], [badk_core.JsonValue.from_i64(300)])
+        .NonIdempotent
+        1
+    )
+    ledger.begin(rec)?
+    ledger.complete(key, .Succeeded { result_digest: "fnv1a128:01" }, 2)?
+
+    let trail = badk_core.AuditTrail.new(badk_core.InMemoryAuditRecorder.new())
+    let principal = badk_core.AgentPrincipal.new(badk_core.AgentId.new("spiffe://acme/agent/clerk")?)
+    let r = badk_runner.Runner.builder()
+        .app_name("ap")
+        .agent(move arena, "clerk")
+        .action_ledger(move ledger)
+        .audit_trail(move trail)
+        .agent_principal(move principal)
+        .build()?
+
+    let count = provide { MemoryBackedSession } {
+        r.recover_unanswered_calls("controller", "s", 100)?
+    }
+    assert count == 2
+    match r.run_config.audit {
+        .Some(aud) => {
+            let recs = aud.records()
+            assert recs.len() == 2
+            assert recs[0].outcome == .Some(.Succeeded)
+            assert recs[1].outcome == .Some(.OutcomeUnknown)
+        }
+        .None => assert false
+    }
+}
+
+test "preserve_streamed_content accumulates partial chunks onto terminal empty event" {
+    let acc: Map<str, badk_core.Content> = Map.new()
+    let p1 = badk_core.Event.with_id("resp-1", "inv-1")
+    p1.set_partial(true)
+    p1.llm_response.content = .Some(badk_core.Content.with_text(.Model, "Verify "))
+    badk_runner.preserve_streamed_content(mut acc, mut p1)
+
+    let p2 = badk_core.Event.with_id("resp-1", "inv-1")
+    p2.set_partial(true)
+    p2.llm_response.content = .Some(badk_core.Content.with_text(.Model, "the invoice."))
+    badk_runner.preserve_streamed_content(mut acc, mut p2)
+
+    let term = badk_core.Event.with_id("resp-1", "inv-1")
+    term.llm_response.turn_complete = true
+    badk_runner.preserve_streamed_content(mut acc, mut term)
+
+    assert acc.is_empty()
+    match term.llm_response.content {
+        .Some(c) => {
+            assert c.parts.len() == 2
+            assert (c.parts[0].text_view() ?? "") == "Verify "
+            assert (c.parts[1].text_view() ?? "") == "the invoice."
+        }
+        .None => assert false
+    }
+}
+
+test "PluginManager before_run short-circuits run and Runner.close closes plugins" {
+    let arena = badk_agent.AgentArena.new()
+    let _ = arena.insert(.Llm { config: badk_agent.LlmAgentConfig.new("a", "m1") })
+    let pm = badk_plugin.PluginManager.new()
+    pm.register(badk_plugin.PluginEntry.new(
+        badk_plugin.PluginConfig { name: "shortcircuit", priority: 1, enabled: true }
+        [.ShortCircuitRun { text: "short-circuited" }]
+    ))
+    let r = badk_runner.Runner.builder()
+        .app_name("app")
+        .agent(move arena, "a")
+        .plugin_manager(move pm)
+        .build()?
+
+    let seen: u64 = 0
+    let out = provide {
+        EchoLlm
+        NoopTools
+        badk_agent.NoCustomAgents
+        MissingThenCreateSession
+        badk_runner.NoopInputScreener
+        badk_runner.AllowAllTransfers
+        badk_plugin.PassThroughPluginHook
+        badk_plugin.NoopReceiptSink
+        std.tasks.PoolTasks
+    } {
+        // Need a session service where `get` succeeds: use MemoryBackedSession.
+        provide { MemoryBackedSession } {
+            r.run_governed("u1", "s1", badk_core.Content.with_text(.User, "hi"), .None, 10, false) { _ =>
+                seen += 1
+            }?
+        }
+    }
+    assert out.final_text == "short-circuited"
+    assert seen == 1
+
+    r.close()
+    assert r.closed
+}
+
+test "deliver_tool_result routes late result to issuing agent, rejects busy session and unscreened agent" {
+    let arena = badk_agent.AgentArena.new()
+    let w_id = arena.insert(.Llm { config: badk_agent.LlmAgentConfig.new("worker", "m1") })
+    let root_cfg = badk_agent.LlmAgentConfig.new("root", "m1")
+    root_cfg.sub_agents.push(w_id)
+    let _ = arena.insert(.Llm { config: root_cfg })
+
+    let r = badk_runner.Runner.builder().app_name("app").agent(move arena, "root").build()?
+    let uid = badk_core.UserId.from_str("alice")?
+    let sid = badk_core.SessionId.from_str("s1")?
+
+    // Busy session is refused with DELIVER_SESSION_BUSY_CODE.
+    let busy_id = badk_core.AdkIdentity.from_parts("app", "alice", "s1")?
+    let g = r.activity.enter(busy_id)
+    let busy_code = provide {
+        EchoLlm
+        NoopTools
+        badk_agent.NoCustomAgents
+        PendingLateSession
+        badk_runner.PassThroughLateScreener
+        std.tasks.PoolTasks
+    } {
+        try {
+            let _ = r.deliver_tool_result(uid.clone(), sid.clone(), "call_7", badk_core.JsonValue.from_str("done"), 10) { _ => () }?
+            ""
+        } catch {
+            err => err.code
+        }
+    }
+    assert busy_code == badk_runner.DELIVER_SESSION_BUSY_CODE
+    r.activity.leave(mut g)
+
+    // Unscreened screener fails with LATE_RESULT_NOT_SCREENED_CODE.
+    let unscreened_code = provide {
+        EchoLlm
+        NoopTools
+        badk_agent.NoCustomAgents
+        PendingLateSession
+        badk_runner.UnscreenedLateScreener
+        std.tasks.PoolTasks
+    } {
+        try {
+            let _ = r.deliver_tool_result(uid.clone(), sid.clone(), "call_7", badk_core.JsonValue.from_str("done"), 10) { _ => () }?
+            ""
+        } catch {
+            err => err.code
+        }
+    }
+    assert unscreened_code == badk_runner.LATE_RESULT_NOT_SCREENED_CODE
+
+    // Valid delivery succeeds and routes to "worker".
+    let out = provide {
+        EchoLlm
+        NoopTools
+        badk_agent.NoCustomAgents
+        PendingLateSession
+        badk_runner.PassThroughLateScreener
+        std.tasks.PoolTasks
+    } {
+        r.deliver_tool_result(uid, sid, "call_7", badk_core.JsonValue.from_str("https://ok"), 20) { _ => () }?
+    }
+    assert out.active_agent == "worker"
+}
+
+test "invoke_external creates missing session on NotFound and Launcher runs REPL cleanly" {
+    let arena = badk_agent.AgentArena.new()
+    let _ = arena.insert(.Llm { config: badk_agent.LlmAgentConfig.new("solo", "m1") })
+    let r = badk_runner.Runner.builder().app_name("app").agent(arena.clone(), "solo").build()?
+    let out = provide {
+        EchoLlm
+        NoopTools
+        badk_agent.NoCustomAgents
+        MissingThenCreateSession
+        std.tasks.PoolTasks
+    } {
+        r.invoke_external("cron-user", "cron-sess", badk_core.Content.with_text(.User, "tick"), 10) { _ => () }?
+    }
+    assert out.final_text == "echo:tick"
+
+    let launcher = badk_runner.Launcher.new(move arena, "solo").with_app_name("repl-app")
+    let turns = provide {
+        ScriptedLauncherIo
+        EchoLlm
+        NoopTools
+        badk_agent.NoCustomAgents
+        MissingThenCreateSession
+        std.tasks.PoolTasks
+    } {
+        launcher.run(100)?
+    }
+    assert turns == 0
+}
