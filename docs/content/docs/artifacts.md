@@ -25,7 +25,7 @@ order: 320
 
 ## Versioned save and load
 
-```blood
+```rust
 provide { badk_storage.SqliteMemoryArtifactLayer } {
     let v1 = badk_core.ArtifactService.save(s1, "user:cfg.json", .Text { text: "v1" })?
     let v2 = badk_core.ArtifactService.save(s1, "user:cfg.json", .Text { text: "v2" })?

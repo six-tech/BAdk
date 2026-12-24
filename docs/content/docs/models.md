@@ -54,7 +54,7 @@ Additional wire clients in `badk_model`:
 
 Use `ScriptedLlm` in tests — it records every incoming `LlmRequest`, enforces `#401` normalization, and **fails fast** with `SCRIPT_EXHAUSTED_CODE` (`"model.scripted.exhausted"`) if called after its script queue drains:
 
-```blood
+```rust
 let llm = badk_model.ScriptedLlm.new("test", [
     badk_model.ScriptedResponse.function_call("get_weather", badk_core.JsonValue.parse("{\"city\":\"Zagreb\"}")?),
     badk_model.ScriptedResponse.text("Sunny, 21C."),

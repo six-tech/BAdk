@@ -13,7 +13,7 @@ order: 130
 
 ## Building and validating a `StateGraph`
 
-```blood
+```rust
 let g = badk_graph.StateGraph.new("triage")
 g.add_node("classify", .Function { key: "classify" })
 g.add_node("handle", .Function { key: "handle" })
@@ -27,7 +27,7 @@ Nodes implement `badk_graph.GraphNodeService` (returning `NodeOutput { updates, 
 
 `badk_graph.parse_workflow_yaml` parses declarative workflow graphs via `pkg/yaml`. Here is the pattern verified against the upstream `tests/fixtures/adk-graph/tests/workflows/refund_desk.yaml` fixture:
 
-```blood
+```rust
 let raw = provide { std.sys.Host } {
     std.sys.Fs.read_text("tests/fixtures/adk-graph/tests/workflows/refund_desk.yaml")?
 }

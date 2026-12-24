@@ -28,7 +28,7 @@ blood pkg add github:six-tech/BAdk@v0.1.0 --path pkg/badk
 
 Or add an individual capability-isolated package such as `pkg/badk_core` (`caps: []`):
 
-```blood
+```rust
 Dep {
     name: "badk_core"
     source: .Git { url: "https://github.com/six-tech/BAdk", tag: "v0.1.0", path: "pkg/badk_core" }

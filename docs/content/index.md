@@ -75,7 +75,7 @@ flowchart TB
 
 Every provider, store, sandbox, browser, audio, vision, deploy, and site boundary sits behind a swappable `shareable service`. You can test full multi-hop agent conversations offline using `badk_model.ScriptedLlm` and `badk_session.InMemorySessionLayer`.
 
-```blood
+```rust
 let llm = badk_model.ScriptedLlm.new("demo", [
     badk_model.ScriptedResponse.text("Hello from BAdk."),
 ])

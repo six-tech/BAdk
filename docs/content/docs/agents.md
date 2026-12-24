@@ -11,7 +11,7 @@ order: 120
 
 `AgentId` is a packed `@derive(Copy, Eq, Hash, Ord)` 64-bit handle (`generation << 32 | index`). Because parent nodes reference child `AgentId` values instead of `Rc`/`Arc` pointers, trees and teams have zero reference cycles and zero `unsafe`:
 
-```blood
+```rust
 let arena = badk_agent.AgentArena.new()
 let router_cfg = badk_agent.LlmAgentConfig.new("router", "gemini-2.5-flash")
 router_cfg.instruction = .Some("Delegate billing questions to billing_agent.")

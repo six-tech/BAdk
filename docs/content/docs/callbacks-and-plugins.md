@@ -25,7 +25,7 @@ Every plugin invocation emits a `PluginReceipt` inspectable via `receipts_view()
 
 `PluginManager.execute_guarded_tool` enforces strict phase ordering so policy gates and approval fingerprints always see the **post-callback** canonical arguments:
 
-```blood
+```rust
 let mgr = badk_plugin.PluginManager.new()
 mgr.register(badk_plugin.PluginEntry.new(
     badk_plugin.PluginConfig.new("sanitizer").with_priority(10),

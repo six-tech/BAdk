@@ -11,7 +11,7 @@ order: 100
 
 Blood `0.0.19`'s `std.json.Value` does not implement `std.Json` or `std.Show`. `badk_core.JsonValue` wraps it as a newtype with `impl std.Json`, `impl std.Show`, and `@derive(Eq)`, plus deterministic canonical serialization for tool-call fingerprinting.
 
-```blood
+```rust
 let empty = badk_core.JsonValue.empty_object()
 let num = badk_core.JsonValue.from_i64(42)
 let flag = badk_core.JsonValue.from_bool(true)
@@ -35,7 +35,7 @@ In Blood `0.0.19`, `pkg/grammar` `0.1.0` exports only `@export fn bg_*` C11 ABI 
 
 `AppName`, `UserId`, `SessionId`, and `InvocationId` are distinct validated newtypes (`1..=512` bytes, no `\0`) preventing accidental argument swaps between user, session, and app identifiers:
 
-```blood
+```rust
 let id = badk_core.AdkIdentity {
     app_name: badk_core.AppName.from_str("support")?
     user_id: badk_core.UserId.from_str("user-42")?
@@ -69,7 +69,7 @@ Key constants: `POLICY_STOP_CODE` (`"model.policy_stop"`), `USAGE_METADATA_KEY` 
 
 `Content` holds a closed `Role` (`.User`, `.Model`, `.Tool`, `.System`) and `parts: Vec<Part>` with explicit `to_json_value` / `from_json_value` codecs (`MAX_INLINE_DATA_SIZE = 10485760` bytes, 10 MiB).
 
-```blood
+```rust
 let msg = badk_core.Content.with_text(.User, "Explain ToolEffect.")
 let encoded = msg.to_json_value()
 let round_tripped = badk_core.Content.from_json_value(encoded)?

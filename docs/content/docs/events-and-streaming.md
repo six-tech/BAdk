@@ -29,7 +29,7 @@ Meanwhile, `LlmResponse.normalized_turn_complete()` clears `turn_complete` whene
 
 Both `Runner` and `LlmAgent` operate on one append-only `badk_core.HistoryLog` rather than cloning shadow mutable `Vec<Event>` lists:
 
-```blood
+```rust
 let log = badk_core.HistoryLog.new()
 log.append(move ev)
 let total = log.len()

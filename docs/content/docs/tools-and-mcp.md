@@ -11,7 +11,7 @@ order: 210
 
 `FunctionTool.read_only` and `FunctionTool.mutating` validate every incoming argument payload via `badk_core.validate_value_against_schema` before dispatching the inline closure:
 
-```blood
+```rust
 let schema = badk_core.JsonValue.parse(
     "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},\"required\":[\"x\"]}"
 )?

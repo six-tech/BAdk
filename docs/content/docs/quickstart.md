@@ -17,7 +17,7 @@ blood pkg add github:six-tech/BAdk@v0.1.0 --path pkg/badk
 
 Or add minimal pure packages directly in `package.blood` (keeping your app free of network/filesystem capabilities until you opt in to a provider or storage companion):
 
-```blood
+```rust
 Dep {
     name: "badk_core"
     source: .Git { url: "https://github.com/six-tech/BAdk", tag: "v0.1.0", path: "pkg/badk_core" }
@@ -45,7 +45,7 @@ Dep {
 
 Create a generational slab `AgentArena`, insert an `LlmAgentConfig`, build an `AdkIdentity`, and invoke `Runner.ask` or `Runner.run_with` inside a `provide { ... }` block supplying the service seams:
 
-```blood
+```rust
 let arena = badk_agent.AgentArena.new()
 let config = badk_agent.LlmAgentConfig.new("assistant", "gemini-2.5-flash")
 config.instruction = .Some("Answer concisely using Blood idioms.")
@@ -80,7 +80,7 @@ To run against a live Gemini or Anthropic endpoint instead of `ScriptedLlm`, swa
 
 Prefer `Runner.run_with` for lowest latency — each committed `badk_core.Event` is delivered straight to an inline closure with zero channel overhead:
 
-```blood
+```rust
 let outcome = provide {
     badk_model.ScriptedLlmService(llm)
     badk_session.InMemorySessionLayer

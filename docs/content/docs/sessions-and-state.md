@@ -15,7 +15,7 @@ order: 300
 - **Branching & lifecycle:** `fork(source, target, limit)` copies state (dropping `temp:`) and truncates history to `limit`; `rewind(id, keep_len)` rolls back events cleanly (rejecting out-of-range counts with `.InvalidInput`); `archive`, `restore`, and `list_archived` manage lifecycle retention.
 - **Shared conformance suite:** Call `badk_session.run_session_conformance_tests()` under any `SessionService` layer to verify identical contract behavior.
 
-```blood
+```rust
 test "in-memory session service passes shared conformance suite" {
     provide { badk_session.InMemorySessionLayer } {
         badk_session.run_session_conformance_tests()?
@@ -27,7 +27,7 @@ test "in-memory session service passes shared conformance suite" {
 
 `SqliteMemorySessionLayer` passes the **exact same** `badk_session.run_session_conformance_tests()` suite over `pkg/bsqlite`:
 
-```blood
+```rust
 test "bsqlite in-memory session layer passes identical badk_session conformance suite" {
     provide { badk_storage.SqliteMemorySessionLayer } {
         badk_session.run_session_conformance_tests()?
