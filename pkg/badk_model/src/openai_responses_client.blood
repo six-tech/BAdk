@@ -1,0 +1,1747 @@
+/// OpenAI Responses API conversion, stream recovery, client, background polling/cancellation,
+/// standalone compaction, Conversations API, and WebSocket transport seam.
+namespace badk_model
+
+/// Maximum `prompt_cache_key` length in characters for Responses API.
+pub const OPENAI_MAX_PROMPT_CACHE_KEY_CHARS: u64 = 64
+
+/// Maximum `safety_identifier` length in characters for Responses API.
+pub const OPENAI_MAX_SAFETY_IDENTIFIER_CHARS: u64 = 128
+
+/// Maximum audio data URL length accepted by OpenAI Responses (50 MiB).
+pub const OPENAI_MAX_AUDIO_URL_CHARS: u64 = 52_428_800
+
+/// Error code emitted when a WebSocket request frame may have reached the server (never retried).
+pub const OPENAI_WS_SEND_OUTCOME_UNKNOWN: str = "model.openai_responses.ws_send"
+
+/// Additional error codes documented for OpenAI Responses WebSocket mode.
+pub const OPENAI_WS_ERROR_CODES: [str; 4] = [
+    "previous_response_not_found"
+    "invalid_stream_id"
+    "websocket_stream_limit_reached"
+    "websocket_connection_limit_reached"
+]
+
+/// Default client settings applied when constructing a Responses request body.
+@derive(Eq)
+pub struct OpenAIResponsesRequestDefaults {
+    pub provider: str
+    pub reasoning_effort: Option<OpenAIReasoningEffort>
+    pub reasoning_summary: Option<OpenAIReasoningSummary>
+    pub service_tier: Option<OpenAIServiceTier>
+    pub prompt_cache_retention: Option<OpenAIPromptCacheRetention>
+    pub supports_async_tools: bool
+}
+
+/// Constructs default `OpenAIResponsesRequestDefaults` for `"openai"`.
+pub fn OpenAIResponsesRequestDefaults.default() -> OpenAIResponsesRequestDefaults {
+    OpenAIResponsesRequestDefaults {
+        provider: OPENAI_RESPONSES_PROVIDER
+        reasoning_effort: .None
+        reasoning_summary: .None
+        service_tier: .None
+        prompt_cache_retention: .None
+        supports_async_tools: false
+    }
+}
+
+priv fn oai_rc_refuse(code: view str, msg: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(.Model, .InvalidInput, code, msg).with_provider("openai-responses")
+}
+
+/// True if `req` declares any OpenAI-native tools (`x-adk-openai-tool` or `extensions["openai"]["built_in_tools"]`).
+pub fn openai_request_uses_native_tools(req: badk_core.LlmRequest) -> bool {
+    let i: u64 = 0
+    while i < req.tools.len() {
+        if req.tools.at_view(i) is .Some(entry) {
+            if entry.schema.get_raw_view("x-adk-openai-tool").is_some() {
+                return true
+            }
+        }
+        i += 1
+    }
+    if req.config is .Some(cfg) {
+        if cfg.extensions.get_view("openai") is .Some(ext) {
+            if ext.get_raw_view("built_in_tools") is .Some(bt) {
+                if bt.is_array() && bt.len() > 0 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn oai_rc_le_u32(data: [u8], at: u64) -> Option<u32> {
+    if at + 4 > data.len { return .None }
+    let b0 = data[at].to_u32()
+    let b1 = data[at + 1].to_u32()
+    let b2 = data[at + 2].to_u32()
+    let b3 = data[at + 3].to_u32()
+    .Some(b0 + b1 * 256 + b2 * 65_536 + b3 * 16_777_216)
+}
+
+priv fn oai_rc_audio_part_millis(mime_type: view str, data: [u8]) -> u64 {
+    let parts = mime_type.to_owned().split(";")
+    if parts.is_empty() { return 0 }
+    let base = oai_ascii_lower(parts[0].trim())
+    if base == "audio/pcm" || base == "audio/l16" {
+        let i: u64 = 1
+        while i < parts.len() {
+            let p = parts[i].trim()
+            let rate_str: Option<view str> = oai_strip_prefix(p, "rate=")
+            if rate_str.is_none() { rate_str = oai_strip_prefix(p, "sample_rate=") }
+            if rate_str is .Some(rs) {
+                let rate = try { std.num.parse_u64(rs.to_owned())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+                if rate > 0 {
+                    let bps = rate * 2
+                    return data.len * 1_000 / bps
+                }
+            }
+            i += 1
+        }
+        return 0
+    }
+    if base == "audio/wav" || base == "audio/x-wav" || base == "audio/wave" || base == "audio/vnd.wave" {
+        if data.len < 44 { return 0 }
+        if data[0] != 'R' || data[1] != 'I' || data[2] != 'F' || data[3] != 'F' { return 0 }
+        if data[8] != 'W' || data[9] != 'A' || data[10] != 'V' || data[11] != 'E' { return 0 }
+        let offset: u64 = 12
+        let byte_rate: u64 = 0
+        while offset + 8 <= data.len {
+            let .Some(sz32) = oai_rc_le_u32(data, offset + 4) else { break }
+            let sz = sz32.to_u64()
+            let is_fmt = data[offset] == 'f' && data[offset + 1] == 'm' && data[offset + 2] == 't' && data[offset + 3] == ' '
+            let is_data = data[offset] == 'd' && data[offset + 1] == 'a' && data[offset + 2] == 't' && data[offset + 3] == 'a'
+            if is_fmt {
+                if oai_rc_le_u32(data, offset + 16) is .Some(br) {
+                    byte_rate = br.to_u64()
+                }
+            } else if is_data {
+                if byte_rate > 0 {
+                    return sz * 1_000 / byte_rate
+                }
+                return 0
+            }
+            let padded = sz + (sz % 2)
+            offset += 8 + padded
+        }
+    }
+    0
+}
+
+/// Computes total duration in milliseconds of inline PCM and WAV audio in `req` (excluding system turns).
+pub fn openai_request_audio_millis(req: badk_core.LlmRequest) -> u64 {
+    let total: u64 = 0
+    for c in req.contents {
+        if c.role == .System { continue }
+        for p in c.parts {
+            match p {
+                .InlineData { mime_type, data, .. } => {
+                    total += oai_rc_audio_part_millis(mime_type, data.view_of())
+                }
+                .FunctionResponse { function_response, .. } => {
+                    for idp in function_response.inline_data {
+                        total += oai_rc_audio_part_millis(idp.mime_type, idp.data.view_of())
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    total
+}
+
+priv fn oai_rc_input_audio_block(
+    mime_type: view str,
+    inline_data: Option<Vec<u8>>,
+    file_ref: Option<str>,
+) -> std.json.Value fails { badk_core.AdkError } {
+    let parts = mime_type.to_owned().split(";")
+    let base = if parts.is_empty() { "" } else { oai_ascii_lower(parts[0].trim()) }
+    let fmt_val: std.json.Value = match base {
+        "audio/wav" => m_obj(["type"], [.Str { value: "audio/wav" }])
+        "audio/x-wav" => m_obj(["type"], [.Str { value: "audio/wav" }])
+        "audio/wave" => m_obj(["type"], [.Str { value: "audio/wav" }])
+        "audio/vnd.wave" => m_obj(["type"], [.Str { value: "audio/wav" }])
+        "audio/mpeg" => m_obj(["type"], [.Str { value: "audio/mpeg" }])
+        "audio/mp3" => m_obj(["type"], [.Str { value: "audio/mpeg" }])
+        "audio/mp4" => m_obj(["type"], [.Str { value: "audio/mp4" }])
+        "audio/m4a" => m_obj(["type"], [.Str { value: "audio/mp4" }])
+        "audio/x-m4a" => m_obj(["type"], [.Str { value: "audio/mp4" }])
+        "audio/webm" => m_obj(["type"], [.Str { value: "audio/webm" }])
+        "audio/ogg" => m_obj(["type"], [.Str { value: "audio/ogg" }])
+        "audio/pcm" => oai_rc_pcm_format(mime_type, parts)?
+        "audio/l16" => oai_rc_pcm_format(mime_type, parts)?
+        _ => fail oai_rc_refuse("model.openai_responses.unsupported_audio_format", "unsupported audio format `${mime_type}`")
+    }
+    let key: str = ""
+    let src: str = ""
+    if inline_data is .Some(bytes) {
+        key = "audio_url"
+        src = "data:${base};base64,${std.enc.base64_str(bytes.view_of(), .Standard)}"
+    } else if file_ref is .Some(r) {
+        if r.starts_with("file-") {
+            key = "file_id"
+            src = r.clone()
+        } else if r.starts_with("data:") {
+            key = "audio_url"
+            src = r.clone()
+        } else {
+            fail oai_rc_refuse("model.openai_responses.unsupported_file_uri", "OpenAI Responses fetches no audio URL; use a `file-...` ID or inline bytes")
+        }
+    } else {
+        fail oai_rc_refuse("model.openai_responses.unsupported_audio_format", "missing audio payload")
+    }
+    if key == "audio_url" && src.len() > OPENAI_MAX_AUDIO_URL_CHARS {
+        fail oai_rc_refuse("model.openai_responses.audio_too_large", "audio data URL exceeds 50 MiB limit")
+    }
+    m_obj(["type", "format", key], [.Str { value: "input_audio" }, fmt_val, .Str { value: src }])
+}
+
+priv fn oai_rc_pcm_format(mime_type: view str, parts: Vec<str>) -> std.json.Value fails { badk_core.AdkError } {
+    let i: u64 = 1
+    while i < parts.len() {
+        let p = parts[i].trim()
+        let rate_opt: Option<view str> = oai_strip_prefix(p, "rate=")
+        if rate_opt.is_none() { rate_opt = oai_strip_prefix(p, "sample_rate=") }
+        if rate_opt is .Some(rs) {
+            let rate = try { std.num.parse_u64(rs.to_owned())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if rate >= 8_000 && rate <= 48_000 {
+                return m_obj(["type", "sample_rate"], [.Str { value: "audio/pcm" }, std.json.Value.from_u64(rate)])
+            }
+        }
+        i += 1
+    }
+    fail oai_rc_refuse("model.openai_responses.unsupported_audio_format", "PCM audio `${mime_type}` requires rate=8000..=48000")
+}
+
+priv fn oai_rc_media_block(
+    mime_type: view str,
+    inline_data: Option<Vec<u8>>,
+    file_ref: Option<str>,
+    uri: Option<str>,
+) -> std.json.Value fails { badk_core.AdkError } {
+    if mime_type.starts_with("audio/") {
+        return oai_rc_input_audio_block(mime_type, inline_data, file_ref)?
+    }
+    let is_image = mime_type.starts_with("image/")
+    if !is_image && !openai_is_supported_file_mime(mime_type) {
+        fail oai_rc_refuse("model.openai_responses.unsupported_file_type", "OpenAI Responses does not accept `${mime_type}`")
+    }
+    let source = match inline_data {
+        .Some(bytes) => "data:${mime_type};base64,${std.enc.base64_str(bytes.view_of(), .Standard)}"
+        .None => match file_ref { .Some(fr) => fr.clone(), .None => "" }
+    }
+    let is_fid = source.starts_with("file-")
+    let is_data = source.starts_with("data:")
+    let is_http = source.starts_with("https://") || source.starts_with("http://")
+    if !is_fid && !is_data && !is_http {
+        fail oai_rc_refuse("model.openai_responses.unsupported_file_uri", "OpenAI Responses cannot fetch URI `${source}`")
+    }
+    if is_image {
+        if is_fid {
+            return m_obj(["type", "file_id"], [.Str { value: "input_image" }, .Str { value: source }])
+        }
+        return m_obj(["type", "image_url"], [.Str { value: "input_image" }, .Str { value: source }])
+    }
+    if is_fid {
+        return m_obj(["type", "file_id"], [.Str { value: "input_file" }, .Str { value: source }])
+    }
+    if is_data {
+        let ext = match mime_type {
+            "application/pdf" => "pdf"
+            "text/csv" => "csv"
+            "text/html" => "html"
+            "text/markdown" => "md"
+            "text/x-rust" => "rs"
+            "text/x-python" => "py"
+            _ => "txt"
+        }
+        let fname = match uri {
+            .Some(u) => {
+                let tail = oai_after_last_slash(u)
+                if tail.is_empty() || tail.contains(":") { "document.${ext}" } else { tail.to_owned() }
+            }
+            .None => "document.${ext}"
+        }
+        return m_obj(["type", "file_data", "filename"], [.Str { value: "input_file" }, .Str { value: source }, .Str { value: fname }])
+    }
+    m_obj(["type", "file_url"], [.Str { value: "input_file" }, .Str { value: source }])
+}
+
+/// Builds a complete OpenAI `/v1/responses` JSON request body from an `LlmRequest` and `OpenAIResponsesRequestDefaults`.
+pub fn openai_responses_request_body(
+    model: view str,
+    req: badk_core.LlmRequest,
+    defaults: OpenAIResponsesRequestDefaults,
+    stream: bool,
+) -> badk_core.JsonValue fails { badk_core.AdkError } {
+    let async_tools = OpenAIAsyncTools.of(req, defaults.supports_async_tools)
+    let (client_replay, replay_contents) = OpenAIClientCallReplay.of(req.contents.view_of())?
+    let instr_parts: Vec<str> = []
+    if req.global_instruction is .Some(gi) { if !gi.is_empty() { instr_parts.push(gi.clone()) } }
+    if req.agent_instruction is .Some(ai) { if !ai.is_empty() { instr_parts.push(ai.clone()) } }
+    for sk in req.dynamic_skills { if !sk.is_empty() { instr_parts.push(sk.clone()) } }
+
+    let input_items: buf<std.json.Value> = std.buf.new()
+    for c in replay_contents {
+        if c.role == .System {
+            let stxt = oai_conv_extract_text(c.parts.view_of())
+            if !stxt.is_empty() { instr_parts.push(stxt) }
+            continue
+        }
+        let role_str = match c.role {
+            .Model => "assistant"
+            _ => "user"
+        }
+        let msg_blocks: buf<std.json.Value> = std.buf.new()
+        let only_single_text: Option<str> = .None
+        let single_text_count: u64 = 0
+        let non_text_in_msg = false
+        for p in c.parts {
+            match p {
+                .Text { text } => {
+                    single_text_count += 1
+                    only_single_text = .Some(text.clone())
+                    let btype = if role_str == "assistant" { "output_text" } else { "input_text" }
+                    std.buf.push(mut msg_blocks, m_obj(["type", "text"], [.Str { value: btype }, .Str { value: text.clone() }]))
+                }
+                .InlineData { mime_type, data, uri, .. } => {
+                    if role_str == "assistant" && (mime_type.starts_with("audio/") || mime_type.starts_with("video/")) {
+                        fail oai_rc_refuse("model.openai_responses.unsupported_media", "OpenAI Responses takes audio and video only from the user")
+                    }
+                    non_text_in_msg = true
+                    std.buf.push(mut msg_blocks, oai_rc_media_block(mime_type, .Some(data.clone()), .None, uri.clone())?)
+                }
+                .FileData { mime_type, file_uri, .. } => {
+                    if role_str == "assistant" && (mime_type.starts_with("audio/") || mime_type.starts_with("video/")) {
+                        fail oai_rc_refuse("model.openai_responses.unsupported_media", "OpenAI Responses takes audio and video only from the user")
+                    }
+                    non_text_in_msg = true
+                    std.buf.push(mut msg_blocks, oai_rc_media_block(mime_type, .None, .Some(file_uri.clone()), .None)?)
+                }
+                .Thinking { thinking, signature } => {
+                    if signature is .Some(enc) {
+                        let sum_arr: buf<std.json.Value> = std.buf.new()
+                        if !thinking.is_empty() {
+                            std.buf.push(mut sum_arr, m_obj(["type", "text"], [.Str { value: "summary_text" }, .Str { value: thinking.clone() }]))
+                        }
+                        std.buf.push(mut input_items, m_obj(
+                            ["type", "summary", "encrypted_content"],
+                            [.Str { value: "reasoning" }, .List { items: sum_arr }, .Str { value: enc.clone() }],
+                        ))
+                    }
+                }
+                .FunctionCall { name, args, id, .. } => {
+                    if client_replay.replaces_call(id.clone()) {
+                        continue
+                    }
+                    let cid = match id { .Some(s) => s.clone(), .None => "call_${name}" }
+                    let fk: Vec<str> = ["type", "call_id", "name", "arguments"]
+                    let fv: Vec<std.json.Value> = [
+                        .Str { value: "function_call" }
+                        .Str { value: cid }
+                        .Str { value: name.clone() }
+                        .Str { value: args.encode() }
+                    ]
+                    if async_tools.is_async(name) {
+                        fk.push("async")
+                        fv.push(.Bool { value: true })
+                    }
+                    std.buf.push(mut input_items, m_obj(move fk, move fv))
+                }
+                .FunctionResponse { function_response, id, .. } => {
+                    if async_tools.is_pending_answer(p) {
+                        continue
+                    }
+                    if client_replay.answer(id.clone()) is .Some(native_ans_opt) {
+                        if native_ans_opt is .Some(native_ans) {
+                            std.buf.push(mut input_items, openai_responses_raw_input_item(native_ans))
+                        }
+                        continue
+                    }
+                    let cid = match id { .Some(s) => s.clone(), .None => "unknown" }
+                    std.buf.push(mut input_items, m_obj(
+                        ["type", "call_id", "output"],
+                        [.Str { value: "function_call_output" }, .Str { value: cid }, .Str { value: function_response.response.encode() }],
+                    ))
+                    for idp in function_response.inline_data {
+                        let mb = oai_rc_media_block(idp.mime_type, .Some(idp.data.clone()), .None, idp.uri.clone())?
+                        let ub: buf<std.json.Value> = std.buf.new()
+                        std.buf.push(mut ub, mb)
+                        std.buf.push(mut input_items, m_obj(["type", "role", "content"], [.Str { value: "message" }, .Str { value: "user" }, .List { items: ub }]))
+                    }
+                }
+                .ServerToolCall { server_tool_call } => {
+                    if badk_core.OpaqueItem.from_part(p) is .Some(opaque) {
+                        // Replay ownership: only replay opaque items belonging to this provider!
+                        if opaque.provider == defaults.provider {
+                            std.buf.push(mut input_items, openai_responses_raw_input_item(opaque.payload))
+                        }
+                    } else if server_tool_call.get_raw_view("type").is_some() {
+                        std.buf.push(mut input_items, openai_responses_raw_input_item(server_tool_call))
+                    }
+                }
+                .ServerToolResponse { server_tool_response } => {
+                    if server_tool_response.get_raw_view("type").is_some() {
+                        std.buf.push(mut input_items, openai_responses_raw_input_item(server_tool_response))
+                    }
+                }
+                .Resource { resource } => {
+                    if resource is .Text { contents } {
+                        non_text_in_msg = true
+                        std.buf.push(mut msg_blocks, m_obj(["type", "text"], [.Str { value: "input_text" }, .Str { value: contents.text.clone() }]))
+                    }
+                }
+            }
+        }
+        if std.buf.len(msg_blocks) > 0 {
+            if role_str == "user" && !non_text_in_msg && single_text_count == 1 {
+                let txt = only_single_text ?? ""
+                std.buf.push(mut input_items, m_obj(["type", "role", "content"], [.Str { value: "message" }, .Str { value: "user" }, .Str { value: txt }]))
+            } else {
+                std.buf.push(mut input_items, m_obj(["type", "role", "content"], [.Str { value: "message" }, .Str { value: role_str }, .List { items: msg_blocks }]))
+            }
+        }
+    }
+
+    let rk: Vec<str> = ["model", "input"]
+    let rv: Vec<std.json.Value> = [.Str { value: model.to_owned() }, .List { items: input_items }]
+    if stream {
+        rk.push("stream")
+        rv.push(.Bool { value: true })
+    }
+    if !instr_parts.is_empty() {
+        rk.push("instructions")
+        rv.push(.Str { value: std.text.join(instr_parts, "\n\n") })
+    }
+    if req.previous_response_id is .Some(prev) {
+        rk.push("previous_response_id")
+        rv.push(.Str { value: prev.clone() })
+    }
+
+    let tools_buf: buf<std.json.Value> = std.buf.new()
+    let adapter = OpenAiSchemaAdapter.new()
+    let ti: u64 = 0
+    while ti < req.tools.len() {
+        if req.tools.at_view(ti) is .Some(entry) {
+            if openai_is_computer_member(entry.schema) {
+                ti += 1
+                continue
+            }
+            if entry.schema.get_cloned("x-adk-openai-tool") is .Some(native) {
+                std.buf.push(mut tools_buf, openai_responses_raw_tool(native))
+            } else {
+                let norm_name = adapter.normalize_tool_name(entry.name)
+                let params = match entry.schema.get_cloned("parameters") {
+                    .Some(p) => adapter.normalize_schema(p)
+                    .None => adapter.empty_schema()
+                }
+                let fk: Vec<str> = ["type", "name", "parameters"]
+                let fv: Vec<std.json.Value> = [.Str { value: "function" }, .Str { value: norm_name }, params.inner]
+                if entry.schema.get_raw_view("description") is .Some(dv) {
+                    if dv.as_str() is .Some(ds) {
+                        fk.push("description")
+                        fv.push(.Str { value: ds })
+                    }
+                }
+                std.buf.push(mut tools_buf, m_obj(move fk, move fv))
+            }
+        }
+        ti += 1
+    }
+    if req.config is .Some(cfg) {
+        if cfg.extensions.get_view("openai") is .Some(ext) {
+            if ext.get_raw_view("built_in_tools") is .Some(bt) {
+                let bi: u64 = 0
+                while bi < bt.len() {
+                    if bt.at_view(bi) is .Some(item) {
+                        std.buf.push(mut tools_buf, openai_responses_raw_tool(badk_core.JsonValue.from_raw(item.to_owned())))
+                    }
+                    bi += 1
+                }
+            }
+        }
+    }
+    if std.buf.len(tools_buf) > 0 {
+        rk.push("tools")
+        rv.push(.List { items: tools_buf })
+    }
+
+    let eff = openai_request_reasoning_effort(model, defaults.reasoning_effort, req)
+    if eff.is_some() || defaults.reasoning_summary.is_some() {
+        let rsk: Vec<str> = []
+        let rsv: Vec<std.json.Value> = []
+        if eff is .Some(e) {
+            rsk.push("effort")
+            rsv.push(.Str { value: e.as_str_view().to_owned() })
+        }
+        if defaults.reasoning_summary is .Some(sum) {
+            rsk.push("summary")
+            rsv.push(.Str { value: sum.as_str_view().to_owned() })
+        }
+        rk.push("reasoning")
+        rv.push(m_obj(move rsk, move rsv))
+    }
+    if defaults.service_tier is .Some(st) {
+        rk.push("service_tier")
+        rv.push(.Str { value: st.as_str_view().to_owned() })
+    }
+    if defaults.prompt_cache_retention is .Some(pcr) {
+        rk.push("prompt_cache_retention")
+        rv.push(.Str { value: pcr.as_str_view().to_owned() })
+    }
+    if req.config is .Some(cfg) {
+        if cfg.temperature is .Some(t) {
+            rk.push("temperature")
+            rv.push(std.json.Value.from_f64(t.to_f64()))
+        }
+        if cfg.top_p is .Some(tp) {
+            rk.push("top_p")
+            rv.push(std.json.Value.from_f64(tp.to_f64()))
+        }
+        if cfg.max_output_tokens is .Some(m) {
+            rk.push("max_output_tokens")
+            rv.push(std.json.Value.from_i64(m.to_i64()))
+        }
+        if cfg.response_schema is .Some(rs) {
+            let fmt = openai_json_schema_format(model, rs)
+            let fk: Vec<str> = ["type", "name", "schema", "strict"]
+            let nm = match fmt.get_raw_view("name") { .Some(v) => v.as_str() ?? "response", .None => "response" }
+            let sc: std.json.Value = match fmt.get_raw_view("schema") { .Some(v) => v.to_owned(), .None => .Object { keys: std.buf.new(), values: std.buf.new() } }
+            let fv: Vec<std.json.Value> = [.Str { value: "json_schema" }, .Str { value: nm }, sc, .Bool { value: true }]
+            rk.push("text")
+            rv.push(m_obj(["format"], [m_obj(move fk, move fv)]))
+        }
+        if cfg.extensions.get_cloned("openai") is .Some(ext) {
+            match ext.inner {
+                .Object { keys: ek, values: ev } => {
+                    let n = std.buf.len(ek)
+                    let idx: u64 = 0
+                    while idx < n {
+                        let k = std.buf.get(ek, idx)
+                        let v = std.buf.get(ev, idx)
+                        if k != "built_in_tools" && k != "model" && k != "input" {
+                            oai_dec_upsert_field(mut rk, mut rv, k, v.clone())
+                        }
+                        idx += 1
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    if oai_dec_find_field_str(rk, rv, "prompt_cache_key") is .Some(pck) {
+        if oai_dec_char_count(pck) > OPENAI_MAX_PROMPT_CACHE_KEY_CHARS {
+            fail oai_rc_refuse("model.openai_responses.invalid_request", "prompt_cache_key exceeds 64 characters")
+        }
+    }
+    if oai_dec_find_field_str(rk, rv, "safety_identifier") is .Some(sid) {
+        if oai_dec_char_count(sid) > OPENAI_MAX_SAFETY_IDENTIFIER_CHARS {
+            fail oai_rc_refuse("model.openai_responses.invalid_request", "safety_identifier exceeds 128 characters")
+        }
+    }
+    let body = badk_core.JsonValue.from_raw(m_obj(move rk, move rv))
+    let (spliced_body, _) = openai_responses_splice_raw(body)
+    async_tools.declare_in_body(spliced_body)
+}
+
+/// Converts projected Responses output items into ADK `Part`s and optional `CitationMetadata`.
+pub fn openai_responses_output_parts(
+    items: [OpenAIResponsesProjectedItem],
+) -> (Vec<badk_core.Part>, Vec<badk_core.CitationSource>, bool) {
+    let parts: Vec<badk_core.Part> = []
+    let citations: Vec<badk_core.CitationSource> = []
+    let saw_refusal = false
+    let i: u64 = 0
+    while i < items.len {
+        match items[i] {
+            .Opaque { item } => {
+                parts.push(item.to_part())
+            }
+            .Known { item_type, payload } => {
+                if item_type == "message" {
+                    let is_commentary = match payload.get_raw_view("phase") {
+                        .Some(pv) => pv.as_str_view() == .Some("commentary")
+                        .None => false
+                    }
+                    if is_commentary {
+                        parts.push(.ServerToolCall { server_tool_call: payload.clone() })
+                    } else if payload.get_raw_view("content") is .Some(carr) {
+                        let j: u64 = 0
+                        while j < carr.len() {
+                            if carr.at_view(j) is .Some(blk) {
+                                let btype = match blk.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                if btype == "output_text" {
+                                    if blk.get_view("text") is .Some(tv) {
+                                        if tv.as_str() is .Some(ts) {
+                                            if !ts.is_empty() { parts.push(.Text { text: ts }) }
+                                        }
+                                    }
+                                    if blk.get_view("annotations") is .Some(anns) {
+                                        let ai: u64 = 0
+                                        while ai < anns.len() {
+                                            if anns.at_view(ai) is .Some(ann) {
+                                                let atype = match ann.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                                if atype == "url_citation" {
+                                                    let url: Option<str> = match ann.get_view("url") { .Some(v) => v.as_str(), .None => .None }
+                                                    let title: Option<str> = match ann.get_view("title") { .Some(v) => v.as_str(), .None => .None }
+                                                    let si: Option<u32> = match ann.get_view("start_index") { .Some(v) => match v.as_u64() { .Some(x) => .Some(x.to_u32()), .None => .None }, .None => .None }
+                                                    let ei: Option<u32> = match ann.get_view("end_index") { .Some(v) => match v.as_u64() { .Some(x) => .Some(x.to_u32()), .None => .None }, .None => .None }
+                                                    citations.push(badk_core.CitationSource.new(move url, move title, si, ei))
+                                                }
+                                            }
+                                            ai += 1
+                                        }
+                                    }
+                                } else if btype == "refusal" {
+                                    saw_refusal = true
+                                    if blk.get_view("refusal") is .Some(rv) {
+                                        if rv.as_str() is .Some(rs) {
+                                            if !rs.is_empty() { parts.push(.Text { text: rs }) }
+                                        }
+                                    }
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                } else if item_type == "function_call" {
+                    let name = match payload.get_raw_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    let cid: Option<str> = match payload.get_raw_view("call_id") { .Some(v) => v.as_str(), .None => .None }
+                    let args = tool_call_arguments(match payload.get_raw_view("arguments") { .Some(a) => .Some(a.to_owned()), .None => .None })
+                    parts.push(.FunctionCall { name, args, id: cid, thought_signature: .None })
+                } else if item_type == "reasoning" {
+                    let sig: Option<str> = match payload.get_raw_view("encrypted_content") { .Some(v) => v.as_str(), .None => .None }
+                    let texts: Vec<str> = []
+                    if payload.get_raw_view("summary") is .Some(sarr) {
+                        let k: u64 = 0
+                        while k < sarr.len() {
+                            if sarr.at_view(k) is .Some(sp) {
+                                if sp.get_view("text") is .Some(tv) {
+                                    if tv.as_str() is .Some(ts) { if !ts.is_empty() { texts.push(ts) } }
+                                }
+                            }
+                            k += 1
+                        }
+                    }
+                    if texts.is_empty() {
+                        if payload.get_raw_view("content") is .Some(carr) {
+                            let k: u64 = 0
+                            while k < carr.len() {
+                                if carr.at_view(k) is .Some(cp) {
+                                    if cp.get_view("text") is .Some(tv) {
+                                        if tv.as_str() is .Some(ts) { if !ts.is_empty() { texts.push(ts) } }
+                                    }
+                                }
+                                k += 1
+                            }
+                        }
+                    }
+                    let joined = std.text.join(texts, "\n")
+                    if !joined.is_empty() || sig.is_some() {
+                        parts.push(.Thinking { thinking: joined, signature: sig })
+                    }
+                } else {
+                    parts.push(.ServerToolCall { server_tool_call: payload.clone() })
+                }
+            }
+        }
+        i += 1
+    }
+    (parts, citations, saw_refusal)
+}
+
+/// Converts a validated `OpenAIResponsesProjection` into a normalized `badk_core.LlmResponse`.
+pub fn openai_responses_from_projection(
+    proj: OpenAIResponsesProjection,
+    provider: view str,
+    fallback_model: view str,
+    client_tools: OpenAIClientTools,
+) -> badk_core.LlmResponse {
+    if proj.status.is_pending() {
+        let meta = badk_core.JsonValue.from_entries(
+            ["openai"],
+            [badk_core.JsonValue.from_entries(
+                ["response_id", "status"],
+                [badk_core.JsonValue.from_str(proj.id), badk_core.JsonValue.from_str(proj.status.as_str_view())],
+            )],
+        )
+        return badk_core.LlmResponse {
+            content: .None
+            usage_metadata: .None
+            finish_reason: .None
+            citation_metadata: .None
+            turn_complete: false
+            interrupted: false
+            error_code: .None
+            error_message: .None
+            provider_metadata: .Some(meta)
+            interaction_id: .Some(proj.id.clone())
+            model: .Some(match proj.model { .Some(m) => m.clone(), .None => fallback_model.to_owned() })
+            provider: .Some(provider.to_owned())
+        }
+    }
+    let (parts, citations, saw_refusal) = openai_responses_output_parts(proj.output.view_of())
+    let usage: Option<badk_core.UsageMetadata> = match proj.usage {
+        .Some(u) => normalize_chat_usage(u.inner)
+        .None => .None
+    }
+    let finish: Option<badk_core.FinishReason> = if saw_refusal {
+        .Some(.Refusal)
+    } else {
+        match proj.status {
+            .Completed => .Some(.Stop)
+            .Incomplete => match proj.incomplete_reason {
+                .Some("max_output_tokens") => .Some(.MaxTokens)
+                .Some("content_filter") => .Some(.Safety)
+                .Some("steered") => .Some(.Steered)
+                .Some("reasoning_deadline_exceeded") => .Some(.DeadlineExceeded)
+                .Some("max_messages") => .Some(.Stop)
+                _ => .Some(.Other)
+            }
+            _ => .None
+        }
+    }
+    let ok_keys: Vec<str> = ["response_id", "status"]
+    let ok_vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(proj.id)
+        badk_core.JsonValue.from_str(proj.status.as_str_view())
+    ]
+    if proj.service_tier is .Some(st) {
+        ok_keys.push("service_tier")
+        ok_vals.push(badk_core.JsonValue.from_str(st))
+    }
+    if proj.prompt_cache_diagnostics is .Some(pcd) {
+        ok_keys.push("prompt_cache_diagnostics")
+        ok_vals.push(pcd.clone())
+    }
+    let meta = badk_core.JsonValue.from_entries(
+        ["openai"],
+        [badk_core.JsonValue.from_entries(move ok_keys, move ok_vals)],
+    )
+    let cite_meta: Option<badk_core.CitationMetadata> = if citations.is_empty() {
+        .None
+    } else {
+        .Some(badk_core.CitationMetadata { sources: citations })
+    }
+    let resp = badk_core.LlmResponse {
+        content: if parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts }) }
+        usage_metadata: usage
+        finish_reason: finish
+        citation_metadata: cite_meta
+        turn_complete: true
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: .Some(meta)
+        interaction_id: .Some(proj.id.clone())
+        model: .Some(match proj.model { .Some(m) => m.clone(), .None => fallback_model.to_owned() })
+        provider: .Some(provider.to_owned())
+    }
+    client_tools.expose(move resp)
+}
+
+/// Stateful Responses API stream accumulator with delta recovery, out-of-order correction, and pending call verification.
+pub struct OpenAIResponsesStreamState {
+    priv provider: str
+    priv native_tools: bool
+    priv emitted_text: Map<str, str>
+    priv finalized_text: Map<str, str>
+    priv finalized_items: Map<u32, OpenAIResponsesProjectedItem>
+    priv finalized_order: Vec<u32>
+    priv pending_calls: Map<u32, Option<str>>
+    priv pending_order: Vec<u32>
+    priv corrected: bool
+    priv saw_commentary: bool
+    priv terminal: Option<OpenAIResponsesProjection>
+}
+
+/// Constructs a fresh `OpenAIResponsesStreamState`.
+pub fn OpenAIResponsesStreamState.new(provider: view str, native_tools: bool) -> OpenAIResponsesStreamState {
+    OpenAIResponsesStreamState {
+        provider: provider.to_owned()
+        native_tools
+        emitted_text: Map.new()
+        finalized_text: Map.new()
+        finalized_items: Map.new()
+        finalized_order: []
+        pending_calls: Map.new()
+        pending_order: []
+        corrected: false
+        saw_commentary: false
+        terminal: .None
+    }
+}
+
+priv fn oai_rs_record_item(mut st: OpenAIResponsesStreamState, idx: u32, move item: OpenAIResponsesProjectedItem) {
+    if !st.finalized_items.contains(idx) {
+        st.finalized_order.push(idx)
+    }
+    st.finalized_items.insert(idx, item)
+}
+
+priv fn oai_rs_record_pending_call(mut st: OpenAIResponsesStreamState, idx: u32, call_id: Option<str>) {
+    if !st.pending_calls.contains(idx) {
+        st.pending_order.push(idx)
+        st.pending_calls.insert(idx, call_id.clone())
+    } else if call_id.is_some() {
+        st.pending_calls.insert(idx, call_id.clone())
+    }
+}
+
+/// Applies one decoded `OpenAIResponsesWireEvent`, streaming deltas into `sink`.
+pub fn OpenAIResponsesStreamState.apply_event(
+    mut st: OpenAIResponsesStreamState,
+    ev: OpenAIResponsesWireEvent,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) fails { badk_core.AdkError } {
+    match ev {
+        .Activity => ()
+        .OpaqueItemDone { output_index, item } => {
+            oai_rs_record_item(mut st, output_index, .Opaque { item: item.clone() })
+        }
+        .Terminal { response } => {
+            st.terminal = .Some(response.clone())
+        }
+        .Content { event_type, payload } => {
+            let out_idx = match payload.get_raw_view("output_index") { .Some(v) => (v.as_u64() ?? 0).to_u32(), .None => 0 }
+            let part_idx = match payload.get_raw_view("content_index") { .Some(v) => (v.as_u64() ?? 0).to_u32(), .None => 0 }
+            let item_id = match payload.get_raw_view("item_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if event_type == "response.output_item.added" {
+                if payload.get_raw_view("item") is .Some(it) {
+                    let itype = match it.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    if itype == "function_call" || itype == "custom_tool_call" {
+                        let cid: Option<str> = match it.get_view("call_id") { .Some(v) => v.as_str(), .None => .None }
+                        oai_rs_record_pending_call(mut st, out_idx, cid)
+                    } else if itype == "message" {
+                        if it.get_view("phase") is .Some(pv) {
+                            if pv.as_str_view() == .Some("commentary") { st.saw_commentary = true }
+                        }
+                    }
+                }
+            } else if event_type == "response.function_call_arguments.delta" || event_type == "response.custom_tool_call_input.delta" {
+                oai_rs_record_pending_call(mut st, out_idx, .None)
+                if payload.get_raw_view("delta") is .Some(dv) {
+                    if dv.as_str() is .Some(ds) {
+                        let _ = sink.try_send(.ToolProgress { call_id: item_id, stream: "arguments", chunk: ds })
+                    }
+                }
+            } else if event_type == "response.output_text.delta" || event_type == "response.refusal.delta" {
+                if payload.get_raw_view("delta") is .Some(dv) {
+                    if dv.as_str() is .Some(ds) {
+                        if !ds.is_empty() {
+                            let key = "${out_idx}:${part_idx}:${item_id}:${event_type}"
+                            let prev = st.emitted_text.get_cloned(key) ?? ""
+                            prev.push(ds)
+                            st.emitted_text.insert(key, prev)
+                            let _ = sink.try_send(.TextDelta { text: ds })
+                        }
+                    }
+                }
+            } else if event_type == "response.output_text.done" {
+                if payload.get_raw_view("text") is .Some(tv) {
+                    if tv.as_str() is .Some(ts) {
+                        let key = "${out_idx}:${part_idx}:${item_id}:response.output_text.delta"
+                        let prev = st.emitted_text.get_cloned(key) ?? ""
+                        st.finalized_text.insert(key.clone(), ts.clone())
+                        if ts.starts_with(prev) {
+                            let tail: view str = ts[prev.len()..ts.len()]
+                            if !tail.is_empty() {
+                                prev.push(tail)
+                                st.emitted_text.insert(key, prev)
+                                let _ = sink.try_send(.TextDelta { text: tail.to_owned() })
+                            }
+                        } else {
+                            st.corrected = true
+                        }
+                    }
+                }
+            } else if event_type == "response.reasoning_summary_text.delta" || event_type == "response.reasoning_text.delta" {
+                if payload.get_raw_view("delta") is .Some(dv) {
+                    if dv.as_str() is .Some(ds) {
+                        if !ds.is_empty() {
+                            let _ = sink.try_send(.ThinkingDelta { text: ds })
+                        }
+                    }
+                }
+            } else if event_type == "response.output_item.done" {
+                if payload.get_raw_view("item") is .Some(it) {
+                    let proj_item = openai_responses_project_item(it.to_owned(), st.provider, .StreamEvent)?
+                    if proj_item is .Known { item_type, payload: p } {
+                        if item_type == "function_call" || item_type == "custom_tool_call" {
+                            let cid: Option<str> = match p.get_raw_view("call_id") { .Some(v) => v.as_str(), .None => .None }
+                            oai_rs_record_pending_call(mut st, out_idx, cid)
+                        } else if item_type == "message" {
+                            if p.get_raw_view("phase") is .Some(pv) {
+                                if pv.as_str_view() == .Some("commentary") { st.saw_commentary = true }
+                            }
+                        }
+                    }
+                    oai_rs_record_item(mut st, out_idx, move proj_item)
+                }
+            }
+        }
+    }
+}
+
+/// Finalizes the Responses stream, recovering omitted terminal output from `finalized_items` and verifying pending calls.
+pub fn OpenAIResponsesStreamState.finish(
+    st: OpenAIResponsesStreamState,
+    fallback_model: view str,
+    client_tools: OpenAIClientTools,
+) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    let .Some(proj) = st.terminal else {
+        fail badk_core.AdkError.new(.Model, .Unavailable, "model.openai_responses.unfinished_stream", "OpenAI Responses stream ended before completion").with_provider("openai-responses")
+    }
+    if proj.output_missing && st.finalized_order.is_empty() {
+        fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.invalid_terminal", "OpenAI Responses terminal output is missing").with_provider("openai-responses")
+    }
+    let recovered = proj.output.is_empty() && !st.finalized_order.is_empty()
+    if recovered {
+        let sorted_keys = st.finalized_order.clone()
+        sorted_keys.sort()
+        let items: Vec<OpenAIResponsesProjectedItem> = []
+        for idx in sorted_keys {
+            if st.finalized_items.get_cloned(idx) is .Some(it) {
+                items.push(it)
+            }
+        }
+        proj.output = items
+        proj.output_missing = false
+    }
+    openai_responses_validate(proj)?
+    for pidx in st.pending_order {
+        let expected_opt = st.pending_calls.get_cloned(pidx) ?? .None
+        let found = for item in proj.output {
+            if item is .Known { item_type, payload } {
+                if item_type == "function_call" || item_type == "custom_tool_call" {
+                    let cid = match payload.get_raw_view("call_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    match expected_opt {
+                        .Some(exp) => { if cid == exp { break true } }
+                        .None => { if !cid.is_empty() { break true } }
+                    }
+                }
+            }
+        } else { false }
+        if !found {
+            fail badk_core.AdkError.new(.Model, .Unavailable, "model.openai_responses.unfinished_stream", "OpenAI Responses stream ended before completion").with_provider("openai-responses")
+        }
+    }
+    let resp = openai_responses_from_projection(proj, st.provider, fallback_model, client_tools)
+    if st.corrected || recovered || st.native_tools || st.saw_commentary {
+        let meta = match resp.provider_metadata {
+            .Some(m) => badk_core.JsonValue.from_raw(oai_json_with_field(m.inner, "content_complete", .Bool { value: true }))
+            .None => badk_core.JsonValue.from_entries(["content_complete"], [badk_core.JsonValue.from_bool(true)])
+        }
+        resp.provider_metadata = .Some(meta)
+    }
+    resp
+}
+
+/// Compacted history window returned by `POST /v1/responses/compact`.
+@derive(Eq)
+pub struct OpenAICompactedHistory {
+    pub id: str
+    pub contents: Vec<badk_core.Content>
+    pub usage: Option<badk_core.UsageMetadata>
+}
+
+priv fn oai_compact_is_allowed_field(k: view str) -> bool {
+    k == "model"
+        || k == "input"
+        || k == "previous_response_id"
+        || k == "instructions"
+        || k == "reasoning"
+        || k == "tools"
+        || k == "prompt_cache_key"
+        || k == "prompt_cache_retention"
+        || k == "safety_identifier"
+        || k == "service_tier"
+}
+
+/// Filters a Responses request body down to the exact fields accepted by `POST /v1/responses/compact`.
+pub fn openai_compact_filter_body(body: badk_core.JsonValue) -> badk_core.JsonValue {
+    match body.inner {
+        .Object { keys, values } => {
+            let nk: buf<str> = std.buf.new()
+            let nv: buf<std.json.Value> = std.buf.new()
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.get(keys, i)
+                let v = std.buf.get(values, i)
+                if oai_compact_is_allowed_field(k) {
+                    if k == "input" && v.is_array() {
+                        let kept: buf<std.json.Value> = std.buf.new()
+                        let j: u64 = 0
+                        while j < v.len() {
+                            if v.at_view(j) is .Some(it) {
+                                let itype = match it.get_view("type") { .Some(tv) => tv.as_str() ?? "", .None => "" }
+                                if itype != "configuration_update" && itype != "compaction_trigger" {
+                                    std.buf.push(mut kept, it.to_owned())
+                                }
+                            }
+                            j += 1
+                        }
+                        if std.buf.len(kept) > 0 {
+                            std.buf.push(mut nk, k.clone())
+                            std.buf.push(mut nv, .List { items: kept })
+                        }
+                    } else {
+                        std.buf.push(mut nk, k.clone())
+                        std.buf.push(mut nv, v.clone())
+                    }
+                }
+                i += 1
+            }
+            badk_core.JsonValue.from_raw(.Object { keys: nk, values: nv })
+        }
+        _ => body
+    }
+}
+
+priv fn oai_decode_data_url_part(url: view str) -> Option<badk_core.Part> {
+    let .Some(after_data) = oai_strip_prefix(url, "data:") else { return .None }
+    let sep = try { after_data.to_owned().find(";base64,")? } catch { NotFound { .. } => return .None }
+    let mime_v: view str = after_data[0..sep]
+    let b64_v: view str = after_data[(sep + 8)..after_data.len()]
+    let decoded: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64_v.to_owned()).view_of(), .Standard)?) } catch { std.Malformed { .. } => .None }
+    let .Some(bytes) = decoded else { return .None }
+    .Some(.InlineData { mime_type: mime_v.to_owned(), data: bytes, uri: .None, annotations: .None })
+}
+
+/// Converts a compacted `/responses/compact` `output` array into replayable ADK `Content` turns.
+pub fn openai_compact_window_contents(output: std.json.Value, provider: view str) -> Vec<badk_core.Content> {
+    let contents: Vec<badk_core.Content> = []
+    if !output.is_array() { return contents }
+    let i: u64 = 0
+    while i < output.len() {
+        if output.at_view(i) is .Some(item) {
+            let itype = match item.get_view("type") { .Some(v) => v.as_str() ?? "unknown", .None => "unknown" }
+            let irole = match item.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let role: badk_core.Role = if itype == "message" && irole == "user" {
+                .User
+            } else if itype == "message" && (irole == "developer" || irole == "system") {
+                .System
+            } else {
+                .Model
+            }
+            if role == .Model {
+                let part = badk_core.OpaqueItem.new(provider, itype, badk_core.JsonValue.from_raw(item.to_owned())).to_part()
+                if !contents.is_empty() && contents[contents.len() - 1].role == .Model {
+                    let last = contents[contents.len() - 1].clone()
+                    last.parts.push(part)
+                    contents[contents.len() - 1] = last
+                } else {
+                    contents.push(badk_core.Content { role: .Model, parts: [part] })
+                }
+            } else {
+                let parts: Vec<badk_core.Part> = []
+                if item.get_view("content") is .Some(cv) {
+                    if cv.as_str() is .Some(s) {
+                        parts.push(.Text { text: s })
+                    } else if cv.is_array() {
+                        let j: u64 = 0
+                        while j < cv.len() {
+                            if cv.at_view(j) is .Some(blk) {
+                                let btype = match blk.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                if btype == "input_text" || btype == "output_text" {
+                                    if blk.get_view("text") is .Some(tv) {
+                                        if tv.as_str() is .Some(ts) { parts.push(.Text { text: ts }) }
+                                    }
+                                } else {
+                                    let url_opt: Option<str> = match blk.get_view("image_url") {
+                                        .Some(v) => v.as_str()
+                                        .None => match blk.get_view("file_data") { .Some(v) => v.as_str(), .None => .None }
+                                    }
+                                    if url_opt is .Some(u) {
+                                        if oai_decode_data_url_part(u) is .Some(dp) {
+                                            parts.push(dp)
+                                        }
+                                    }
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                }
+                contents.push(badk_core.Content { role, parts })
+            }
+        }
+        i += 1
+    }
+    contents
+}
+
+/// Full-featured OpenAI Responses API client over swappable `OpenAIHttpTransport`.
+@derive(Eq)
+pub struct OpenAIResponsesApiClient {
+    pub options: OpenAIResponsesOptions
+    pub provider_override: Option<str>
+    pub default_headers: Vec<(str, str)>
+    pub max_retries: u32
+    pub supports_async_tools: bool
+}
+
+/// Constructs an `OpenAIResponsesApiClient`, enforcing non-empty `api_key` unless `open_responses_mode` + custom `base_url`.
+pub fn OpenAIResponsesApiClient.new(options: OpenAIResponsesOptions) -> OpenAIResponsesApiClient fails { badk_core.AdkError } {
+    if options.api_key.is_empty() && !(options.open_responses_mode && options.base_url.is_some()) {
+        fail badk_core.AdkError.new(.Model, .InvalidInput, "model.openai_responses.invalid_config", "OpenAI Responses API key must not be empty").with_provider("openai-responses")
+    }
+    OpenAIResponsesApiClient {
+        options: options.clone()
+        provider_override: .None
+        default_headers: []
+        max_retries: 2
+        supports_async_tools: false
+    }
+}
+
+/// Overrides the provider identifier (e.g. `"muse"` for Meta Model API).
+pub fn OpenAIResponsesApiClient.with_provider_name(move c: OpenAIResponsesApiClient, provider: view str) -> OpenAIResponsesApiClient {
+    c.provider_override = .Some(provider.to_owned())
+    c
+}
+
+/// Adds a default header sent on every Responses request.
+pub fn OpenAIResponsesApiClient.with_default_header(move c: OpenAIResponsesApiClient, name: view str, value: view str) -> OpenAIResponsesApiClient {
+    c.default_headers.push((name.to_owned(), value.to_owned()))
+    c
+}
+
+/// Sets the retry count for transient HTTP failures.
+pub fn OpenAIResponsesApiClient.with_max_retries(move c: OpenAIResponsesApiClient, max_retries: u32) -> OpenAIResponsesApiClient {
+    c.max_retries = max_retries
+    c
+}
+
+/// Returns the effective provider name (`provider_override` or `"openai-responses"`).
+pub fn OpenAIResponsesApiClient.provider_name(c: OpenAIResponsesApiClient) -> str {
+    match c.provider_override {
+        .Some(p) => p.clone()
+        .None => "openai-responses"
+    }
+}
+
+/// Returns the effective base URL (`base_url` or `"https://api.openai.com/v1"`).
+pub fn OpenAIResponsesApiClient.base_url(c: OpenAIResponsesApiClient) -> str {
+    match c.options.base_url {
+        .Some(u) => strip_trailing_slash(u)
+        .None => OPENAI_DEFAULT_BASE_URL
+    }
+}
+
+/// Returns `OpenAIResponsesRequestDefaults` for this client.
+pub fn OpenAIResponsesApiClient.request_defaults(c: OpenAIResponsesApiClient) -> OpenAIResponsesRequestDefaults {
+    let prov = match c.provider_override {
+        .Some(p) => p.clone()
+        .None => OPENAI_RESPONSES_PROVIDER
+    }
+    OpenAIResponsesRequestDefaults {
+        provider: prov
+        reasoning_effort: c.options.reasoning_effort
+        reasoning_summary: c.options.reasoning_summary
+        service_tier: c.options.service_tier
+        prompt_cache_retention: c.options.prompt_cache_retention
+        supports_async_tools: c.supports_async_tools
+    }
+}
+
+priv fn oai_resp_headers(c: OpenAIResponsesApiClient, accept_sse: bool) -> Vec<(str, str)> {
+    let key = if c.options.api_key.is_empty() && c.options.open_responses_mode {
+        "open-responses-no-key"
+    } else {
+        c.options.api_key.clone()
+    }
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${key}")]
+    if c.options.organization_id is .Some(org) { headers.push(("OpenAI-Organization", org.clone())) }
+    if c.options.project_id is .Some(proj) { headers.push(("OpenAI-Project", proj.clone())) }
+    if accept_sse { headers.push(("accept", "text/event-stream")) }
+    for (k, v) in c.default_headers {
+        headers.push((k.clone(), v.clone()))
+    }
+    headers
+}
+
+/// Non-streaming `POST /v1/responses` call over `OpenAIHttpTransport`.
+pub fn OpenAIResponsesApiClient.generate(
+    c: OpenAIResponsesApiClient,
+    req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let defaults = c.request_defaults()
+    let body_val = openai_responses_request_body(c.options.model, req, defaults, false)?
+    let allow_pending = match body_val.get_raw_view("background") { .Some(b) => b.as_bool() == .Some(true), .None => false }
+    let hreq = OpenAIHttpRequest {
+        method: "POST"
+        url: "${c.base_url()}/responses"
+        headers: oai_resp_headers(c, false)
+        body: body_val.encode()
+        timeout_ms: .None
+    }
+    let prov = c.provider_name()
+    let attempt: u32 = 0
+    loop {
+        let res: Result<OpenAIHttpResponse, badk_core.AdkError> = try { .Ok(OpenAIHttpTransport.send(hreq)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(resp) => {
+                if resp.status >= 200 && resp.status < 300 {
+                    let raw = try { resp.body_text()? } catch {
+                        _ => fail openai_responses_parse_error("syntax", .None, "", .ResponseBody)
+                    }
+                    let proj = openai_responses_decode_body(raw, defaults.provider, .ResponseBody, allow_pending)?
+                    return openai_responses_from_projection(proj, prov, c.options.model, OpenAIClientTools.of(req))
+                }
+                let err = openai_responses_map_http_error(resp, c.options.open_responses_mode, prov)
+                if !err.is_retryable() || attempt >= c.max_retries {
+                    fail err
+                }
+            }
+            .Err(err) => {
+                if !err.is_retryable() || attempt >= c.max_retries {
+                    fail err
+                }
+            }
+        }
+        attempt += 1
+    }
+}
+
+/// Streaming `POST /v1/responses` call over `OpenAIHttpTransport` using `OpenAIResponsesLines` + `OpenAIResponsesStreamState`.
+pub fn OpenAIResponsesApiClient.generate_stream(
+    c: OpenAIResponsesApiClient,
+    req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let defaults = c.request_defaults()
+    let body_val = openai_responses_request_body(c.options.model, req, defaults, true)?
+    let hreq = OpenAIHttpRequest {
+        method: "POST"
+        url: "${c.base_url()}/responses"
+        headers: oai_resp_headers(c, true)
+        body: body_val.encode()
+        timeout_ms: .None
+    }
+    let prov = c.provider_name()
+    let resp = OpenAIHttpTransport.send(hreq)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail openai_responses_map_http_error(resp, c.options.open_responses_mode, prov)
+    }
+    let dec = SseFrameDecoder.new()
+    let state = OpenAIResponsesStreamState.new(defaults.provider, openai_request_uses_native_tools(req))
+    for chunk in resp.chunks {
+        if !chunk.is_empty() {
+            for fr in dec.feed(chunk.view_of())? {
+                let d = fr.data.trim()
+                if d.is_empty() || d == "[DONE]" { continue }
+                let ev = openai_responses_parse_event(d, defaults.provider)?
+                state.apply_event(ev, sink)?
+            }
+        }
+    }
+    for fr in dec.finish()? {
+        let d = fr.data.trim()
+        if d.is_empty() || d == "[DONE]" { continue }
+        let ev = openai_responses_parse_event(d, defaults.provider)?
+        state.apply_event(ev, sink)?
+    }
+    state.finish(c.options.model, OpenAIClientTools.of(req))?
+}
+
+/// Polls a background response (`GET /v1/responses/{response_id}`).
+pub fn OpenAIResponsesApiClient.poll_response(
+    c: OpenAIResponsesApiClient,
+    response_id: view str,
+) -> badk_core.LlmResponse needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let hreq = OpenAIHttpRequest {
+        method: "GET"
+        url: "${c.base_url()}/responses/${response_id}"
+        headers: oai_resp_headers(c, false)
+        body: ""
+        timeout_ms: .None
+    }
+    let prov = c.provider_name()
+    let resp = OpenAIHttpTransport.send(hreq)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail openai_responses_map_http_error(resp, c.options.open_responses_mode, prov)
+    }
+    let raw = try { resp.body_text()? } catch {
+        _ => fail openai_responses_parse_error("syntax", .None, "", .ResponseBody)
+    }
+    let root = try { std.json.Value.parse(raw)? } catch {
+        _ => fail openai_responses_parse_error("syntax", .None, raw, .ResponseBody)
+    }
+    let proj = openai_responses_project(root, c.request_defaults().provider, .ResponseBody)?
+    match proj.status {
+        .Completed => openai_responses_from_projection(proj, prov, c.options.model, OpenAIClientTools { native: [], computer_actions: [], computer_screen: .None })
+        .Incomplete => openai_responses_from_projection(proj, prov, c.options.model, OpenAIClientTools { native: [], computer_actions: [], computer_screen: .None })
+        .InProgress => openai_responses_from_projection(proj, prov, c.options.model, OpenAIClientTools { native: [], computer_actions: [], computer_screen: .None })
+        .Queued => openai_responses_from_projection(proj, prov, c.options.model, OpenAIClientTools { native: [], computer_actions: [], computer_screen: .None })
+        .Failed => {
+            let ecode = match root.get_view("error") { .Some(e) => match e.get_view("code") { .Some(v) => v.as_str() ?? "unknown", .None => "unknown" }, .None => "unknown" }
+            let emsg = match root.get_view("error") { .Some(e) => match e.get_view("message") { .Some(v) => v.as_str() ?? "Background response failed", .None => "Background response failed" }, .None => "Background response failed" }
+            let meta = badk_core.JsonValue.from_entries(["openai"], [badk_core.JsonValue.from_entries(["response_id", "status"], [badk_core.JsonValue.from_str(response_id), badk_core.JsonValue.from_str("failed")])])
+            badk_core.LlmResponse {
+                content: .None
+                usage_metadata: .None
+                finish_reason: .None
+                citation_metadata: .None
+                turn_complete: true
+                interrupted: false
+                error_code: .Some(ecode)
+                error_message: .Some(emsg)
+                provider_metadata: .Some(meta)
+                interaction_id: .Some(response_id.to_owned())
+                model: .Some(c.options.model.clone())
+                provider: .Some(prov)
+            }
+        }
+        .Cancelled => {
+            let meta = badk_core.JsonValue.from_entries(["openai"], [badk_core.JsonValue.from_entries(["response_id", "status"], [badk_core.JsonValue.from_str(response_id), badk_core.JsonValue.from_str("cancelled")])])
+            badk_core.LlmResponse {
+                content: .None
+                usage_metadata: .None
+                finish_reason: .None
+                citation_metadata: .None
+                turn_complete: true
+                interrupted: false
+                error_code: .Some("cancelled")
+                error_message: .Some("Background response was cancelled")
+                provider_metadata: .Some(meta)
+                interaction_id: .Some(response_id.to_owned())
+                model: .Some(c.options.model.clone())
+                provider: .Some(prov)
+            }
+        }
+    }
+}
+
+/// Cancels a background response (`POST /v1/responses/{response_id}/cancel`).
+pub fn OpenAIResponsesApiClient.cancel_response(
+    c: OpenAIResponsesApiClient,
+    response_id: view str,
+) -> badk_core.LlmResponse needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let hreq = OpenAIHttpRequest {
+        method: "POST"
+        url: "${c.base_url()}/responses/${response_id}/cancel"
+        headers: oai_resp_headers(c, false)
+        body: "{}"
+        timeout_ms: .None
+    }
+    let resp = OpenAIHttpTransport.send(hreq)?
+    let raw = try { resp.body_text()? } catch { std.Malformed { .. } => "<non-utf8 cancel body>" }
+    if resp.status < 200 || resp.status >= 300 {
+        fail badk_core.AdkError.model("cancel response failed with status ${resp.status}: ${raw}")
+    }
+    let root = try { std.json.Value.parse(raw)? } catch {
+        _ => fail badk_core.AdkError.model("failed to parse cancel response")
+    }
+    let st_str = match root.get_view("status") { .Some(v) => v.as_str() ?? "cancelled", .None => "cancelled" }
+    let meta = badk_core.JsonValue.from_entries(["openai"], [badk_core.JsonValue.from_entries(["response_id", "status"], [badk_core.JsonValue.from_str(response_id), badk_core.JsonValue.from_str(st_str)])])
+    badk_core.LlmResponse {
+        content: .None
+        usage_metadata: .None
+        finish_reason: .None
+        citation_metadata: .None
+        turn_complete: true
+        interrupted: false
+        error_code: .Some("cancelled")
+        error_message: .Some("Background response was cancelled")
+        provider_metadata: .Some(meta)
+        interaction_id: .Some(response_id.to_owned())
+        model: .Some(c.options.model.clone())
+        provider: .Some(c.provider_name())
+    }
+}
+
+/// Compacts a conversation history via `POST /v1/responses/compact`.
+pub fn OpenAIResponsesApiClient.compact_history(
+    c: OpenAIResponsesApiClient,
+    req: badk_core.LlmRequest,
+) -> OpenAICompactedHistory needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let defaults = c.request_defaults()
+    let raw_body = openai_responses_request_body(c.options.model, req, defaults, false)?
+    let body = openai_compact_filter_body(raw_body)
+    let hreq = OpenAIHttpRequest {
+        method: "POST"
+        url: "${c.base_url()}/responses/compact"
+        headers: oai_resp_headers(c, false)
+        body: body.encode()
+        timeout_ms: .None
+    }
+    let resp = OpenAIHttpTransport.send(hreq)?
+    let text = try { resp.body_text()? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.parse", "failed to read compaction body").with_provider("openai-responses")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        if extract_provider_error_code(text) is .Some(pc) {
+            if is_policy_stop_code(pc) {
+                fail badk_core.AdkError.policy_stop_with("openai-responses", pc, "compaction policy stop").with_upstream_status(resp.status)
+            }
+        }
+        let code = if resp.status == 404 { "model.openai_responses.compaction_not_found" } else { "model.openai_responses.compaction_failed" }
+        fail badk_core.AdkError.new(.Model, category_for_status_code(resp.status), code, badk_core.upstream_excerpt(text))
+            .with_provider("openai-responses")
+            .with_upstream_status(resp.status)
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.parse", "invalid compaction JSON").with_provider("openai-responses")
+    }
+    let .Some(idv) = root.get_view("id") else {
+        fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.parse", "compaction response missing id").with_provider("openai-responses")
+    }
+    let .Some(id) = idv.as_str() else {
+        fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.parse", "compaction response id not string").with_provider("openai-responses")
+    }
+    let .Some(outv) = root.get_view("output") else {
+        fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.parse", "compaction response missing output").with_provider("openai-responses")
+    }
+    let contents = openai_compact_window_contents(outv.to_owned(), defaults.provider)
+    let usage: Option<badk_core.UsageMetadata> = match root.get_view("usage") { .Some(uv) => normalize_chat_usage(uv.to_owned()), .None => .None }
+    OpenAICompactedHistory { id, contents, usage }
+}
+
+/// Compacts a stored response ID via `POST /v1/responses/compact`, returning the model turn as an `LlmResponse`.
+pub fn OpenAIResponsesApiClient.compact_response(
+    c: OpenAIResponsesApiClient,
+    response_id: view str,
+) -> badk_core.LlmResponse needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let req = badk_core.LlmRequest.new(c.options.model, [])
+    req.previous_response_id = .Some(response_id.to_owned())
+    let win = c.compact_history(req)?
+    let parts: Vec<badk_core.Part> = []
+    for turn in win.contents {
+        if turn.role == .Model {
+            for p in turn.parts { parts.push(p.clone()) }
+        }
+    }
+    let meta = badk_core.JsonValue.from_entries(["openai"], [badk_core.JsonValue.from_entries(["compaction_id"], [badk_core.JsonValue.from_str(win.id)])])
+    badk_core.LlmResponse {
+        content: if parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts }) }
+        usage_metadata: win.usage
+        finish_reason: .Some(.Stop)
+        citation_metadata: .None
+        turn_complete: true
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: .Some(meta)
+        interaction_id: .None
+        model: .Some(c.options.model.clone())
+        provider: .Some(c.provider_name())
+    }
+}
+
+/// Wires `OpenAIResponsesApiClient` as a `badk_core.LlmService` layer over `OpenAIHttpTransport`.
+pub layer OpenAIResponsesLlm(client: OpenAIResponsesApiClient): badk_core.LlmService needs { OpenAIHttpTransport } {
+    fn model_name() -> str {
+        client.options.model.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate(req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate_stream(req, sink)?
+    }
+}
+
+/// OpenAI Conversations API client (`/v1/conversations`) over swappable `OpenAIHttpTransport`.
+@derive(Eq)
+pub struct OpenAIConversationsClient {
+    pub api_key: str
+    pub base_url: str
+}
+
+/// Constructs an `OpenAIConversationsClient`.
+pub fn OpenAIConversationsClient.new(api_key: view str, base_url: Option<str>) -> OpenAIConversationsClient {
+    OpenAIConversationsClient {
+        api_key: api_key.to_owned()
+        base_url: strip_trailing_slash(base_url ?? OPENAI_DEFAULT_BASE_URL)
+    }
+}
+
+/// Creates a conversation (`POST /v1/conversations`) and returns its `id`.
+pub fn OpenAIConversationsClient.create(
+    c: OpenAIConversationsClient,
+) -> str needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let hreq = OpenAIHttpRequest {
+        method: "POST"
+        url: "${c.base_url}/conversations"
+        headers: [("authorization", "Bearer ${c.api_key}")]
+        body: "{}"
+        timeout_ms: .None
+    }
+    let resp = OpenAIHttpTransport.send(hreq)?
+    let text = try { resp.body_text()? } catch { std.Malformed { .. } => "<non-utf8 response body>" }
+    if resp.status < 200 || resp.status >= 300 {
+        fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.conversation_create_failed", badk_core.upstream_excerpt(text))
+            .with_provider("openai-responses")
+            .with_upstream_status(resp.status)
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.parse", "invalid conversation JSON").with_provider("openai-responses")
+    }
+    let .Some(idv) = root.get_view("id") else {
+        fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.parse", "Conversation create response missing 'id' field").with_provider("openai-responses")
+    }
+    idv.as_str() ?? fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.parse", "Conversation 'id' is not a string").with_provider("openai-responses")
+}
+
+/// Retrieves conversation metadata (`GET /v1/conversations/{id}`).
+pub fn OpenAIConversationsClient.get(
+    c: OpenAIConversationsClient,
+    conversation_id: view str,
+) -> badk_core.JsonValue needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let hreq = OpenAIHttpRequest {
+        method: "GET"
+        url: "${c.base_url}/conversations/${conversation_id}"
+        headers: [("authorization", "Bearer ${c.api_key}")]
+        body: ""
+        timeout_ms: .None
+    }
+    let resp = OpenAIHttpTransport.send(hreq)?
+    let text = try { resp.body_text()? } catch { std.Malformed { .. } => "<non-utf8 response body>" }
+    if resp.status == 404 {
+        fail badk_core.AdkError.new(.Model, .NotFound, "model.openai_responses.conversation_not_found", "Conversation '${conversation_id}' not found")
+            .with_provider("openai-responses")
+            .with_upstream_status(404)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.conversation_get_failed", badk_core.upstream_excerpt(text))
+            .with_provider("openai-responses")
+            .with_upstream_status(resp.status)
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.parse", "invalid conversation JSON").with_provider("openai-responses")
+    }
+    badk_core.JsonValue.from_raw(root)
+}
+
+/// Deletes a conversation (`DELETE /v1/conversations/{id}`).
+pub fn OpenAIConversationsClient.delete(
+    c: OpenAIConversationsClient,
+    conversation_id: view str,
+) needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let hreq = OpenAIHttpRequest {
+        method: "DELETE"
+        url: "${c.base_url}/conversations/${conversation_id}"
+        headers: [("authorization", "Bearer ${c.api_key}")]
+        body: ""
+        timeout_ms: .None
+    }
+    let resp = OpenAIHttpTransport.send(hreq)?
+    if resp.status == 404 {
+        fail badk_core.AdkError.new(.Model, .NotFound, "model.openai_responses.conversation_not_found", "Conversation '${conversation_id}' not found")
+            .with_provider("openai-responses")
+            .with_upstream_status(404)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let text = try { resp.body_text()? } catch { std.Malformed { .. } => "<non-utf8 response body>" }
+        fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.conversation_delete_failed", badk_core.upstream_excerpt(text))
+            .with_provider("openai-responses")
+            .with_upstream_status(resp.status)
+    }
+}
+
+/// Derives the Responses WebSocket URL (`https://` -> `wss://`, `http://` -> `ws://`, ensuring `/responses`).
+pub fn openai_derive_ws_url(base_url: view str) -> str {
+    let clean = strip_trailing_slash(base_url)
+    let ws = if oai_strip_prefix(clean, "https://") is .Some(rest) {
+        "wss://${rest}"
+    } else if oai_strip_prefix(clean, "http://") is .Some(rest) {
+        "ws://${rest}"
+    } else {
+        clean
+    }
+    if ws.ends_with("/responses") {
+        ws
+    } else {
+        "${ws}/responses"
+    }
+}
+
+/// Transforms a Responses HTTP request body into a WebSocket `response.create` frame (stripping `stream` and `background`).
+pub fn openai_ws_create_event(body: badk_core.JsonValue) -> badk_core.JsonValue fails { badk_core.AdkError } {
+    match body.inner {
+        .Object { keys, values } => {
+            let nk: buf<str> = std.buf.new()
+            let nv: buf<std.json.Value> = std.buf.new()
+            std.buf.push(mut nk, "type")
+            std.buf.push(mut nv, .Str { value: "response.create" })
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                let k = std.buf.get(keys, i)
+                if k != "stream" && k != "background" && k != "type" {
+                    std.buf.push(mut nk, k.clone())
+                    std.buf.push(mut nv, std.buf.get(values, i).clone())
+                }
+                i += 1
+            }
+            badk_core.JsonValue.from_raw(.Object { keys: nk, values: nv })
+        }
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.openai_responses.ws_serialize", "WebSocket request body must be a JSON object").with_provider("openai-responses")
+    }
+}
+
+/// True if a WebSocket failure happened before any frame was written (safe to fall back to HTTP).
+pub fn openai_ws_can_fallback_to_http(err: badk_core.AdkError) -> bool {
+    err.code == "model.openai_responses.ws_connect"
+        || err.code == "model.openai_responses.ws_pool_timeout"
+        || err.code == "model.openai_responses.ws_handshake"
+}
+
+/// Swappable WebSocket backend seam for OpenAI Responses WebSocket mode.
+pub shareable service OpenAIWsBackend {
+    fn roundtrip(url: str, headers: Vec<(str, str)>, frame: str, previous_response_id: Option<str>) -> Vec<str> fails { badk_core.AdkError }
+}
+
+priv struct OpenAIWsFakeState {
+    priv replies: Vec<Result<Vec<str>, badk_core.AdkError>>
+    priv cursor: u64
+    priv sent_frames: Vec<str>
+    priv sent_urls: Vec<str>
+}
+
+/// Deterministic in-memory fake for `OpenAIWsBackend`.
+pub struct OpenAIWsFake {
+    priv state: std.sync.Shared<std.sync.Mutex<OpenAIWsFakeState>>
+}
+
+/// Constructs an `OpenAIWsFake` with scripted server event sequences.
+pub fn OpenAIWsFake.new(move replies: Vec<Result<Vec<str>, badk_core.AdkError>>) -> OpenAIWsFake {
+    OpenAIWsFake {
+        state: std.sync.Shared.new_mutex<OpenAIWsFakeState>(OpenAIWsFakeState {
+            replies
+            cursor: 0
+            sent_frames: []
+            sent_urls: []
+        })
+    }
+}
+
+/// Returns all recorded outgoing `response.create` JSON frames.
+pub fn OpenAIWsFake.sent_frames(fake: OpenAIWsFake) -> Vec<str> {
+    let out: Vec<str> = []
+    std.sync.Shared.with_mutex<OpenAIWsFakeState, ()>(fake.state, |mut st: OpenAIWsFakeState| {
+        for f in st.sent_frames { out.push(f.clone()) }
+    })
+    out
+}
+
+/// Returns all recorded target WebSocket URLs.
+pub fn OpenAIWsFake.sent_urls(fake: OpenAIWsFake) -> Vec<str> {
+    let out: Vec<str> = []
+    std.sync.Shared.with_mutex<OpenAIWsFakeState, ()>(fake.state, |mut st: OpenAIWsFakeState| {
+        for u in st.sent_urls { out.push(u.clone()) }
+    })
+    out
+}
+
+/// Releases the fake's shared state handle.
+pub fn OpenAIWsFake.close(move fake: OpenAIWsFake) {
+    let OpenAIWsFake { state } = move fake
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn oai_ws_fake_roundtrip(
+    fake: OpenAIWsFake,
+    url: str,
+    frame: str,
+) -> Vec<str> fails { badk_core.AdkError } {
+    let next: Option<Result<Vec<str>, badk_core.AdkError>> = .None
+    std.sync.Shared.with_mutex<OpenAIWsFakeState, ()>(fake.state, |mut st: OpenAIWsFakeState| {
+        st.sent_urls.push(url.clone())
+        st.sent_frames.push(frame.clone())
+        if st.cursor < st.replies.len() {
+            next = .Some(st.replies[st.cursor].clone())
+            st.cursor += 1
+        }
+    })
+    match next {
+        .Some(.Ok(events)) => events
+        .Some(.Err(err)) => fail err
+        .None => fail badk_core.AdkError.new(.Model, .Unavailable, OPENAI_WS_SEND_OUTCOME_UNKNOWN, "OpenAIWsFake script queue exhausted").with_provider("openai-responses")
+    }
+}
+
+/// Wires `OpenAIWsFake` as an `OpenAIWsBackend` layer.
+pub layer OpenAIWsFakeLayer(fake: OpenAIWsFake): OpenAIWsBackend {
+    fn roundtrip(url: str, _headers: Vec<(str, str)>, frame: str, _previous_response_id: Option<str>) -> Vec<str> fails { badk_core.AdkError } {
+        oai_ws_fake_roundtrip(fake, url, frame)?
+    }
+}
+
+/// Persistent WebSocket transport configuration & driver for OpenAI Responses API.
+@derive(Eq)
+pub struct OpenAIWsTransport {
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub max_connections: u32
+    pub connect_timeout_ms: u64
+    pub read_timeout_ms: u64
+    pub acquire_timeout_ms: u64
+}
+
+/// Creates an `OpenAIWsTransport` from `OpenAIResponsesOptions`, validating header values.
+pub fn OpenAIWsTransport.new(options: OpenAIResponsesOptions) -> OpenAIWsTransport fails { badk_core.AdkError } {
+    if options.api_key.contains("\n") || options.api_key.contains("\r") {
+        fail badk_core.AdkError.new(.Model, .InvalidInput, "model.openai_responses.ws_invalid_api_key", "OpenAI API key is not a valid HTTP header value").with_provider("openai-responses")
+    }
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${options.api_key}")]
+    if options.organization_id is .Some(org) {
+        if org.contains("\n") || org.contains("\r") {
+            fail badk_core.AdkError.new(.Model, .InvalidInput, "model.openai_responses.ws_invalid_api_key", "OpenAI organization is not a valid HTTP header value").with_provider("openai-responses")
+        }
+        headers.push(("openai-organization", org.clone()))
+    }
+    if options.project_id is .Some(proj) {
+        if proj.contains("\n") || proj.contains("\r") {
+            fail badk_core.AdkError.new(.Model, .InvalidInput, "model.openai_responses.ws_invalid_api_key", "OpenAI project is not a valid HTTP header value").with_provider("openai-responses")
+        }
+        headers.push(("openai-project", proj.clone()))
+    }
+    let base = options.base_url ?? OPENAI_DEFAULT_BASE_URL
+    OpenAIWsTransport {
+        url: openai_derive_ws_url(base)
+        headers
+        max_connections: 4
+        connect_timeout_ms: 30_000
+        read_timeout_ms: 600_000
+        acquire_timeout_ms: 30_000
+    }
+}
+
+/// Sends a Responses request body over `OpenAIWsBackend` as a `response.create` event and recovers the stream via `OpenAIResponsesStreamState`.
+pub fn OpenAIWsTransport.send_body(
+    tr: OpenAIWsTransport,
+    body: badk_core.JsonValue,
+    model: view str,
+    provider: view str,
+    client_tools: OpenAIClientTools,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { OpenAIWsBackend } fails { badk_core.AdkError } {
+    let prev_id: Option<str> = match body.get_raw_view("previous_response_id") { .Some(v) => v.as_str(), .None => .None }
+    let native_tools = match body.get_raw_view("tools") {
+        .Some(tarr) => {
+            let found = false
+            let i: u64 = 0
+            while i < tarr.len() {
+                if tarr.at_view(i) is .Some(t) {
+                    let tt = match t.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    if tt != "function" && tt != "custom" { found = true; break }
+                }
+                i += 1
+            }
+            found
+        }
+        .None => false
+    }
+    let frame = openai_ws_create_event(body)?.encode()
+    let events = OpenAIWsBackend.roundtrip(tr.url, tr.headers, frame, prev_id)?
+    let state = OpenAIResponsesStreamState.new(provider, native_tools)
+    for raw_ev in events {
+        let ev = openai_responses_parse_event(raw_ev, provider)?
+        state.apply_event(ev, sink)?
+    }
+    state.finish(model, client_tools)?
+}

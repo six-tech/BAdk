@@ -1,0 +1,640 @@
+/// Text-based tool-call parser and streaming `ToolCallBuffer` (`tool_call_parser.rs` parity).
+namespace badk_model
+
+priv const DEEPSEEK_CALLS_BEGIN: str = "<\u{ff5c}tool\u{2581}calls\u{2581}begin\u{ff5c}>"
+priv const DEEPSEEK_CALL_BEGIN: str = "<\u{ff5c}tool\u{2581}call\u{2581}begin\u{ff5c}>"
+priv const DEEPSEEK_SEP: str = "<\u{ff5c}tool\u{2581}sep\u{ff5c}>"
+priv const DEEPSEEK_CALL_END: str = "<\u{ff5c}tool\u{2581}call\u{2581}end\u{ff5c}>"
+priv const DEEPSEEK_CALLS_END: str = "<\u{ff5c}tool\u{2581}calls\u{2581}end\u{ff5c}>"
+priv const DEEPSEEK_PREFIX_LEAD: str = "<\u{ff5c}tool"
+
+/// Maximum buffer size before `ToolCallBuffer` flushes as plain text (safety valve).
+pub const TOOL_CALL_BUFFER_MAX_BYTES: u64 = 4096
+
+priv fn tcp_find(haystack: view str, needle: view str) -> Option<u64> {
+    try { .Some(haystack.find(needle)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn tcp_rfind(haystack: view str, needle: view str) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = haystack.len()
+    if nlen == 0 || nlen > hlen {
+        return .None
+    }
+    let last: Option<u64> = .None
+    let pos: u64 = 0
+    while pos + nlen <= hlen {
+        let found: Option<u64> = try { .Some(haystack.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = found else { break }
+        last = .Some(idx)
+        pos = idx + 1
+    }
+    last
+}
+
+priv fn tcp_trim_start(s: view str) -> view str {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    s[i..s.len()]
+}
+
+priv fn tcp_trim_end(s: view str) -> view str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[0..end]
+}
+
+priv fn tcp_count_occurrences(haystack: view str, needle: view str) -> u64 {
+    let nlen = needle.len()
+    if nlen == 0 { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + nlen <= haystack.len() {
+        let found: Option<u64> = try { .Some(haystack.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = found else { break }
+        count += 1
+        pos = idx + nlen
+    }
+    count
+}
+
+/// Returns true if `text` contains a known text-based tool-call tag.
+pub fn contains_tool_call_tag(text: view str) -> bool {
+    text.contains("<tool_call>")
+        || text.contains("<|tool_call>")
+        || text.contains("<|python_tag|>")
+        || text.contains("[TOOL_CALLS]")
+        || text.contains("<\u{ff5c}tool\u{2581}call")
+        || text.contains("<|action_start|>")
+        || (text.contains("```json") && text.contains("\"name\""))
+}
+
+priv fn parse_json_tool_call(json_str: view str) -> Option<badk_core.Part> {
+    let val = try { std.json.Value.parse(json_str.to_owned())? } catch { std.json.Bad { .. } => return .None }
+    if !val.is_object() { return .None }
+    let name: str = match val.get_view("name") {
+        .Some(v) => v.as_str() ?? return .None
+        .None => match val.get_view("function") {
+            .Some(v) => v.as_str() ?? return .None
+            .None => return .None
+        }
+    }
+    let args: badk_core.JsonValue = match val.get_view("arguments") {
+        .Some(v) => badk_core.JsonValue.from_raw(v.to_owned())
+        .None => match val.get_view("parameters") {
+            .Some(v) => badk_core.JsonValue.from_raw(v.to_owned())
+            .None => badk_core.JsonValue.empty_object()
+        }
+    }
+    .Some(.FunctionCall { name, args, id: .None, thought_signature: .None })
+}
+
+priv fn parse_function_tag(inner: view str) -> Option<badk_core.Part> {
+    let func_start = tcp_find(inner, "<function=")?
+    let after_eq: view str = inner[(func_start + 10)..inner.len()]
+    let name_end = tcp_find(after_eq, ">")?
+    let name_v: view str = after_eq[0..name_end]
+    let name = name_v.to_owned().trim()
+    let body_start = name_end + 1
+    let func_end = tcp_find(after_eq, "</function>")?
+    if func_end < body_start { return .None }
+    let body_v: view str = after_eq[body_start..func_end]
+    let body = body_v.to_owned().trim()
+    let args: badk_core.JsonValue = if body.is_empty() {
+        badk_core.JsonValue.empty_object()
+    } else {
+        try { badk_core.JsonValue.parse(body)? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+    }
+    .Some(.FunctionCall { name, args, id: .None, thought_signature: .None })
+}
+
+priv fn parse_qwen_format(text: view str) -> Option<Vec<badk_core.Part>> {
+    let result: Vec<badk_core.Part> = []
+    let remaining: view str = text
+    let found_any = false
+    loop {
+        let .Some(start) = tcp_find(remaining, "<tool_call>") else {
+            if !found_any { return .None }
+            if !remaining.is_empty() {
+                result.push(.Text { text: remaining.to_owned() })
+            }
+            break
+        }
+        let before: view str = remaining[0..start]
+        let after_open: view str = remaining[(start + 11)..remaining.len()]
+        let .Some(end) = tcp_find(after_open, "</tool_call>") else {
+            if !found_any { return .None }
+            result.push(.Text { text: remaining.to_owned() })
+            break
+        }
+        found_any = true
+        if !before.is_empty() {
+            result.push(.Text { text: before.to_owned() })
+        }
+        let inner_v: view str = after_open[0..end]
+        let inner = inner_v.to_owned().trim()
+        if parse_json_tool_call(inner) is .Some(part) {
+            result.push(move part)
+        } else if parse_function_tag(inner) is .Some(part) {
+            result.push(move part)
+        } else {
+            let full_tag: view str = remaining[start..(start + 11 + end + 12)]
+            result.push(.Text { text: full_tag.to_owned() })
+        }
+        remaining = after_open[(end + 12)..after_open.len()]
+        if remaining.to_owned().trim().is_empty() || !remaining.contains("<tool_call>") {
+            if !remaining.is_empty() {
+                result.push(.Text { text: remaining.to_owned() })
+            }
+            break
+        }
+    }
+    if result.is_empty() { .None } else { .Some(result) }
+}
+
+priv fn parse_llama_format(text: view str) -> Option<Vec<badk_core.Part>> {
+    let tag: view str = "<|python_tag|>"
+    let start = tcp_find(text, tag)?
+    let result: Vec<badk_core.Part> = []
+    let before: view str = text[0..start]
+    if !before.is_empty() {
+        result.push(.Text { text: before.to_owned() })
+    }
+    let rest_v: view str = text[(start + tag.len())..text.len()]
+    let part = parse_json_tool_call(rest_v.to_owned().trim())?
+    result.push(move part)
+    .Some(result)
+}
+
+priv fn parse_mistral_nemo_format(text: view str) -> Option<Vec<badk_core.Part>> {
+    let tag: view str = "[TOOL_CALLS]"
+    let start = tcp_find(text, tag)?
+    let result: Vec<badk_core.Part> = []
+    let before: view str = text[0..start]
+    if !before.is_empty() {
+        result.push(.Text { text: before.to_owned() })
+    }
+    let rest_v: view str = text[(start + tag.len())..text.len()]
+    let val = try { std.json.Value.parse(rest_v.to_owned().trim())? } catch { std.json.Bad { .. } => return .None }
+    if !val.is_array() { return .None }
+    let i: u64 = 0
+    while i < val.len() {
+        let item = val.at_view(i) ?? return .None
+        if !item.is_object() { return .None }
+        let name = match item.get_view("name") {
+            .Some(v) => v.as_str() ?? return .None
+            .None => return .None
+        }
+        let args: badk_core.JsonValue = match item.get_view("arguments") {
+            .Some(v) => badk_core.JsonValue.from_raw(v.to_owned())
+            .None => match item.get_view("parameters") {
+                .Some(v) => badk_core.JsonValue.from_raw(v.to_owned())
+                .None => badk_core.JsonValue.empty_object()
+            }
+        }
+        result.push(.FunctionCall { name, args, id: .None, thought_signature: .None })
+        i += 1
+    }
+    if result.is_empty() { .None } else { .Some(result) }
+}
+
+priv fn parse_fenced_tool_call(val: std.json.Value) -> Option<badk_core.Part> {
+    if !val.is_object() { return .None }
+    let name: str = match val.get_view("name") {
+        .Some(v) => v.as_str() ?? return .None
+        .None => match val.get_view("function") {
+            .Some(v) => v.as_str() ?? return .None
+            .None => return .None
+        }
+    }
+    let args_val: std.json.Value = match val.get_view("arguments") {
+        .Some(v) => v.to_owned()
+        .None => match val.get_view("parameters") {
+            .Some(v) => v.to_owned()
+            .None => return .None
+        }
+    }
+    if !args_val.is_object() { return .None }
+    .Some(.FunctionCall {
+        name
+        args: badk_core.JsonValue.from_raw(move args_val)
+        id: .None
+        thought_signature: .None
+    })
+}
+
+priv fn parse_deepseek_native_format(text: view str) -> Option<Vec<badk_core.Part>> {
+    let first_call = tcp_find(text, DEEPSEEK_CALL_BEGIN)?
+    let before_first: view str = text[0..first_call]
+    let start = tcp_rfind(before_first, DEEPSEEK_CALLS_BEGIN) ?? first_call
+    let result: Vec<badk_core.Part> = []
+    let leading: view str = text[0..start]
+    if !leading.to_owned().trim().is_empty() {
+        result.push(.Text { text: leading.to_owned() })
+    }
+    let rest: view str = text[first_call..text.len()]
+    while tcp_find(rest, DEEPSEEK_CALL_BEGIN) is .Some(begin) {
+        let body: view str = rest[(begin + DEEPSEEK_CALL_BEGIN.len())..rest.len()]
+        let end = body.len()
+        if tcp_find(body, DEEPSEEK_CALL_END) is .Some(p) { if p < end { end = p } }
+        if tcp_find(body, DEEPSEEK_CALLS_END) is .Some(p) { if p < end { end = p } }
+        if tcp_find(body, DEEPSEEK_CALL_BEGIN) is .Some(p) { if p < end { end = p } }
+        let chunk: view str = body[0..end]
+        let sep_pos = tcp_find(chunk, DEEPSEEK_SEP)?
+        let head: view str = chunk[0..sep_pos]
+        let after_sep: view str = chunk[(sep_pos + DEEPSEEK_SEP.len())..chunk.len()]
+        let name: str = ""
+        let raw_args: view str = after_sep
+        if head.to_owned().trim() == "function" {
+            match tcp_find(after_sep, "\n") {
+                .Some(nl) => {
+                    let nv: view str = after_sep[0..nl]
+                    name = nv.to_owned().trim()
+                    raw_args = after_sep[(nl + 1)..after_sep.len()]
+                }
+                .None => {
+                    name = after_sep.to_owned().trim()
+                    raw_args = ""
+                }
+            }
+        } else {
+            name = head.to_owned().trim()
+            raw_args = after_sep
+        }
+        let trimmed_args = tcp_trim_end(tcp_trim_start(raw_args))
+        let unfenced: view str = if trimmed_args.starts_with("```json") {
+            let f = tcp_trim_end(trimmed_args[7..trimmed_args.len()])
+            if f.ends_with("```") { f[0..(f.len() - 3)] } else { f }
+        } else if trimmed_args.starts_with("```") {
+            let f = tcp_trim_end(trimmed_args[3..trimmed_args.len()])
+            if f.ends_with("```") { f[0..(f.len() - 3)] } else { f }
+        } else {
+            trimmed_args
+        }
+        let parsed = try { std.json.Value.parse(unfenced.to_owned().trim())? } catch { std.json.Bad { .. } => return .None }
+        if name.is_empty() || !parsed.is_object() {
+            return .None
+        }
+        result.push(.FunctionCall {
+            name
+            args: badk_core.JsonValue.from_raw(move parsed)
+            id: .None
+            thought_signature: .None
+        })
+        let after_body: view str = body[end..body.len()]
+        if after_body.starts_with(DEEPSEEK_CALL_END) {
+            rest = after_body[DEEPSEEK_CALL_END.len()..after_body.len()]
+        } else {
+            rest = after_body
+        }
+    }
+    let rest_trim = tcp_trim_start(rest)
+    let trailing: view str = if rest_trim.starts_with(DEEPSEEK_CALLS_END) {
+        rest_trim[DEEPSEEK_CALLS_END.len()..rest_trim.len()]
+    } else {
+        rest
+    }
+    if !trailing.to_owned().trim().is_empty() {
+        result.push(.Text { text: trailing.to_owned() })
+    }
+    .Some(result)
+}
+
+priv fn parse_deepseek_format(text: view str) -> Option<Vec<badk_core.Part>> {
+    let fence_start = tcp_find(text, "```json")?
+    let after_fence: view str = text[(fence_start + 7)..text.len()]
+    let fence_end = tcp_find(after_fence, "```")?
+    let json_v: view str = after_fence[0..fence_end]
+    let val = try { std.json.Value.parse(json_v.to_owned().trim())? } catch { std.json.Bad { .. } => return .None }
+    let calls: Vec<badk_core.Part> = []
+    if val.is_array() {
+        let i: u64 = 0
+        while i < val.len() {
+            let item = val.at_view(i) ?? return .None
+            let part = parse_fenced_tool_call(item.to_owned())?
+            calls.push(move part)
+            i += 1
+        }
+    } else {
+        let part = parse_fenced_tool_call(val)?
+        calls.push(move part)
+    }
+    if calls.is_empty() { return .None }
+    let result: Vec<badk_core.Part> = []
+    let before: view str = text[0..fence_start]
+    if !before.is_empty() {
+        result.push(.Text { text: before.to_owned() })
+    }
+    for c in calls {
+        result.push(c.clone())
+    }
+    let trailing: view str = after_fence[(fence_end + 3)..after_fence.len()]
+    loop {
+        let ts = tcp_trim_start(trailing)
+        if ts.starts_with(DEEPSEEK_CALL_END) {
+            trailing = ts[DEEPSEEK_CALL_END.len()..ts.len()]
+        } else if ts.starts_with(DEEPSEEK_CALLS_END) {
+            trailing = ts[DEEPSEEK_CALLS_END.len()..ts.len()]
+        } else {
+            break
+        }
+    }
+    if !trailing.is_empty() {
+        result.push(.Text { text: trailing.to_owned() })
+    }
+    .Some(result)
+}
+
+priv fn parse_gemma4_format(text: view str) -> Option<Vec<badk_core.Part>> {
+    let result: Vec<badk_core.Part> = []
+    let remaining: view str = text
+    let found_any = false
+    loop {
+        let .Some(start) = tcp_find(remaining, "<|tool_call>") else {
+            if !found_any { return .None }
+            if !remaining.is_empty() {
+                result.push(.Text { text: remaining.to_owned() })
+            }
+            break
+        }
+        let after_open: view str = remaining[(start + 12)..remaining.len()]
+        let .Some(end) = tcp_find(after_open, "<tool_call|>") else {
+            if !found_any { return .None }
+            result.push(.Text { text: remaining.to_owned() })
+            break
+        }
+        found_any = true
+        let before: view str = remaining[0..start]
+        if !before.is_empty() {
+            result.push(.Text { text: before.to_owned() })
+        }
+        let inner_v: view str = after_open[0..end]
+        let inner = inner_v.to_owned().trim()
+        if inner.starts_with("call:") {
+            let call_body: view str = inner[5..inner.len()]
+            match tcp_find(call_body, "{") {
+                .Some(bs) => {
+                    let nv: view str = call_body[0..bs]
+                    let name = nv.to_owned().trim()
+                    let args_raw: view str = call_body[bs..call_body.len()]
+                    let json_str = args_raw.to_owned().replace("<|\"|>", "\"")
+                    let args = try { badk_core.JsonValue.parse(json_str)? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+                    result.push(.FunctionCall { name, args, id: .None, thought_signature: .None })
+                }
+                .None => {
+                    let name = call_body.to_owned().trim()
+                    result.push(.FunctionCall {
+                        name
+                        args: badk_core.JsonValue.empty_object()
+                        id: .None
+                        thought_signature: .None
+                    })
+                }
+            }
+        }
+        remaining = after_open[(end + 12)..after_open.len()]
+        if remaining.to_owned().trim().is_empty() || !remaining.contains("<|tool_call>") {
+            if !remaining.is_empty() {
+                result.push(.Text { text: remaining.to_owned() })
+            }
+            break
+        }
+    }
+    if result.is_empty() { .None } else { .Some(result) }
+}
+
+priv fn parse_action_tag_format(text: view str) -> Option<Vec<badk_core.Part>> {
+    let start_tag: view str = "<|action_start|>"
+    let end_tag: view str = "<|action_end|>"
+    let start = tcp_find(text, start_tag)?
+    let after_open: view str = text[(start + start_tag.len())..text.len()]
+    let end = tcp_find(after_open, end_tag)?
+    let inner_v: view str = after_open[0..end]
+    let part = parse_json_tool_call(inner_v.to_owned().trim())?
+    let result: Vec<badk_core.Part> = []
+    let before: view str = text[0..start]
+    if !before.is_empty() {
+        result.push(.Text { text: before.to_owned() })
+    }
+    result.push(move part)
+    let trailing: view str = after_open[(end + end_tag.len())..after_open.len()]
+    if !trailing.is_empty() {
+        result.push(.Text { text: trailing.to_owned() })
+    }
+    .Some(result)
+}
+
+/// Parses text-based tool calls from model output across Qwen/Hermes, Llama, Mistral Nemo,
+/// DeepSeek-V3 native, DeepSeek fenced JSON, Gemma 4, and action-tag formats.
+pub fn parse_text_tool_calls(text: view str) -> Option<Vec<badk_core.Part>> {
+    if !contains_tool_call_tag(text) {
+        return .None
+    }
+    if parse_qwen_format(text) is .Some(parsed) { return .Some(parsed) }
+    if parse_llama_format(text) is .Some(parsed) { return .Some(parsed) }
+    if parse_mistral_nemo_format(text) is .Some(parsed) { return .Some(parsed) }
+    if parse_deepseek_native_format(text) is .Some(parsed) { return .Some(parsed) }
+    if parse_deepseek_format(text) is .Some(parsed) { return .Some(parsed) }
+    if parse_gemma4_format(text) is .Some(parsed) { return .Some(parsed) }
+    if parse_action_tag_format(text) is .Some(parsed) { return .Some(parsed) }
+    .None
+}
+
+/// Parses text-based tool calls, accepting them only when every call names a tool in `declared_tools`.
+pub fn parse_declared_tool_calls(
+    text: view str,
+    declared_tools: Set<str>,
+) -> Option<Vec<badk_core.Part>> {
+    if declared_tools.len() == 0 {
+        return .None
+    }
+    let parts = parse_text_tool_calls(text)?
+    let has_call = false
+    for part in parts {
+        if part is .FunctionCall { name, .. } {
+            has_call = true
+            if !declared_tools.contains(name) {
+                return .None
+            }
+        }
+    }
+    if has_call { .Some(parts) } else { .None }
+}
+
+/// Action returned by `ToolCallBuffer.push`.
+@derive(Eq)
+pub enum BufferAction {
+    Emit { parts: Vec<badk_core.Part> }
+    Buffering
+}
+
+/// Streaming buffer that accumulates text tokens and detects tool-call tag boundaries.
+pub struct ToolCallBuffer {
+    priv buffer: str
+    priv buffering: bool
+    priv declared_tools: Option<Set<str>>
+}
+
+/// Creates a buffer that accepts parsed calls to any tool name.
+pub fn ToolCallBuffer.new() -> ToolCallBuffer {
+    ToolCallBuffer { buffer: "", buffering: false, declared_tools: .None }
+}
+
+/// Creates a buffer that emits parsed tool calls only when every call names one of `declared_tools`.
+pub fn ToolCallBuffer.for_declared_tools(move declared_tools: Set<str>) -> ToolCallBuffer {
+    ToolCallBuffer { buffer: "", buffering: false, declared_tools: .Some(declared_tools) }
+}
+
+priv fn tcp_prefixes() -> Vec<str> {
+    [
+        "<tool_call"
+        "<|tool_call>"
+        "<|python_tag|"
+        "[TOOL_CALLS]"
+        "<|action_start|>"
+        DEEPSEEK_PREFIX_LEAD.clone()
+    ]
+}
+
+priv fn tcp_starts_prefix(buf: view str) -> bool {
+    for p in tcp_prefixes() {
+        if buf.contains(p) { return true }
+    }
+    false
+}
+
+priv fn tcp_has_partial_prefix(buf: view str) -> bool {
+    for prefix in tcp_prefixes() {
+        let i: u64 = 1
+        while i < prefix.len() {
+            if prefix.is_char_boundary(i) {
+                let partial: view str = prefix[0..i]
+                if buf.ends_with(partial) {
+                    return true
+                }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn tcp_has_complete_call(buf: view str) -> bool {
+    if buf.contains(DEEPSEEK_CALL_BEGIN) {
+        return buf.contains(DEEPSEEK_CALLS_END)
+    }
+    if buf.contains("<tool_call>") && buf.contains("</tool_call>") {
+        return true
+    }
+    if buf.contains("<|tool_call>") && buf.contains("<tool_call|>") {
+        return true
+    }
+    if buf.contains("<|python_tag|>") && buf.contains("\n") && buf.len() > 19 {
+        return true
+    }
+    if buf.contains("[TOOL_CALLS]") {
+        if tcp_find(buf, "[TOOL_CALLS]") is .Some(open_idx) {
+            if tcp_rfind(buf, "]") is .Some(close_idx) {
+                if close_idx > open_idx + 12 {
+                    return true
+                }
+            }
+        }
+    }
+    if buf.contains("```json") && tcp_count_occurrences(buf, "```") >= 2 {
+        return true
+    }
+    if buf.contains("<|action_start|>") && buf.contains("<|action_end|>") {
+        return true
+    }
+    false
+}
+
+priv fn tcp_parse_buf(b: ToolCallBuffer) -> Option<Vec<badk_core.Part>> {
+    match b.declared_tools {
+        .Some(declared) => parse_declared_tool_calls(b.buffer, declared)
+        .None => parse_text_tool_calls(b.buffer)
+    }
+}
+
+priv fn tcp_flush_emit(mut b: ToolCallBuffer) -> BufferAction {
+    let text = std.mem.replace<str>(mut b.buffer, "")
+    b.buffering = false
+    if text.is_empty() {
+        .Emit { parts: [] }
+    } else {
+        .Emit { parts: [.Text { text }] }
+    }
+}
+
+priv fn tcp_try_parse_and_emit(mut b: ToolCallBuffer) -> BufferAction {
+    if tcp_parse_buf(b) is .Some(parts) {
+        b.buffer = ""
+        b.buffering = false
+        .Emit { parts }
+    } else {
+        tcp_flush_emit(mut b)
+    }
+}
+
+/// Pushes a streamed text chunk into the buffer, returning either parts to emit or `Buffering`.
+pub fn ToolCallBuffer.push(mut b: ToolCallBuffer, text: view str) -> BufferAction {
+    b.buffer.push(text)
+    if b.declared_tools is .Some(dt) {
+        if dt.len() == 0 {
+            return tcp_flush_emit(mut b)
+        }
+    }
+    if b.buffering {
+        if tcp_has_complete_call(b.buffer) {
+            return tcp_try_parse_and_emit(mut b)
+        }
+        if !tcp_starts_prefix(b.buffer) && !tcp_has_partial_prefix(b.buffer) {
+            return tcp_flush_emit(mut b)
+        }
+        if b.buffer.len() > TOOL_CALL_BUFFER_MAX_BYTES {
+            return tcp_flush_emit(mut b)
+        }
+        .Buffering
+    } else if tcp_starts_prefix(b.buffer) {
+        b.buffering = true
+        if tcp_has_complete_call(b.buffer) {
+            return tcp_try_parse_and_emit(mut b)
+        }
+        .Buffering
+    } else if tcp_has_partial_prefix(b.buffer) {
+        b.buffering = true
+        .Buffering
+    } else {
+        tcp_flush_emit(mut b)
+    }
+}
+
+/// Flushes any remaining buffered content at end-of-stream.
+pub fn ToolCallBuffer.flush(mut b: ToolCallBuffer) -> Vec<badk_core.Part> {
+    if b.buffer.is_empty() {
+        return []
+    }
+    if tcp_parse_buf(b) is .Some(parts) {
+        b.buffer = ""
+        b.buffering = false
+        return parts
+    }
+    let text = std.mem.replace<str>(mut b.buffer, "")
+    b.buffering = false
+    if text.is_empty() { [] } else { [.Text { text }] }
+}

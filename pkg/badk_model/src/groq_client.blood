@@ -1,0 +1,609 @@
+/// Groq Chat Completions client with swappable `GroqHttpTransport` seam, SSE streaming, retries, and `LlmService` layer.
+namespace badk_model
+
+/// Error code when a Groq SSE stream terminates before `finish_reason` or `[DONE]`.
+pub const GROQ_INCOMPLETE_STREAM_CODE: str = "model.groq.incomplete_stream"
+/// Error code when a Groq SSE chunk is undecodable JSON.
+pub const GROQ_INVALID_CHUNK_CODE: str = "model.groq.invalid_chunk"
+/// Error code when Groq reports an error payload inside an SSE stream.
+pub const GROQ_STREAM_ERROR_CODE: str = "model.groq.stream_error"
+
+/// Raw HTTP response returned by `GroqHttpTransport.post_json`.
+@derive(Eq)
+pub struct GroqHttpResponse {
+    pub status: u16
+    pub body: str
+    pub retry_after: Option<str>
+}
+
+/// Swappable HTTP transport service seam for Groq sync and SSE streaming requests.
+pub shareable service GroqHttpTransport {
+    fn post_json(url: str, api_key: str, body: str) -> GroqHttpResponse fails { badk_core.AdkError }
+    fn post_sse(url: str, api_key: str, body: str) -> Vec<Vec<u8>> fails { badk_core.AdkError }
+}
+
+priv fn gq_http_read_all(move opened: http.OpenedResponse) -> (u16, http.ClientHeaders, Vec<u8>) needs { http.Client } fails { badk_core.AdkError } {
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move body) ?? () }
+    let out: Vec<u8> = []
+    loop {
+        let ch = try { http.Client.read_body(mut body, 16_384)? } catch {
+            err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.groq.request", "Groq API read failed: ${std.text.show(err)}").with_provider("groq")
+        }
+        if !ch.data.is_empty() {
+            out.push_bytes(ch.data.view_of())
+        }
+        if ch.done {
+            break
+        }
+    }
+    (status, headers, out)
+}
+
+priv fn gq_http_build_req(url: view str, api_key: view str, body: view str, accept_sse: bool) -> http.ClientRequest fails { badk_core.AdkError } {
+    let req = http.ClientRequest.post(url.to_owned()).with_json_body(body.to_owned())
+    if !api_key.is_empty() {
+        req = try { req.with_bearer(api_key.to_owned())? } catch {
+            _ => fail badk_core.AdkError.new(.Model, .Unauthorized, "model.groq.bad_key", "invalid Groq bearer API key").with_provider("groq")
+        }
+    }
+    if accept_sse {
+        req = try { req.with_header("accept", "text/event-stream")? } catch {
+            _ => fail badk_core.AdkError.new(.Model, .Internal, "model.groq.header", "invalid accept header").with_provider("groq")
+        }
+    }
+    req
+}
+
+priv fn gq_real_post_json(url: str, api_key: str, body: str) -> GroqHttpResponse needs { http.Client } fails { badk_core.AdkError } {
+    let hreq = gq_http_build_req(url, api_key, body, false)?
+    let opened = try { http.Client.open(hreq)? } catch {
+        err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.groq.request", "Groq API request failed: ${std.text.show(err)}").with_provider("groq")
+    }
+    let (status, headers, bytes) = gq_http_read_all(move opened)?
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.groq.utf8", "invalid UTF-8 response from Groq").with_provider("groq")
+    }
+    let retry_after: Option<str> = headers.get("retry-after")
+    GroqHttpResponse { status, body: text, retry_after }
+}
+
+priv fn gq_real_post_sse(url: str, api_key: str, body: str) -> Vec<Vec<u8>> needs { http.Client } fails { badk_core.AdkError } {
+    let hreq = gq_http_build_req(url, api_key, body, true)?
+    let opened = try { http.Client.open(hreq)? } catch {
+        err => fail badk_core.AdkError.new(.Model, .Unavailable, "model.groq.request", "Groq API request failed: ${std.text.show(err)}").with_provider("groq")
+    }
+    let (status, headers, resp_body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move resp_body) ?? () }
+    if status < 200 || status >= 300 {
+        let eb: Vec<u8> = []
+        loop {
+            let ch = try { http.Client.read_body(mut resp_body, 16_384)? } catch {
+                http.ClientError.Request { .. } => break
+                http.ClientError.Response { .. } => break
+            }
+            if !ch.data.is_empty() { eb.push_bytes(ch.data.view_of()) }
+            if ch.done { break }
+        }
+        let msg = try { std.text.from_utf8(eb)? } catch { std.Malformed { .. } => "HTTP ${status}" }
+        let ra: Option<str> = headers.get("retry-after")
+        fail gq_http_status_error(status, msg, ra)
+    }
+    let chunks: Vec<Vec<u8>> = []
+    loop {
+        let ch = try { http.Client.read_body(mut resp_body, 4_096)? } catch {
+            err => fail badk_core.AdkError.new(.Model, .Unavailable, GROQ_INCOMPLETE_STREAM_CODE, "Groq stream interrupted: ${std.text.show(err)}").with_provider("groq")
+        }
+        if !ch.data.is_empty() {
+            chunks.push(ch.data)
+        }
+        if ch.done {
+            break
+        }
+    }
+    chunks
+}
+
+/// Real `pkg/http` (`http.Client`) layer for `GroqHttpTransport`.
+pub layer GroqRealHttpTransport(): GroqHttpTransport needs { http.Client } {
+    fn post_json(url: str, api_key: str, body: str) -> GroqHttpResponse fails { badk_core.AdkError } {
+        gq_real_post_json(url, api_key, body)?
+    }
+    fn post_sse(url: str, api_key: str, body: str) -> Vec<Vec<u8>> fails { badk_core.AdkError } {
+        gq_real_post_sse(url, api_key, body)?
+    }
+}
+
+/// Recorded outbound Groq HTTP request captured by `GroqFakeHttpServer`.
+@derive(Eq)
+pub struct GroqRecordedRequest {
+    pub url: str
+    pub api_key: str
+    pub body: str
+    pub stream: bool
+}
+
+/// Scripted reply queued on `GroqFakeHttpServer`.
+@derive(Eq)
+pub enum GroqFakeReply {
+    Json { response: GroqHttpResponse }
+    Sse { chunks: Vec<Vec<u8>> }
+    Fail { error: badk_core.AdkError }
+}
+
+priv struct GroqFakeState {
+    priv replies: Vec<GroqFakeReply>
+    priv cursor: u64
+    priv recorded: Vec<GroqRecordedRequest>
+}
+
+/// Deterministic in-memory fake transport backend for Groq offline tests.
+pub struct GroqFakeHttpServer {
+    priv state: std.sync.Shared<std.sync.Mutex<GroqFakeState>>
+}
+
+/// Creates a `GroqFakeHttpServer` with an ordered queue of scripted replies.
+pub fn GroqFakeHttpServer.new(move replies: Vec<GroqFakeReply>) -> GroqFakeHttpServer {
+    GroqFakeHttpServer {
+        state: std.sync.Shared.new_mutex<GroqFakeState>(GroqFakeState {
+            replies
+            cursor: 0
+            recorded: []
+        })
+    }
+}
+
+/// Returns all recorded outbound requests in call order.
+pub fn GroqFakeHttpServer.recorded(srv: GroqFakeHttpServer) -> Vec<GroqRecordedRequest> {
+    let out: Vec<GroqRecordedRequest> = []
+    std.sync.Shared.with_mutex<GroqFakeState, ()>(srv.state, |mut st: GroqFakeState| {
+        for r in st.recorded {
+            out.push(r.clone())
+        }
+    })
+    out
+}
+
+/// Releases the underlying shared state handle.
+pub fn GroqFakeHttpServer.close(move srv: GroqFakeHttpServer) {
+    let GroqFakeHttpServer { state } = move srv
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn gq_fake_pop(
+    srv: GroqFakeHttpServer,
+    url: str,
+    api_key: str,
+    body: str,
+    stream: bool,
+) -> GroqFakeReply fails { badk_core.AdkError } {
+    let found: Option<GroqFakeReply> = .None
+    std.sync.Shared.with_mutex<GroqFakeState, ()>(srv.state, |mut st: GroqFakeState| {
+        st.recorded.push(GroqRecordedRequest { url: url.clone(), api_key: api_key.clone(), body: body.clone(), stream })
+        if st.cursor < st.replies.len() {
+            found = .Some(st.replies[st.cursor].clone())
+            st.cursor += 1
+        }
+    })
+    let .Some(reply) = found else {
+        fail badk_core.AdkError.new(.Model, .Internal, "model.groq.fake_exhausted", "GroqFakeHttpServer reply queue exhausted").with_provider("groq")
+    }
+    reply
+}
+
+priv fn gq_fake_post_json(srv: GroqFakeHttpServer, url: str, api_key: str, body: str) -> GroqHttpResponse fails { badk_core.AdkError } {
+    match gq_fake_pop(srv, url, api_key, body, false)? {
+        .Json { response } => response
+        .Fail { error } => fail error
+        .Sse { .. } => fail badk_core.AdkError.new(.Model, .Internal, "model.groq.fake_mismatch", "expected Json reply, got Sse").with_provider("groq")
+    }
+}
+
+priv fn gq_fake_post_sse(srv: GroqFakeHttpServer, url: str, api_key: str, body: str) -> Vec<Vec<u8>> fails { badk_core.AdkError } {
+    match gq_fake_pop(srv, url, api_key, body, true)? {
+        .Sse { chunks } => chunks
+        .Fail { error } => fail error
+        .Json { response } => {
+            if response.status < 200 || response.status >= 300 {
+                fail gq_http_status_error(response.status, response.body, response.retry_after)
+            }
+            [std.bytes.of_str(response.body)]
+        }
+    }
+}
+
+/// Deterministic in-memory fake layer for `GroqHttpTransport`.
+pub layer GroqFakeHttpTransport(srv: GroqFakeHttpServer): GroqHttpTransport {
+    fn post_json(url: str, api_key: str, body: str) -> GroqHttpResponse fails { badk_core.AdkError } {
+        gq_fake_post_json(srv, url, api_key, body)?
+    }
+    fn post_sse(url: str, api_key: str, body: str) -> Vec<Vec<u8>> fails { badk_core.AdkError } {
+        gq_fake_post_sse(srv, url, api_key, body)?
+    }
+}
+
+priv fn gq_http_status_error(status: u16, body: view str, retry_after: Option<str>) -> badk_core.AdkError {
+    let pcode = extract_provider_error_code(body)
+    let cat: badk_core.ErrorCategory = if pcode is .Some(pc) {
+        if is_quota_exhausted_code(pc) { .ResourceExhausted } else { category_for_status_code(status) }
+    } else {
+        category_for_status_code(status)
+    }
+    let excerpt = badk_core.upstream_excerpt(body)
+    let err = badk_core.AdkError.new(.Model, cat, "model.groq.api_error", "Groq API error (HTTP ${status}): ${excerpt}")
+        .with_upstream_status(status)
+        .with_provider("groq")
+    if pcode is .Some(pc) {
+        err = err.with_metadata(PROVIDER_ERROR_CODE, badk_core.JsonValue.from_str(pc))
+    }
+    if retry_after is .Some(ra) {
+        if parse_retry_after_ms(ra) is .Some(ms) {
+            if err.is_retryable() {
+                err = err.with_retry(badk_core.RetryHint { should_retry: true, retry_after_ms: .Some(ms), max_attempts: .None })
+            }
+        }
+    }
+    err
+}
+
+@derive(Eq)
+priv struct GqStreamToolSlot {
+    priv id: str
+    priv name: str
+    priv arguments: str
+}
+
+/// Accumulator for Groq Chat Completions SSE streams (`#349`, `#1571`, `#1573`, `#401`).
+pub struct GroqStreamAccumulator {
+    priv model: str
+    priv response_id: Option<str>
+    priv reasoning: str
+    priv text: str
+    priv tools: Map<u64, GqStreamToolSlot>
+    priv tool_order: Vec<u64>
+    priv usage: Option<badk_core.UsageMetadata>
+    priv finish_reason: Option<badk_core.FinishReason>
+    priv finished: bool
+}
+
+/// Constructs an empty `GroqStreamAccumulator` for `model`.
+pub fn GroqStreamAccumulator.new(model: view str) -> GroqStreamAccumulator {
+    GroqStreamAccumulator {
+        model: model.to_owned()
+        response_id: .None
+        reasoning: ""
+        text: ""
+        tools: Map.new()
+        tool_order: []
+        usage: .None
+        finish_reason: .None
+        finished: false
+    }
+}
+
+priv fn gq_sort_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    let i: u64 = 1
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+        i += 1
+    }
+}
+
+/// Applies one SSE `data:` frame to `acc`, emitting incremental `StreamDelta` events to `sink`.
+pub fn GroqStreamAccumulator.apply_data(
+    mut acc: GroqStreamAccumulator,
+    data: view str,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) fails { badk_core.AdkError } {
+    let trimmed = data.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if trimmed == "[DONE]" {
+        if !acc.tool_order.is_empty() && !acc.finished {
+            fail badk_core.AdkError.new(.Model, .Unavailable, GROQ_INCOMPLETE_STREAM_CODE, "Groq stream ended before its tool calls finished").with_provider("groq")
+        }
+        acc.finished = true
+        return
+    }
+    let root = try { std.json.Value.parse(trimmed)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, GROQ_INVALID_CHUNK_CODE, "invalid Groq SSE JSON chunk").with_provider("groq")
+    }
+    if groq_extract_usage(root) is .Some(u) {
+        let _ = sink.try_send(.UsageDelta { usage: u.clone() })
+        acc.usage = .Some(u)
+    }
+    if root.get_view("error") is .Some(eo) {
+        if !eo.is_null() {
+            let msg = match eo.get_view("message") { .Some(m) => m.as_str() ?? eo.encode(), .None => eo.encode() }
+            let err = badk_core.AdkError.new(.Model, .Internal, GROQ_STREAM_ERROR_CODE, msg).with_provider("groq")
+            if acc.usage is .Some(u) {
+                err = attach_usage_on_error(move err, u)
+            }
+            fail err
+        }
+    }
+    if acc.response_id.is_none() {
+        if root.get_view("id") is .Some(idv) {
+            if idv.as_str() is .Some(ids) {
+                if !ids.is_empty() {
+                    acc.response_id = .Some(ids)
+                }
+            }
+        }
+    }
+    if root.get_view("model") is .Some(mv) {
+        if mv.as_str() is .Some(ms) {
+            if !ms.is_empty() { acc.model = ms }
+        }
+    }
+    if root.get_view("choices") is .Some(choices) {
+        if choices.at_view(0) is .Some(c0) {
+            if c0.get_view("delta") is .Some(dv) {
+                let r_delta: Option<str> = match dv.get_view("reasoning") {
+                    .Some(rv) => rv.as_str()
+                    .None => match dv.get_view("reasoning_content") {
+                        .Some(rcv) => rcv.as_str()
+                        .None => .None
+                    }
+                }
+                if r_delta is .Some(rs) {
+                    if !rs.is_empty() {
+                        acc.reasoning.push(rs)
+                        let _ = sink.try_send(.ThinkingDelta { text: rs })
+                    }
+                }
+                if dv.get_view("content") is .Some(cv) {
+                    if cv.as_str() is .Some(cs) {
+                        if !cs.is_empty() {
+                            acc.text.push(cs)
+                            let _ = sink.try_send(.TextDelta { text: cs })
+                        }
+                    }
+                }
+                if dv.get_view("tool_calls") is .Some(tcs) {
+                    let ti: u64 = 0
+                    while ti < tcs.len() {
+                        if tcs.at_view(ti) is .Some(tc) {
+                            let idx = match tc.get_view("index") { .Some(iv) => iv.as_u64() ?? ti, .None => ti }
+                            let slot = match acc.tools.get_cloned(idx) {
+                                .Some(s) => s
+                                .None => {
+                                    acc.tool_order.push(idx)
+                                    let cid = match tc.get_view("id") {
+                                        .Some(idv) => idv.as_str() ?? "call_${idx}"
+                                        .None => "call_${idx}"
+                                    }
+                                    GqStreamToolSlot { id: cid, name: "", arguments: "" }
+                                }
+                            }
+                            if tc.get_view("id") is .Some(idv) {
+                                if idv.as_str() is .Some(ids) {
+                                    if !ids.is_empty() { slot.id = ids }
+                                }
+                            }
+                            if tc.get_view("function") is .Some(fn_obj) {
+                                if fn_obj.get_view("name") is .Some(nv) {
+                                    if nv.as_str() is .Some(ns) {
+                                        if !ns.is_empty() { slot.name = ns }
+                                    }
+                                }
+                                if fn_obj.get_view("arguments") is .Some(av) {
+                                    if av.as_str() is .Some(ags) {
+                                        if !ags.is_empty() {
+                                            slot.arguments.push(ags)
+                                            let _ = sink.try_send(.ToolProgress { call_id: slot.id.clone(), stream: "arguments", chunk: ags })
+                                        }
+                                    }
+                                }
+                            }
+                            acc.tools.insert(idx, slot)
+                        }
+                        ti += 1
+                    }
+                }
+            }
+            if c0.get_view("finish_reason") is .Some(fr) {
+                if fr.as_str_view() is .Some(frs) {
+                    if frs == "error" {
+                        fail badk_core.AdkError.new(.Model, .Internal, GROQ_STREAM_ERROR_CODE, "Groq reported finish_reason=error").with_provider("groq")
+                    }
+                    acc.finished = true
+                    acc.finish_reason = .Some(gq_map_finish_reason(frs))
+                }
+            }
+        }
+    }
+}
+
+/// Finalizes `acc` into a normalized `badk_core.LlmResponse`, failing if the stream ended before finishing.
+pub fn GroqStreamAccumulator.finish(mut acc: GroqStreamAccumulator) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    if !acc.finished {
+        let what: view str = if acc.tool_order.is_empty() {
+            "the response finished"
+        } else {
+            "its tool calls finished"
+        }
+        fail badk_core.AdkError.new(.Model, .Unavailable, GROQ_INCOMPLETE_STREAM_CODE, "Groq stream ended before ${what}").with_provider("groq")
+    }
+    let parts: Vec<badk_core.Part> = []
+    if !acc.reasoning.is_empty() {
+        parts.push(.Thinking { thinking: acc.reasoning.clone(), signature: .None })
+    }
+    if !acc.text.is_empty() {
+        parts.push(.Text { text: acc.text.clone() })
+    }
+    gq_sort_u64(mut acc.tool_order)
+    for idx in acc.tool_order {
+        if acc.tools.get_cloned(idx) is .Some(slot) {
+            let args = streamed_tool_arguments(slot.arguments)
+            parts.push(.FunctionCall { name: slot.name, args, id: .Some(slot.id), thought_signature: .None })
+        }
+    }
+    let resp = badk_core.LlmResponse {
+        content: if parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts }) }
+        usage_metadata: acc.usage.clone()
+        finish_reason: acc.finish_reason
+        citation_metadata: .None
+        turn_complete: true
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: .None
+        interaction_id: acc.response_id.clone()
+        model: .Some(acc.model.clone())
+        provider: .Some("groq")
+    }
+    resp.normalized_turn_complete()
+}
+
+/// Dedicated Groq LPU inference client backed by `GroqHttpTransport`.
+@derive(Eq)
+pub struct GroqClient {
+    pub config: GroqConfig
+}
+
+/// Creates a new `GroqClient` from `config`.
+pub fn GroqClient.new(move config: GroqConfig) -> GroqClient {
+    GroqClient { config }
+}
+
+/// Creates a `GroqClient` for `openai/gpt-oss-120b`.
+pub fn GroqClient.gpt_oss_120b(api_key: view str) -> GroqClient {
+    GroqClient.new(GroqConfig.gpt_oss_120b(api_key))
+}
+
+/// Creates a `GroqClient` for `openai/gpt-oss-20b`.
+pub fn GroqClient.gpt_oss_20b(api_key: view str) -> GroqClient {
+    GroqClient.new(GroqConfig.gpt_oss_20b(api_key))
+}
+
+/// Creates a `GroqClient` for the legacy `llama-3.3-70b-versatile` model.
+pub fn GroqClient.llama70b(api_key: view str) -> GroqClient {
+    GroqClient.new(GroqConfig.llama70b(api_key))
+}
+
+/// Updates HTTP connect and idle timeouts on `client`.
+pub fn GroqClient.with_timeouts(move client: GroqClient, connect_timeout_ms: u64, idle_timeout_ms: u64) -> GroqClient {
+    client.config = client.config.with_timeouts(connect_timeout_ms, idle_timeout_ms)
+    client
+}
+
+/// Updates retry policy on `client`.
+pub fn GroqClient.with_retries(
+    move client: GroqClient,
+    max_retries: u32,
+    initial_backoff_ms: u64,
+    max_backoff_ms: u64,
+) -> GroqClient {
+    client.config = client.config.with_retries(max_retries, initial_backoff_ms, max_backoff_ms)
+    client
+}
+
+/// Returns the configured model name.
+pub fn GroqClient.model_name(client: GroqClient) -> view str {
+    client.config.model
+}
+
+/// Returns the Chat Completions API URL.
+pub fn GroqClient.api_url(client: GroqClient) -> str {
+    client.config.chat_completions_url()
+}
+
+/// Returns the data destinations contacted by this client.
+pub fn GroqClient.data_destinations(client: GroqClient) -> Vec<badk_core.DataDestination> {
+    [badk_core.DataDestination.from_url("groq", client.config.effective_base_url())]
+}
+
+/// Builds a wire `GroqChatCompletionRequest` after filtering foreign replay items.
+pub fn GroqClient.build_request(
+    client: GroqClient,
+    req: badk_core.LlmRequest,
+    stream: bool,
+) -> GroqChatCompletionRequest fails { badk_core.AdkError } {
+    let filtered = req.clone()
+    badk_core.retain_replayable(mut filtered.contents, badk_core.ProviderOrigin.new("groq", client.config.model))
+    groq_build_request(client.config, filtered, stream)?
+}
+
+/// Executes a non-streaming Groq chat completion with bounded retry on retryable status codes.
+pub fn GroqClient.generate(
+    client: GroqClient,
+    req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { GroqHttpTransport } fails { badk_core.AdkError } {
+    let wire_req = client.build_request(req, false)?
+    let payload = groq_request_to_json(wire_req).encode()
+    let url = client.api_url()
+    let max_attempts = client.config.max_retries + 1
+    let attempt: u32 = 0
+    loop {
+        attempt += 1
+        let call_res: Result<GroqHttpResponse, badk_core.AdkError> = try {
+            .Ok(GroqHttpTransport.post_json(url, client.config.api_key, payload)?)
+        } catch {
+            e => .Err(e)
+        }
+        match call_res {
+            .Ok(resp) => {
+                if resp.status >= 200 && resp.status < 300 {
+                    return groq_parse_response(resp.body, client.config.model)?
+                }
+                let err = gq_http_status_error(resp.status, resp.body, resp.retry_after)
+                if attempt >= max_attempts || !err.is_retryable() {
+                    fail err
+                }
+            }
+            .Err(err) => {
+                if attempt >= max_attempts || !err.is_retryable() {
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+/// Executes a streaming Groq chat completion over SSE with byte-buffered UTF-8 framing (`#349`, `#1571`).
+pub fn GroqClient.generate_stream(
+    client: GroqClient,
+    req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { GroqHttpTransport } fails { badk_core.AdkError } {
+    let wire_req = client.build_request(req, true)?
+    let payload = groq_request_to_json(wire_req).encode()
+    let url = client.api_url()
+    let chunks = GroqHttpTransport.post_sse(url, client.config.api_key, payload)?
+    let decoder = SseFrameDecoder.new()
+    let acc = GroqStreamAccumulator.new(client.config.model)
+    for chunk in chunks {
+        for frame in decoder.feed(chunk.view_of())? {
+            acc.apply_data(frame.data, sink)?
+        }
+    }
+    for frame in decoder.finish()? {
+        acc.apply_data(frame.data, sink)?
+    }
+    acc.finish()?
+}
+
+/// Wires `GroqClient` as a `badk_core.LlmService` layer over `GroqHttpTransport`.
+pub layer GroqLlmService(client: GroqClient): badk_core.LlmService needs { GroqHttpTransport } {
+    fn model_name() -> str {
+        client.config.model.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate(req)?
+    }
+    fn generate_stream(
+        req: badk_core.LlmRequest,
+        sink: std.sync.Sink<badk_core.StreamDelta>,
+    ) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate_stream(req, sink)?
+    }
+}

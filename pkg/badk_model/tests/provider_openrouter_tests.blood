@@ -1,0 +1,461 @@
+/// Comprehensive offline tests for OpenRouter config, error normalization, metadata/cost/BYOK,
+/// multimodal Chat & Responses conversion (replaying `red-circle.png`), discovery, SSE streaming,
+/// parallel tool-call index bucketing, adapter, and `OpenRouterLlm` / `OpenRouterHttpTransportLive`.
+namespace badk_model
+
+priv fn or_test_fixture_bytes(rel: view str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = "pkg/badk_model/tests/fixtures/${rel}"
+    let target = if std.sys.Fs.exists(p)? { p } else { "tests/fixtures/${rel}" }
+    std.sys.Fs.read(target)?
+}
+
+priv fn or_test_header_val(headers: [(str, str)], name: view str) -> Option<str> {
+    let i: u64 = 0
+    while i < headers.len {
+        let (k, v) = headers[i]
+        if k == name { return .Some(v.clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn or_test_run_events(
+    client: OpenRouterClient,
+    req: badk_core.LlmRequest,
+    stream: bool,
+) -> (Vec<badk_core.LlmResponse>, Option<badk_core.AdkError>) needs { OpenRouterHttpTransport, std.sys.Clock } {
+    let ch = std.sync.Channel.new<badk_core.StreamDelta>(64)
+    let sink = ch.sink()
+    let res: Result<Vec<badk_core.LlmResponse>, badk_core.AdkError> = try {
+        client.generate_content_events(req, stream, sink)?
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move ch)
+    match res {
+        .Ok(evs) => (evs, .None)
+        .Err(err) => ([], .Some(err))
+    }
+}
+
+test "openrouter config headers url normalization api mode and redaction" {
+    let cfg = OpenRouterConfig.new("sk-or-secret-test", "openai/gpt-5.2")
+        .with_base_url("https://openrouter.ai/api/v1/")
+        .with_http_referer("https://example.com")
+        .with_title("Example App")
+        .with_default_api_mode(.Responses)
+
+    assert cfg.default_api_mode == .Responses
+    assert cfg.endpoint_url("/chat/completions") == "https://openrouter.ai/api/v1/chat/completions"
+    assert !cfg.redacted_summary().contains("sk-or-secret-test")
+    assert !cfg.to_json_value().encode().contains("sk-or-secret-test")
+
+    let hdrs = cfg.default_headers()?
+    assert or_test_header_val(hdrs.view_of(), "authorization") == .Some("Bearer sk-or-secret-test")
+    assert or_test_header_val(hdrs.view_of(), OPENROUTER_HTTP_REFERER_HEADER) == .Some("https://example.com")
+    assert or_test_header_val(hdrs.view_of(), OPENROUTER_X_OPENROUTER_TITLE_HEADER) == .Some("Example App")
+    assert or_test_header_val(hdrs.view_of(), OPENROUTER_X_TITLE_HEADER) == .Some("Example App")
+
+    let bad_cfg = OpenRouterConfig.new("sk-or-bad\r\nInjected: 1", "openai/gpt-5.2")
+    let bad_res: Option<badk_core.AdkError> = try { let _ = bad_cfg.default_headers()?; .None } catch { e => .Some(e) }
+    assert bad_res is .Some(e) && e.code == "model.openrouter.invalid_header"
+}
+
+test "openrouter error normalization statuses retry_after upstream excerpt and stream errors" {
+    let cases: Vec<(u16, badk_core.ErrorCategory, str)> = [
+        (402, .ResourceExhausted, "model.openrouter.insufficient_credits")
+        (429, .RateLimited, "model.openrouter.rate_limited")
+        (503, .Unavailable, "model.openrouter.unavailable")
+        (524, .Timeout, "model.openrouter.edge_timeout")
+        (529, .Unavailable, "model.openrouter.provider_overloaded")
+    ]
+    for (status, cat, code) in cases {
+        let body = "{\"error\":{\"message\":\"status ${status}\",\"code\":${status},\"provider_name\":\"openrouter\"},\"user_id\":\"user_123\"}"
+        let empty_hdrs: Vec<(str, str)> = []
+        let err = openrouter_api_error_to_adk_error(status, empty_hdrs.view_of(), body, .None)
+        assert err.category == cat
+        assert err.code == code
+        assert err.details.upstream_status_code == .Some(status)
+        assert err.details.provider == .Some("openrouter")
+        assert err.details.metadata.get_cloned("user_id") == .Some(badk_core.JsonValue.from_str("user_123"))
+    }
+
+    // Retry-After integer seconds and RFC 2822 HTTP-date
+    let sec_hdrs: Vec<(str, str)> = [("retry-after", "12"), ("x-request-id", "req-42")]
+    let sec_err = openrouter_api_error_to_adk_error(429, sec_hdrs.view_of(), "{\"error\":{\"message\":\"Rate limit exceeded\",\"code\":429}}", .None)
+    assert sec_err.retry.retry_after_ms == .Some(12_000)
+    assert sec_err.details.request_id == .Some("req-42")
+
+    let date_ms = openrouter_parse_retry_after_ms("Wed, 21 Oct 2026 07:28:30 GMT", .Some(1_792_567_680))
+    assert date_ms == .Some(30_000)
+
+    // Stream error normalization
+    let se = OpenRouterStreamError {
+        message: "Provider overloaded"
+        code: .Some(badk_core.JsonValue.from_u64(529))
+        param: .Some("model")
+        error_type: .Some("provider_overloaded")
+        provider_name: .Some("openrouter")
+        metadata: .Some(badk_core.JsonValue.from_entries(["retry_after_ms"], [badk_core.JsonValue.from_u64(1_500)]))
+        sequence_number: .Some(7)
+        extra: Map.new()
+    }
+    let mapped_se = openrouter_stream_error_to_adk_error(se, .None)
+    assert mapped_se.category == .Unavailable
+    assert mapped_se.code == "model.openrouter.provider_overloaded"
+    assert mapped_se.details.upstream_status_code == .Some(529)
+    assert mapped_se.details.metadata.get_cloned("sequence_number") == .Some(badk_core.JsonValue.from_u64(7))
+    assert mapped_se.details.metadata.get_cloned(PROVIDER_ERROR_CODE) == .Some(badk_core.JsonValue.from_str("provider_overloaded"))
+    assert mapped_se.retry.retry_after_ms == .Some(1_500)
+
+    // Provider error code string vs numeric
+    let empty_h: Vec<(str, str)> = []
+    let str_code_err = openrouter_api_error_to_adk_error(400, empty_h.view_of(), "{\"error\":{\"message\":\"context too long\",\"code\":\"context_length_exceeded\",\"type\":\"invalid_request_error\"}}", .None)
+    assert str_code_err.details.metadata.get_cloned(PROVIDER_ERROR_CODE) == .Some(badk_core.JsonValue.from_str("context_length_exceeded"))
+    let num_code_err = openrouter_api_error_to_adk_error(402, empty_h.view_of(), "{\"error\":{\"message\":\"no credits\",\"code\":402}}", .None)
+    assert num_code_err.details.metadata.get_cloned(PROVIDER_ERROR_CODE).is_none()
+
+    // Upstream detail appending, capping at UPSTREAM_EXCERPT_BYTES, and skipping redundant detail
+    let up_err = openrouter_api_error_to_adk_error(
+        429,
+        empty_h.view_of(),
+        "{\"error\":{\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"rate-limited upstream\",\"provider_name\":\"Google AI Studio\",\"is_byok\":false}}}",
+        .None,
+    )
+    assert up_err.message == "Provider returned error (Google AI Studio): rate-limited upstream"
+    assert openrouter_with_upstream_detail("same", .None, .Some(badk_core.JsonValue.from_entries(["raw"], [badk_core.JsonValue.from_str("same")]))) == "same"
+    let long_x: str = ""
+    let i: u64 = 0
+    while i < 1000 { long_x.push("x"); i += 1 }
+    assert openrouter_with_upstream_detail(long_x, .None, .None).len() == badk_core.UPSTREAM_EXCERPT_BYTES
+}
+
+test "openrouter metadata cost byok citations and server tool usage" {
+    let chat_u = OpenRouterChatUsage.from_raw(std.json.Value.parse("{\"prompt_tokens\":120,\"completion_tokens\":80,\"total_tokens\":200,\"prompt_tokens_details\":{\"cached_tokens\":16,\"cache_write_tokens\":8,\"audio_tokens\":4,\"video_tokens\":12},\"completion_tokens_details\":{\"reasoning_tokens\":22,\"audio_tokens\":6},\"cost\":0.0042,\"cost_details\":{\"upstream_inference_input_cost\":0.0015},\"is_byok\":true}")?) ?? OpenRouterChatUsage.default()
+    let mapped_c = openrouter_chat_usage_to_metadata(chat_u)
+    assert mapped_c.prompt_token_count == 120 && mapped_c.candidates_token_count == 80 && mapped_c.total_token_count == 200
+    assert mapped_c.cache_read_input_token_count == .Some(16) && mapped_c.cache_creation_input_token_count == .Some(8)
+    assert mapped_c.audio_input_token_count == .Some(4) && mapped_c.audio_output_token_count == .Some(6)
+    assert mapped_c.thinking_token_count == .Some(22)
+    assert mapped_c.cost == .Some(0.0042) && mapped_c.is_byok == .Some(true)
+    assert mapped_c.provider_usage is .Some(pu) && pu.get_cloned("prompt_tokens_details").is_some()
+
+    let resp_u = OpenRouterResponsesUsage.from_raw(std.json.Value.parse("{\"input_tokens\":140,\"output_tokens\":60,\"total_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":18,\"cache_write_tokens\":5,\"audio_tokens\":3,\"video_tokens\":7},\"output_tokens_details\":{\"reasoning_tokens\":14,\"audio_tokens\":2},\"cost\":0.0031,\"is_byok\":false}")?) ?? OpenRouterResponsesUsage.default()
+    let mapped_r = openrouter_responses_usage_to_metadata(resp_u)
+    assert mapped_r.prompt_token_count == 140 && mapped_r.candidates_token_count == 60
+    assert mapped_r.thinking_token_count == .Some(14) && mapped_r.cost == .Some(0.0031) && mapped_r.is_byok == .Some(false)
+
+    // Chat annotations -> citations + provider_metadata
+    let chat_resp = OpenRouterChatResponse.from_raw(std.json.Value.parse("{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Result\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://openrouter.ai/docs\",\"title\":\"Docs\",\"start_index\":0,\"end_index\":6},{\"type\":\"file_citation\",\"file_id\":\"file-123\",\"filename\":\"brief.pdf\",\"index\":0}]}]}}]}")?)?
+    let chat_cites = openrouter_chat_response_citation_metadata(chat_resp)
+    assert chat_cites is .Some(cm) && cm.sources.len() == 2 && cm.sources[0].uri == .Some("https://openrouter.ai/docs") && cm.sources[1].uri == .Some("openrouter://file/file-123")
+    assert openrouter_chat_response_provider_metadata(chat_resp).is_some()
+
+    // Responses annotations + server_tool_usage
+    let resp_payload = OpenRouterResponse.from_raw(std.json.Value.parse("{\"output\":[{\"type\":\"message\",\"id\":\"msg-1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OpenRouter docs\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://openrouter.ai/docs\",\"title\":\"OpenRouter Docs\",\"start_index\":0,\"end_index\":14},{\"type\":\"file_citation\",\"file_id\":\"file-abc\",\"filename\":\"report.pdf\",\"index\":0},{\"type\":\"file_path\",\"file_id\":\"file-path\",\"index\":1}]}]},{\"type\":\"web_search_call\",\"id\":\"search-1\",\"status\":\"completed\"}]}")?)?
+    let resp_cites = openrouter_responses_citation_metadata(resp_payload)
+    assert resp_cites is .Some(rcm) && rcm.sources.len() == 2 && rcm.sources[0].title == .Some("OpenRouter Docs") && rcm.sources[1].uri == .Some("openrouter://file/file-abc")
+    if openrouter_responses_provider_metadata(resp_payload) is .Some(rpm) {
+        assert rpm.get_raw_view("server_tool_usage") is .Some(stu) && stu.len() == 1
+        assert rpm.get_raw_view("annotations") is .Some(anns) && anns.len() == 3
+    } else { assert false }
+}
+
+test "openrouter multimodal conversion chat and responses with red-circle png fixture" {
+    let png = provide { std.sys.Host } { or_test_fixture_bytes("openrouter/red-circle.png")? }
+    assert png.len() > 8
+    // PNG magic bytes: 89 50 4E 47
+    assert png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4E && png[3] == 0x47
+    let expected_data_url = "data:image/png;base64,${encode_base64(png.view_of())}"
+
+    // Chat multimodal: red-circle.png + audio/mpeg + video/mp4 + PDF (triggers file-parser plugin)
+    let c_img = badk_core.Content.new(.User).add_text("describe this").add_inline_data("image/png", png.clone())?
+    let msgs_img = openrouter_adk_contents_to_chat_messages([c_img])
+    if msgs_img[0].content is .Some(.Parts { parts }) {
+        assert parts.len() == 2 && parts[0].kind == "text" && parts[1].kind == "image_url"
+        assert parts[1].image_url is .Some(iu) && iu.get_cloned("url") == .Some(badk_core.JsonValue.from_str(expected_data_url))
+    } else { assert false }
+
+    let c_pdf = badk_core.Content.new(.User).add_text("summarize").add_file_uri("application/pdf", "https://example.com/report.pdf")
+    let msgs_pdf = openrouter_adk_contents_to_chat_messages([c_pdf.clone()])
+    let plugins = openrouter_augment_chat_plugins_for_contents([c_pdf], [])
+    assert plugins.len() == 1 && plugins[0].id == "file-parser" && plugins[0].enabled == .Some(true)
+    assert msgs_pdf[0].content is .Some(.Parts { parts }) && parts[1].kind == "file"
+
+    let c_av = badk_core.Content.new(.User).add_inline_data("audio/mpeg", [1, 2, 3])?.add_file_uri("video/mp4", "https://example.com/demo.mp4")
+    let msgs_av = openrouter_adk_contents_to_chat_messages([c_av])
+    if msgs_av[0].content is .Some(.Parts { parts }) {
+        assert parts[0].kind == "input_audio" && parts[0].input_audio is .Some(ia) && ia.get_cloned("format") == .Some(badk_core.JsonValue.from_str("mp3"))
+        assert parts[1].kind == "video_url"
+    } else { assert false }
+
+    // Embedded text & blob resources
+    let c_emb = badk_core.Content.new(.User)
+        .add_text("review")
+        .add_embedded_resource(.Text { contents: badk_core.TextResourceContents.new("file:///main.rs", .Some("text/x-rust"), "fn main() {}") })
+    let msgs_emb = openrouter_adk_contents_to_chat_messages([c_emb])
+    assert msgs_emb[0].content == .Some(.Text { text: "review\n\nfn main() {}" })
+
+    // Multiple function responses split into one tool message each
+    let multi_fr = badk_core.Content {
+        role: .Tool
+        parts: [
+            .FunctionResponse { function_response: badk_core.FunctionResponseData.new("get_weather", badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_str("a")])), id: .Some("call_a"), annotations: .None }
+            .FunctionResponse { function_response: badk_core.FunctionResponseData.new("get_weather", badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_str("b")])), id: .Some("call_b"), annotations: .None }
+            .Text { text: "note" }
+        ]
+    }
+    let split = openrouter_adk_contents_to_chat_messages([multi_fr])
+    assert split.len() == 3 && split[0].role == "tool" && split[0].tool_call_id == .Some("call_a") && split[1].tool_call_id == .Some("call_b") && split[2].role == "user"
+
+    // Responses multimodal with red-circle.png + PDF + audio/wav + video/mp4
+    let r_mm = badk_core.Content.new(.User)
+        .add_inline_data("image/png", png)?
+        .add_file_uri("application/pdf", "https://example.com/report.pdf")
+        .add_inline_data("audio/wav", [1, 2, 3])?
+        .add_file_uri("video/mp4", "https://example.com/demo.mp4")
+    let r_inp = openrouter_adk_contents_to_response_input([r_mm])
+    if r_inp is .Items { items } {
+        if items[0].content is .Some(.Parts { parts }) {
+            assert parts.len() == 4
+            assert parts[0].kind == "input_image" && parts[0].image_url == .Some(expected_data_url)
+            assert parts[1].kind == "input_file"
+            assert parts[2].kind == "input_audio"
+            assert parts[3].kind == "input_file" && parts[3].file_url == .Some("https://example.com/demo.mp4")
+        } else { assert false }
+    } else { assert false }
+
+    // Reasoning replay round trip on Chat and Responses
+    let replay = OpenRouterReasoningReplay {
+        reasoning: .Some(OpenRouterReasoningConfig { effort: .Some("high"), summary: .Some("auto"), max_tokens: .None, enabled: .None, extra: Map.new() })
+        reasoning_content: .Some("Previous chain of thought")
+        reasoning_details: .Some(badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("summary")]))
+    }
+    let ext_val = openrouter_reasoning_replay_to_extension_value(replay)
+    let rt = openrouter_reasoning_replay_from_extension_value(ext_val)
+    assert rt.is_some()
+    if rt is .Some(rp) {
+        let cr = OpenRouterChatRequest.default()
+        openrouter_apply_reasoning_replay_to_chat_request(mut cr, rp)
+        assert cr.reasoning_content == .Some("Previous chain of thought")
+        let rr = OpenRouterResponsesRequest.default()
+        openrouter_apply_reasoning_replay_to_responses_request(mut rr, rp)
+        assert rr.reasoning_content == .Some("Previous chain of thought")
+    }
+}
+
+test "openrouter sse decoder split utf8 invalid utf8 and frame parsers" {
+    // Split UTF-8 characters (2-byte é, 3-byte 中, 4-byte 🙂) + CRLF across every byte boundary
+    let body = std.bytes.of_str("data: {\"delta\":\"é中🙂\"}\r\n\r\n")
+    let split: u64 = 1
+    while split < body.len() {
+        let dec = OpenRouterSseDecoder.new()
+        let f1 = dec.push_bytes(body.view_of()[0..split])?
+        let f2 = dec.push_bytes(body.view_of()[split..body.len()])?
+        let total = f1.len() + f2.len()
+        assert total == 1
+        let fr = if !f1.is_empty() { f1[0].clone() } else { f2[0].clone() }
+        assert fr.data == "{\"delta\":\"é中🙂\"}"
+        split += 1
+    }
+
+    // Invalid UTF-8 rejected with model.openrouter.stream_invalid_utf8
+    let bad_dec = OpenRouterSseDecoder.new()
+    let bad_bytes: Vec<u8> = [0x64, 0x61, 0x74, 0x61, 0x3a, 0x20, 0xC3, 0x28, 0x0A, 0x0A]
+    let bad_res: Option<badk_core.AdkError> = try { let _ = bad_dec.push_bytes(bad_bytes.view_of())?; .None } catch { e => .Some(e) }
+    assert bad_res is .Some(e) && e.code == "model.openrouter.stream_invalid_utf8"
+
+    // Multiline data block + event + id + retry
+    let mf = openrouter_parse_sse_frame_block("event: message\ndata: first\ndata: second\nid: 1\nretry: 1500")
+    assert mf is .Some(f) && f.event == .Some("message") && f.data == "first\nsecond" && f.id == .Some("1") && f.retry == .Some(1500)
+
+    // Chat stream parser handles [DONE], error frames, and partial tool-call chunks without name
+    let done_item = openrouter_parse_chat_stream_frame(OpenRouterSseFrame { event: .None, data: "[DONE]", id: .None, retry: .None })?
+    assert done_item == .Some(.Done)
+
+    let err_item = openrouter_parse_chat_stream_frame(OpenRouterSseFrame {
+        event: .None
+        data: "{\"error\":{\"message\":\"Rate limit exceeded\",\"code\":429}}"
+        id: .None
+        retry: .None
+    })?
+    assert err_item is .Some(.Error { error }) && error.message == "Rate limit exceeded"
+
+    let partial_tc = openrouter_parse_chat_stream_frame(OpenRouterSseFrame {
+        event: .None
+        data: "{\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"arguments\":\"{\\\"city\\\":\\\"Nai\"}}]}}]}"
+        id: .None
+        retry: .None
+    })?
+    assert partial_tc is .Some(.Chunk { chunk }) && chunk.choices.len() == 1
+
+    // Responses stream parser handles reasoning and annotation events
+    let r_ev = openrouter_parse_responses_stream_frame(OpenRouterSseFrame {
+        event: .None
+        data: "{\"type\":\"response.output_text.annotation.added\",\"output_index\":0,\"annotation_index\":0,\"annotation\":{\"type\":\"url_citation\",\"url\":\"https://example.com\",\"title\":\"Example\"}}"
+        id: .None
+        retry: .None
+    })?
+    assert r_ev is .Some(.Event { event }) && event.kind == "response.output_text.annotation.added" && event.annotation_index == .Some(0)
+}
+
+test "openrouter discovery models endpoints providers credits and client contract" {
+    let fake = OpenRouterFakeTransport.new()
+    defer fake.close()
+    fake.push_json(200, "{\"data\":[{\"id\":\"openai/gpt-4.1\",\"name\":\"GPT-4.1\",\"context_length\":128000,\"pricing\":{\"prompt\":\"0.000002\",\"completion\":0.000008,\"image_token\":\"0.000001\",\"discount\":0.25},\"architecture\":{\"tokenizer\":\"GPT\",\"modality\":\"text->text\",\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]},\"top_provider\":{\"context_length\":128000,\"max_completion_tokens\":16384,\"is_moderated\":true},\"supported_parameters\":[\"temperature\",\"web_search_options\"],\"default_parameters\":{\"temperature\":0.7}}]}")
+    fake.push_json(200, "{\"data\":{\"id\":\"openai/gpt-4.1\",\"name\":\"GPT-4.1\",\"endpoints\":[{\"name\":\"OpenAI: GPT-4.1\",\"provider_name\":\"OpenAI\",\"status\":0,\"supports_implicit_caching\":true,\"latency_last_30m\":{\"p50\":120.0,\"p99\":900.0},\"throughput_last_30m\":{\"p50\":80.0}},{\"name\":\"OpenAI Alt\",\"provider_name\":\"OpenAI\",\"status\":\"default\",\"supports_implicit_caching\":false}]}}")
+    fake.push_json(200, "{\"data\":[{\"name\":\"OpenAI\",\"slug\":\"openai\",\"status_page_url\":\"https://status.openai.com\"}]}")
+    fake.push_json(200, "{\"data\":{\"total_credits\":25.5,\"total_usage\":3.25}}")
+
+    provide { OpenRouterHttpTransportFake(fake) } {
+        let client = OpenRouterClient.new(OpenRouterConfig.new("sk-or-test", "openai/gpt-4.1").with_base_url("http://127.0.0.1:18090"))?
+        let models = client.list_models()?
+        assert models.len() == 1
+        assert models[0].id == "openai/gpt-4.1"
+        assert models[0].supported_parameters == ["temperature", "web_search_options"]
+        assert models[0].pricing is .Some(pr) && pr.image_token == .Some(.Text { value: "0.000001" })
+        assert models[0].default_parameters is .Some(dp) && dp.temperature == .Some(0.7)
+
+        let eps = client.get_model_endpoints("openai", "gpt-4.1")?
+        assert eps.endpoints.len() == 2
+        assert eps.endpoints[0].status == .Some(.Code { code: 0 }) && eps.endpoints[0].supports_implicit_caching == .Some(true)
+        assert eps.endpoints[0].latency_last_30m is .Some(lat) && lat.p99 == .Some(900.0)
+        assert eps.endpoints[1].status == .Some(.Label { label: "default" })
+
+        let providers = client.list_providers()?
+        assert providers.len() == 1 && providers[0].slug == "openai"
+
+        let credits = client.get_credits()?
+        assert credits.total_credits == 25.5 && credits.total_usage == 3.25
+    }
+}
+
+test "openrouter adapter chat and responses streaming parallel tool calls refusal and usage on failure" {
+    // 1. OpenRouterRequestOptions round-trip through GenerateContentConfig.extensions
+    let opts = OpenRouterRequestOptions.default()
+        .with_api_mode(.Responses)
+        .with_models(["openai/gpt-5.2", "openai/gpt-5-mini"])
+        .with_route("fallback")
+        .with_plugin(OpenRouterPlugin.new("web", .Some(true)))
+        .with_response_tool(OpenRouterResponseTool.new("web_search"))
+        .with_provider_preferences(OpenRouterProviderPreferences { zdr: .Some(true), ..OpenRouterProviderPreferences.default() })
+        .with_reasoning(OpenRouterReasoningConfig { effort: .Some("high"), ..OpenRouterReasoningConfig.default() })
+        .with_previous_response_id("resp_previous")
+        .with_prompt_cache_key("cache-key")
+        .with_modalities(["text", "image"])
+        .with_include(["reasoning.encrypted_content"])
+    let cfg = badk_core.GenerateContentConfig.default()
+    opts.insert_into_config(mut cfg)
+    let cfg_rt = badk_core.GenerateContentConfig.from_json_value(cfg.to_json_value())?
+    let opts_rt = OpenRouterRequestOptions.from_generate_config(.Some(cfg_rt))?
+    assert opts_rt == .Some(opts)
+
+    // 2. Parallel tool-call index bucketing prevents fragment merging
+    let state = OpenRouterChatStreamState.new()
+    let f0a = OpenRouterChatToolCall { index: .Some(0), id: .Some("call_a"), kind: "function", function: .Some(OpenRouterChatToolFunction { name: .Some("bash"), arguments: .Some("{\"command\": "), output: .None, extra: Map.new() }), extra: Map.new() }
+    let f1a = OpenRouterChatToolCall { index: .Some(1), id: .Some("call_b"), kind: "function", function: .Some(OpenRouterChatToolFunction { name: .Some("bash"), arguments: .Some("{\"command\": "), output: .None, extra: Map.new() }), extra: Map.new() }
+    let f0b = OpenRouterChatToolCall { index: .Some(0), id: .None, kind: "", function: .Some(OpenRouterChatToolFunction { name: .None, arguments: .Some("\"whoami\"}"), output: .None, extra: Map.new() }), extra: Map.new() }
+    let f1b = OpenRouterChatToolCall { index: .Some(1), id: .None, kind: "", function: .Some(OpenRouterChatToolFunction { name: .None, arguments: .Some("\"pwd\"}"), output: .None, extra: Map.new() }), extra: Map.new() }
+    state.capture([f0a])
+    state.capture([f1a])
+    state.capture([f0b])
+    state.capture([f1b])
+    let drained = state.drain()?
+    assert drained.len() == 2
+    assert drained[0] is .FunctionCall { id: .Some("call_a"), name: "bash", args: a0, .. } && a0.get_cloned("command") == .Some(badk_core.JsonValue.from_str("whoami"))
+    assert drained[1] is .FunctionCall { id: .Some("call_b"), name: "bash", args: a1, .. } && a1.get_cloned("command") == .Some(badk_core.JsonValue.from_str("pwd"))
+
+    // 3. Refusal & native_finish_reason mapping (Chat + Responses) + malformed tool args marked invalid
+    let ref_chat = OpenRouterChatResponse.from_raw(std.json.Value.parse("{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"I can't help with that.\"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"stop\"}]}")?)?
+    let ref_llm = openrouter_chat_response_to_llm_response(ref_chat)
+    assert ref_llm.finish_reason == .Some(.Refusal)
+    assert ref_llm.content is .Some(c) && c.parts[0].text_view() == .Some("I can't help with that.")
+
+    let mfc_chat = OpenRouterChatResponse.from_raw(std.json.Value.parse("{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"x\"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"MALFORMED_FUNCTION_CALL\"}]}")?)?
+    assert openrouter_chat_response_to_llm_response(mfc_chat).finish_reason == .Some(.MalformedToolCall)
+
+    let bad_args_chat = OpenRouterChatResponse.from_raw(std.json.Value.parse("{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}},{\"id\":\"2\",\"type\":\"function\",\"function\":{\"name\":\"check\",\"arguments\":\"{\"}}]},\"finish_reason\":\"tool_calls\"}]}")?)?
+    let bad_args_llm = openrouter_chat_response_to_llm_response(bad_args_chat)
+    assert !bad_args_llm.turn_complete
+    if bad_args_llm.content is .Some(ct) {
+        assert ct.parts.len() == 2
+        if ct.parts[1] is .FunctionCall { name, args, .. } {
+            assert name == "check" && invalid_tool_arguments_reason(args).is_some()
+        } else { assert false }
+    } else { assert false }
+
+    // 4. End-to-end Chat & Responses streaming + rejected usage attachment + LlmService layer
+    let fake = OpenRouterFakeTransport.new()
+    defer fake.close()
+    // Chat stream with usage arriving after finish_reason
+    fake.push_sse(
+        "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-5.2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-5.2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-5.2\",\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\ndata: [DONE]\n\n",
+        23,
+    )
+    // Responses stream emitting function call with terminal response.completed
+    fake.push_sse(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_weather\",\"name\":\"lookup_weather\",\"arguments\":\"\",\"status\":\"in_progress\"},\"sequence_number\":1}\n\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_weather\",\"name\":\"lookup_weather\",\"arguments\":\"{\\\"city\\\":\\\"Nairobi\\\"}\",\"status\":\"completed\"}],\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10,\"cost\":0.001}}}\n\ndata: [DONE]\n\n",
+        29,
+    )
+    // Rejected incomplete tool call carries billed usage on AdkError
+    fake.push_json(200, "{\"id\":\"r\",\"object\":\"response\",\"model\":\"test/model\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"type\":\"function_call\",\"name\":\"read\",\"call_id\":\"c\",\"status\":\"incomplete\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10,\"cost\":0.001}}")
+    // Chat stream unnamed tool call carries trailing usage on AdkError
+    fake.push_sse(
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test/model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"arguments\":\"{}\"}}]}}]}\n\ndata: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test/model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test/model\",\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10,\"cost\":0.001}}\n\ndata: [DONE]\n\n",
+        25,
+    )
+    // Multimodal red-circle.png unary chat call through OpenRouterLlm layer
+    fake.push_json(200, "{\"id\":\"chatcmpl-mm\",\"model\":\"openai/gpt-4.1-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"A red circle on white background.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":8,\"total_tokens\":58,\"cost\":0.0005}}")
+
+    provide { std.sys.Host, OpenRouterHttpTransportFake(fake) } {
+        let chat_client = OpenRouterClient.new(OpenRouterConfig.new("sk-or-test", "openai/gpt-5.2").with_base_url("http://127.0.0.1:18091"))?.with_retry_config(OpenRouterRetryConfig.disabled())
+        let (evs1, err1) = or_test_run_events(chat_client, badk_core.LlmRequest.new("openai/gpt-5.2", [badk_core.Content.with_text(.User, "hello")]), true)
+        assert err1.is_none()
+        assert evs1.len() == 2
+        assert evs1[0].is_partial() && !evs1[0].turn_complete
+        assert !evs1[1].is_partial() && evs1[1].turn_complete && evs1[1].finish_reason == .Some(.Stop)
+        assert evs1[1].usage_metadata is .Some(u1) && u1.total_token_count == 6
+
+        let resp_client = OpenRouterClient.new(OpenRouterConfig.new("sk-or-test", "openai/gpt-5.2").with_base_url("http://127.0.0.1:18091").with_default_api_mode(.Responses))?.with_retry_config(OpenRouterRetryConfig.disabled())
+        let (evs2, err2) = or_test_run_events(resp_client, badk_core.LlmRequest.new("openai/gpt-5.2", [badk_core.Content.with_text(.User, "weather")]), true)
+        assert err2.is_none() && evs2.len() == 1
+        assert evs2[0].content is .Some(c2) && c2.parts[0] is .FunctionCall { name: "lookup_weather", id: .Some("call_weather"), .. }
+        assert evs2[0].provider_metadata is .Some(pm2) && pm2.get_cloned("content_complete") == .Some(badk_core.JsonValue.from_bool(true))
+
+        let (_, err3) = or_test_run_events(resp_client, badk_core.LlmRequest.new("test/model", [badk_core.Content.with_text(.User, "read")]), false)
+        assert err3 is .Some(e3) && e3.code == "model.openrouter.invalid_tool_call" && e3.usage_metadata() is .Some(u3) && u3.total_token_count == 10 && u3.cost == .Some(0.001)
+
+        let (_, err4) = or_test_run_events(chat_client, badk_core.LlmRequest.new("test/model", [badk_core.Content.with_text(.User, "read")]), true)
+        assert err4 is .Some(e4) && e4.code == "model.openrouter.invalid_tool_call" && e4.usage_metadata() is .Some(u4) && u4.total_token_count == 10
+
+        let png = or_test_fixture_bytes("openrouter/red-circle.png")?
+        let mm_req = badk_core.LlmRequest.new("openai/gpt-4.1-mini", [badk_core.Content.new(.User).add_text("Describe this image.").add_inline_data("image/png", png)?])
+        provide { OpenRouterLlm(chat_client) } {
+            let mm_resp = badk_core.LlmService.generate(mm_req)?
+            assert mm_resp.content is .Some(cm) && cm.parts[0].text_view() == .Some("A red circle on white background.")
+            assert mm_resp.usage_metadata is .Some(um) && um.cost == .Some(0.0005)
+        }
+    }
+}
+
+test "openrouter live transport over http client stub streams chat and surfaces sse retry error" {
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_chunk_size(11)
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/chat/completions" },
+            200,
+            "retry: 1500\ndata: {\"error\":{\"message\":\"Rate limit exceeded\",\"code\":429,\"provider_name\":\"openrouter\"}}\n\n",
+        ))
+    provide { http.Client.Stub(move stub_cfg), OpenRouterHttpTransportLive } {
+        let client = OpenRouterClient.new(OpenRouterConfig.new("sk-or-test", "openai/gpt-5.2").with_base_url("http://127.0.0.1:18092"))?
+        let req = OpenRouterChatRequest.default()
+        req.messages = [OpenRouterChatMessage.text("user", "hello")]
+        let err_opt: Option<badk_core.AdkError> = try { let _ = client.send_chat_stream(req)?; .None } catch { e => .Some(e) }
+        if err_opt is .Some(err) {
+            assert err.category == .RateLimited
+            assert err.code == "model.openrouter.rate_limited"
+            assert err.details.provider == .Some("openrouter")
+            assert err.retry.retry_after_ms == .Some(1_500)
+        } else { assert false }
+    }
+}

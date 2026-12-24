@@ -1,0 +1,348 @@
+/// Azure AI Inference and Azure OpenAI deployment client with retry, SSE streaming, error mapping, and `LlmService` layer.
+namespace badk_model
+
+/// Client for Azure AI Inference and Azure OpenAI chat completion endpoints.
+@derive(Eq)
+pub struct AzureAiClient {
+    pub config: AzureAiConfig
+}
+
+/// Creates a validated `AzureAiClient` from a base `AzureAIConfig` (Azure AI Inference mode).
+pub fn AzureAiClient.new(move config: AzureAIConfig) -> AzureAiClient fails { badk_core.AdkError } {
+    let full = AzureAiConfig.from_base(config)
+    full.validate()?
+    AzureAiClient { config: full }
+}
+
+/// Creates a validated `AzureAiClient` from a full `AzureAiConfig`.
+pub fn AzureAiClient.from_config(move config: AzureAiConfig) -> AzureAiClient fails { badk_core.AdkError } {
+    config.validate()?
+    AzureAiClient { config }
+}
+
+/// Creates a validated `AzureAiClient` targeting an Azure OpenAI deployment (matches upstream `AzureOpenAIClient::new`).
+pub fn AzureAiClient.azure_openai(deployment: AzureAiOpenAiDeployment) -> AzureAiClient fails { badk_core.AdkError } {
+    let config = AzureAiConfig.azure_openai(deployment)
+    config.validate()?
+    AzureAiClient { config }
+}
+
+/// Sets connect and idle HTTP timeouts on the client.
+pub fn AzureAiClient.with_timeouts(move client: AzureAiClient, timeouts: HttpTimeouts) -> AzureAiClient {
+    client.config = client.config.with_timeouts(timeouts)
+    client
+}
+
+/// Sets retry policy on the client (builder style).
+pub fn AzureAiClient.with_retry_config(move client: AzureAiClient, retry_config: AzureAiRetryConfig) -> AzureAiClient {
+    client.config = client.config.with_retry_config(retry_config)
+    client
+}
+
+/// Replaces the retry policy on the client in place.
+pub fn AzureAiClient.set_retry_config(mut client: AzureAiClient, retry_config: AzureAiRetryConfig) {
+    client.config.retry_config = retry_config
+}
+
+/// Returns the current retry configuration.
+pub fn AzureAiClient.retry_config(client: AzureAiClient) -> AzureAiRetryConfig {
+    client.config.retry_config
+}
+
+/// Sets reasoning effort (honored for Azure OpenAI deployments; ignored by Azure AI Inference).
+pub fn AzureAiClient.with_reasoning_effort(move client: AzureAiClient, effort: Option<badk_core.Effort>) -> AzureAiClient {
+    client.config = client.config.with_reasoning_effort(effort)
+    client
+}
+
+/// Appends an extra HTTP header sent on every request.
+pub fn AzureAiClient.with_extra_header(move client: AzureAiClient, name: view str, value: view str) -> AzureAiClient {
+    client.config = client.config.with_header(name, value)
+    client
+}
+
+/// Returns the model / deployment name.
+pub fn AzureAiClient.model_name(client: AzureAiClient) -> str {
+    client.config.model.clone()
+}
+
+/// Returns the fully constructed chat completions URL.
+pub fn AzureAiClient.api_url(client: AzureAiClient) -> str {
+    client.config.api_url()
+}
+
+/// Returns the endpoint's `DataLocality`.
+pub fn AzureAiClient.data_locality(client: AzureAiClient) -> badk_core.DataLocality {
+    client.config.data_locality()
+}
+
+/// Returns the endpoint's `DataDestination` list.
+pub fn AzureAiClient.data_destinations(client: AzureAiClient) -> Vec<badk_core.DataDestination> {
+    client.config.data_destinations()
+}
+
+/// Maps an Azure OpenAI deployment HTTP status code to its canonical public error code.
+pub fn azure_ai_openai_error_code_for_status(status: u16, quota_exhausted: bool) -> view str {
+    if quota_exhausted {
+        return "model.azure_openai.quota_exhausted"
+    }
+    match status {
+        401 => "model.azure_openai.unauthorized"
+        404 => "model.azure_openai.not_found"
+        408 => "model.azure_openai.timeout"
+        429 => "model.azure_openai.rate_limited"
+        500 => "model.azure_openai.unavailable"
+        502 => "model.azure_openai.unavailable"
+        503 => "model.azure_openai.unavailable"
+        504 => "model.azure_openai.unavailable"
+        529 => "model.azure_openai.overloaded"
+        _ => "model.azure_openai.api_error"
+    }
+}
+
+/// Maps a transport-level failure into a structured `AdkError`.
+pub fn azure_ai_map_transport_error(config: AzureAiConfig, err: AzureAiTransportError) -> badk_core.AdkError {
+    let prov = config.provider_name()
+    let code: view str = match config.endpoint_kind {
+        .Inference => AZURE_AI_ERR_REQUEST
+        .OpenAiDeployment => AZURE_AI_OPENAI_ERR_REQUEST
+    }
+    let (category, detail): (badk_core.ErrorCategory, str) = match err {
+        .ConnectionFailed { message } => (.Unavailable, message.clone())
+        .TimedOut { message } => (.Timeout, message.clone())
+        .InvalidRequest { message } => (.InvalidInput, message.clone())
+        .BodyReadFailed { message, is_timeout } => (transport_error_category(is_timeout), message.clone())
+    }
+    badk_core.AdkError.new(
+        .Model,
+        category,
+        code,
+        "Azure AI error for endpoint=${config.endpoint}: ${detail}",
+    ).with_provider(prov)
+}
+
+/// Maps an upstream non-2xx HTTP status response into a classified `AdkError`.
+/// Handles quota exhaustion, policy stops, retry-after headers, provider error codes, request IDs, and usage on error.
+pub fn azure_ai_map_status_error(config: AzureAiConfig, resp: AzureAiHttpResponse) -> badk_core.AdkError {
+    let prov = config.provider_name()
+    let status = resp.status
+    let raw_bytes = resp.body_bytes()
+    let error_text = try { std.text.from_utf8(raw_bytes)? } catch { std.Malformed { .. } => "<non-utf8 error body>" }
+    let excerpt = badk_core.upstream_excerpt(error_text)
+
+    let pcode = extract_provider_error_code(error_text)
+    let quota_reported = body_reports_exhausted_quota(error_text) || status == 402
+    let is_policy = match pcode {
+        .Some(pc) => is_policy_stop_code(pc)
+        .None => false
+    }
+
+    let err = if is_policy {
+        let policy_name = pcode.clone() ?? "policy"
+        badk_core.AdkError.policy_stop_with(
+            prov,
+            policy_name,
+            "Azure AI policy stop for endpoint=${config.endpoint}, status=${status}: ${excerpt}",
+        ).with_upstream_status(status)
+    } else {
+        let code: view str = match config.endpoint_kind {
+            .Inference => AZURE_AI_ERR_API
+            .OpenAiDeployment => azure_ai_openai_error_code_for_status(status, quota_reported)
+        }
+        let base_err = badk_core.AdkError.new(
+            .Model,
+            category_for_status_code(status),
+            code,
+            "Azure AI error for endpoint=${config.endpoint}, status=${status}: ${excerpt}",
+        ).with_upstream_status(status).with_provider(prov)
+        let after_quota = classify_quota_error(move base_err, quota_reported)
+        error_from_body(move after_quota, error_text)
+    }
+
+    if resp.header_value("x-request-id") is .Some(rid) {
+        err = err.with_request_id(rid)
+    } else if resp.header_value("apim-request-id") is .Some(arid) {
+        err = err.with_request_id(arid)
+    }
+
+    if resp.header_value("retry-after") is .Some(ra) {
+        if parse_retry_after_ms(ra) is .Some(ms) {
+            if err.is_retryable() {
+                let next_retry = err.retry.with_retry_after_ms(ms)
+                err = err.with_retry(next_retry)
+            }
+        }
+    }
+
+    // Attach billed usage on rejected responses if the provider returned a `usage` object.
+    let parsed_err_json: Option<std.json.Value> = try { .Some(std.json.Value.parse(error_text)?) } catch { std.json.Bad { .. } => .None }
+    if parsed_err_json is .Some(root) {
+        if root.get_view("usage") is .Some(uv) {
+            if normalize_chat_usage(uv.to_owned()) is .Some(u) {
+                err = attach_usage_on_error(move err, u)
+            }
+        }
+    }
+
+    err
+}
+
+priv fn az_build_http_headers(cfg: AzureAiConfig, stream: bool) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [
+        ("api-key", cfg.api_key.clone()),
+        ("content-type", "application/json"),
+    ]
+    if stream {
+        headers.push(("accept", "text/event-stream"))
+    }
+    for (k, v) in cfg.extra_headers {
+        headers.push((k.clone(), v.clone()))
+    }
+    headers
+}
+
+priv fn az_retry_delay_allowed(err: badk_core.AdkError, max_server_delay_ms: u64) -> bool {
+    match err.retry.retry_after_ms {
+        .Some(ms) => ms <= max_server_delay_ms
+        .None => true
+    }
+}
+
+priv fn az_send_once(cfg: AzureAiConfig, http_req: AzureAiHttpRequest) -> Result<AzureAiHttpResponse, badk_core.AdkError> needs { AzureAiHttpTransport } {
+    let resp = try { AzureAiHttpTransport.send(http_req)? } catch {
+        terr => return .Err(azure_ai_map_transport_error(cfg, terr))
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .Err(azure_ai_map_status_error(cfg, resp))
+    }
+    .Ok(resp)
+}
+
+priv fn az_execute_with_retry(
+    cfg: AzureAiConfig,
+    http_req: AzureAiHttpRequest,
+) -> AzureAiHttpResponse needs { AzureAiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let rcfg = cfg.retry_config
+    if !rcfg.enabled || rcfg.max_retries == 0 {
+        match az_send_once(cfg, http_req) {
+            .Ok(resp) => return resp
+            .Err(err) => fail err
+        }
+    }
+    let sched = if rcfg.initial_delay_ms == 0 {
+        schedule.recurs(rcfg.max_retries.to_u64())
+    } else {
+        let base = schedule.exponential(std.u64.saturating_mul(rcfg.initial_delay_ms, 1_000_000))
+        let capped = base.capped(std.u64.saturating_mul(rcfg.max_delay_ms, 1_000_000)) ?? base
+        capped.intersect(schedule.recurs(rcfg.max_retries.to_u64())) ?? schedule.recurs(rcfg.max_retries.to_u64())
+    }
+    let max_srv = rcfg.max_server_delay_ms
+    let res: Result<AzureAiHttpResponse, badk_core.AdkError> = schedule.retry_with(
+        sched,
+        0,
+        |_attempt| az_send_once(cfg, http_req.clone()),
+        |e| e.is_retryable() && !e.is_policy_stop() && az_retry_delay_allowed(e, max_srv),
+        |e| match e.retry.retry_after_ms {
+            .Some(ms) => .Some(std.u64.saturating_mul(ms, 1_000_000))
+            .None => .None
+        },
+    )
+    match res {
+        .Ok(resp) => resp
+        .Err(err) => fail err
+    }
+}
+
+priv fn az_prepare_request(
+    client: AzureAiClient,
+    req: badk_core.LlmRequest,
+    stream: bool,
+) -> AzureAiHttpRequest fails { badk_core.AdkError } {
+    let prepared = req.clone()
+    let origin = badk_core.ProviderOrigin.new(client.config.provider_name(), client.config.model)
+    badk_core.retain_replayable(mut prepared.contents, origin)
+    let body_json = azure_ai_build_request_body_for_config(prepared, client.config, stream)?
+    AzureAiHttpRequest {
+        url: client.config.api_url()
+        headers: az_build_http_headers(client.config, stream)
+        body: body_json.encode()
+        timeouts: client.config.timeouts
+        stream
+    }
+}
+
+/// Executes a non-streaming Azure AI / Azure OpenAI chat completion request.
+pub fn AzureAiClient.generate(
+    client: AzureAiClient,
+    req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { AzureAiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let prov = client.config.provider_name()
+    let parse_code: view str = match client.config.endpoint_kind {
+        .Inference => AZURE_AI_ERR_PARSE
+        .OpenAiDeployment => AZURE_AI_OPENAI_ERR_PARSE
+    }
+    let http_req = az_prepare_request(client, req, false)?
+    let http_resp = az_execute_with_retry(client.config, http_req)?
+    let raw_bytes = http_resp.body_bytes()
+    let text = try { std.text.from_utf8(raw_bytes)? } catch {
+        std.Malformed { .. } => fail badk_core.AdkError.new(.Model, .Internal, parse_code, "Azure AI response was not valid UTF-8").with_provider(prov)
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail badk_core.AdkError.new(
+            .Model,
+            .Internal,
+            parse_code,
+            "Azure AI response parse failed: ${badk_core.json_error_summary(.Syntax, 1, 1)}",
+        ).with_provider(prov)
+    }
+    let resp = azure_ai_parse_response(root)
+    if resp.model.is_none() {
+        resp.model = .Some(client.config.model.clone())
+    }
+    resp.provider = .Some(prov.to_owned())
+    resp.normalized_turn_complete()
+}
+
+/// Executes a streaming Azure AI / Azure OpenAI chat completion request, emitting `StreamDelta` events to `sink`.
+pub fn AzureAiClient.generate_stream(
+    client: AzureAiClient,
+    req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { AzureAiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let prov = client.config.provider_name()
+    let incomplete_code: view str = match client.config.endpoint_kind {
+        .Inference => AZURE_AI_ERR_INCOMPLETE_STREAM
+        .OpenAiDeployment => AZURE_AI_OPENAI_ERR_INCOMPLETE_STREAM
+    }
+    let http_req = az_prepare_request(client, req, true)?
+    let http_resp = az_execute_with_retry(client.config, http_req)?
+    let acc = AzureAiStreamAccumulator.new(client.config)
+    for ch in http_resp.chunks {
+        if !ch.is_empty() {
+            acc.feed(ch.view_of(), sink)?
+        }
+    }
+    if http_resp.stream_read_error is .Some(read_err) {
+        let (is_timeout, detail): (bool, str) = match read_err {
+            .BodyReadFailed { message, is_timeout } => (is_timeout, message.clone())
+            .TimedOut { message } => (true, message.clone())
+            .ConnectionFailed { message } => (false, message.clone())
+            .InvalidRequest { message } => (false, message.clone())
+        }
+        fail stream_error_interrupted(prov, incomplete_code, is_timeout, detail)
+    }
+    acc.finish(sink)?
+}
+
+/// Wires `AzureAiClient` as a `badk_core.LlmService` layer over any `AzureAiHttpTransport`.
+pub layer AzureAiLlm(client: AzureAiClient): badk_core.LlmService needs { AzureAiHttpTransport, std.sys.Clock } {
+    fn model_name() -> str {
+        client.model_name()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate(req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate_stream(req, sink)?
+    }
+}

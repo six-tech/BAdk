@@ -1,0 +1,1183 @@
+/// OpenAI Chat Completions conversion, streaming, OpenAI client (with GPT-5.6+ tool routing), and Azure OpenAI client.
+namespace badk_model
+
+priv fn oai_conv_is_audio_format(mime: view str) -> Option<view str> {
+    match mime {
+        "audio/wav" => .Some("wav")
+        "audio/x-wav" => .Some("wav")
+        "audio/mp3" => .Some("mp3")
+        "audio/mpeg" => .Some("mp3")
+        _ => .None
+    }
+}
+
+priv fn oai_conv_pdf_filename(uri: Option<str>) -> str {
+    match uri {
+        .Some(u) => {
+            let trimmed = u.trim()
+            if trimmed.is_empty() {
+                "document.pdf"
+            } else {
+                let tail = oai_after_last_slash(trimmed)
+                if tail.is_empty() || tail.contains(":") { "document.pdf" } else { tail.to_owned() }
+            }
+        }
+        .None => "document.pdf"
+    }
+}
+
+priv fn oai_conv_inline_part(
+    mime_type: view str,
+    data: [u8],
+    uri: Option<str>,
+    native_pdf: bool,
+) -> std.json.Value {
+    if mime_type.starts_with("image/") {
+        let b64 = std.enc.base64_str(data, .Standard)
+        let data_uri = "data:${mime_type};base64,${b64}"
+        // Explicit "auto" detail avoids strict gateways rejecting null detail (#395).
+        return m_obj(
+            ["type", "image_url"],
+            [.Str { value: "image_url" }, m_obj(["url", "detail"], [.Str { value: data_uri }, .Str { value: "auto" }])],
+        )
+    }
+    if native_pdf && mime_type == "application/pdf" {
+        let b64 = std.enc.base64_str(data, .Standard)
+        let file_obj = m_obj(
+            ["file_data", "filename"],
+            [.Str { value: "data:${mime_type};base64,${b64}" }, .Str { value: oai_conv_pdf_filename(uri) }],
+        )
+        return m_obj(["type", "file"], [.Str { value: "file" }, file_obj])
+    }
+    if oai_conv_is_audio_format(mime_type) is .Some(fmt) {
+        let b64 = std.enc.base64_str(data, .Standard)
+        let audio_obj = m_obj(["data", "format"], [.Str { value: b64 }, .Str { value: fmt.to_owned() }])
+        return m_obj(["type", "input_audio"], [.Str { value: "input_audio" }, audio_obj])
+    }
+    m_obj(["type", "text"], [.Str { value: "text" }, .Str { value: "[inline attachment: ${mime_type}, ${data.len} bytes]" }])
+}
+
+/// Extracts non-empty `Part.Thinking` text joined by `\n`.
+pub fn openai_extract_reasoning_content(parts: [badk_core.Part]) -> Option<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len {
+        if parts[i] is .Thinking { thinking, .. } {
+            if !thinking.trim().is_empty() {
+                out.push(thinking.clone())
+            }
+        }
+        i += 1
+    }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, "\n")) }
+}
+
+priv fn oai_conv_extract_text(parts: [badk_core.Part]) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len {
+        if parts[i] is .Text { text } {
+            out.push(text.clone())
+        }
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn oai_conv_user_message(parts: [badk_core.Part], native_pdf: bool) -> std.json.Value {
+    let has_media = false
+    let i: u64 = 0
+    while i < parts.len {
+        match parts[i] {
+            .InlineData { .. } => { has_media = true; break }
+            .FileData { .. } => { has_media = true; break }
+            _ => ()
+        }
+        i += 1
+    }
+    if !has_media {
+        return m_obj(["role", "content"], [.Str { value: "user" }, .Str { value: oai_conv_extract_text(parts) }])
+    }
+    let arr: buf<std.json.Value> = std.buf.new()
+    let j: u64 = 0
+    while j < parts.len {
+        match parts[j] {
+            .Text { text } => {
+                std.buf.push(mut arr, m_obj(["type", "text"], [.Str { value: "text" }, .Str { value: text.clone() }]))
+            }
+            .InlineData { mime_type, data, uri, .. } => {
+                std.buf.push(mut arr, oai_conv_inline_part(mime_type, data.view_of(), uri, native_pdf))
+            }
+            .FileData { mime_type, file_uri, .. } => {
+                if mime_type.starts_with("image/") {
+                    std.buf.push(mut arr, m_obj(
+                        ["type", "image_url"],
+                        [.Str { value: "image_url" }, m_obj(["url", "detail"], [.Str { value: file_uri.clone() }, .Str { value: "auto" }])],
+                    ))
+                } else {
+                    std.buf.push(mut arr, m_obj(
+                        ["type", "text"],
+                        [.Str { value: "text" }, .Str { value: "[file attachment: ${mime_type} (${file_uri})]" }],
+                    ))
+                }
+            }
+            _ => ()
+        }
+        j += 1
+    }
+    if std.buf.len(arr) == 0 {
+        m_obj(["role", "content"], [.Str { value: "user" }, .Str { value: oai_conv_extract_text(parts) }])
+    } else {
+        m_obj(["role", "content"], [.Str { value: "user" }, .List { items: arr }])
+    }
+}
+
+priv fn oai_conv_assistant_message(parts: [badk_core.Part], replay: Option<ReasoningReplayField>) -> std.json.Value {
+    let text = oai_conv_extract_text(parts)
+    let tool_calls: buf<std.json.Value> = std.buf.new()
+    let thinking_chunks: buf<std.json.Value> = std.buf.new()
+    let i: u64 = 0
+    while i < parts.len {
+        match parts[i] {
+            .FunctionCall { name, args, id, .. } => {
+                let cid = match id { .Some(s) => s.clone(), .None => "call_${name}" }
+                let fn_obj = m_obj(["name", "arguments"], [.Str { value: name.clone() }, .Str { value: args.encode() }])
+                std.buf.push(mut tool_calls, m_obj(["id", "type", "function"], [.Str { value: cid }, .Str { value: "function" }, fn_obj]))
+            }
+            .Thinking { thinking, signature } => {
+                if !thinking.trim().is_empty() {
+                    let inner: buf<std.json.Value> = std.buf.new()
+                    std.buf.push(mut inner, m_obj(["type", "text"], [.Str { value: "text" }, .Str { value: thinking.clone() }]))
+                    let tk: Vec<str> = ["type", "thinking"]
+                    let tv: Vec<std.json.Value> = [.Str { value: "thinking" }, .List { items: inner }]
+                    if signature is .Some(sig) {
+                        tk.push("signature")
+                        tv.push(.Str { value: sig.clone() })
+                    }
+                    std.buf.push(mut thinking_chunks, m_obj(move tk, move tv))
+                }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+
+    let mk: Vec<str> = ["role"]
+    let mv: Vec<std.json.Value> = [.Str { value: "assistant" }]
+    let has_tc = std.buf.len(tool_calls) > 0
+    match replay {
+        .Some(.ContentChunks) => {
+            if std.buf.len(thinking_chunks) > 0 {
+                if !text.is_empty() {
+                    std.buf.push(mut thinking_chunks, m_obj(["type", "text"], [.Str { value: "text" }, .Str { value: text.clone() }]))
+                }
+                mk.push("content")
+                mv.push(.List { items: thinking_chunks })
+            } else if !text.is_empty() {
+                mk.push("content")
+                mv.push(.Str { value: text.clone() })
+            } else if !has_tc {
+                mk.push("content")
+                mv.push(.Str { value: " " })
+            }
+        }
+        .Some(.ReasoningContent) => {
+            if !text.is_empty() {
+                mk.push("content")
+                mv.push(.Str { value: text.clone() })
+            } else if !has_tc {
+                mk.push("content")
+                mv.push(.Str { value: " " })
+            }
+            if openai_extract_reasoning_content(parts) is .Some(rc) {
+                mk.push("reasoning_content")
+                mv.push(.Str { value: rc })
+            }
+        }
+        .Some(.Reasoning) => {
+            if !text.is_empty() {
+                mk.push("content")
+                mv.push(.Str { value: text.clone() })
+            } else if !has_tc {
+                mk.push("content")
+                mv.push(.Str { value: " " })
+            }
+            if openai_extract_reasoning_content(parts) is .Some(rc) {
+                mk.push("reasoning")
+                mv.push(.Str { value: rc })
+            }
+        }
+        .None => {
+            if !text.is_empty() {
+                mk.push("content")
+                mv.push(.Str { value: text.clone() })
+            } else if !has_tc {
+                mk.push("content")
+                mv.push(.Str { value: " " })
+            }
+        }
+    }
+    if has_tc {
+        mk.push("tool_calls")
+        mv.push(.List { items: tool_calls })
+    }
+    m_obj(move mk, move mv)
+}
+
+/// Converts one ADK `Content` into one or more Chat Completions wire messages.
+pub fn openai_content_to_chat_messages(
+    content: badk_core.Content,
+    native_pdf: bool,
+    replay: Option<ReasoningReplayField>,
+) -> Vec<std.json.Value> {
+    if content.role == .User || content.role == .Tool {
+        let tool_msgs: Vec<std.json.Value> = []
+        let rest_parts: Vec<badk_core.Part> = []
+        for p in content.parts {
+            match p {
+                .FunctionResponse { function_response, id, .. } => {
+                    let cid = match id { .Some(s) => s.clone(), .None => "unknown" }
+                    let payload = function_response.response.encode()
+                    tool_msgs.push(m_obj(
+                        ["role", "tool_call_id", "content"],
+                        [.Str { value: "tool" }, .Str { value: cid }, .Str { value: payload }],
+                    ))
+                    for img in function_response.inline_data {
+                        rest_parts.push(.InlineData {
+                            mime_type: img.mime_type.clone()
+                            data: img.data.clone()
+                            uri: img.uri.clone()
+                            annotations: img.annotations.clone()
+                        })
+                    }
+                    for fd in function_response.file_data {
+                        rest_parts.push(.FileData {
+                            mime_type: fd.mime_type.clone()
+                            file_uri: fd.file_uri.clone()
+                            annotations: fd.annotations.clone()
+                        })
+                    }
+                }
+                other => rest_parts.push(other.clone())
+            }
+        }
+        if !tool_msgs.is_empty() {
+            if !rest_parts.is_empty() {
+                tool_msgs.push(oai_conv_user_message(rest_parts.view_of(), native_pdf))
+            }
+            return tool_msgs
+        }
+    }
+    match content.role {
+        .System => [m_obj(["role", "content"], [.Str { value: "system" }, .Str { value: oai_conv_extract_text(content.parts.view_of()) }])]
+        .Model => [oai_conv_assistant_message(content.parts.view_of(), replay)]
+        _ => [oai_conv_user_message(content.parts.view_of(), native_pdf)]
+    }
+}
+
+/// Builds a strict `json_schema` response_format object for OpenAI Chat Completions and Responses.
+pub fn openai_json_schema_format(model: view str, schema: badk_core.JsonValue) -> badk_core.JsonValue {
+    let closed = badk_core.JsonValue.from_raw(oai_set_additional_properties_false(schema.inner))
+    let name_buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < model.len() && name_buf.len() < 64 {
+        let b = model.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        name_buf.push_byte(if ok { b } else { '_' })
+        i += 1
+    }
+    let clean_name = name_buf.to_str() ?? "response"
+    if clean_name.is_empty() {
+        clean_name = "response"
+    }
+    badk_core.JsonValue.from_entries(
+        ["name", "schema", "strict"],
+        [
+            badk_core.JsonValue.from_str(clean_name)
+            closed
+            badk_core.JsonValue.from_bool(true)
+        ],
+    )
+}
+
+/// Converts insertion-ordered ADK `ToolDeclarations` into OpenAI Chat Completions `tools` array items.
+pub fn openai_convert_chat_tools(tools: badk_core.ToolDeclarations) -> Vec<std.json.Value> {
+    let adapter = OpenAiSchemaAdapter.new()
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < tools.len() {
+        if tools.at_view(i) is .Some(entry) {
+            let norm_name = adapter.normalize_tool_name(entry.name)
+            let desc: Option<str> = match entry.schema.get_raw_view("description") {
+                .Some(d) => d.as_str()
+                .None => .None
+            }
+            let params: badk_core.JsonValue = match entry.schema.get_cloned("parameters") {
+                .Some(p) => adapter.normalize_schema(p)
+                .None => adapter.empty_schema()
+            }
+            let fk: Vec<str> = ["name", "parameters"]
+            let fv: Vec<std.json.Value> = [.Str { value: norm_name }, params.inner]
+            if desc is .Some(ds) {
+                fk.push("description")
+                fv.push(.Str { value: ds })
+            }
+            out.push(m_obj(["type", "function"], [.Str { value: "function" }, m_obj(move fk, move fv)]))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parses Chat Completions `content` (string or Mistral typed content chunk array) into `(thinking_parts, text)`.
+pub fn openai_parse_content_chunks(content: std.json.Value) -> (Vec<badk_core.Part>, str) {
+    let thinking: Vec<badk_core.Part> = []
+    let text: str = ""
+    match content {
+        .Str { value } => {
+            text.push(value)
+        }
+        .List { items } => {
+            let n = std.buf.len(items)
+            let i: u64 = 0
+            while i < n {
+                let chunk = std.buf.get(items, i)
+                let kind = match chunk.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                if kind == "text" {
+                    if chunk.get_view("text") is .Some(tv) {
+                        if tv.as_str() is .Some(ts) { text.push(ts) }
+                    }
+                } else if kind == "thinking" {
+                    let sig: Option<str> = match chunk.get_view("signature") { .Some(sv) => sv.as_str(), .None => .None }
+                    let ttext: str = ""
+                    if chunk.get_view("thinking") is .Some(inner) {
+                        if inner.is_array() {
+                            let j: u64 = 0
+                            while j < inner.len() {
+                                if inner.at_view(j) is .Some(sub) {
+                                    if sub.get_view("text") is .Some(stv) {
+                                        if stv.as_str() is .Some(sts) { ttext.push(sts) }
+                                    }
+                                }
+                                j += 1
+                            }
+                        } else if inner.as_str() is .Some(s) {
+                            ttext.push(s)
+                        }
+                    }
+                    if !ttext.is_empty() {
+                        thinking.push(.Thinking { thinking: ttext, signature: sig })
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => ()
+    }
+    (thinking, text)
+}
+
+/// Encoding options for `openai_build_chat_request`.
+@derive(Copy, Eq, Hash)
+pub struct OpenAIChatEncodeOptions {
+    pub native_pdf: bool
+    pub stream: bool
+}
+
+/// Builds a full Chat Completions JSON request body honoring `#527`, `RequestOptions`, reasoning replay, and multimodal parts.
+pub fn openai_build_chat_request(
+    req: badk_core.LlmRequest,
+    config: OpenAICompatibleConfig,
+    effort: Option<OpenAIReasoningEffort>,
+    options: OpenAIChatEncodeOptions,
+) -> badk_core.JsonValue {
+    let stream = options.stream
+    let native_pdf = options.native_pdf
+    let keys: Vec<str> = ["model", "stream"]
+    let vals: Vec<std.json.Value> = [.Str { value: config.model.clone() }, .Bool { value: stream }]
+    if stream {
+        keys.push("stream_options")
+        vals.push(m_obj(["include_usage"], [.Bool { value: true }]))
+    }
+
+    let msgs: buf<std.json.Value> = std.buf.new()
+    if req.global_instruction is .Some(gi) {
+        std.buf.push(mut msgs, m_obj(["role", "content"], [.Str { value: "system" }, .Str { value: gi.clone() }]))
+    }
+    if req.agent_instruction is .Some(ai) {
+        std.buf.push(mut msgs, m_obj(["role", "content"], [.Str { value: "system" }, .Str { value: ai.clone() }]))
+    }
+    for sk in req.dynamic_skills {
+        std.buf.push(mut msgs, m_obj(["role", "content"], [.Str { value: "system" }, .Str { value: sk.clone() }]))
+    }
+    let replay = config.reasoning_replay
+    for c in req.contents {
+        for msg in openai_content_to_chat_messages(c, native_pdf, replay) {
+            std.buf.push(mut msgs, msg.clone())
+        }
+    }
+    keys.push("messages")
+    vals.push(.List { items: msgs })
+
+    if !req.tools.is_empty() {
+        let tbuf: buf<std.json.Value> = std.buf.new()
+        for t in openai_convert_chat_tools(req.tools) {
+            std.buf.push(mut tbuf, t.clone())
+        }
+        keys.push("tools")
+        vals.push(.List { items: tbuf })
+        keys.push("parallel_tool_calls")
+        vals.push(.Bool { value: config.parallel_tool_calls })
+    }
+
+    let resolved_effort = openai_request_reasoning_effort(config.model, effort, req)
+    if resolved_effort is .Some(eff) {
+        keys.push("reasoning_effort")
+        vals.push(.Str { value: eff.as_str_view().to_owned() })
+    } else if config.reasoning_effort is .Some(eff_str) {
+        keys.push("reasoning_effort")
+        vals.push(.Str { value: eff_str.clone() })
+    }
+
+    if req.config is .Some(gcfg) {
+        if gcfg.temperature is .Some(t) {
+            keys.push("temperature")
+            vals.push(std.json.Value.from_f64(t.to_f64()))
+        }
+        if gcfg.top_p is .Some(tp) {
+            keys.push("top_p")
+            vals.push(std.json.Value.from_f64(tp.to_f64()))
+        }
+        if gcfg.frequency_penalty is .Some(fp) {
+            keys.push("frequency_penalty")
+            vals.push(std.json.Value.from_f64(fp.to_f64()))
+        }
+        if gcfg.presence_penalty is .Some(pp) {
+            keys.push("presence_penalty")
+            vals.push(std.json.Value.from_f64(pp.to_f64()))
+        }
+        if gcfg.max_output_tokens is .Some(m) {
+            keys.push("max_tokens")
+            vals.push(std.json.Value.from_i64(m.to_i64()))
+        }
+        if gcfg.seed is .Some(sd) {
+            keys.push("seed")
+            vals.push(std.json.Value.from_i64(sd))
+        }
+        if gcfg.top_logprobs is .Some(tl) {
+            keys.push("logprobs")
+            vals.push(.Bool { value: true })
+            keys.push("top_logprobs")
+            vals.push(std.json.Value.from_u64(tl.to_u64()))
+        }
+        if !gcfg.stop_sequences.is_empty() {
+            let sbuf: buf<std.json.Value> = std.buf.new()
+            for s in gcfg.stop_sequences { std.buf.push(mut sbuf, .Str { value: s.clone() }) }
+            keys.push("stop")
+            vals.push(.List { items: sbuf })
+        }
+        if gcfg.response_schema is .Some(rs) {
+            let fmt = openai_json_schema_format(config.model, rs)
+            keys.push("response_format")
+            vals.push(m_obj(["type", "json_schema"], [.Str { value: "json_schema" }, fmt.inner]))
+        }
+        if gcfg.extensions.get_cloned("openai") is .Some(ext) {
+            match ext.inner {
+                .Object { keys: ek, values: ev } => {
+                    let n = std.buf.len(ek)
+                    let idx: u64 = 0
+                    while idx < n {
+                        let k = std.buf.get(ek, idx)
+                        if k != "model" && k != "messages" && k != "stream" {
+                            oai_dec_upsert_field(mut keys, mut vals, k, std.buf.get(ev, idx).clone())
+                        }
+                        idx += 1
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    badk_core.JsonValue.from_raw(m_obj(move keys, move vals))
+}
+
+/// Parses a Chat Completions JSON response including refusals, `reasoning`/`reasoning_content`/Mistral chunks, tool calls (`#1573`), and usage (`#1583`).
+pub fn openai_parse_chat_response(
+    raw_json: view str,
+    provider: view str,
+    fallback_model: view str,
+    codes: OpenAIErrorCodes,
+) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    let root = try { std.json.Value.parse(raw_json.to_owned())? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, codes.parse, "invalid Chat Completions JSON").with_provider(provider)
+    }
+    let usage: Option<badk_core.UsageMetadata> = match root.get_view("usage") {
+        .Some(uv) => normalize_chat_usage(uv.to_owned())
+        .None => .None
+    }
+    if root.get_view("error") is .Some(eo) {
+        let pcode = extract_provider_error_code(raw_json) ?? "api_error"
+        let msg = match eo.get_view("message") { .Some(m) => m.as_str() ?? "provider error", .None => "provider error" }
+        let err = if is_policy_stop_code(pcode) {
+            badk_core.AdkError.policy_stop_with(provider, pcode, msg)
+        } else {
+            let cat: badk_core.ErrorCategory = if is_quota_exhausted_code(pcode) { .ResourceExhausted } else { .Internal }
+            let ec = if is_quota_exhausted_code(pcode) { codes.quota_exhausted } else { codes.stream_error }
+            badk_core.AdkError.new(.Model, cat, ec, msg).with_provider(provider)
+        }
+        if usage is .Some(u) {
+            err = attach_usage_on_error(move err, u)
+        }
+        fail err
+    }
+
+    let parts: Vec<badk_core.Part> = []
+    let finish: Option<badk_core.FinishReason> = .None
+    let refused = false
+    let provider_meta: Option<badk_core.JsonValue> = .None
+    if root.get_view("choices") is .Some(choices) {
+        if choices.at_view(0) is .Some(c0) {
+            if c0.get_view("message") is .Some(msg) {
+                if msg.get_view("reasoning_content") is .Some(rc) {
+                    if rc.as_str() is .Some(rcs) {
+                        if !rcs.is_empty() { parts.push(.Thinking { thinking: rcs, signature: .None }) }
+                    }
+                } else if msg.get_view("reasoning") is .Some(r) {
+                    if r.as_str() is .Some(rs) {
+                        if !rs.is_empty() { parts.push(.Thinking { thinking: rs, signature: .None }) }
+                    }
+                }
+                if msg.get_view("content") is .Some(cv) {
+                    let (th_parts, txt) = openai_parse_content_chunks(cv.to_owned())
+                    for tp in th_parts { parts.push(tp.clone()) }
+                    if !txt.is_empty() { parts.push(.Text { text: txt }) }
+                }
+                if msg.get_view("refusal") is .Some(rv) {
+                    if rv.as_str() is .Some(rs) {
+                        if !rs.is_empty() {
+                            refused = true
+                            parts.push(.Text { text: rs })
+                        }
+                    }
+                }
+                if msg.get_view("tool_calls") is .Some(tcs) {
+                    let ti: u64 = 0
+                    while ti < tcs.len() {
+                        if tcs.at_view(ti) is .Some(tc) {
+                            let cid: Option<str> = match tc.get_view("id") { .Some(v) => v.as_str(), .None => .None }
+                            if tc.get_view("function") is .Some(fn_obj) {
+                                let name = match fn_obj.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+                                let args_opt: Option<std.json.Value> = match fn_obj.get_view("arguments") {
+                                    .Some(av) => .Some(av.to_owned())
+                                    .None => .None
+                                }
+                                let args = tool_call_arguments(args_opt)
+                                parts.push(.FunctionCall { name, args, id: cid, thought_signature: .None })
+                            }
+                        }
+                        ti += 1
+                    }
+                }
+                if msg.get_view("server_tool_calls") is .Some(stc) {
+                    provider_meta = .Some(badk_core.JsonValue.from_entries(
+                        ["server_tool_calls"],
+                        [badk_core.JsonValue.from_raw(stc.to_owned())],
+                    ))
+                }
+            }
+            if c0.get_view("finish_reason") is .Some(fr) {
+                if fr.as_str_view() is .Some(frs) {
+                    finish = .Some(if refused { .Refusal } else { map_chat_finish(frs) })
+                }
+            }
+        }
+    }
+    let resp = badk_core.LlmResponse {
+        content: if parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts }) }
+        usage_metadata: usage
+        finish_reason: finish
+        citation_metadata: .None
+        turn_complete: finish.is_some()
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: provider_meta
+        interaction_id: match root.get_view("id") { .Some(v) => v.as_str(), .None => .None }
+        model: .Some(match root.get_view("model") { .Some(v) => v.as_str() ?? fallback_model.to_owned(), .None => fallback_model.to_owned() })
+        provider: .Some(provider.to_owned())
+    }
+    resp.normalized_turn_complete()
+}
+
+/// Streaming Chat Completions accumulator preserving whitespace deltas, refusals, reasoning, and parallel tool calls.
+pub struct OpenAIChatStreamState {
+    priv provider: str
+    priv model: str
+    priv codes: OpenAIErrorCodes
+    priv response_id: Option<str>
+    priv reasoning: str
+    priv text: str
+    priv refusal: str
+    priv tools: Map<u64, StreamToolSlot>
+    priv tool_order: Vec<u64>
+    priv usage: Option<badk_core.UsageMetadata>
+    priv finish_reason: Option<badk_core.FinishReason>
+    priv done_seen: bool
+    priv chunk_count: u64
+}
+
+/// Constructs an empty `OpenAIChatStreamState`.
+pub fn OpenAIChatStreamState.new(provider: view str, model: view str, move codes: OpenAIErrorCodes) -> OpenAIChatStreamState {
+    OpenAIChatStreamState {
+        provider: provider.to_owned()
+        model: model.to_owned()
+        codes
+        response_id: .None
+        reasoning: ""
+        text: ""
+        refusal: ""
+        tools: Map.new()
+        tool_order: []
+        usage: .None
+        finish_reason: .None
+        done_seen: false
+        chunk_count: 0
+    }
+}
+
+/// Applies one SSE `data:` payload, preserving whitespace-only deltas verbatim (`" "`, `"\n"`, `"\t"`).
+pub fn OpenAIChatStreamState.apply_data(
+    mut st: OpenAIChatStreamState,
+    data: view str,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) fails { badk_core.AdkError } {
+    let trimmed = data.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if trimmed == "[DONE]" {
+        st.done_seen = true
+        return
+    }
+    let root = try { std.json.Value.parse(trimmed)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, st.codes.parse, "invalid SSE JSON chunk").with_provider(st.provider)
+    }
+    st.chunk_count += 1
+    if root.get_view("usage") is .Some(uv) {
+        if normalize_chat_usage(uv.to_owned()) is .Some(u) {
+            let _ = sink.try_send(.UsageDelta { usage: u.clone() })
+            st.usage = .Some(u)
+        }
+    }
+    if root.get_view("error") is .Some(eo) {
+        let pcode = extract_provider_error_code(trimmed) ?? "stream_error"
+        let msg = match eo.get_view("message") { .Some(m) => m.as_str() ?? "stream error", .None => "stream error" }
+        let err = if is_policy_stop_code(pcode) {
+            badk_core.AdkError.policy_stop_with(st.provider, pcode, msg)
+        } else {
+            badk_core.AdkError.new(.Model, .Internal, st.codes.stream_error, msg).with_provider(st.provider)
+        }
+        if st.usage is .Some(u) {
+            err = attach_usage_on_error(move err, u)
+        }
+        fail err
+    }
+    if st.response_id.is_none() {
+        st.response_id = match root.get_view("id") { .Some(v) => v.as_str(), .None => .None }
+    }
+    if root.get_view("model") is .Some(mv) {
+        if mv.as_str() is .Some(ms) { if !ms.is_empty() { st.model = ms } }
+    }
+    if root.get_view("choices") is .Some(choices) {
+        if choices.at_view(0) is .Some(c0) {
+            if c0.get_view("finish_reason") is .Some(fr) {
+                if fr.as_str_view() is .Some(frs) {
+                    st.finish_reason = .Some(map_chat_finish(frs))
+                }
+            }
+            if c0.get_view("delta") is .Some(dv) {
+                if dv.get_view("reasoning_content") is .Some(rc) {
+                    if rc.as_str() is .Some(rcs) {
+                        if !rcs.is_empty() {
+                            st.reasoning.push(rcs)
+                            let _ = sink.try_send(.ThinkingDelta { text: rcs })
+                        }
+                    }
+                } else if dv.get_view("reasoning") is .Some(r) {
+                    if r.as_str() is .Some(rs) {
+                        if !rs.is_empty() {
+                            st.reasoning.push(rs)
+                            let _ = sink.try_send(.ThinkingDelta { text: rs })
+                        }
+                    }
+                }
+                if dv.get_view("content") is .Some(cv) {
+                    let (th_parts, txt) = openai_parse_content_chunks(cv.to_owned())
+                    for tp in th_parts {
+                        if tp is .Thinking { thinking, .. } {
+                            st.reasoning.push(thinking)
+                            let _ = sink.try_send(.ThinkingDelta { text: thinking.clone() })
+                        }
+                    }
+                    // Preserve whitespace-only deltas (" ", "\n", "\t") without trimming!
+                    if !txt.is_empty() {
+                        st.text.push(txt)
+                        let _ = sink.try_send(.TextDelta { text: txt })
+                    }
+                }
+                if dv.get_view("refusal") is .Some(rv) {
+                    if rv.as_str() is .Some(rs) {
+                        if !rs.is_empty() {
+                            st.refusal.push(rs)
+                            let _ = sink.try_send(.TextDelta { text: rs })
+                        }
+                    }
+                }
+                if dv.get_view("tool_calls") is .Some(tcs) {
+                    let ti: u64 = 0
+                    while ti < tcs.len() {
+                        if tcs.at_view(ti) is .Some(tc) {
+                            let idx = match tc.get_view("index") { .Some(iv) => iv.as_u64() ?? ti, .None => ti }
+                            let slot = match st.tools.get_cloned(idx) {
+                                .Some(s) => s
+                                .None => {
+                                    st.tool_order.push(idx)
+                                    StreamToolSlot { id: .None, name: "", arguments: "" }
+                                }
+                            }
+                            if tc.get_view("id") is .Some(idv) {
+                                if idv.as_str() is .Some(ids) { if !ids.is_empty() { slot.id = .Some(ids) } }
+                            }
+                            if tc.get_view("function") is .Some(fn_obj) {
+                                if fn_obj.get_view("name") is .Some(nv) {
+                                    if nv.as_str() is .Some(ns) { if !ns.is_empty() { slot.name.push(ns) } }
+                                }
+                                if fn_obj.get_view("arguments") is .Some(av) {
+                                    if av.as_str() is .Some(ags) {
+                                        if !ags.is_empty() {
+                                            slot.arguments.push(ags)
+                                            let cid_s = match slot.id { .Some(s) => s.clone(), .None => "" }
+                                            let _ = sink.try_send(.ToolProgress { call_id: cid_s, stream: "arguments", chunk: ags })
+                                        }
+                                    }
+                                }
+                            }
+                            st.tools.insert(idx, slot)
+                        }
+                        ti += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Finalizes the accumulated stream, rejecting streams that ended prematurely without finish_reason or `[DONE]`.
+pub fn OpenAIChatStreamState.finish(st: OpenAIChatStreamState) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    if !st.done_seen && st.finish_reason.is_none() {
+        let err = badk_core.AdkError.new(.Model, .Unavailable, st.codes.incomplete_stream, "stream ended before completion")
+            .with_provider(st.provider)
+        if st.usage is .Some(u) {
+            err = attach_usage_on_error(move err, u)
+        }
+        fail err
+    }
+    let parts: Vec<badk_core.Part> = []
+    if !st.reasoning.is_empty() {
+        parts.push(.Thinking { thinking: st.reasoning.clone(), signature: .None })
+    }
+    if !st.text.is_empty() {
+        parts.push(.Text { text: st.text.clone() })
+    }
+    if !st.refusal.is_empty() {
+        parts.push(.Text { text: st.refusal.clone() })
+    }
+    for idx in st.tool_order {
+        if st.tools.get_cloned(idx) is .Some(slot) {
+            let args = streamed_tool_arguments(slot.arguments)
+            parts.push(.FunctionCall { name: slot.name, args, id: slot.id, thought_signature: .None })
+        }
+    }
+    let final_reason: Option<badk_core.FinishReason> = if !st.refusal.is_empty() {
+        .Some(.Refusal)
+    } else {
+        st.finish_reason
+    }
+    let resp = badk_core.LlmResponse {
+        content: if parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts }) }
+        usage_metadata: st.usage.clone()
+        finish_reason: final_reason
+        citation_metadata: .None
+        turn_complete: st.done_seen || final_reason.is_some()
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: .None
+        interaction_id: st.response_id.clone()
+        model: .Some(st.model.clone())
+        provider: .Some(st.provider.clone())
+    }
+    resp.normalized_turn_complete()
+}
+
+priv fn oai_chat_map_http_error(
+    resp: OpenAIHttpResponse,
+    provider: view str,
+    codes: OpenAIErrorCodes,
+) -> badk_core.AdkError {
+    let status = resp.status
+    let req_id = resp.header("x-request-id")
+    let retry_after_ms: Option<u64> = match resp.header("retry-after") {
+        .Some(ra) => parse_retry_after_ms(ra)
+        .None => .None
+    }
+    let text = try { resp.body_text()? } catch { std.Malformed { .. } => "HTTP ${status}" }
+    let pcode = extract_provider_error_code(text)
+    if pcode is .Some(pc) {
+        if is_policy_stop_code(pc) {
+            let err = badk_core.AdkError.policy_stop_with(provider, pc, badk_core.upstream_excerpt(text))
+                .with_upstream_status(status)
+            if req_id is .Some(rid) { err = err.with_request_id(rid) }
+            return err.with_metadata(PROVIDER_ERROR_CODE, badk_core.JsonValue.from_str(pc))
+        }
+    }
+    let quota = status == 402 || (match pcode { .Some(pc) => is_quota_exhausted_code(pc), .None => false })
+    let cat: badk_core.ErrorCategory = if quota { .ResourceExhausted } else { category_for_status_code(status) }
+    let code = if quota { codes.quota_exhausted.clone() } else { codes.code_for_status(status) }
+    let err = badk_core.AdkError.new(.Model, cat, code, badk_core.upstream_excerpt(text))
+        .with_provider(provider)
+        .with_upstream_status(status)
+    if req_id is .Some(rid) { err = err.with_request_id(rid) }
+    if pcode is .Some(pc) { err = err.with_metadata(PROVIDER_ERROR_CODE, badk_core.JsonValue.from_str(pc)) }
+    if retry_after_ms is .Some(ms) {
+        if err.is_retryable() {
+            err = err.with_retry(badk_core.RetryHint { should_retry: true, retry_after_ms: .Some(ms), max_attempts: .None })
+        }
+    }
+    err
+}
+
+/// Native OpenAI client with automatic GPT-5.6+ tool routing to the Responses API (`store: false`).
+@derive(Eq)
+pub struct OpenAIClient {
+    pub config: OpenAICompatibleConfig
+    pub reasoning_effort: Option<OpenAIReasoningEffort>
+    pub has_tool_route: bool
+    pub default_headers: Vec<(str, str)>
+}
+
+/// Constructs an `OpenAIClient` (enables Responses tool routing automatically for GPT-5.6+ when `api_key` is non-empty).
+pub fn OpenAIClient.new(config: OpenAIConfig) -> OpenAIClient {
+    let eff: Option<OpenAIReasoningEffort> = match config.reasoning_effort {
+        .Some(t) => .Some(OpenAIReasoningEffort.from_tier(t))
+        .None => .None
+    }
+    let has_tool_route = openai_chat_rejects_reasoning_tools(config.model) && !config.api_key.is_empty()
+    let cc = OpenAICompatibleConfig.openai(config.api_key, config.model)
+    if config.base_url is .Some(bu) { cc.base_url = bu.clone() }
+    cc.organization_id = config.organization_id.clone()
+    cc.project_id = config.project_id.clone()
+    OpenAIClient { config: cc, reasoning_effort: eff, has_tool_route, default_headers: [] }
+}
+
+/// Constructs an `OpenAIClient` with the full `OpenAIReasoningEffort` vocabulary (rejects `Max` on Chat Completions).
+pub fn OpenAIClient.new_with_reasoning_effort(
+    config: OpenAIConfig,
+    effort: OpenAIReasoningEffort,
+) -> OpenAIClient fails { badk_core.AdkError } {
+    if effort == .Max {
+        fail badk_core.AdkError.new(
+            .Model,
+            .InvalidInput,
+            "model.openai.reasoning_effort_unsupported",
+            "OpenAI Chat Completions does not support reasoning effort `max`; use OpenAIResponsesClient for `max`, or use `xhigh` with OpenAIClient",
+        ).with_provider("openai")
+    }
+    let client = OpenAIClient.new(config)
+    client.reasoning_effort = .Some(effort)
+    client
+}
+
+/// Constructs an `OpenAIClient` for an OpenAI-compatible third-party endpoint (no Responses tool routing).
+pub fn OpenAIClient.compatible(api_key: view str, base_url: view str, model: view str) -> OpenAIClient {
+    let cc = OpenAICompatibleConfig.new(api_key, model)
+    cc.provider_name = "openai-compatible"
+    cc.base_url = base_url.to_owned()
+    OpenAIClient { config: cc, reasoning_effort: .None, has_tool_route: false, default_headers: [] }
+}
+
+/// Returns true if `req` should be routed through `/v1/responses` (`store: false`) instead of `/chat/completions`.
+pub fn OpenAIClient.should_route_tools_to_responses(client: OpenAIClient, req: badk_core.LlmRequest) -> bool {
+    if !client.has_tool_route || req.tools.is_empty() {
+        return false
+    }
+    let ext_none = match req.config {
+        .Some(c) => match c.extensions.get_view("openai") {
+            .Some(o) => match o.get_raw_view("reasoning_effort") {
+                .Some(re) => re.as_str_view() == .Some("none")
+                .None => false
+            }
+            .None => false
+        }
+        .None => false
+    }
+    let req_has_effort = match req.config {
+        .Some(c) => c.effort.is_some()
+        .None => false
+    }
+    let reasoning_disabled = ext_none || (!req_has_effort && client.reasoning_effort == .Some(.None))
+    !reasoning_disabled
+}
+
+/// Data locality derived from `config.base_url`.
+pub fn OpenAIClient.data_locality(client: OpenAIClient) -> badk_core.DataLocality {
+    badk_core.DataLocality.from_url(client.config.base_url)
+}
+
+/// Data destinations derived from `config.base_url`.
+pub fn OpenAIClient.data_destinations(client: OpenAIClient) -> Vec<badk_core.DataDestination> {
+    [badk_core.DataDestination.from_url(client.config.provider_name, client.config.base_url)]
+}
+
+priv fn oai_build_auth_headers(cfg: OpenAICompatibleConfig, extra: Vec<(str, str)>, accept_sse: bool) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    if !cfg.api_key.is_empty() {
+        headers.push(("authorization", "Bearer ${cfg.api_key}"))
+    }
+    if cfg.organization_id is .Some(org) {
+        headers.push(("OpenAI-Organization", org.clone()))
+    }
+    if cfg.project_id is .Some(proj) {
+        headers.push(("OpenAI-Project", proj.clone()))
+    }
+    if accept_sse {
+        headers.push(("accept", "text/event-stream"))
+    }
+    for (k, v) in extra {
+        headers.push((k.clone(), v.clone()))
+    }
+    headers
+}
+
+/// Non-streaming Chat Completions call over `OpenAIHttpTransport` with bounded retry.
+pub fn OpenAIClient.generate(
+    client: OpenAIClient,
+    req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let cfg = client.config
+    let url = "${strip_trailing_slash(cfg.base_url)}/chat/completions"
+    let payload = openai_build_chat_request(req, cfg, client.reasoning_effort, OpenAIChatEncodeOptions { native_pdf: true, stream: false }).encode()
+    let headers = oai_build_auth_headers(cfg, client.default_headers, false)
+    let hreq = OpenAIHttpRequest { method: "POST", url, headers, body: payload, timeout_ms: .None }
+    let codes = openai_compat_error_codes()
+    let attempt: u32 = 0
+    loop {
+        let res: Result<OpenAIHttpResponse, badk_core.AdkError> = try { .Ok(OpenAIHttpTransport.send(hreq)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(resp) => {
+                if resp.status >= 200 && resp.status < 300 {
+                    let body = try { resp.body_text()? } catch {
+                        _ => fail badk_core.AdkError.new(.Model, .Internal, codes.parse, "invalid UTF-8 response").with_provider(cfg.provider_name)
+                    }
+                    return openai_parse_chat_response(body, cfg.provider_name, cfg.model, codes)?
+                }
+                let err = oai_chat_map_http_error(resp, cfg.provider_name, codes)
+                if !err.is_retryable() || attempt >= cfg.max_retries {
+                    fail err
+                }
+            }
+            .Err(err) => {
+                if !err.is_retryable() || attempt >= cfg.max_retries {
+                    fail err
+                }
+            }
+        }
+        attempt += 1
+    }
+}
+
+/// Streaming Chat Completions call over `OpenAIHttpTransport`, decoding chunked SSE with whitespace preservation.
+pub fn OpenAIClient.generate_stream(
+    client: OpenAIClient,
+    req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let cfg = client.config
+    let url = "${strip_trailing_slash(cfg.base_url)}/chat/completions"
+    let payload = openai_build_chat_request(req, cfg, client.reasoning_effort, OpenAIChatEncodeOptions { native_pdf: true, stream: true }).encode()
+    let headers = oai_build_auth_headers(cfg, client.default_headers, true)
+    let hreq = OpenAIHttpRequest { method: "POST", url, headers, body: payload, timeout_ms: .None }
+    let codes = openai_compat_error_codes()
+    let resp = OpenAIHttpTransport.send(hreq)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail oai_chat_map_http_error(resp, cfg.provider_name, codes)
+    }
+    let decoder = SseFrameDecoder.new()
+    let state = OpenAIChatStreamState.new(cfg.provider_name, cfg.model, codes)
+    for chunk in resp.chunks {
+        if !chunk.is_empty() {
+            for fr in decoder.feed(chunk.view_of())? {
+                if fr.event == "message_stop" {
+                    state.done_seen = true
+                } else {
+                    state.apply_data(fr.data, sink)?
+                }
+            }
+        }
+    }
+    for fr in decoder.finish()? {
+        if fr.event == "message_stop" {
+            state.done_seen = true
+        } else {
+            state.apply_data(fr.data, sink)?
+        }
+    }
+    state.finish()?
+}
+
+/// Wires `OpenAIClient` as a `badk_core.LlmService` layer over `OpenAIHttpTransport`.
+pub layer OpenAIClientLlm(client: OpenAIClient): badk_core.LlmService needs { OpenAIHttpTransport } {
+    fn model_name() -> str {
+        client.config.model.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate(req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate_stream(req, sink)?
+    }
+}
+
+/// Azure OpenAI Service deployment client using `api-key` authentication and dedicated Azure error codes.
+@derive(Eq)
+pub struct OpenAIAzureClient {
+    pub config: OpenAIAzureConfig
+    pub completion_url: str
+    pub reasoning_effort: Option<OpenAIReasoningEffort>
+    pub max_retries: u32
+}
+
+/// Constructs an `OpenAIAzureClient`, validating endpoint URL and API key.
+pub fn OpenAIAzureClient.new(config: OpenAIAzureConfig) -> OpenAIAzureClient fails { badk_core.AdkError } {
+    let url = config.deployment_url()?
+    if config.api_key.contains("\n") || config.api_key.contains("\r") {
+        fail badk_core.AdkError.model("invalid Azure API key")
+    }
+    OpenAIAzureClient {
+        config: config.clone()
+        completion_url: url
+        reasoning_effort: .None
+        max_retries: 3
+    }
+}
+
+/// Sets the deployment's reasoning effort.
+pub fn OpenAIAzureClient.with_reasoning_effort(move c: OpenAIAzureClient, effort: Option<OpenAIReasoningEffort>) -> OpenAIAzureClient {
+    c.reasoning_effort = effort
+    c
+}
+
+/// Sets the deployment's retry limit.
+pub fn OpenAIAzureClient.with_max_retries(move c: OpenAIAzureClient, max_retries: u32) -> OpenAIAzureClient {
+    c.max_retries = max_retries
+    c
+}
+
+/// Data locality of the Azure deployment endpoint.
+pub fn OpenAIAzureClient.data_locality(c: OpenAIAzureClient) -> badk_core.DataLocality {
+    badk_core.DataLocality.from_url(c.completion_url)
+}
+
+/// Data destinations of the Azure deployment endpoint.
+pub fn OpenAIAzureClient.data_destinations(c: OpenAIAzureClient) -> Vec<badk_core.DataDestination> {
+    [badk_core.DataDestination.from_url("azure-openai", c.completion_url)]
+}
+
+/// Non-streaming Azure OpenAI Chat Completions call over `OpenAIHttpTransport`.
+pub fn OpenAIAzureClient.generate(
+    client: OpenAIAzureClient,
+    req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let compat = OpenAICompatibleConfig.new("", client.config.deployment_id)
+    compat.provider_name = "azure-openai"
+    let payload = openai_build_chat_request(req, compat, client.reasoning_effort, OpenAIChatEncodeOptions { native_pdf: true, stream: false }).encode()
+    let headers: Vec<(str, str)> = [("api-key", client.config.api_key.clone())]
+    let hreq = OpenAIHttpRequest { method: "POST", url: client.completion_url.clone(), headers, body: payload, timeout_ms: .None }
+    let codes = openai_azure_error_codes()
+    let attempt: u32 = 0
+    loop {
+        let res: Result<OpenAIHttpResponse, badk_core.AdkError> = try { .Ok(OpenAIHttpTransport.send(hreq)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(resp) => {
+                if resp.status >= 200 && resp.status < 300 {
+                    let body = try { resp.body_text()? } catch {
+                        _ => fail badk_core.AdkError.new(.Model, .Internal, codes.parse, "invalid UTF-8 response").with_provider("azure-openai")
+                    }
+                    return openai_parse_chat_response(body, "azure-openai", client.config.deployment_id, codes)?
+                }
+                let err = oai_chat_map_http_error(resp, "azure-openai", codes)
+                if !err.is_retryable() || attempt >= client.max_retries {
+                    fail err
+                }
+            }
+            .Err(err) => {
+                if !err.is_retryable() || attempt >= client.max_retries {
+                    fail err
+                }
+            }
+        }
+        attempt += 1
+    }
+}
+
+/// Streaming Azure OpenAI Chat Completions call over `OpenAIHttpTransport`.
+pub fn OpenAIAzureClient.generate_stream(
+    client: OpenAIAzureClient,
+    req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { OpenAIHttpTransport } fails { badk_core.AdkError } {
+    let compat = OpenAICompatibleConfig.new("", client.config.deployment_id)
+    compat.provider_name = "azure-openai"
+    let payload = openai_build_chat_request(req, compat, client.reasoning_effort, OpenAIChatEncodeOptions { native_pdf: true, stream: true }).encode()
+    let headers: Vec<(str, str)> = [("api-key", client.config.api_key.clone()), ("accept", "text/event-stream")]
+    let hreq = OpenAIHttpRequest { method: "POST", url: client.completion_url.clone(), headers, body: payload, timeout_ms: .None }
+    let codes = openai_azure_error_codes()
+    let resp = OpenAIHttpTransport.send(hreq)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail oai_chat_map_http_error(resp, "azure-openai", codes)
+    }
+    let decoder = SseFrameDecoder.new()
+    let state = OpenAIChatStreamState.new("azure-openai", client.config.deployment_id, codes)
+    for chunk in resp.chunks {
+        if !chunk.is_empty() {
+            for fr in decoder.feed(chunk.view_of())? {
+                if fr.event == "message_stop" {
+                    state.done_seen = true
+                } else {
+                    state.apply_data(fr.data, sink)?
+                }
+            }
+        }
+    }
+    for fr in decoder.finish()? {
+        if fr.event == "message_stop" {
+            state.done_seen = true
+        } else {
+            state.apply_data(fr.data, sink)?
+        }
+    }
+    state.finish()?
+}
+
+/// Wires `OpenAIAzureClient` as a `badk_core.LlmService` layer over `OpenAIHttpTransport`.
+pub layer OpenAIAzureLlm(client: OpenAIAzureClient): badk_core.LlmService needs { OpenAIHttpTransport } {
+    fn model_name() -> str {
+        client.config.deployment_id.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate(req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate_stream(req, sink)?
+    }
+}

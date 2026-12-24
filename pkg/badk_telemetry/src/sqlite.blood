@@ -1,0 +1,460 @@
+/// Direct span export to a local SQLite database (`bsqlite`) ported from `adk-telemetry/src/sqlite.rs`.
+namespace badk_telemetry
+
+priv const SQLITE_BATCH_SIZE: u64 = 64
+priv const SQLITE_SESSION_ID_KEY: str = "gcp.vertex.agent.session_id"
+priv const SQLITE_BUSY_TIMEOUT_NS: i64 = 5_000_000_000
+
+priv const SQLITE_SCHEMA: str = "
+CREATE TABLE IF NOT EXISTS spans (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id    TEXT NOT NULL,
+    span_id     TEXT NOT NULL,
+    session_id  TEXT,
+    span_name   TEXT NOT NULL,
+    start_time_unix_nanos INTEGER NOT NULL,
+    end_time_unix_nanos   INTEGER NOT NULL,
+    attributes  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spans_trace   ON spans(trace_id);
+CREATE INDEX IF NOT EXISTS idx_spans_session ON spans(session_id);
+CREATE INDEX IF NOT EXISTS idx_spans_name    ON spans(span_name);
+"
+
+/// One span row read back from the SQLite trace database.
+@derive(Eq)
+pub struct SpanRow {
+    pub trace_id: str
+    pub span_id: str
+    pub session_id: Option<str>
+    pub span_name: str
+    pub start_time_unix_nanos: i64
+    pub end_time_unix_nanos: i64
+    pub attributes: Map<str, str>
+}
+
+/// Span duration in nanoseconds (`end_time_unix_nanos - start_time_unix_nanos`).
+pub fn SpanRow.duration_nanos(row: SpanRow) -> i64 {
+    row.end_time_unix_nanos - row.start_time_unix_nanos
+}
+
+/// Per-session aggregate returned by `SqliteTraceReader.sessions`.
+@derive(Eq)
+pub struct SessionSummary {
+    pub session_id: str
+    pub span_count: u64
+    pub first_start_unix_nanos: i64
+    pub last_end_unix_nanos: i64
+}
+
+priv struct PendingSqlSpan {
+    priv name: str
+    priv attributes: Map<str, str>
+}
+
+priv struct SqliteBatchState {
+    priv pending: Vec<PendingSqlSpan>
+    priv closed: bool
+    priv last_error: Option<str>
+}
+
+/// `SpanSink` that persists spans to a local SQLite database file in batched transactions.
+/// Backed by a cap-1 `Channel<bsqlite.Database>` (zero `with_receiver`).
+pub struct SqliteSpanExporter {
+    priv db_ch: std.sync.Channel<bsqlite.Database>
+    priv batch: std.sync.Shared<std.sync.Mutex<SqliteBatchState>>
+    priv record_all: bool
+    priv db_path: str
+}
+
+priv fn put_db_back(ch: std.sync.Channel<bsqlite.Database>, move db: bsqlite.Database) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<bsqlite.Database>(ch, move db) {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => bsqlite.Database.close(move item)
+            std.sync.SendError.Closed { item } => bsqlite.Database.close(move item)
+        }
+    }
+}
+
+priv fn take_db(ch: std.sync.Channel<bsqlite.Database>) -> bsqlite.Database fails { TelemetryError } {
+    ch.recv() ?? fail TelemetryError.Init("sqlite writer database is closed")
+}
+
+priv fn attr_nanos(attributes: Map<str, str>, key: view str) -> i64 {
+    match attributes.lookup(key.to_owned()) {
+        .Some(v) => try { std.num.parse_i64(v.trim())? } catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        .None => 0
+    }
+}
+
+priv fn encode_str_map_json(attributes: Map<str, str>) -> str {
+    let keys: Vec<str> = []
+    let vals: Vec<badk_core.JsonValue> = []
+    for k in attributes.keys_view() {
+        if attributes.lookup(k) is .Some(v) {
+            keys.push(k.clone())
+            vals.push(badk_core.JsonValue.from_str(v))
+        }
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals).encode()
+}
+
+priv fn decode_str_map_json(raw: view str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let parsed: Option<badk_core.JsonValue> = try {
+        .Some(badk_core.JsonValue.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(val) {
+        match val.inner {
+            .Object { keys, values } => {
+                let n = std.buf.len(keys)
+                let i: u64 = 0
+                while i < n {
+                    let k = std.buf.get(keys, i).clone()
+                    let v_raw = std.buf.get(values, i)
+                    let v_str = v_raw.as_str() ?? v_raw.encode()
+                    out.insert(k, v_str)
+                    i += 1
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn commit_span_batch(
+    mut db: bsqlite.Database,
+    items: [PendingSqlSpan],
+) -> () needs { std.sys.Fs } fails { TelemetryError } {
+    if items.is_empty() {
+        return
+    }
+    let _ = try { db.exec("BEGIN IMMEDIATE")? } catch {
+        err => fail TelemetryError.Init("sqlite begin transaction failed: ${std.text.show(err)}")
+    }
+    let sql = "INSERT INTO spans (trace_id, span_id, session_id, span_name, start_time_unix_nanos, end_time_unix_nanos, attributes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+    for item in items {
+        let trace_id = item.attributes.lookup("trace_id") ?? ""
+        let span_id = item.attributes.lookup("span_id") ?? ""
+        let session_val: bsqlite.OwnedVal = match item.attributes.lookup(SQLITE_SESSION_ID_KEY) {
+            .Some(sid) => bsqlite.OwnedVal.text(sid)
+            .None => .Null
+        }
+        let start_ns = attr_nanos(item.attributes, "start_time")
+        let end_ns = attr_nanos(item.attributes, "end_time")
+        let attrs_json = encode_str_map_json(item.attributes)
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(trace_id),
+            bsqlite.OwnedVal.text(span_id),
+            session_val,
+            bsqlite.OwnedVal.text(item.name),
+            .Int(start_ns),
+            .Int(end_ns),
+            bsqlite.OwnedVal.text(attrs_json),
+        ]
+        let step_res = try { db.exec_params(sql, params.view_of())? }
+        if step_res is .Err(err) {
+            let rb_res = try db.exec("ROLLBACK")
+            if rb_res is .Err(rb_err) {
+                fail TelemetryError.Init("sqlite insert span failed (${std.text.show(err)}); rollback also failed: ${std.text.show(rb_err)}")
+            }
+            fail TelemetryError.Init("sqlite insert span failed: ${std.text.show(err)}")
+        }
+    }
+    let _ = try { db.exec("COMMIT")? } catch {
+        err => fail TelemetryError.Init("sqlite commit failed: ${std.text.show(err)}")
+    }
+}
+
+/// Opens (or creates) the SQLite trace database at `path` with WAL mode and schema initialized.
+pub fn SqliteSpanExporter.new(path: view str) -> SqliteSpanExporter needs { std.sys.Fs } fails { TelemetryError } {
+    let clean = path.to_owned()
+    let db = try { bsqlite.Database.open_rw(clean)? } catch {
+        err => fail TelemetryError.Init("failed to open sqlite db: ${std.text.show(err)}")
+    }
+    db.set_busy_timeout(std.time.Duration { ns: SQLITE_BUSY_TIMEOUT_NS })
+    let _ = try { let _ = db.query("PRAGMA journal_mode = WAL")?; true } catch {
+        bsqlite.Error.Sql { .. } => false
+        bsqlite.Error.Unsupported { .. } => false
+        err => {
+            bsqlite.Database.close(move db)
+            fail TelemetryError.Init("failed to enable WAL: ${std.text.show(err)}")
+        }
+    }
+    let _ = try { let _ = db.exec("PRAGMA synchronous = NORMAL")?; true } catch {
+        bsqlite.Error.Sql { .. } => false
+        bsqlite.Error.Unsupported { .. } => false
+        err => {
+            bsqlite.Database.close(move db)
+            fail TelemetryError.Init("failed to set synchronous: ${std.text.show(err)}")
+        }
+    }
+    let schema_res = try { db.exec(SQLITE_SCHEMA)? }
+    if schema_res is .Err(err) {
+        bsqlite.Database.close(move db)
+        fail TelemetryError.Init("failed to create schema: ${std.text.show(err)}")
+    }
+    let ch: std.sync.Channel<bsqlite.Database> = std.sync.Channel.new(1u64)
+    put_db_back(ch, move db)
+    SqliteSpanExporter {
+        db_ch: ch
+        batch: std.sync.Shared.new_mutex<SqliteBatchState>(SqliteBatchState { pending: [], closed: false, last_error: .None })
+        record_all: false
+        db_path: clean
+    }
+}
+
+/// Persists every span instead of only the agent-loop runtime allowlist.
+pub fn SqliteSpanExporter.record_all_spans(
+    move exp: SqliteSpanExporter,
+    record_all: bool,
+) -> SqliteSpanExporter {
+    SqliteSpanExporter {
+        db_ch: exp.db_ch
+        batch: exp.batch
+        record_all
+        db_path: exp.db_path
+    }
+}
+
+/// Returns the database path this exporter writes to.
+pub fn SqliteSpanExporter.path(exp: SqliteSpanExporter) -> view str {
+    exp.db_path
+}
+
+/// Returns whether this exporter keeps spans named `span_name`.
+pub fn SqliteSpanExporter.keeps(exp: SqliteSpanExporter, span_name: view str) -> bool {
+    exp.record_all || is_runtime_span(span_name)
+}
+
+/// Returns the most recent asynchronous flush error recorded by this exporter, if any.
+pub fn SqliteSpanExporter.last_error(exp: SqliteSpanExporter) -> Option<str> {
+    let out: Option<str> = .None
+    std.sync.Shared.with_mutex<SqliteBatchState, ()>(exp.batch, |mut st: SqliteBatchState| {
+        out = st.last_error.clone()
+    })
+    out
+}
+
+/// Enqueues one span and commits immediately when the batch reaches `SQLITE_BATCH_SIZE`.
+pub fn SqliteSpanExporter.export_span(
+    exp: SqliteSpanExporter,
+    span_name: view str,
+    attributes: Map<str, str>,
+) needs { std.sys.Fs } {
+    if !exp.keeps(span_name) {
+        return
+    }
+    let name = span_name.to_owned()
+    let to_flush: Vec<PendingSqlSpan> = []
+    std.sync.Shared.with_mutex<SqliteBatchState, ()>(exp.batch, |mut st: SqliteBatchState| {
+        if !st.closed {
+            st.pending.push(PendingSqlSpan { name: name.clone(), attributes: attributes.clone() })
+            if st.pending.len() >= SQLITE_BATCH_SIZE {
+                to_flush = std.mem.take(mut st.pending)
+            }
+        }
+    })
+    if !to_flush.is_empty() {
+        let res = try {
+            let db = take_db(exp.db_ch)?
+            defer put_db_back(exp.db_ch, move db)
+            commit_span_batch(mut db, to_flush.view_of())?
+        }
+        if res is .Err(err) {
+            let msg = std.text.show(err)
+            std.sync.Shared.with_mutex<SqliteBatchState, ()>(exp.batch, |mut st: SqliteBatchState| {
+                st.last_error = .Some(msg.clone())
+            })
+        }
+    }
+}
+
+/// Commits every buffered span to SQLite. Safe and idempotent to call repeatedly.
+pub fn SqliteSpanExporter.flush(exp: SqliteSpanExporter) -> () needs { std.sys.Fs } fails { TelemetryError } {
+    let to_flush: Vec<PendingSqlSpan> = []
+    std.sync.Shared.with_mutex<SqliteBatchState, ()>(exp.batch, |mut st: SqliteBatchState| {
+        if !st.pending.is_empty() {
+            to_flush = std.mem.take(mut st.pending)
+        }
+    })
+    if to_flush.is_empty() {
+        return
+    }
+    let db = take_db(exp.db_ch)?
+    defer put_db_back(exp.db_ch, move db)
+    commit_span_batch(mut db, to_flush.view_of())?
+}
+
+/// Flushes pending spans and marks the exporter shut down (idempotent).
+pub fn SqliteSpanExporter.shutdown(exp: SqliteSpanExporter) needs { std.sys.Fs } {
+    let res = try exp.flush()
+    let err_msg: Option<str> = match res {
+        .Ok(_) => .None
+        .Err(err) => .Some(std.text.show(err))
+    }
+    std.sync.Shared.with_mutex<SqliteBatchState, ()>(exp.batch, |mut st: SqliteBatchState| {
+        if err_msg is .Some(msg) {
+            st.last_error = .Some(msg.clone())
+        }
+        st.closed = true
+    })
+}
+
+/// Shuts down, flushes pending spans, and closes the underlying SQLite connection.
+pub fn SqliteSpanExporter.close(move exp: SqliteSpanExporter) needs { std.sys.Fs } {
+    exp.shutdown()
+    let SqliteSpanExporter { db_ch, batch, .. } = move exp
+    let dbs = std.sync.Channel.into_vec<bsqlite.Database>(move db_ch)
+    for db in move dbs {
+        bsqlite.Database.close(move db)
+    }
+    std.sync.Shared.release_mutex(move batch)
+}
+
+priv fn sqlite_sink_export(
+    exporter: SqliteSpanExporter,
+    span_name: str,
+    attributes: Map<str, str>,
+) needs { std.sys.Fs } {
+    exporter.export_span(span_name, attributes)
+}
+
+priv fn sqlite_sink_keeps(exporter: SqliteSpanExporter, span_name: str) -> bool {
+    exporter.keeps(span_name)
+}
+
+/// `SpanSink` layer backed by `SqliteSpanExporter`.
+pub layer SqliteSpanSinkLayer(exporter: SqliteSpanExporter): SpanSink needs { std.sys.Fs } {
+    fn export_span(span_name: str, attributes: Map<str, str>) {
+        sqlite_sink_export(exporter, span_name, attributes)
+    }
+    fn keeps(span_name: str) -> bool {
+        sqlite_sink_keeps(exporter, span_name)
+    }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn cell_opt_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rs.cell(row, col) {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+}
+
+/// Read-only query handle over a trace database written by `SqliteSpanExporter`.
+pub linear struct SqliteTraceReader {
+    priv db: bsqlite.Database
+}
+
+/// Opens an existing SQLite trace database at `path` in read-only mode.
+pub fn SqliteTraceReader.open(path: view str) -> SqliteTraceReader needs { std.sys.Fs } fails { TelemetryError } {
+    let db = try { bsqlite.Database.open(path.to_owned())? } catch {
+        err => fail TelemetryError.Init("failed to open sqlite db read-only: ${std.text.show(err)}")
+    }
+    db.set_busy_timeout(std.time.Duration { ns: SQLITE_BUSY_TIMEOUT_NS })
+    SqliteTraceReader { db }
+}
+
+/// Lists all sessions present in the database, most recent first.
+pub fn SqliteTraceReader.sessions(mut reader: SqliteTraceReader) -> Vec<SessionSummary> needs { std.sys.Fs } fails { TelemetryError } {
+    let sql = "SELECT session_id, COUNT(*), MIN(start_time_unix_nanos), MAX(end_time_unix_nanos) FROM spans WHERE session_id IS NOT NULL GROUP BY session_id ORDER BY MAX(end_time_unix_nanos) DESC"
+    let rs = try { reader.db.query(sql)? } catch {
+        err => fail TelemetryError.Init("sqlite query failed: ${std.text.show(err)}")
+    }
+    let out: Vec<SessionSummary> = Vec.with_capacity(rs.len())
+    let i: u64 = 0
+    while i < rs.len() {
+        let count_i = cell_i64(rs, i, 1)
+        let span_count: u64 = if count_i < 0 { 0 } else { count_i.to_u64() }
+        out.push(SessionSummary {
+            session_id: cell_str(rs, i, 0)
+            span_count
+            first_start_unix_nanos: cell_i64(rs, i, 2)
+            last_end_unix_nanos: cell_i64(rs, i, 3)
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn decode_span_rows(rs: bsqlite.RowSet) -> Vec<SpanRow> {
+    let out: Vec<SpanRow> = Vec.with_capacity(rs.len())
+    let i: u64 = 0
+    while i < rs.len() {
+        let attrs_json = cell_str(rs, i, 6)
+        out.push(SpanRow {
+            trace_id: cell_str(rs, i, 0)
+            span_id: cell_str(rs, i, 1)
+            session_id: cell_opt_str(rs, i, 2)
+            span_name: cell_str(rs, i, 3)
+            start_time_unix_nanos: cell_i64(rs, i, 4)
+            end_time_unix_nanos: cell_i64(rs, i, 5)
+            attributes: decode_str_map_json(attrs_json)
+        })
+        i += 1
+    }
+    out
+}
+
+/// Returns all spans for `session_id`, oldest first.
+pub fn SqliteTraceReader.session_trace(
+    mut reader: SqliteTraceReader,
+    session_id: view str,
+) -> Vec<SpanRow> needs { std.sys.Fs } fails { TelemetryError } {
+    let sql = "SELECT trace_id, span_id, session_id, span_name, start_time_unix_nanos, end_time_unix_nanos, attributes FROM spans WHERE session_id = ?1 ORDER BY start_time_unix_nanos"
+    let rs = try { reader.db.query_params(sql, [bsqlite.OwnedVal.text(session_id.to_owned())])? } catch {
+        err => fail TelemetryError.Init("sqlite query failed: ${std.text.show(err)}")
+    }
+    decode_span_rows(rs)
+}
+
+/// Returns all spans for `trace_id` (invocation), oldest first.
+pub fn SqliteTraceReader.trace(
+    mut reader: SqliteTraceReader,
+    trace_id: view str,
+) -> Vec<SpanRow> needs { std.sys.Fs } fails { TelemetryError } {
+    let sql = "SELECT trace_id, span_id, session_id, span_name, start_time_unix_nanos, end_time_unix_nanos, attributes FROM spans WHERE trace_id = ?1 ORDER BY start_time_unix_nanos"
+    let rs = try { reader.db.query_params(sql, [bsqlite.OwnedVal.text(trace_id.to_owned())])? } catch {
+        err => fail TelemetryError.Init("sqlite query failed: ${std.text.show(err)}")
+    }
+    decode_span_rows(rs)
+}
+
+/// Returns the most recent `limit` spans, newest first.
+pub fn SqliteTraceReader.recent_spans(
+    mut reader: SqliteTraceReader,
+    limit: u32,
+) -> Vec<SpanRow> needs { std.sys.Fs } fails { TelemetryError } {
+    let sql = "SELECT trace_id, span_id, session_id, span_name, start_time_unix_nanos, end_time_unix_nanos, attributes FROM spans ORDER BY end_time_unix_nanos DESC LIMIT ?1"
+    let rs = try { reader.db.query_params(sql, [.Int(limit.to_i64())])? } catch {
+        err => fail TelemetryError.Init("sqlite query failed: ${std.text.show(err)}")
+    }
+    decode_span_rows(rs)
+}
+
+/// Closes the underlying read-only SQLite connection.
+pub fn SqliteTraceReader.close(move reader: SqliteTraceReader) needs { std.sys.Fs } {
+    let SqliteTraceReader { db } = move reader
+    bsqlite.Database.close(move db)
+}

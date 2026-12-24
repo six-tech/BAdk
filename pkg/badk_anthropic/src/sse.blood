@@ -1,0 +1,522 @@
+/// Typed Anthropic SSE event parsing, full `StreamAccumulator` (port of `accumulating_stream.rs`),
+/// and `ClientLogger` / `LoggingStreamAccumulator` (port of `client_logger.rs`).
+namespace badk_anthropic
+
+// ─── Typed SSE Event Parsing (`sse.rs`) ──────────────────────────────────────
+
+/// Parses a single `RawSseFrame` into a typed `MessageStreamEvent`.
+///
+/// Unknown `event: <name>` types never fail the stream — they decode into
+/// `MessageStreamEvent.Unknown` with `"type": <name>` preserved when absent.
+pub fn parse_message_sse_frame(frame: RawSseFrame) -> MessageStreamEvent fails { AnthropicError } {
+    let ev = frame.event_type
+    let data = frame.event_data
+    match ev {
+        "event: ping" => .Ping
+        "event: message_start" => .MessageStart(MessageStartEvent.from_json(j_parse(data)?)?)
+        "event: message_delta" => .MessageDelta(MessageDeltaEvent.from_json(j_parse(data)?)?)
+        "event: message_stop" => .MessageStop(MessageStopEvent.from_json(j_parse(data)?)?)
+        "event: content_block_start" => .ContentBlockStart(ContentBlockStartEvent.from_json(j_parse(data)?)?)
+        "event: content_block_delta" => .ContentBlockDelta(ContentBlockDeltaEvent.from_json(j_parse(data)?)?)
+        "event: content_block_stop" => .ContentBlockStop(ContentBlockStopEvent.from_json(j_parse(data)?)?)
+        "event: tool_input_start" => {
+            let v = j_parse(data)?
+            .ToolInputStart {
+                tool_use_id: j_opt_str(v, "tool_use_id") ?? ""
+                parameter_name: j_opt_str(v, "parameter_name") ?? ""
+            }
+        }
+        "event: tool_input_delta" => {
+            let v = j_parse(data)?
+            .ToolInputDelta {
+                tool_use_id: j_opt_str(v, "tool_use_id") ?? ""
+                parameter_name: j_opt_str(v, "parameter_name") ?? ""
+                value_fragment: j_opt_str(v, "value_fragment") ?? ""
+            }
+        }
+        "event: compaction" => .CompactionEvent(CompactionMetadata.from_json(j_parse(data)?)?)
+        "event: error" => {
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(data)?) } catch { std.json.Bad { .. } => .None }
+            match parsed {
+                .Some(ej) => {
+                    let err_type = match ej.get_view("error") {
+                        .Some(eo) => j_opt_str(eo.to_owned(), "type") ?? "stream_error"
+                        .None => "stream_error"
+                    }
+                    let message = match ej.get_view("error") {
+                        .Some(eo) => j_opt_str(eo.to_owned(), "message") ?? "Unknown stream error"
+                        .None => "Unknown stream error"
+                    }
+                    .StreamError { error: ApiError.new(err_type, message) }
+                }
+                .None => .StreamError { error: ApiError.new("stream_error", data) }
+            }
+        }
+        _ => {
+            if ev.starts_with("event:") {
+                let tail: view str = ev[6..ev.len()]
+                let name = tail.trim()
+                let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(data)?) } catch { std.json.Bad { .. } => .None }
+                let payload = match parsed {
+                    .Some(v) => {
+                        if v.is_object() && v.get_view("type").is_none() {
+                            j_obj_set(v, "type", j_str(name))
+                        } else {
+                            v
+                        }
+                    }
+                    .None => j_str(data)
+                }
+                .Unknown(badk_core.JsonValue.from_raw(payload))
+            } else {
+                fail AnthropicError.serialization("Malformed SSE event: invalid event type format")
+            }
+        }
+    }
+}
+
+/// Parses a `RawSseFrame` as a generic JSON SSE event (`event: ping` -> `{"type":"ping"}`,
+/// `event: error` -> sets `"type": "stream_error"`).
+pub fn parse_json_sse_frame(frame: RawSseFrame) -> std.json.Value fails { AnthropicError } {
+    let val = if frame.event_type == "event: ping" {
+        j_obj(["type"], [j_str("ping")])
+    } else {
+        j_parse(frame.event_data)?
+    }
+    if frame.event_type == "event: error" && val.is_object() {
+        j_obj_set(val, "type", j_str("stream_error"))
+    } else {
+        val
+    }
+}
+
+/// Processes raw byte chunks into typed `MessageStreamEvent` results with production SSE limits.
+pub fn process_sse_chunks(
+    chunks: Vec<Vec<u8>>,
+    trailing_error: Option<AnthropicError>,
+    limits: SseLimits,
+) -> Vec<Result<MessageStreamEvent, AnthropicError>> {
+    let frames = decode_sse_chunks(chunks, trailing_error, limits)
+    let out: Vec<Result<MessageStreamEvent, AnthropicError>> = []
+    for f in frames {
+        match f {
+            .Ok(raw) => {
+                let parsed: Result<MessageStreamEvent, AnthropicError> = try { .Ok(parse_message_sse_frame(raw)?) } catch { e => .Err(e) }
+                out.push(parsed)
+            }
+            .Err(e) => out.push(.Err(e.clone()))
+        }
+    }
+    out
+}
+
+/// Processes raw byte chunks into `ServerFallbackStreamEvent` results.
+pub fn process_fallback_sse_chunks(
+    chunks: Vec<Vec<u8>>,
+    trailing_error: Option<AnthropicError>,
+    limits: SseLimits,
+) -> Vec<Result<ServerFallbackStreamEvent, AnthropicError>> {
+    let frames = decode_sse_chunks(chunks, trailing_error, limits)
+    let out: Vec<Result<ServerFallbackStreamEvent, AnthropicError>> = []
+    for f in frames {
+        match f {
+            .Ok(raw) => {
+                let parsed: Result<ServerFallbackStreamEvent, AnthropicError> = try {
+                    let jv = parse_json_sse_frame(raw)?
+                    .Ok(ServerFallbackStreamEvent.from_json(jv)?)
+                } catch { e => .Err(e) }
+                out.push(parsed)
+            }
+            .Err(e) => out.push(.Err(e.clone()))
+        }
+    }
+    out
+}
+
+// ─── ClientLogger (`client_logger.rs`) ───────────────────────────────────────
+
+/// Trait for capturing non-streaming responses, streaming events, and reconstructed stream messages.
+pub trait ClientLogger {
+    fn log_response(mut logger: Self, message: Message)
+    fn log_stream_event(mut logger: Self, event: MessageStreamEvent)
+    fn log_stream_message(mut logger: Self, message: Message)
+}
+
+/// No-op `ClientLogger` implementation.
+@derive(Copy, Eq)
+pub struct NoOpClientLogger {}
+
+impl ClientLogger for NoOpClientLogger {
+    fn log_response(mut _logger: NoOpClientLogger, _message: Message) {}
+    fn log_stream_event(mut _logger: NoOpClientLogger, _event: MessageStreamEvent) {}
+    fn log_stream_message(mut _logger: NoOpClientLogger, _message: Message) {}
+}
+
+/// In-memory `ClientLogger` recording every response, stream event, and reconstructed stream message.
+@derive(Eq)
+pub struct RecordingClientLogger {
+    pub responses: Vec<Message>
+    pub stream_events: Vec<MessageStreamEvent>
+    pub stream_messages: Vec<Message>
+}
+
+/// Constructs an empty `RecordingClientLogger`.
+pub fn RecordingClientLogger.new() -> RecordingClientLogger {
+    RecordingClientLogger {
+        responses: []
+        stream_events: []
+        stream_messages: []
+    }
+}
+
+impl ClientLogger for RecordingClientLogger {
+    fn log_response(mut logger: RecordingClientLogger, message: Message) {
+        logger.responses.push(message.clone())
+    }
+    fn log_stream_event(mut logger: RecordingClientLogger, event: MessageStreamEvent) {
+        logger.stream_events.push(event.clone())
+    }
+    fn log_stream_message(mut logger: RecordingClientLogger, message: Message) {
+        logger.stream_messages.push(message.clone())
+    }
+}
+
+// ─── AccumulatingStream (`accumulating_stream.rs`) ───────────────────────────
+
+priv struct ToolInputBuilder {
+    priv initial: badk_core.JsonValue
+    priv json: str
+    priv saw_delta: bool
+}
+
+priv fn ToolInputBuilder.new(move initial: badk_core.JsonValue) -> ToolInputBuilder {
+    ToolInputBuilder { initial, json: "", saw_delta: false }
+}
+
+priv fn ToolInputBuilder.resolve(ti: ToolInputBuilder, stop_reason: Option<StopReason>) -> Option<badk_core.JsonValue> {
+    if !ti.saw_delta {
+        return .Some(ti.initial.clone())
+    }
+    if ti.json.trim().is_empty() {
+        return .Some(badk_core.JsonValue.empty_object())
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(ti.json)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(v) => .Some(badk_core.JsonValue.from_raw(v))
+        .None => {
+            if stop_reason == .Some(.MaxTokens) {
+                .None
+            } else {
+                .Some(badk_core.JsonValue.from_str(ti.json))
+            }
+        }
+    }
+}
+
+priv enum ContentBlockBuilder {
+    Empty
+    Text {
+        text: str
+        citations: Option<Vec<TextCitation>>
+        cache_control: Option<CacheControlEphemeral>
+    }
+    ToolUse {
+        id: str
+        name: str
+        input: ToolInputBuilder
+        cache_control: Option<CacheControlEphemeral>
+        toolset_name: Option<str>
+    }
+    ServerToolUse {
+        id: str
+        name: str
+        input: ToolInputBuilder
+        cache_control: Option<CacheControlEphemeral>
+        caller: Option<badk_core.JsonValue>
+    }
+    Thinking {
+        thinking: str
+        signature: str
+    }
+    Complete(ContentBlock)
+}
+
+priv fn builder_from_content_block(move block: ContentBlock) -> ContentBlockBuilder {
+    match block {
+        .Text(tb) => .Text { text: tb.text, citations: tb.citations, cache_control: tb.cache_control }
+        .ToolUse(tu) => .ToolUse {
+            id: tu.id
+            name: tu.name
+            input: ToolInputBuilder.new(move tu.input)
+            cache_control: tu.cache_control
+            toolset_name: tu.toolset_name
+        }
+        .ServerToolUse(stu) => .ServerToolUse {
+            id: stu.id
+            name: stu.name
+            input: ToolInputBuilder.new(move stu.input)
+            cache_control: stu.cache_control
+            caller: stu.caller
+        }
+        .Thinking(th) => .Thinking { thinking: th.thinking, signature: th.signature }
+        other => .Complete(other)
+    }
+}
+
+priv fn builder_apply_delta(move builder: ContentBlockBuilder, move delta: ContentBlockDelta) -> ContentBlockBuilder {
+    match builder {
+        .Text { text, citations, cache_control } => match delta {
+            .TextDelta(td) => {
+                let next_t = text
+                next_t.push(td.text)
+                .Text { text: next_t, citations, cache_control }
+            }
+            .CitationsDelta(cd) => {
+                let tc: TextCitation = match cd.citation {
+                    .CharLocation(loc) => .CharLocation(loc)
+                    .PageLocation(loc) => .PageLocation(loc)
+                    .ContentBlockLocation(loc) => .ContentBlockLocation(loc)
+                    .WebSearchResultLocation(loc) => .WebSearchResultLocation(loc)
+                }
+                let next_cs: Vec<TextCitation> = match citations {
+                    .Some(cs) => {
+                        let out = cs
+                        out.push(tc)
+                        out
+                    }
+                    .None => [tc]
+                }
+                .Text { text, citations: .Some(next_cs), cache_control }
+            }
+            _ => .Text { text, citations, cache_control }
+        }
+        .ToolUse { id, name, input, cache_control, toolset_name } => match delta {
+            .InputJsonDelta(jd) => {
+                let next_j = input.json
+                next_j.push(jd.partial_json)
+                .ToolUse {
+                    id, name,
+                    input: ToolInputBuilder { initial: input.initial, json: next_j, saw_delta: true },
+                    cache_control, toolset_name,
+                }
+            }
+            _ => .ToolUse { id, name, input, cache_control, toolset_name }
+        }
+        .ServerToolUse { id, name, input, cache_control, caller } => match delta {
+            .InputJsonDelta(jd) => {
+                let next_j = input.json
+                next_j.push(jd.partial_json)
+                .ServerToolUse {
+                    id, name,
+                    input: ToolInputBuilder { initial: input.initial, json: next_j, saw_delta: true },
+                    cache_control, caller,
+                }
+            }
+            _ => .ServerToolUse { id, name, input, cache_control, caller }
+        }
+        .Thinking { thinking, signature } => match delta {
+            .ThinkingDelta(td) => {
+                let next_th = thinking
+                next_th.push(td.thinking)
+                .Thinking { thinking: next_th, signature }
+            }
+            .SignatureDelta(sd) => {
+                let next_sig = signature
+                next_sig.push(sd.signature)
+                .Thinking { thinking, signature: next_sig }
+            }
+            _ => .Thinking { thinking, signature }
+        }
+        other => other
+    }
+}
+
+priv fn builder_finish(move builder: ContentBlockBuilder, stop_reason: Option<StopReason>) -> Option<ContentBlock> {
+    match builder {
+        .Empty => .None
+        .Text { text, citations, cache_control } => .Some(.Text(TextBlock { citations, text, cache_control }))
+        .ToolUse { id, name, input, cache_control, toolset_name } => match input.resolve(stop_reason) {
+            .Some(iv) => .Some(.ToolUse(ToolUseBlock { id, input: iv, name, cache_control, toolset_name }))
+            .None => .None
+        }
+        .ServerToolUse { id, name, input, cache_control, caller } => match input.resolve(stop_reason) {
+            .Some(iv) => .Some(.ServerToolUse(ServerToolUseBlock { id, input: iv, name, cache_control, caller }))
+            .None => .None
+        }
+        .Thinking { thinking, signature } => .Some(.Thinking(ThinkingBlock { signature, thinking }))
+        .Complete(blk) => .Some(blk)
+    }
+}
+
+/// Accumulates typed `MessageStreamEvent` items into a complete `Message` (port of `AccumulatingStream`).
+///
+/// Preserves text, citations, thinking + signature, tool_use + toolset_name, server_tool_use + caller,
+/// stop_reason/stop_sequence/stop_details, cumulative usage + raw usage merge, `max_tokens` partial
+/// tool JSON dropping, and terminal mid-stream `StreamError` mapping.
+pub struct StreamAccumulator {
+    priv message: Option<Message>
+    priv content_blocks: Vec<ContentBlockBuilder>
+    priv terminal_error: Option<AnthropicError>
+}
+
+/// Creates a new empty `StreamAccumulator`.
+pub fn StreamAccumulator.new() -> StreamAccumulator {
+    StreamAccumulator {
+        message: .None
+        content_blocks: []
+        terminal_error: .None
+    }
+}
+
+/// Creates a `StreamAccumulator` seeded with a fallback `Message`.
+pub fn StreamAccumulator.with_message(move message: Message) -> StreamAccumulator {
+    StreamAccumulator {
+        message: .Some(message)
+        content_blocks: []
+        terminal_error: .None
+    }
+}
+
+/// Processes one `MessageStreamEvent`, failing with `AnthropicError` on `StreamError`.
+pub fn StreamAccumulator.push_event(mut acc: StreamAccumulator, event: MessageStreamEvent) fails { AnthropicError } {
+    match event {
+        .StreamError { error } => {
+            let mapped = AnthropicError.from_api_error(error)
+            acc.terminal_error = .Some(mapped.clone())
+            fail mapped
+        }
+        .MessageStart(start) => {
+            acc.message = .Some(start.message.clone())
+        }
+        .ContentBlockStart(start) => {
+            let idx = start.index
+            let needed: u64 = if idx >= acc.content_blocks.len() { (idx + 1) - acc.content_blocks.len() } else { 0 }
+            if needed > 0 {
+                acc.content_blocks.reserve(needed)
+                let k: u64 = 0
+                while k < needed {
+                    acc.content_blocks.push(.Empty)
+                    k += 1
+                }
+            }
+            let _ = try { acc.content_blocks.replace(idx, builder_from_content_block(start.content_block.clone()))? } catch { NotFound { .. } => .Empty }
+        }
+        .ContentBlockDelta(delta_ev) => {
+            let idx = delta_ev.index
+            if idx < acc.content_blocks.len() {
+                let prev = try { acc.content_blocks.replace(idx, .Empty)? } catch { NotFound { .. } => .Empty }
+                let next = builder_apply_delta(move prev, delta_ev.delta.clone())
+                let _ = try { acc.content_blocks.replace(idx, move next)? } catch { NotFound { .. } => .Empty }
+            }
+        }
+        .MessageDelta(delta_ev) => {
+            if acc.message is .Some(msg) {
+                let updated = msg.clone()
+                if delta_ev.delta.stop_reason.is_some() {
+                    updated.stop_reason = delta_ev.delta.stop_reason.clone()
+                }
+                if delta_ev.delta.stop_sequence.is_some() {
+                    updated.stop_sequence = delta_ev.delta.stop_sequence.clone()
+                }
+                if delta_ev.delta.stop_details.is_some() {
+                    updated.stop_details = delta_ev.delta.stop_details.clone()
+                }
+                if delta_ev.usage.input_tokens is .Some(it) {
+                    updated.usage.input_tokens = it
+                }
+                updated.usage.output_tokens = delta_ev.usage.output_tokens
+                if delta_ev.usage.cache_creation_input_tokens is .Some(cc) {
+                    updated.usage.cache_creation_input_tokens = .Some(cc)
+                }
+                if delta_ev.usage.cache_read_input_tokens is .Some(cr) {
+                    updated.usage.cache_read_input_tokens = .Some(cr)
+                }
+                if delta_ev.usage.server_tool_use is .Some(stu) {
+                    updated.usage.server_tool_use = .Some(stu)
+                }
+                if delta_ev.usage.raw is .Some(delta_raw) {
+                    if delta_raw.is_object() {
+                        let base_raw = match updated.usage.raw {
+                            .Some(existing) => existing.inner.clone()
+                            .None => j_obj([], [])
+                        }
+                        updated.usage.raw = .Some(badk_core.JsonValue.from_raw(j_obj_merge(base_raw, delta_raw.inner)))
+                    }
+                }
+                acc.message = .Some(updated)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Finalizes accumulated events into a complete `Message`.
+pub fn StreamAccumulator.finalize(mut acc: StreamAccumulator) -> Message fails { AnthropicError } {
+    if acc.terminal_error is .Some(err) {
+        fail err.clone()
+    }
+    let .Some(msg) = std.mem.replace(mut acc.message, .None) else {
+        fail AnthropicError.streaming("stream ended without a message start event")
+    }
+    let blocks: Vec<ContentBlock> = []
+    let sr = msg.stop_reason.clone()
+    let builders = std.mem.take(mut acc.content_blocks)
+    let bi: u64 = 0
+    while bi < builders.len() {
+        let cur = try { builders.replace(bi, .Empty)? } catch { NotFound { .. } => .Empty }
+        if builder_finish(move cur, sr) is .Some(cb) {
+            blocks.push(cb)
+        }
+        bi += 1
+    }
+    msg.content = blocks
+    msg
+}
+
+/// Finalizes the currently accumulated message without draining further events.
+pub fn StreamAccumulator.finalize_partial(mut acc: StreamAccumulator) -> Message fails { AnthropicError } {
+    acc.finalize()?
+}
+
+/// Runs a sequence of streamed event results through `StreamAccumulator`, returning both
+/// the per-item outputs (with `StreamError` mapped to `.Err`) and the final accumulated `Message`.
+pub fn accumulate_stream_events(
+    events: Vec<Result<MessageStreamEvent, AnthropicError>>,
+) -> (Vec<Result<MessageStreamEvent, AnthropicError>>, Result<Message, AnthropicError>) {
+    let acc = StreamAccumulator.new()
+    let passed: Vec<Result<MessageStreamEvent, AnthropicError>> = []
+    for item in events {
+        match item {
+            .Ok(ev) => {
+                let res: Result<(), AnthropicError> = try {
+                    acc.push_event(ev)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match res {
+                    .Ok(_) => passed.push(.Ok(ev.clone()))
+                    .Err(e) => passed.push(.Err(e))
+                }
+            }
+            .Err(e) => passed.push(.Err(e.clone()))
+        }
+    }
+    let final_msg: Result<Message, AnthropicError> = try { .Ok(acc.finalize()?) } catch { e => .Err(e) }
+    (passed, final_msg)
+}
+
+/// Runs streamed events through `StreamAccumulator` and logs every event and the final message to `logger`.
+pub fn accumulate_and_log_stream<L: ClientLogger>(
+    events: Vec<Result<MessageStreamEvent, AnthropicError>>,
+    mut logger: L,
+) -> (Vec<Result<MessageStreamEvent, AnthropicError>>, Result<Message, AnthropicError>) {
+    let (passed, final_msg) = accumulate_stream_events(events)
+    for item in passed {
+        if item is .Ok(ev) {
+            logger.log_stream_event(ev.clone())
+        }
+    }
+    if final_msg is .Ok(msg) {
+        logger.log_stream_message(msg.clone())
+    }
+    (passed, final_msg)
+}

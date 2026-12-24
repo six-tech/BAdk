@@ -1,0 +1,541 @@
+/// In-memory ADK span exporter, `SpanSink` service seam, and span context/parent collector
+/// ported from `adk-telemetry/src/span_exporter.rs`.
+namespace badk_telemetry
+
+/// Spans an `AdkSpanExporter` retains by default before evicting the oldest.
+pub const DEFAULT_MAX_SPANS: u64 = 10_000
+
+/// Whether `span_name` names a runtime span: an agent run, a model call, a tool call,
+/// or a team step (by either its own name or its exported `otel.name`).
+pub fn is_runtime_span(span_name: view str) -> bool {
+    match span_name {
+        "agent.execute" => true
+        "agent.run" => true
+        "call_llm" => true
+        "send_data" => true
+        "gen_ai.generate" => true
+        "team.run" => true
+        "team.member.run" => true
+        "team.relationship.execute" => true
+        _ => span_name.starts_with("execute_tool")
+            || span_name.starts_with("invoke_agent ")
+            || span_name.starts_with("chat ")
+            || span_name.starts_with("generate_content ")
+            || span_name.starts_with("text_completion ")
+    }
+}
+
+/// Destination for spans captured by `SpanCollector` (in-memory `AdkSpanExporter`,
+/// persistent `SqliteSpanExporter`, or any custom sink).
+pub shareable service SpanSink {
+    fn export_span(span_name: str, attributes: Map<str, str>)
+    fn keeps(span_name: str) -> bool
+}
+
+priv struct StoredSpanEntry {
+    priv key: str
+    priv seq: u64
+    priv stored_at_ns: u64
+    priv attributes: Map<str, str>
+}
+
+priv struct SpanStoreState {
+    priv entries: Vec<StoredSpanEntry>
+    priv next_seq: u64
+}
+
+priv fn span_is_expired(stored_at_ns: u64, now_ns: u64, ttl_ns: Option<u64>) -> bool {
+    match ttl_ns {
+        .None => false
+        .Some(ttl) => now_ns > stored_at_ns && (now_ns - stored_at_ns) > ttl
+    }
+}
+
+priv fn expire_store(mut st: SpanStoreState, now_ns: u64, ttl_ns: Option<u64>) {
+    if ttl_ns.is_none() {
+        return
+    }
+    let kept: Vec<StoredSpanEntry> = Vec.with_capacity(st.entries.len())
+    for e in st.entries {
+        if !span_is_expired(e.stored_at_ns, now_ns, ttl_ns) {
+            kept.push(e.clone())
+        }
+    }
+    st.entries = kept
+}
+
+priv fn upsert_store(
+    mut st: SpanStoreState,
+    move key: str,
+    move attributes: Map<str, str>,
+    now_ns: u64,
+    max_spans: u64,
+) {
+    let seq = st.next_seq
+    st.next_seq += 1
+    let next_entries: Vec<StoredSpanEntry> = Vec.with_capacity(st.entries.len() + 1)
+    for e in st.entries {
+        if e.key != key {
+            next_entries.push(e.clone())
+        }
+    }
+    next_entries.push(StoredSpanEntry { key, seq, stored_at_ns: now_ns, attributes })
+    while next_entries.len() > max_spans {
+        let min_idx: u64 = 0
+        let min_seq = next_entries[0].seq
+        let i: u64 = 1
+        while i < next_entries.len() {
+            if next_entries[i].seq < min_seq {
+                min_seq = next_entries[i].seq
+                min_idx = i
+            }
+            i += 1
+        }
+        let trimmed: Vec<StoredSpanEntry> = Vec.with_capacity(next_entries.len() - 1)
+        let j: u64 = 0
+        while j < next_entries.len() {
+            if j != min_idx {
+                trimmed.push(next_entries[j].clone())
+            }
+            j += 1
+        }
+        next_entries = trimmed
+    }
+    st.entries = next_entries
+}
+
+/// ADK-Go style bounded in-memory span exporter with LRU-by-storage-order eviction and optional TTL.
+pub struct AdkSpanExporter {
+    priv store: std.sync.Shared<std.sync.Mutex<SpanStoreState>>
+    priv collecting: std.sync.Shared<std.sync.CachePadded<std.sync.Atomic<u64>>>
+    priv max_spans: u64
+    priv ttl_ns: Option<u64>
+}
+
+/// Creates an empty `AdkSpanExporter` retaining up to `DEFAULT_MAX_SPANS` spans with no TTL.
+pub fn AdkSpanExporter.new() -> AdkSpanExporter {
+    AdkSpanExporter {
+        store: std.sync.Shared.new_mutex<SpanStoreState>(SpanStoreState { entries: [], next_seq: 0 })
+        collecting: std.sync.Shared.new(std.sync.CachePadded.new(std.sync.Atomic.new(0u64)))
+        max_spans: DEFAULT_MAX_SPANS
+        ttl_ns: .None
+    }
+}
+
+/// Sets how many spans are retained before the least recently stored is evicted (0 is treated as 1).
+pub fn AdkSpanExporter.with_max_spans(move exp: AdkSpanExporter, max_spans: u64) -> AdkSpanExporter {
+    let cap: u64 = if max_spans == 0 { 1 } else { max_spans }
+    AdkSpanExporter {
+        store: exp.store
+        collecting: exp.collecting
+        max_spans: cap
+        ttl_ns: exp.ttl_ns
+    }
+}
+
+/// Sets how long a span is retained after storage in milliseconds.
+pub fn AdkSpanExporter.with_ttl_ms(move exp: AdkSpanExporter, ttl_ms: u64) -> AdkSpanExporter {
+    AdkSpanExporter {
+        store: exp.store
+        collecting: exp.collecting
+        max_spans: exp.max_spans
+        ttl_ns: .Some(ttl_ms * 1_000_000)
+    }
+}
+
+/// Sets how long a span is retained after storage in nanoseconds.
+pub fn AdkSpanExporter.with_ttl_ns(move exp: AdkSpanExporter, ttl_ns: u64) -> AdkSpanExporter {
+    AdkSpanExporter {
+        store: exp.store
+        collecting: exp.collecting
+        max_spans: exp.max_spans
+        ttl_ns: .Some(ttl_ns)
+    }
+}
+
+/// Returns a cloned shared handle referring to the same underlying exporter store.
+pub fn AdkSpanExporter.share(exp: AdkSpanExporter) -> AdkSpanExporter {
+    AdkSpanExporter {
+        store: std.sync.Shared.share(exp.store)
+        collecting: std.sync.Shared.share(exp.collecting)
+        max_spans: exp.max_spans
+        ttl_ns: exp.ttl_ns
+    }
+}
+
+/// Releases the shared handles owned by this exporter.
+pub fn AdkSpanExporter.close(move exp: AdkSpanExporter) {
+    let AdkSpanExporter { store, collecting, .. } = move exp
+    std.sync.Shared.release_mutex(move store)
+    std.sync.Shared.release(move collecting)
+}
+
+/// Returns whether this exporter keeps spans named `span_name`.
+pub fn AdkSpanExporter.keeps(exp: AdkSpanExporter, span_name: view str) -> bool {
+    let _ = exp
+    is_runtime_span(span_name)
+}
+
+/// Returns whether at least one supported runtime span has been retained.
+pub fn AdkSpanExporter.is_collecting(exp: AdkSpanExporter) -> bool {
+    exp.collecting.with { p => p.value.load(.Acquire) } != 0
+}
+
+/// Returns the number of currently stored entries (before lazy TTL filtering).
+pub fn AdkSpanExporter.stored_count(exp: AdkSpanExporter) -> u64 {
+    let n: u64 = 0
+    std.sync.Shared.with_mutex<SpanStoreState, ()>(exp.store, |mut st: SpanStoreState| {
+        n = st.entries.len()
+    })
+    n
+}
+
+/// Stores one supported runtime span at timestamp `now_ns`.
+pub fn AdkSpanExporter.export_span(
+    exp: AdkSpanExporter,
+    span_name: view str,
+    attributes: Map<str, str>,
+    now_ns: u64,
+) {
+    if !exp.keeps(span_name) {
+        return
+    }
+    let event_id_opt = attributes.lookup("gcp.vertex.agent.event_id")
+    let .Some(event_id) = event_id_opt else { return }
+    let storage_key = attributes.lookup("span_id") ?? event_id
+    let max_s = exp.max_spans
+    let ttl = exp.ttl_ns
+    std.sync.Shared.with_mutex<SpanStoreState, ()>(exp.store, |mut st: SpanStoreState| {
+        expire_store(mut st, now_ns, ttl)
+        let k = storage_key.clone()
+        let a = attributes.clone()
+        upsert_store(mut st, move k, move a, now_ns, max_s)
+    })
+    exp.collecting.with { p => p.value.store(1u64, .Release) }
+}
+
+/// Stores one supported runtime span using `std.sys.Clock`.
+pub fn AdkSpanExporter.export_span_now(
+    exp: AdkSpanExporter,
+    span_name: view str,
+    attributes: Map<str, str>,
+) needs { std.sys.Clock } {
+    exp.export_span(span_name, attributes, std.sys.Clock.now())
+}
+
+/// Stores a span unconditionally (helper for custom sinks that keep every span).
+pub fn AdkSpanExporter.insert_unfiltered(
+    exp: AdkSpanExporter,
+    storage_key: view str,
+    attributes: Map<str, str>,
+    now_ns: u64,
+) {
+    let key = storage_key.to_owned()
+    let max_s = exp.max_spans
+    let ttl = exp.ttl_ns
+    std.sync.Shared.with_mutex<SpanStoreState, ()>(exp.store, |mut st: SpanStoreState| {
+        expire_store(mut st, now_ns, ttl)
+        let k = key.clone()
+        let a = attributes.clone()
+        upsert_store(mut st, move k, move a, now_ns, max_s)
+    })
+    exp.collecting.with { p => p.value.store(1u64, .Release) }
+}
+
+/// Returns a snapshot of live retained spans keyed by span ID at `now_ns`.
+pub fn AdkSpanExporter.get_trace_dict(exp: AdkSpanExporter, now_ns: u64) -> Map<str, Map<str, str>> {
+    let out: Map<str, Map<str, str>> = Map.new()
+    let ttl = exp.ttl_ns
+    std.sync.Shared.with_mutex<SpanStoreState, ()>(exp.store, |mut st: SpanStoreState| {
+        for e in st.entries {
+            if !span_is_expired(e.stored_at_ns, now_ns, ttl) {
+                out.insert(e.key.clone(), e.attributes.clone())
+            }
+        }
+    })
+    out
+}
+
+/// Returns a snapshot of live retained spans keyed by span ID using `std.sys.Clock`.
+pub fn AdkSpanExporter.get_trace_dict_now(exp: AdkSpanExporter) -> Map<str, Map<str, str>> needs { std.sys.Clock } {
+    exp.get_trace_dict(std.sys.Clock.now())
+}
+
+/// Returns the first live span associated with `event_id` at `now_ns`.
+pub fn AdkSpanExporter.get_trace_by_event_id(
+    exp: AdkSpanExporter,
+    event_id: view str,
+    now_ns: u64,
+) -> Option<Map<str, str>> {
+    let target = event_id.to_owned()
+    let ttl = exp.ttl_ns
+    let found: Option<Map<str, str>> = .None
+    std.sync.Shared.with_mutex<SpanStoreState, ()>(exp.store, |mut st: SpanStoreState| {
+        for e in st.entries {
+            if e.key == target && !span_is_expired(e.stored_at_ns, now_ns, ttl) {
+                found = .Some(e.attributes.clone())
+                break
+            }
+        }
+        if found.is_none() {
+            for e in st.entries {
+                if !span_is_expired(e.stored_at_ns, now_ns, ttl) {
+                    if e.attributes.lookup("gcp.vertex.agent.event_id") == .Some(target.clone()) {
+                        found = .Some(e.attributes.clone())
+                        break
+                    }
+                }
+            }
+        }
+    })
+    found
+}
+
+/// Returns the first live span associated with `event_id` using `std.sys.Clock`.
+pub fn AdkSpanExporter.get_trace_by_event_id_now(
+    exp: AdkSpanExporter,
+    event_id: view str,
+) -> Option<Map<str, str>> needs { std.sys.Clock } {
+    exp.get_trace_by_event_id(event_id, std.sys.Clock.now())
+}
+
+/// Returns all live spans matching `gcp.vertex.agent.session_id == session_id` at `now_ns`.
+pub fn AdkSpanExporter.get_session_trace(
+    exp: AdkSpanExporter,
+    session_id: view str,
+    now_ns: u64,
+) -> Vec<Map<str, str>> {
+    let target = session_id.to_owned()
+    let ttl = exp.ttl_ns
+    let out: Vec<Map<str, str>> = []
+    std.sync.Shared.with_mutex<SpanStoreState, ()>(exp.store, |mut st: SpanStoreState| {
+        for e in st.entries {
+            if !span_is_expired(e.stored_at_ns, now_ns, ttl) {
+                if e.attributes.lookup("gcp.vertex.agent.session_id") == .Some(target.clone()) {
+                    out.push(e.attributes.clone())
+                }
+            }
+        }
+    })
+    out
+}
+
+/// Returns all live spans for `session_id` using `std.sys.Clock`.
+pub fn AdkSpanExporter.get_session_trace_now(
+    exp: AdkSpanExporter,
+    session_id: view str,
+) -> Vec<Map<str, str>> needs { std.sys.Clock } {
+    exp.get_session_trace(session_id, std.sys.Clock.now())
+}
+
+priv fn adk_exporter_sink_export(
+    exporter: AdkSpanExporter,
+    span_name: str,
+    attributes: Map<str, str>,
+) needs { std.sys.Clock } {
+    exporter.export_span_now(span_name, attributes)
+}
+
+priv fn adk_exporter_sink_keeps(exporter: AdkSpanExporter, span_name: str) -> bool {
+    exporter.keeps(span_name)
+}
+
+/// `SpanSink` layer backed by `AdkSpanExporter`.
+pub layer AdkSpanSinkLayer(exporter: AdkSpanExporter): SpanSink needs { std.sys.Clock } {
+    fn export_span(span_name: str, attributes: Map<str, str>) {
+        adk_exporter_sink_export(exporter, span_name, attributes)
+    }
+    fn keeps(span_name: str) -> bool {
+        adk_exporter_sink_keeps(exporter, span_name)
+    }
+}
+
+priv fn format_hex16(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_hex(v, 16, .Lower)
+    b.to_str() ?? "0000000000000000"
+}
+
+priv struct ActiveSpanFrame {
+    priv handle_id: u64
+    priv metadata_name: str
+    priv start_ns: u64
+    priv values: Map<str, str>
+    priv event_id_declared: bool
+}
+
+priv fn frame_exported_name(frame: ActiveSpanFrame) -> str {
+    frame.values.lookup("otel.name") ?? frame.metadata_name.clone()
+}
+
+priv fn frame_exported_span_id(frame: ActiveSpanFrame, span_name: view str) -> str {
+    let generated = format_hex16(frame.handle_id)
+    if frame.event_id_declared && span_name != "send_data" {
+        frame.values.lookup("gcp.vertex.agent.event_id") ?? generated
+    } else {
+        generated
+    }
+}
+
+/// Context-inheriting span lifecycle collector matching upstream `AdkSpanLayer`.
+/// Propagates session, invocation, event, conversation, app, user, and provider fields
+/// to child spans and resolves each span's `parent_span_id` to its nearest ancestor that
+/// `SpanSink.keeps(...)` retains.
+pub struct SpanCollector {
+    priv stack: Vec<ActiveSpanFrame>
+    priv next_id: u64
+}
+
+/// Creates a fresh `SpanCollector`.
+pub fn SpanCollector.new() -> SpanCollector {
+    SpanCollector { stack: [], next_id: 1 }
+}
+
+/// Enters a new span frame, inheriting context keys from the current parent frame.
+pub fn SpanCollector.enter_span(
+    mut col: SpanCollector,
+    metadata_name: view str,
+    initial_fields: Map<str, str>,
+    now_ns: u64,
+) -> u64 {
+    let handle_id = col.next_id
+    col.next_id += 1
+    let event_id_declared = initial_fields.contains("gcp.vertex.agent.event_id")
+    let fields = initial_fields.clone()
+    if !col.stack.is_empty() {
+        let parent_idx = col.stack.len() - 1
+        let parent_values = col.stack[parent_idx].values.clone()
+        let context_keys: Vec<str> = [
+            "gcp.vertex.agent.session_id",
+            "gcp.vertex.agent.invocation_id",
+            "gcp.vertex.agent.event_id",
+            "gen_ai.conversation.id",
+            "adk.app_name",
+            "adk.user_id",
+            "gen_ai.provider.name",
+        ]
+        for key in context_keys {
+            if !fields.contains(key) {
+                if parent_values.lookup(key) is .Some(val) {
+                    fields.insert(key.clone(), val)
+                }
+            }
+        }
+    }
+    col.stack.push(ActiveSpanFrame {
+        handle_id
+        metadata_name: metadata_name.to_owned()
+        start_ns: now_ns
+        values: fields
+        event_id_declared
+    })
+    handle_id
+}
+
+/// Records an additional field on an active span frame.
+pub fn SpanCollector.record_field(
+    mut col: SpanCollector,
+    handle_id: u64,
+    key: view str,
+    value: view str,
+) {
+    let k = key.to_owned()
+    let v = value.to_owned()
+    let i: u64 = 0
+    while i < col.stack.len() {
+        if col.stack[i].handle_id == handle_id {
+            let frame = col.stack[i].clone()
+            if k == "gcp.vertex.agent.event_id" {
+                frame.event_id_declared = true
+            }
+            frame.values.insert(k, v)
+            col.stack[i] = frame
+            return
+        }
+        i += 1
+    }
+}
+
+/// Closes an active span frame, computes exported name, span ID, nearest kept ancestor `parent_span_id`,
+/// start/end timestamps, and forwards to `SpanSink`.
+pub fn SpanCollector.close_span(
+    mut col: SpanCollector,
+    handle_id: u64,
+    now_ns: u64,
+) needs { SpanSink } {
+    let found_idx: Option<u64> = .None
+    let i: u64 = col.stack.len()
+    while i > 0 {
+        i -= 1
+        if col.stack[i].handle_id == handle_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { return }
+    let frame = col.stack[idx].clone()
+
+    let parent_span_id: Option<str> = .None
+    let anc: u64 = idx
+    while anc > 0 {
+        anc -= 1
+        let ancestor = col.stack[anc].clone()
+        let anc_name = frame_exported_name(ancestor)
+        if SpanSink.keeps(anc_name) {
+            parent_span_id = .Some(frame_exported_span_id(ancestor, anc_name))
+            break
+        }
+    }
+
+    let next_stack: Vec<ActiveSpanFrame> = Vec.with_capacity(col.stack.len() - 1)
+    let j: u64 = 0
+    while j < col.stack.len() {
+        if j != idx {
+            next_stack.push(col.stack[j].clone())
+        }
+        j += 1
+    }
+    col.stack = next_stack
+
+    let span_name = frame_exported_name(frame)
+    let span_id = frame_exported_span_id(frame, span_name)
+    let attributes = frame.values
+    let trace_id = attributes.lookup("gcp.vertex.agent.invocation_id") ?? format_hex16(frame.handle_id)
+
+    let end_ns = if now_ns >= frame.start_ns { now_ns } else { frame.start_ns }
+    attributes.insert("span_name", span_name.clone())
+    attributes.insert("trace_id", trace_id)
+    attributes.insert("span_id", span_id)
+    if parent_span_id is .Some(pid) {
+        attributes.insert("parent_span_id", pid)
+    }
+    attributes.insert("start_time", "${frame.start_ns}")
+    attributes.insert("end_time", "${end_ns}")
+
+    SpanSink.export_span(span_name, attributes)
+}
+
+/// Converts a completed `otel.SpanData` into a string attribute map and forwards it to `SpanSink`.
+pub fn export_otel_span_data(span: otel.SpanData) needs { SpanSink } {
+    let attrs: Map<str, str> = Map.new()
+    for attr in span.attributes {
+        let val_str: str = match attr.value {
+            .Str(s) => s.clone()
+            .Int(n) => "${n}"
+            .Float(f) => "${f}"
+            .Bool(b) => if b { "true" } else { "false" }
+            .StrArray(arr) => encode_json_str_array(arr.view_of())
+            other => std.text.show(other)
+        }
+        attrs.insert(attr.key.clone(), val_str)
+    }
+    attrs.insert("span_name", span.name.clone())
+    attrs.insert("trace_id", span.context.trace_id.to_hex())
+    attrs.insert("span_id", span.context.span_id.to_hex())
+    if span.parent_span_id.is_valid() {
+        attrs.insert("parent_span_id", span.parent_span_id.to_hex())
+    }
+    attrs.insert("start_time", "${span.start_time_unix_nano}")
+    attrs.insert("end_time", "${span.end_time_unix_nano}")
+    SpanSink.export_span(span.name, attrs)
+}

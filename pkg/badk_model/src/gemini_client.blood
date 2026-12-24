@@ -1,0 +1,3037 @@
+/// Gemini model client (`client.rs` & `mod.rs` parity): `GeminiModel`, `GeminiFile`,
+/// `GeminiFileState`, `GeminiTransport`, `BackgroundMode`, `InteractionOptions`,
+/// `vertex_env_requested`, HTTP transport over `http.Client`, retry with `Retry-After` /
+/// `google.rpc.RetryInfo`, streaming & Interactions support, and `LlmService`/`CacheCapable` layers.
+namespace badk_model
+
+// ---------------------------------------------------------------------------
+// HTTP transport seam wired to `http.Client` (supports `http.Client.Stub` and test doubles)
+// ---------------------------------------------------------------------------
+
+/// Outgoing HTTP request built by `GeminiModel` and `GeminiDecisionModel`.
+@derive(Eq)
+pub struct GeminiHttpRequest {
+    pub method: http.Method
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub timeout_ms: Option<u64>
+}
+
+/// Incoming HTTP response returned by `GeminiHttpTransport`.
+@derive(Eq)
+pub struct GeminiHttpResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Looks up the first response header matching `name` (ASCII case-insensitive).
+pub fn GeminiHttpResponse.header(resp: GeminiHttpResponse, name: view str) -> Option<str> {
+    let target = gcli_ascii_lower(name)
+    for (k, v) in resp.headers {
+        if gcli_ascii_lower(k) == target {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Decodes `resp.body` as UTF-8 text.
+pub fn GeminiHttpResponse.body_text(resp: GeminiHttpResponse) -> str fails { badk_core.AdkError } {
+    try { std.text.from_utf8_slice(resp.body.view_of())? } catch {
+        std.Malformed { .. } => fail badk_core.AdkError.new(
+            .Model,
+            .Internal,
+            "model.gemini.utf8",
+            "invalid UTF-8 in Gemini response body",
+        ).with_provider("gemini")
+    }
+}
+
+/// Shareable HTTP transport seam for Gemini clients; `GeminiHttpTransport.Live` wires directly to `http.Client`.
+pub shareable service GeminiHttpTransport {
+    fn send(req: GeminiHttpRequest) -> GeminiHttpResponse fails { badk_core.AdkError }
+}
+
+priv fn gcli_http_client_err_to_adk(err: http.ClientError) -> badk_core.AdkError {
+    let msg = std.text.show(err)
+    let is_timeout = msg.contains("timeout") || msg.contains("Timeout") || msg.contains("timed out")
+    let cat = transport_error_category(is_timeout)
+    let code: view str = if is_timeout { "model.gemini.timeout" } else { "model.gemini.unavailable" }
+    badk_core.AdkError.new(.Model, cat, code, badk_core.upstream_excerpt(msg)).with_provider("gemini")
+}
+
+/// Live HTTP transport layer delegating directly to `http.Client` (works seamlessly with `http.Client.Stub`).
+pub layer GeminiHttpTransport.Live: GeminiHttpTransport needs { http.Client } {
+    fn send(req: GeminiHttpRequest) -> GeminiHttpResponse fails { badk_core.AdkError } {
+        let hreq = http.ClientRequest.new(req.method, req.url)
+        if !req.body.is_empty() {
+            hreq = hreq.with_bytes_body(req.body.clone())
+        }
+        for (k, v) in req.headers {
+            hreq = try { hreq.with_added_header(k, v)? } catch {
+                e => fail badk_core.AdkError.new(.Model, .InvalidInput, "model.gemini.header", std.text.show(e)).with_provider("gemini")
+            }
+        }
+        let opened = try { http.Client.open(hreq)? } catch {
+            e => fail gcli_http_client_err_to_adk(e)
+        }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+        defer { http.Client.close_body(move body) ?? () }
+        let out: Vec<u8> = []
+        loop {
+            let chunk = try { http.Client.read_body(mut body, 16_384)? } catch {
+                e => fail gcli_http_client_err_to_adk(e)
+            }
+            if !chunk.data.is_empty() {
+                out.push_bytes(chunk.data.view_of())
+            }
+            if chunk.done {
+                break
+            }
+        }
+        let hlist: Vec<(str, str)> = []
+        let entries = headers.entries()
+        let i: u64 = 0
+        while i < entries.len {
+            if (try std.text.from_utf8(entries[i].value.clone())).ok() is .Some(val_str) {
+                hlist.push((entries[i].name.clone(), val_str))
+            }
+            i += 1
+        }
+        GeminiHttpResponse { status, headers: hlist, body: out }
+    }
+}
+
+priv struct GeminiFakeReply {
+    priv response: Option<GeminiHttpResponse>
+    priv error: Option<badk_core.AdkError>
+}
+
+priv struct GeminiFakeTransportState {
+    priv queue: Vec<GeminiFakeReply>
+    priv cursor: u64
+    priv requests: Vec<GeminiHttpRequest>
+}
+
+/// Deterministic in-memory recording fake for `GeminiHttpTransport` used in offline tests.
+pub struct GeminiFakeTransport {
+    priv state: std.sync.Shared<std.sync.Mutex<GeminiFakeTransportState>>
+}
+
+/// Creates an empty `GeminiFakeTransport`.
+pub fn GeminiFakeTransport.new() -> GeminiFakeTransport {
+    GeminiFakeTransport {
+        state: std.sync.Shared.new_mutex(GeminiFakeTransportState {
+            queue: []
+            cursor: 0
+            requests: []
+        })
+    }
+}
+
+/// Releases the underlying shared state handle.
+pub fn GeminiFakeTransport.close(move fake: GeminiFakeTransport) {
+    let GeminiFakeTransport { state } = move fake
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Enqueues a raw `GeminiHttpResponse`.
+pub fn GeminiFakeTransport.push_response(fake: GeminiFakeTransport, move resp: GeminiHttpResponse) {
+    let r = resp
+    fake.state.with_mutex { mut st =>
+        st.queue.push(GeminiFakeReply { response: .Some(r.clone()), error: .None })
+    }
+}
+
+/// Enqueues a JSON HTTP response.
+pub fn GeminiFakeTransport.push_json(fake: GeminiFakeTransport, status: u16, json_body: view str) {
+    fake.push_response(GeminiHttpResponse {
+        status
+        headers: [("content-type", "application/json")]
+        body: std.bytes.of_str(json_body.to_owned())
+    })
+}
+
+/// Enqueues a JSON HTTP response with custom headers.
+pub fn GeminiFakeTransport.push_json_with_headers(
+    fake: GeminiFakeTransport,
+    status: u16,
+    move headers: Vec<(str, str)>,
+    json_body: view str,
+) {
+    fake.push_response(GeminiHttpResponse {
+        status
+        headers
+        body: std.bytes.of_str(json_body.to_owned())
+    })
+}
+
+/// Enqueues an SSE HTTP 200 response.
+pub fn GeminiFakeTransport.push_sse(fake: GeminiFakeTransport, sse_body: view str) {
+    fake.push_response(GeminiHttpResponse {
+        status: 200
+        headers: [("content-type", "text/event-stream")]
+        body: std.bytes.of_str(sse_body.to_owned())
+    })
+}
+
+/// Enqueues a transport error (e.g. simulated timeout or connection failure).
+pub fn GeminiFakeTransport.push_error(fake: GeminiFakeTransport, move err: badk_core.AdkError) {
+    let e = err
+    fake.state.with_mutex { mut st =>
+        st.queue.push(GeminiFakeReply { response: .None, error: .Some(e.clone()) })
+    }
+}
+
+/// Returns all recorded outbound `GeminiHttpRequest`s in call order.
+pub fn GeminiFakeTransport.requests(fake: GeminiFakeTransport) -> Vec<GeminiHttpRequest> {
+    fake.state.with_mutex { mut st =>
+        st.requests.clone()
+    }
+}
+
+/// Layer wiring a `GeminiFakeTransport` as `GeminiHttpTransport`.
+pub layer GeminiFakeTransportLayer(fake: GeminiFakeTransport): GeminiHttpTransport {
+    fn send(req: GeminiHttpRequest) -> GeminiHttpResponse fails { badk_core.AdkError } {
+        let req_copy = req.clone()
+        let next: Option<GeminiFakeReply> = fake.state.with_mutex { mut st =>
+            st.requests.push(req_copy.clone())
+            if st.cursor < st.queue.len() {
+                let idx = st.cursor
+                st.cursor += 1
+                .Some(st.queue[idx].clone())
+            } else {
+                .None
+            }
+        }
+        let .Some(reply) = next else {
+            fail badk_core.AdkError.new(
+                .Model,
+                .Unavailable,
+                "model.gemini.fake_exhausted",
+                "GeminiFakeTransport queue exhausted",
+            ).with_provider("gemini")
+        }
+        if reply.error is .Some(err) {
+            fail err
+        }
+        match reply.response {
+            .Some(resp) => resp
+            .None => fail badk_core.AdkError.new(
+                .Model,
+                .Internal,
+                "model.gemini.fake_empty",
+                "GeminiFakeTransport reply had neither response nor error",
+            ).with_provider("gemini")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport, background, options, and File API types
+// ---------------------------------------------------------------------------
+
+/// Which Gemini wire API a `GeminiModel` uses.
+@derive(Copy, Eq, Hash)
+pub enum GeminiTransport {
+    /// The classic `models/{model}:generateContent` API (default).
+    GenerateContent
+    /// The Interactions API (Beta): stateful, step-based.
+    Interactions
+}
+
+/// Background-execution policy for the Interactions transport.
+@derive(Copy, Eq, Hash)
+pub enum BackgroundMode {
+    /// `background=true` for agent targets, `false` for model targets (default).
+    AgentTargetsOnly
+    /// Always run interactions with `background=true`.
+    Always
+    /// Never run interactions in the background.
+    Never
+}
+
+/// Faithful-to-API options for the Interactions transport.
+@derive(Copy, Eq)
+pub struct InteractionOptions {
+    /// Whether interactions are stored server-side. Default: `true`.
+    pub store: bool
+    /// Whether to continue conversations statefully via `previous_interaction_id`. Default: `true`.
+    pub stateful: bool
+    /// Background-execution policy. Default: `BackgroundMode.AgentTargetsOnly`.
+    pub background: BackgroundMode
+    /// Poll interval for background interactions in milliseconds. Default: `1000`.
+    pub poll_interval_ms: u64
+}
+
+/// Default `InteractionOptions` (`store: true`, `stateful: true`, `AgentTargetsOnly`, `1000ms`).
+pub fn InteractionOptions.default() -> InteractionOptions {
+    InteractionOptions {
+        store: true
+        stateful: true
+        background: .AgentTargetsOnly
+        poll_interval_ms: 1_000
+    }
+}
+
+/// Processing state of a file uploaded through the Gemini File API.
+@derive(Copy, Eq, Hash)
+pub enum GeminiFileState {
+    Processing
+    Active
+    Failed
+    Unknown
+}
+
+/// Metadata for a file uploaded through the Gemini File API.
+@derive(Eq)
+pub struct GeminiFile {
+    /// Resource name (`files/<id>`).
+    pub name: str
+    /// URI used by `Part.FileData`.
+    pub uri: str
+    /// Recorded MIME type.
+    pub mime_type: Option<str>
+    /// Size in bytes.
+    pub size_bytes: Option<u64>
+    /// Processing state.
+    pub state: GeminiFileState
+}
+
+priv fn gcli_parse_file_state(raw: Option<str>) -> GeminiFileState {
+    match raw {
+        .Some("ACTIVE") => .Active
+        .Some("PROCESSING") => .Processing
+        .Some("FAILED") => .Failed
+        _ => .Unknown
+    }
+}
+
+/// Parses a `GeminiFile` from a File API JSON object (either `{"file": {...}}` or bare `{...}`).
+pub fn GeminiFile.from_raw_json(root: std.json.Value) -> GeminiFile fails { badk_core.AdkError } {
+    let obj = match root.get_view("file") {
+        .Some(f) => f.to_owned()
+        .None => root.clone()
+    }
+    let name = match obj.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let uri = match obj.get_view("uri") {
+        .Some(v) => v.as_str() ?? fail badk_core.AdkError.model("the File API returned ${name} without a URI")
+        .None => fail badk_core.AdkError.model("the File API returned ${name} without a URI")
+    }
+    let mime_type: Option<str> = match obj.get_view("mimeType") { .Some(v) => v.as_str(), .None => .None }
+    let size_bytes: Option<u64> = match obj.get_view("sizeBytes") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => .Some(n)
+            .None => match v.as_str() {
+                .Some(s) => try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+    let state_str: Option<str> = match obj.get_view("state") { .Some(v) => v.as_str(), .None => .None }
+    GeminiFile {
+        name
+        uri
+        mime_type
+        size_bytes
+        state: gcli_parse_file_state(state_str)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ASCII / URL / Duration / Retry-After / Error mapping helpers
+// ---------------------------------------------------------------------------
+
+priv fn gcli_ascii_lower(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? s.to_owned()
+}
+
+priv fn gcli_strip_trailing_slash(url: view str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let slice: view str = url[0..end]
+    slice.to_owned()
+}
+
+priv fn gcli_validate_base_url(raw: view str) -> str fails { badk_core.AdkError } {
+    let trimmed = raw.to_owned().trim()
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        fail badk_core.AdkError.model("Invalid Gemini base URL")
+    }
+    let sep = try { trimmed.find("://")? } catch { NotFound { .. } => fail badk_core.AdkError.model("Invalid Gemini base URL") }
+    if sep + 3 >= trimmed.len() {
+        fail badk_core.AdkError.model("Invalid Gemini base URL")
+    }
+    trimmed
+}
+
+priv fn gcli_is_fetchable_uri(uri: view str) -> bool {
+    let pos_opt: Option<u64> = try { .Some(uri.find("://")?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else {
+        return false
+    }
+    let scheme_v: view str = uri[0..pos]
+    let scheme = gcli_ascii_lower(scheme_v)
+    scheme == "https" || scheme == "http" || scheme == "gs"
+}
+
+priv fn gcli_is_valid_mime(mime_type: view str) -> bool {
+    let trimmed = mime_type.to_owned().trim()
+    if trimmed.is_empty() || trimmed.contains(" ") || trimmed.contains("\t") || trimmed.contains("\n") {
+        return false
+    }
+    let slash_opt: Option<u64> = try { .Some(trimmed.find("/")?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = slash_opt else {
+        return false
+    }
+    pos > 0 && pos + 1 < trimmed.len()
+}
+
+/// Returns true when an env opt-in flag selects Vertex AI: `"1"` or ASCII case-insensitive `"true"`.
+pub fn gemini_env_flag_truthy(value: view str) -> bool {
+    let trimmed = value.to_owned().trim()
+    trimmed == "1" || gcli_ascii_lower(trimmed) == "true"
+}
+
+priv fn gcli_env_non_empty(name: view str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name.to_owned()) {
+        .Some(v) => if v.trim().is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+/// Reports whether environment variables opt in to the Vertex AI backend.
+/// Consults `GOOGLE_GENAI_USE_ENTERPRISE` first, then `GOOGLE_GENAI_USE_VERTEXAI`.
+pub fn vertex_env_requested() -> bool needs { std.sys.Env } {
+    if gcli_env_non_empty("GOOGLE_GENAI_USE_ENTERPRISE") is .Some(v) {
+        return gemini_env_flag_truthy(v)
+    }
+    match gcli_env_non_empty("GOOGLE_GENAI_USE_VERTEXAI") {
+        .Some(v) => gemini_env_flag_truthy(v)
+        .None => false
+    }
+}
+
+priv fn gcli_all_ascii_digits(s: view str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parses a protobuf JSON `Duration` (`"12s"`, `"1.5s"`, `"0.000001s"`) into milliseconds,
+/// rounded up to whole milliseconds so a retry never starts early.
+pub fn gemini_parse_rpc_duration_ms(value: view str) -> Option<u64> {
+    if !value.ends_with("s") || value.len() < 2 {
+        return .None
+    }
+    let body: view str = value[0..(value.len() - 1)]
+    let dot_opt: Option<u64> = try { .Some(body.find(".")?) } catch { NotFound { .. } => .None }
+    let (sec_str, frac_str): (str, str) = match dot_opt {
+        .Some(dp) => {
+            let s_v: view str = body[0..dp]
+            let f_v: view str = body[(dp + 1)..body.len()]
+            (s_v.to_owned(), f_v.to_owned())
+        }
+        .None => (body.to_owned(), "")
+    }
+    if sec_str.is_empty() || !gcli_all_ascii_digits(sec_str) || frac_str.len() > 9 || !gcli_all_ascii_digits(frac_str) {
+        return .None
+    }
+    let secs = try { std.num.parse_u64(sec_str)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let padded = frac_str.clone()
+    while padded.len() < 9 {
+        padded.push("0")
+    }
+    let nanos = try { std.num.parse_u64(padded)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let sec_ms = std.u64.saturating_mul(secs, 1_000)
+    let frac_ms = if nanos == 0 { 0u64 } else { (nanos + 999_999) / 1_000_000 }
+    if sec_ms > std.u64.MAX - frac_ms {
+        .Some(std.u64.MAX)
+    } else {
+        .Some(sec_ms + frac_ms)
+    }
+}
+
+/// Extracts `google.rpc.RetryInfo.retryDelay` in milliseconds from a JSON error response body.
+pub fn gemini_retry_info_delay_ms(body: view str) -> Option<u64> {
+    if body.len() > ERROR_METADATA_MAX_BODY_LEN {
+        return .None
+    }
+    let root = try { std.json.Value.parse(body.to_owned())? } catch { std.json.Bad { .. } => return .None }
+    let err_obj: std.json.Value = match root.get_view("error") {
+        .Some(e) => e.to_owned()
+        .None => match root.at_view(0) {
+            .Some(first) => match first.get_view("error") {
+                .Some(e2) => e2.to_owned()
+                .None => return .None
+            }
+            .None => return .None
+        }
+    }
+    let .Some(details) = err_obj.get_view("details") else {
+        return .None
+    }
+    if !details.is_array() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < details.len() {
+        if details.at_view(i) is .Some(detail) {
+            let is_retry = match detail.get_view("@type") {
+                .Some(tv) => match tv.as_str_view() {
+                    .Some(ts) => ts.ends_with("google.rpc.RetryInfo")
+                    .None => false
+                }
+                .None => false
+            }
+            if is_retry {
+                if detail.get_view("retryDelay") is .Some(dv) {
+                    if dv.as_str_view() is .Some(ds) {
+                        if gemini_parse_rpc_duration_ms(ds) is .Some(ms) {
+                            return .Some(ms)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn gcli_month_index(mon: view str) -> Option<i64> {
+    match mon {
+        "Jan" => .Some(1)
+        "Feb" => .Some(2)
+        "Mar" => .Some(3)
+        "Apr" => .Some(4)
+        "May" => .Some(5)
+        "Jun" => .Some(6)
+        "Jul" => .Some(7)
+        "Aug" => .Some(8)
+        "Sep" => .Some(9)
+        "Oct" => .Some(10)
+        "Nov" => .Some(11)
+        "Dec" => .Some(12)
+        _ => .None
+    }
+}
+
+priv fn gcli_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Parses an HTTP `Retry-After` header (integer delta seconds OR IMF-fixdate HTTP-date)
+/// into a delay in milliseconds relative to `now_ms` (Unix epoch ms).
+pub fn gemini_parse_retry_after_ms(raw: view str, now_ms: i64) -> Option<u64> {
+    let trimmed = raw.to_owned().trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if gcli_all_ascii_digits(trimmed) {
+        let secs = try { std.num.parse_u64(trimmed)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        return .Some(std.u64.saturating_mul(secs, 1_000))
+    }
+    // IMF-fixdate: "Wed, 21 Oct 2026 07:28:00 GMT"
+    let comma_opt: Option<u64> = try { .Some(trimmed.find(",")?) } catch { NotFound { .. } => .None }
+    let .Some(cpos) = comma_opt else {
+        return .None
+    }
+    let after_v: view str = trimmed[(cpos + 1)..trimmed.len()]
+    let parts = after_v.to_owned().trim().split(" ")
+    let tokens: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() { tokens.push(p.clone()) }
+    }
+    if tokens.len() != 5 || tokens[4] != "GMT" {
+        return .None
+    }
+    let day = try { std.num.parse_i64(tokens[0].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let month = gcli_month_index(tokens[1]) ?? return .None
+    let year = try { std.num.parse_i64(tokens[2].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let hms = tokens[3].split(":")
+    if hms.len() != 3 {
+        return .None
+    }
+    let hour = try { std.num.parse_i64(hms[0].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let minute = try { std.num.parse_i64(hms[1].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let second = try { std.num.parse_i64(hms[2].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 {
+        return .None
+    }
+    let days = gcli_days_from_civil(year, month, day)
+    let target_secs = days * 86_400 + hour * 3_600 + minute * 60 + second
+    let target_ms = target_secs * 1_000
+    if target_ms <= now_ms {
+        .Some(0)
+    } else {
+        .Some((target_ms - now_ms).to_u64())
+    }
+}
+
+priv fn gcli_category_for_rpc_status(name: view str) -> (badk_core.ErrorCategory, str) {
+    match name {
+        "RESOURCE_EXHAUSTED" => (.RateLimited, "model.gemini.rate_limited")
+        "UNAVAILABLE" => (.Unavailable, "model.gemini.unavailable")
+        "DEADLINE_EXCEEDED" => (.Timeout, "model.gemini.timeout")
+        "UNAUTHENTICATED" => (.Unauthorized, "model.gemini.unauthorized")
+        "PERMISSION_DENIED" => (.Forbidden, "model.gemini.forbidden")
+        "NOT_FOUND" => (.NotFound, "model.gemini.not_found")
+        "INVALID_ARGUMENT" => (.InvalidInput, "model.gemini.bad_request")
+        _ => (.Internal, "model.gemini.internal")
+    }
+}
+
+priv fn gcli_category_for_status(status: u16) -> (badk_core.ErrorCategory, str) {
+    match status {
+        401 => (.Unauthorized, "model.gemini.unauthorized")
+        403 => (.Forbidden, "model.gemini.forbidden")
+        404 => (.NotFound, "model.gemini.not_found")
+        408 => (.Timeout, "model.gemini.timeout")
+        504 => (.Timeout, "model.gemini.timeout")
+        429 => (.RateLimited, "model.gemini.rate_limited")
+        529 => (.Unavailable, "model.gemini.overloaded")
+        _ => {
+            if status >= 400 && status <= 499 {
+                (.InvalidInput, "model.gemini.bad_request")
+            } else if status >= 500 && status <= 599 {
+                (.Unavailable, "model.gemini.unavailable")
+            } else {
+                (.Internal, "model.gemini.internal")
+            }
+        }
+    }
+}
+
+priv fn gcli_error_without_status(err: badk_gemini.ClientError) -> (badk_core.ErrorCategory, str) {
+    if err.has_request_error() {
+        let cat = transport_error_category(err.is_timeout())
+        let code: str = if cat == .Timeout { "model.gemini.timeout" } else { "model.gemini.unavailable" }
+        return (cat, code)
+    }
+    match err {
+        .InvalidGenerationConfig { .. } => (.InvalidInput, "model.gemini.invalid_config")
+        .Validation { .. } => (.InvalidInput, "model.gemini.bad_request")
+        .InvalidApiKey { .. } => (.Unauthorized, "model.gemini.unauthorized")
+        .ErrorInResponse { status: .Some(st), .. } => gcli_category_for_rpc_status(st)
+        .GoogleCloudRequest { message } => {
+            if message.starts_with("cannot connect to endpoint") || message.starts_with("the transport reports an error") {
+                (.Unavailable, "model.gemini.unavailable")
+            } else {
+                (.Internal, "model.gemini.internal")
+            }
+        }
+        _ => (.Internal, "model.gemini.internal")
+    }
+}
+
+/// Converts a `badk_gemini.ClientError` into a structured `badk_core.AdkError`, honoring HTTP status,
+/// RPC status, bounded `provider_error_code` (`ErrorInfo.reason` -> `code` -> `status`),
+/// `Retry-After` header, and `google.rpc.RetryInfo.retryDelay`.
+pub fn gemini_error_to_adk_at(err: badk_gemini.ClientError, now_ms: i64) -> badk_core.AdkError {
+    let message = badk_core.upstream_excerpt(err.describe())
+    let status_code: Option<u16> = match err {
+        .BadResponse { code, .. } => .Some(code)
+        _ => .None
+    }
+    let reported_status: Option<u16> = match err {
+        .ErrorInResponse { code, .. } => code
+        _ => .None
+    }
+    let effective_status: Option<u16> = match status_code {
+        .Some(c) => .Some(c)
+        .None => reported_status
+    }
+    let (category, code): (badk_core.ErrorCategory, str) = match effective_status {
+        .Some(st) => gcli_category_for_status(st)
+        .None => gcli_error_without_status(err)
+    }
+
+    let adk_err = badk_core.AdkError.new(.Model, category, code, message).with_provider("gemini")
+    if status_code is .Some(st) {
+        adk_err = adk_err.with_upstream_status(st)
+    }
+
+    let provider_code: Option<str> = match err {
+        .BadResponse { description: .Some(body), .. } => code_from_error_body(body)
+        .ErrorInResponse { description, .. } => code_from_error_body(description)
+        _ => .None
+    }
+    adk_err = error_with_provider_code(move adk_err, provider_code)
+
+    let header_delay: Option<u64> = match err {
+        .BadResponse { retry_after: .Some(h), .. } => gemini_parse_retry_after_ms(h, now_ms)
+        _ => .None
+    }
+    let body_delay: Option<u64> = match header_delay {
+        .Some(ms) => .Some(ms)
+        .None => match err {
+            .BadResponse { description: .Some(body), .. } => gemini_retry_info_delay_ms(body)
+            .ErrorInResponse { description, .. } => gemini_retry_info_delay_ms(description)
+            _ => .None
+        }
+    }
+    if adk_err.is_retryable() {
+        if body_delay is .Some(ms) {
+            let hint = adk_err.retry.with_retry_after_ms(ms)
+            adk_err = adk_err.with_retry(hint)
+        }
+    }
+    adk_err
+}
+
+/// Converts a `badk_gemini.ClientError` into `badk_core.AdkError` at epoch time `0`.
+pub fn gemini_error_to_adk(err: badk_gemini.ClientError) -> badk_core.AdkError {
+    gemini_error_to_adk_at(err, 0)
+}
+
+/// Runs `op` with bounded retry under `config`, honoring server `retry_after_ms` and `max_server_delay_ms`.
+pub fn gemini_execute_with_retry<T>(
+    config: GeminiRetryConfig,
+    op: || -> Result<T, badk_core.AdkError>,
+) -> T needs { std.sys.Clock } fails { badk_core.AdkError } {
+    if !config.enabled {
+        match op() {
+            .Ok(v) => return v
+            .Err(e) => fail e
+        }
+    }
+    let attempt: u32 = 0
+    loop {
+        match op() {
+            .Ok(v) => return v
+            .Err(err) => {
+                if !err.is_retryable() || attempt >= config.max_retries {
+                    fail err
+                }
+                let delay_ms: u64 = match err.retry.retry_after_ms {
+                    .Some(server_ms) => {
+                        if server_ms > config.max_server_delay_ms {
+                            fail err
+                        }
+                        server_ms
+                    }
+                    .None => {
+                        let d = config.initial_delay_ms.to_f64()
+                        let i: u32 = 0
+                        while i < attempt {
+                            d = d * config.backoff_multiplier
+                            i += 1
+                        }
+                        let cap = config.max_delay_ms.to_f64()
+                        if d > cap { config.max_delay_ms } else { d.to_u64() }
+                    }
+                }
+                if delay_ms > 0 {
+                    std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+                }
+                attempt += 1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response conversion & stream chunking helpers
+// ---------------------------------------------------------------------------
+
+priv struct GcliBuiltinUses {
+    priv search_queries: Set<str>
+    priv maps_grounded: bool
+    priv code_executions: u32
+}
+
+priv fn gcli_builtin_uses_new() -> GcliBuiltinUses {
+    GcliBuiltinUses { search_queries: Set.new(), maps_grounded: false, code_executions: 0 }
+}
+
+priv fn gcli_builtin_uses_observe(mut u: GcliBuiltinUses, root: std.json.Value) {
+    let .Some(cands) = root.get_view("candidates") else { return }
+    let .Some(cand0) = cands.at_view(0) else { return }
+    if cand0.get_view("groundingMetadata") is .Some(gm) {
+        if gm.get_view("webSearchQueries") is .Some(qarr) {
+            let i: u64 = 0
+            while i < qarr.len() {
+                if qarr.at_view(i) is .Some(qv) {
+                    if qv.as_str() is .Some(qs) {
+                        let _ = u.search_queries.insert(qs)
+                    }
+                }
+                i += 1
+            }
+        }
+        if gm.get_view("groundingChunks") is .Some(carr) {
+            let i: u64 = 0
+            while i < carr.len() {
+                if carr.at_view(i) is .Some(ch) {
+                    if ch.get_view("maps").is_some() {
+                        u.maps_grounded = true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    if cand0.get_view("content") is .Some(cv) {
+        if cv.get_view("parts") is .Some(parr) {
+            let i: u64 = 0
+            while i < parr.len() {
+                if parr.at_view(i) is .Some(p) {
+                    if p.get_view("executableCode").is_some() {
+                        if u.code_executions < 4294967295u32 {
+                            u.code_executions += 1
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn gcli_builtin_uses_list(u: GcliBuiltinUses) -> Vec<badk_core.BuiltinToolUse> {
+    let out: Vec<badk_core.BuiltinToolUse> = []
+    if u.code_executions > 0 {
+        out.push(badk_core.BuiltinToolUse.new("code_execution", u.code_executions))
+    }
+    if u.maps_grounded {
+        out.push(badk_core.BuiltinToolUse.new("google_maps", 1))
+    }
+    let searches = u.search_queries.len()
+    if searches > 0 {
+        out.push(badk_core.BuiltinToolUse.new("google_search", searches.to_u32()))
+    }
+    out
+}
+
+priv fn gcli_map_finish_reason(raw: view str) -> badk_core.FinishReason {
+    match raw {
+        "STOP" => .Stop
+        "MAX_TOKENS" => .MaxTokens
+        "CONTINUATION" => .MaxTokens
+        "SAFETY" => .Safety
+        "BLOCKLIST" => .Safety
+        "PROHIBITED_CONTENT" => .Safety
+        "SPII" => .Safety
+        "IMAGE_SAFETY" => .Safety
+        "MODEL_ARMOR" => .Safety
+        "RECITATION" => .Recitation
+        "MALFORMED_FUNCTION_CALL" => .MalformedToolCall
+        "UNEXPECTED_TOOL_CALL" => .MalformedToolCall
+        _ => .Other
+    }
+}
+
+priv fn gcli_map_block_reason(raw: view str) -> Option<str> {
+    match raw {
+        "BLOCK_REASON_UNSPECIFIED" => .None
+        "SAFETY" => .Some("SAFETY")
+        "OTHER" => .Some("OTHER")
+        "BLOCKLIST" => .Some("BLOCKLIST")
+        "PROHIBITED_CONTENT" => .Some("PROHIBITED_CONTENT")
+        "MODEL_ARMOR" => .Some("MODEL_ARMOR")
+        "JAILBREAK" => .Some("JAILBREAK")
+        "IMAGE_SAFETY" => .Some("IMAGE_SAFETY")
+        _ => .None
+    }
+}
+
+priv fn gcli_opt_i32_field(v: std.json.Value, key: view str) -> Option<i32> {
+    match v.get_view(key.to_owned()) {
+        .Some(f) => match f.as_i64() {
+            .Some(n) => {
+                if n > std.i32.MAX.to_i64() {
+                    .Some(std.i32.MAX)
+                } else if n < std.i32.MIN.to_i64() {
+                    .Some(std.i32.MIN)
+                } else {
+                    .Some(n.to_i32())
+                }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn gcli_sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else if s < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else {
+        s.to_i32()
+    }
+}
+
+/// Converts a single `generateContent` JSON response object into `badk_core.LlmResponse`.
+/// Rejects embedded top-level `"error"` objects cleanly via `gemini_error_to_adk`.
+pub fn gemini_convert_generation_response(
+    root: std.json.Value,
+    now_ms: i64,
+) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+    if root.get_view("error") is .Some(err_obj) {
+        if !err_obj.is_null() {
+            let ce = badk_gemini.error_in_response(err_obj.to_owned(), root.encode())
+            fail gemini_error_to_adk_at(ce, now_ms)
+        }
+    }
+
+    let converted_parts: Vec<badk_core.Part> = []
+    let finish_reason: Option<badk_core.FinishReason> = .None
+    let citation_metadata: Option<badk_core.CitationMetadata> = .None
+    let provider_metadata: Option<badk_core.JsonValue> = .None
+
+    if root.get_view("candidates") is .Some(cands) {
+        if cands.at_view(0) is .Some(cand0) {
+            if cand0.get_view("content") is .Some(content_v) {
+                if content_v.get_view("parts") is .Some(parr) {
+                    let i: u64 = 0
+                    while i < parr.len() {
+                        if parr.at_view(i) is .Some(p) {
+                            let is_thought = match p.get_view("thought") { .Some(tv) => tv.as_bool() == .Some(true), .None => false }
+                            let sig: Option<str> = match p.get_view("thoughtSignature") { .Some(sv) => sv.as_str(), .None => .None }
+                            if p.get_view("text") is .Some(tx) {
+                                if tx.as_str() is .Some(text) {
+                                    if is_thought {
+                                        converted_parts.push(.Thinking { thinking: text, signature: sig })
+                                    } else {
+                                        converted_parts.push(.Text { text })
+                                    }
+                                }
+                            } else if p.get_view("inlineData") is .Some(idv) {
+                                let mime = match idv.get_view("mimeType") { .Some(m) => m.as_str() ?? "", .None => "" }
+                                let b64 = match idv.get_view("data") { .Some(d) => d.as_str() ?? "", .None => "" }
+                                let decoded = try { std.enc.base64_decode_vec(b64, .Standard)? } catch {
+                                    _ => fail badk_core.AdkError.model("failed to decode inline data from gemini response")
+                                }
+                                converted_parts.push(.InlineData { mime_type: mime, data: decoded, uri: .None, annotations: .None })
+                            } else if p.get_view("functionCall") is .Some(fcv) {
+                                let name = match fcv.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+                                let args = match fcv.get_view("args") {
+                                    .Some(av) => badk_core.JsonValue.from_raw(av.to_owned())
+                                    .None => badk_core.JsonValue.empty_object()
+                                }
+                                let cid: Option<str> = match fcv.get_view("id") { .Some(iv) => iv.as_str(), .None => .None }
+                                converted_parts.push(.FunctionCall { name, args, id: cid, thought_signature: sig })
+                            } else if p.get_view("functionResponse") is .Some(frv) {
+                                let name = match frv.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+                                let resp_v = match frv.get_view("response") {
+                                    .Some(rv) => badk_core.JsonValue.from_raw(rv.to_owned())
+                                    .None => badk_core.JsonValue.null()
+                                }
+                                converted_parts.push(.FunctionResponse {
+                                    function_response: badk_core.FunctionResponseData.new(name, move resp_v)
+                                    id: .None
+                                    annotations: .None
+                                })
+                            } else if p.get_view("executableCode").is_some() || p.get_view("toolCall").is_some() {
+                                converted_parts.push(.ServerToolCall { server_tool_call: badk_core.JsonValue.from_raw(p.to_owned()) })
+                            } else if p.get_view("codeExecutionResult").is_some() || p.get_view("toolResponse").is_some() {
+                                converted_parts.push(.ServerToolResponse { server_tool_response: badk_core.JsonValue.from_raw(p.to_owned()) })
+                            } else if p.get_view("fileData") is .Some(fdv) {
+                                let mime = match fdv.get_view("mimeType") { .Some(m) => m.as_str() ?? "", .None => "" }
+                                let uri = match fdv.get_view("fileUri") { .Some(u) => u.as_str() ?? "", .None => "" }
+                                converted_parts.push(.FileData { mime_type: mime, file_uri: uri, annotations: .None })
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+            if cand0.get_view("finishReason") is .Some(frv) {
+                if frv.as_str_view() is .Some(frs) {
+                    finish_reason = .Some(gcli_map_finish_reason(frs))
+                }
+            }
+            if cand0.get_view("citationMetadata") is .Some(cmv) {
+                citation_metadata = .Some(badk_core.CitationMetadata.from_json_value(badk_core.JsonValue.from_raw(cmv.to_owned())))
+            }
+            if cand0.get_view("groundingMetadata") is .Some(gmv) {
+                if !gmv.is_null() {
+                    provider_metadata = .Some(badk_core.JsonValue.from_raw(gmv.to_owned()))
+                }
+            }
+            if cand0.get_view("logprobsResult") is .Some(lpv) {
+                if !lpv.is_null() {
+                    let lp_val = badk_core.JsonValue.from_raw(lpv.to_owned())
+                    let out_k: Vec<str> = []
+                    let out_v: Vec<badk_core.JsonValue> = []
+                    if provider_metadata is .Some(pm) {
+                        match pm.inner {
+                            .Object { keys, values } => {
+                                let k_i: u64 = 0
+                                while k_i < std.buf.len(keys) {
+                                    out_k.push(std.buf.get(keys, k_i).clone())
+                                    out_v.push(badk_core.JsonValue.from_raw(std.buf.get(values, k_i).clone()))
+                                    k_i += 1
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    out_k.push("logprobs")
+                    out_v.push(move lp_val)
+                    provider_metadata = .Some(badk_core.JsonValue.from_entries(move out_k, move out_v))
+                }
+            }
+        }
+    }
+
+    let content: Option<badk_core.Content> = if converted_parts.is_empty() {
+        .None
+    } else {
+        .Some(badk_core.Content { role: .Model, parts: converted_parts })
+    }
+    let tool_call_turn = match content {
+        .Some(c) => c.has_function_calls()
+        .None => false
+    }
+
+    let usage_metadata: Option<badk_core.UsageMetadata> = match root.get_view("usageMetadata") {
+        .Some(uv) => {
+            if uv.is_object() {
+                let raw_u = uv.to_owned()
+                let prompt = gcli_opt_i32_field(raw_u, "promptTokenCount") ?? 0
+                let cand_base = gcli_opt_i32_field(raw_u, "candidatesTokenCount") ?? 0
+                let thoughts = gcli_opt_i32_field(raw_u, "thoughtsTokenCount")
+                let cands_total = gcli_sat_add_i32(cand_base, thoughts ?? 0)
+                let total = gcli_opt_i32_field(raw_u, "totalTokenCount") ?? gcli_sat_add_i32(prompt, cands_total)
+                let cached = gcli_opt_i32_field(raw_u, "cachedContentTokenCount")
+                let bu = gcli_builtin_uses_new()
+                gcli_builtin_uses_observe(mut bu, root)
+                .Some(badk_core.UsageMetadata {
+                    prompt_token_count: prompt
+                    candidates_token_count: cands_total
+                    total_token_count: total
+                    cache_read_input_token_count: cached
+                    cache_creation_input_token_count: .None
+                    thinking_token_count: thoughts
+                    audio_input_token_count: .None
+                    audio_output_token_count: .None
+                    cost: .None
+                    is_byok: .None
+                    provider_usage: .Some(badk_core.JsonValue.from_raw(raw_u))
+                    builtin_tool_uses: gcli_builtin_uses_list(bu)
+                })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let block_reason: Option<str> = match root.get_view("promptFeedback") {
+        .Some(pf) => match pf.get_view("blockReason") {
+            .Some(brv) => match brv.as_str_view() {
+                .Some(brs) => gcli_map_block_reason(brs)
+                .None => .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    if block_reason.is_some() {
+        finish_reason = .Some(.Safety)
+    }
+
+    let error_message: Option<str> = match block_reason {
+        .Some(r) => .Some("Gemini blocked the prompt (blockReason ${r})")
+        .None => .None
+    }
+    let model_version: Option<str> = match root.get_view("modelVersion") {
+        .Some(mv) => match mv.as_str() {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) }
+            .None => .None
+        }
+        .None => .None
+    }
+    let response_id: Option<str> = match root.get_view("responseId") {
+        .Some(rv) => match rv.as_str() {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) }
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let resp = badk_core.LlmResponse {
+        content
+        usage_metadata
+        finish_reason
+        citation_metadata
+        turn_complete: !tool_call_turn
+        interrupted: false
+        error_code: block_reason
+        error_message
+        provider_metadata
+        interaction_id: .None
+        model: model_version
+        provider: .None
+    }
+    if response_id is .Some(rid) {
+        badk_core.ProviderEcho.new().with_request_id(rid).attach(mut resp.provider_metadata)
+    }
+    resp
+}
+
+/// Joins adjacent `Role.Tool` contents into a single `Content` (parallel function responses
+/// travel together in one Gemini turn).
+pub fn gemini_join_function_responses(contents: [badk_core.Content]) -> Vec<badk_core.Content> {
+    let joined: Vec<badk_core.Content> = Vec.with_capacity(contents.len)
+    let i: u64 = 0
+    while i < contents.len {
+        let c = contents[i]
+        if c.role == .Tool && !joined.is_empty() {
+            let last_idx = joined.len() - 1
+            if joined[last_idx].role == .Tool {
+                for p in c.parts {
+                    joined[last_idx].parts.push(p.clone())
+                }
+                i += 1
+                continue
+            }
+        }
+        joined.push(c.clone())
+        i += 1
+    }
+    joined
+}
+
+/// Splits one streamed Gemini `LlmResponse` into `(chunks, saw_partial_chunk)`, deferring
+/// partial-chunk `FunctionCall` parts so each call is yielded exactly once on the final chunk.
+pub fn gemini_stream_chunks_from_response(
+    move response: badk_core.LlmResponse,
+    saw_partial_chunk: bool,
+    mut deferred_calls: Vec<badk_core.Part>,
+) -> (Vec<badk_core.LlmResponse>, bool) {
+    let is_final = response.finish_reason.is_some()
+    if !is_final {
+        gemini_set_partial(mut response, true)
+        response.turn_complete = false
+        if std.mem.replace(mut response.content, .None) is .Some(c) {
+            let rest: Vec<badk_core.Part> = []
+            for p in c.parts {
+                if p.is_function_call() {
+                    deferred_calls.push(p.clone())
+                } else {
+                    rest.push(p.clone())
+                }
+            }
+            if !rest.is_empty() {
+                response.content = .Some(badk_core.Content { role: c.role, parts: rest })
+            }
+        }
+        return ([response], true)
+    }
+
+    gemini_set_partial(mut response, false)
+    if !deferred_calls.is_empty() {
+        let taken = std.mem.replace<Vec<badk_core.Part>>(mut deferred_calls, [])
+        match std.mem.replace(mut response.content, .None) {
+            .Some(c) => {
+                for p in c.parts { taken.push(p.clone()) }
+                response.content = .Some(badk_core.Content { role: c.role, parts: taken })
+            }
+            .None => {
+                response.content = .Some(badk_core.Content { role: .Model, parts: taken })
+            }
+        }
+    }
+    response.turn_complete = !response.has_function_call()
+
+    if saw_partial_chunk {
+        return ([response], true)
+    }
+    let synthetic = badk_core.LlmResponse.empty()
+    gemini_set_partial(mut synthetic, true)
+    ([synthetic, response], true)
+}
+
+/// Wraps non-object function response payloads in `{"result": ...}` as Gemini requires.
+pub fn gemini_function_response_payload(response: badk_core.JsonValue) -> badk_core.JsonValue {
+    if response.is_object() {
+        response.clone()
+    } else {
+        badk_core.JsonValue.from_entries(["result"], [response.clone()])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Effort validation against Gemini model capability rows
+// ---------------------------------------------------------------------------
+
+priv fn gcli_bare_model(name: view str) -> view str {
+    if name.starts_with("models/") {
+        name[7..name.len()]
+    } else {
+        name
+    }
+}
+
+/// Validates and optionally clamps `level` against `model`'s supported thinking-level row.
+pub fn gemini_validate_effort(
+    model: view str,
+    level: badk_core.EffortLevel,
+    policy: badk_core.EffortPolicy,
+) -> badk_core.EffortLevel fails { badk_core.AdkError } {
+    let bare = gcli_bare_model(model)
+    let (min_lv, max_lv): (badk_core.EffortLevel, badk_core.EffortLevel) = match bare {
+        "gemini-4-carbon" => (.Low, .High)
+        "gemini-4-argon" => (.Low, .High)
+        "gemini-4-hydrogen" => (.Low, .XHigh)
+        "gemini-4-neon" => (.Low, .XHigh)
+        "gemini-helium" => (.Minimal, .XHigh)
+        _ => (.Minimal, .High)
+    }
+    let r = level.rank()
+    if r >= min_lv.rank() && r <= max_lv.rank() {
+        return level
+    }
+    if policy == .Clamp {
+        if r < min_lv.rank() { return min_lv }
+        return max_lv
+    }
+    let label = level.as_str_view()
+    fail badk_core.AdkError.new(
+        .Model,
+        .InvalidInput,
+        "model.gemini.effort_unsupported",
+        "${bare} does not accept effort level ${label}",
+    ).with_provider("gemini")
+}
+
+// ---------------------------------------------------------------------------
+// GeminiModel struct & constructors
+// ---------------------------------------------------------------------------
+
+/// Gemini model client implementing `LlmService` and `CacheCapable` over `http.Client`,
+/// supporting AI Studio, Vertex AI, generateContent, Interactions API (Beta), and File API.
+pub struct GeminiModel {
+    priv api_key: str
+    priv model_name: str
+    priv base_url: str
+    priv vertex_backend: bool
+    priv vertex_project: Option<str>
+    priv vertex_location: Option<str>
+    priv timeouts: HttpTimeouts
+    priv retry_cfg: GeminiRetryConfig
+    priv thinking_cfg: Option<GeminiThinkingConfig>
+    priv transport_kind: GeminiTransport
+    priv interaction_target: Option<InteractionTarget>
+    priv interaction_opts: InteractionOptions
+    priv held_interactions: HeldInteractions
+    priv rag_store: Option<GeminiVertexRagStore>
+}
+
+priv fn gcli_default_studio_base() -> str {
+    "${badk_gemini.STUDIO_API_BASE}/${badk_gemini.STUDIO_API_VERSION}/"
+}
+
+priv fn gcli_vertex_base(location: view str, project: view str) -> str {
+    let host = if location == "global" {
+        "https://aiplatform.googleapis.com"
+    } else {
+        "https://${location}-aiplatform.googleapis.com"
+    }
+    "${host}/${badk_gemini.VERTEX_API_VERSION}/projects/${project}/locations/${location}/publishers/google/"
+}
+
+/// Google Cloud project and location target for Vertex AI `GeminiModel` constructors.
+@derive(Eq, Hash)
+pub struct GeminiCloudTarget {
+    pub project_id: str
+    pub location: str
+}
+
+/// Constructs a `GeminiCloudTarget`.
+pub fn GeminiCloudTarget.new(project_id: view str, location: view str) -> GeminiCloudTarget {
+    GeminiCloudTarget { project_id: project_id.to_owned(), location: location.to_owned() }
+}
+
+/// Creates a new AI Studio `GeminiModel` with an API key and model name.
+pub fn GeminiModel.new(api_key: view str, model: view str) -> GeminiModel fails { badk_core.AdkError } {
+    if model.trim().is_empty() {
+        fail badk_core.AdkError.new(
+            .Model,
+            .InvalidInput,
+            "model.gemini.model_missing",
+            "Gemini model name cannot be empty",
+        ).with_provider("gemini")
+    }
+    GeminiModel {
+        api_key: api_key.to_owned()
+        model_name: model.to_owned()
+        base_url: gcli_default_studio_base()
+        vertex_backend: false
+        vertex_project: .None
+        vertex_location: .None
+        timeouts: HttpTimeouts.default()
+        retry_cfg: GeminiRetryConfig.default()
+        thinking_cfg: .None
+        transport_kind: .GenerateContent
+        interaction_target: .None
+        interaction_opts: InteractionOptions.default()
+        held_interactions: HeldInteractions.new()
+        rag_store: .None
+    }
+}
+
+/// Creates an AI Studio `GeminiModel` using an explicit REST base URL (e.g. `https://host/v1beta/`).
+pub fn GeminiModel.new_with_base_url(
+    api_key: view str,
+    model: view str,
+    base_url: view str,
+) -> GeminiModel fails { badk_core.AdkError } {
+    let valid = gcli_validate_base_url(base_url)?
+    let m = GeminiModel.new(api_key, model)?
+    m.base_url = valid
+    m
+}
+
+/// Creates an AI Studio `GeminiModel` with an explicit REST base URL and connect/idle timeouts.
+pub fn GeminiModel.new_with_base_url_and_timeouts(
+    api_key: view str,
+    model: view str,
+    base_url: view str,
+    timeouts: HttpTimeouts,
+) -> GeminiModel fails { badk_core.AdkError } {
+    let m = GeminiModel.new_with_base_url(api_key, model, base_url)?
+    m.timeouts = timeouts
+    m
+}
+
+/// Creates a Vertex AI `GeminiModel` with API key / bearer token auth.
+pub fn GeminiModel.new_google_cloud(
+    api_key: view str,
+    cloud: GeminiCloudTarget,
+    model: view str,
+) -> GeminiModel fails { badk_core.AdkError } {
+    let m = GeminiModel.new(api_key, model)?
+    m.vertex_backend = true
+    m.vertex_project = .Some(cloud.project_id.clone())
+    m.vertex_location = .Some(cloud.location.clone())
+    m.base_url = gcli_vertex_base(cloud.location, cloud.project_id)
+    m
+}
+
+/// Creates a Vertex AI `GeminiModel` targeting an explicit endpoint URL.
+pub fn GeminiModel.new_google_cloud_endpoint(
+    api_key: Option<str>,
+    cloud: GeminiCloudTarget,
+    model: view str,
+    endpoint: view str,
+) -> GeminiModel fails { badk_core.AdkError } {
+    let clean_ep = gcli_strip_trailing_slash(gcli_validate_base_url(endpoint)?)
+    let key = api_key ?? ""
+    let m = GeminiModel.new(key, model)?
+    m.vertex_backend = true
+    m.vertex_project = .Some(cloud.project_id.clone())
+    m.vertex_location = .Some(cloud.location.clone())
+    m.base_url = "${clean_ep}/${badk_gemini.VERTEX_API_VERSION}/projects/${cloud.project_id}/locations/${cloud.location}/publishers/google/"
+    m
+}
+
+/// Creates a Vertex AI `GeminiModel` configured for Application Default Credentials.
+pub fn GeminiModel.new_google_cloud_adc(
+    cloud: GeminiCloudTarget,
+    model: view str,
+) -> GeminiModel fails { badk_core.AdkError } {
+    GeminiModel.new_google_cloud("", cloud, model)?
+}
+
+/// Creates a `GeminiModel` from environment variables (`GOOGLE_GENAI_USE_ENTERPRISE`,
+/// `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`,
+/// `GOOGLE_API_KEY`, `GEMINI_API_KEY`).
+pub fn GeminiModel.from_env(model: view str) -> GeminiModel needs { std.sys.Env } fails { badk_core.AdkError } {
+    if vertex_env_requested() {
+        let project = gcli_env_non_empty("GOOGLE_CLOUD_PROJECT")
+        let location = gcli_env_non_empty("GOOGLE_CLOUD_LOCATION")
+        match (project, location) {
+            (.Some(p), .Some(l)) => return GeminiModel.new_google_cloud_adc(GeminiCloudTarget.new(p, l), model)?
+            (p_opt, l_opt) => {
+                let missing: Vec<str> = []
+                if p_opt.is_none() { missing.push("GOOGLE_CLOUD_PROJECT") }
+                if l_opt.is_none() { missing.push("GOOGLE_CLOUD_LOCATION") }
+                let joined = std.text.join(missing, " and ")
+                fail badk_core.AdkError.new(
+                    .Model,
+                    .InvalidInput,
+                    "model.gemini.vertex_env_incomplete",
+                    "Vertex AI backend selected via GOOGLE_GENAI_USE_ENTERPRISE/GOOGLE_GENAI_USE_VERTEXAI, but ${joined} not set. Set the missing variable(s) to your Google Cloud project ID and region (e.g. us-central1).",
+                ).with_provider("gemini")
+            }
+        }
+    }
+    let api_key: Option<str> = match gcli_env_non_empty("GOOGLE_API_KEY") {
+        .Some(k) => .Some(k)
+        .None => gcli_env_non_empty("GEMINI_API_KEY")
+    }
+    let .Some(key) = api_key else {
+        fail badk_core.AdkError.new(
+            .Model,
+            .InvalidInput,
+            "model.gemini.api_key_missing",
+            "No Gemini API key found. Set GOOGLE_API_KEY or GEMINI_API_KEY, or set GOOGLE_GENAI_USE_ENTERPRISE=true with GOOGLE_CLOUD_PROJECT/GOOGLE_CLOUD_LOCATION for Vertex AI.",
+        ).with_provider("gemini")
+    }
+    GeminiModel.new(key, model)?
+}
+
+/// Releases internal `HeldInteractions` shared state.
+pub fn GeminiModel.close(move m: GeminiModel) {
+    let GeminiModel { held_interactions, .. } = move m
+    held_interactions.close()
+}
+
+/// Returns the model identifier.
+pub fn GeminiModel.name(m: GeminiModel) -> view str {
+    m.model_name
+}
+
+/// Returns whether this client targets the Vertex AI backend.
+pub fn GeminiModel.is_vertex(m: GeminiModel) -> bool {
+    m.vertex_backend
+}
+
+/// Returns the configured base URL.
+pub fn GeminiModel.endpoint(m: GeminiModel) -> view str {
+    m.base_url
+}
+
+/// Returns data destinations for this client's configured endpoint URL.
+pub fn GeminiModel.data_destinations(m: GeminiModel) -> Vec<badk_core.DataDestination> {
+    [badk_core.DataDestination.from_url("gemini", m.base_url)]
+}
+
+/// Sets retry configuration (builder style).
+pub fn GeminiModel.with_retry_config(move m: GeminiModel, retry_cfg: GeminiRetryConfig) -> GeminiModel {
+    m.retry_cfg = retry_cfg
+    m
+}
+
+/// Sets retry configuration in place.
+pub fn GeminiModel.set_retry_config(mut m: GeminiModel, retry_cfg: GeminiRetryConfig) {
+    m.retry_cfg = retry_cfg
+}
+
+/// Returns the current retry configuration.
+pub fn GeminiModel.retry_config(m: GeminiModel) -> GeminiRetryConfig {
+    m.retry_cfg
+}
+
+/// Sets default thinking configuration (builder style).
+pub fn GeminiModel.with_thinking_config(move m: GeminiModel, config: GeminiThinkingConfig) -> GeminiModel {
+    m.thinking_cfg = .Some(config)
+    m
+}
+
+/// Sets default thinking configuration in place.
+pub fn GeminiModel.set_thinking_config(mut m: GeminiModel, config: GeminiThinkingConfig) {
+    m.thinking_cfg = .Some(config)
+}
+
+/// Returns the current default thinking configuration, if set.
+pub fn GeminiModel.thinking_config(m: GeminiModel) -> Option<GeminiThinkingConfig> {
+    m.thinking_cfg
+}
+
+/// Grounds every request in a Vertex AI RAG store (Vertex backend only).
+pub fn GeminiModel.with_vertex_rag_store(move m: GeminiModel, move store: GeminiVertexRagStore) -> GeminiModel {
+    m.rag_store = .Some(store)
+    m
+}
+
+/// Returns the configured Vertex RAG store, if set.
+pub fn GeminiModel.vertex_rag_store(m: GeminiModel) -> Option<GeminiVertexRagStore> {
+    m.rag_store.clone()
+}
+
+/// Enables or disables the Interactions API transport (validating allowlist on enable).
+pub fn GeminiModel.use_interactions_api(move m: GeminiModel, enabled: bool) -> GeminiModel fails { badk_core.AdkError } {
+    if enabled {
+        let parsed: Result<InteractionTarget, badk_core.AdkError> = try InteractionTarget.parse(m.model_name)
+        match parsed {
+            .Ok(target) => {
+                m.transport_kind = .Interactions
+                m.interaction_target = .Some(target)
+            }
+            .Err(e) => {
+                m.close()
+                fail e
+            }
+        }
+    } else {
+        m.transport_kind = .GenerateContent
+        m.interaction_target = .None
+    }
+    m
+}
+
+/// Overrides the Interactions transport options.
+pub fn GeminiModel.interaction_options(move m: GeminiModel, options: InteractionOptions) -> GeminiModel {
+    m.interaction_opts = options
+    m
+}
+
+/// Returns the currently selected wire transport.
+pub fn GeminiModel.transport(m: GeminiModel) -> GeminiTransport {
+    m.transport_kind
+}
+
+/// Returns the validated Interactions target, if enabled.
+pub fn GeminiModel.interaction_target_cloned(m: GeminiModel) -> Option<InteractionTarget> {
+    m.interaction_target.clone()
+}
+
+/// Returns the configured Interactions options.
+pub fn GeminiModel.interaction_options_copy(m: GeminiModel) -> InteractionOptions {
+    m.interaction_opts
+}
+
+/// Returns true if the model uses the Interactions API transport.
+pub fn GeminiModel.uses_interactions_api(m: GeminiModel) -> bool {
+    m.transport_kind == .Interactions
+}
+
+/// Resolves whether background execution applies to the configured Interactions target.
+pub fn GeminiModel.resolve_background(m: GeminiModel) -> bool {
+    match m.interaction_opts.background {
+        .Always => true
+        .Never => false
+        .AgentTargetsOnly => match m.interaction_target {
+            .Some(t) => t.is_agent()
+            .None => false
+        }
+    }
+}
+
+/// Returns whether this model supports explicit context caching (`false` for Gemini 4 and Helium).
+pub fn GeminiModel.supports_explicit_cache(m: GeminiModel) -> bool {
+    let bare = gcli_bare_model(m.model_name)
+    match bare {
+        "gemini-4-carbon" => false
+        "gemini-4-argon" => false
+        "gemini-4-neon" => false
+        "gemini-4-hydrogen" => false
+        "gemini-helium" => false
+        _ => true
+    }
+}
+
+/// Returns the native web search capability descriptor (`None` on Interactions transport).
+pub fn GeminiModel.native_web_search(m: GeminiModel) -> Option<badk_core.NativeWebSearch> {
+    if m.transport_kind == .Interactions {
+        return .None
+    }
+    .Some(badk_core.NativeWebSearch.new("gemini", .GoogleSearch, false))
+}
+
+/// Returns the effective `GeminiThinkingConfig` for `req`, merging `RequestOptions.effort`
+/// and `GenerateContentConfig.effort` on Gemini 3+, Gemini 4, and Gemini Helium.
+pub fn GeminiModel.request_thinking_config(
+    m: GeminiModel,
+    req: badk_core.LlmRequest,
+) -> Option<GeminiThinkingConfig> {
+    let configured = m.thinking_cfg
+    let opt_effort: Option<GeminiThinkingLevel> = match (try badk_core.RequestOptions.from_request(req)) {
+        .Ok(o) => match o.effort {
+            .Some(lv) => .Some(GeminiThinkingLevel.from_effort_level(lv))
+            .None => .None
+        }
+        .Err(_) => .None
+    }
+    let level_opt: Option<GeminiThinkingLevel> = match opt_effort {
+        .Some(lv) => .Some(lv)
+        .None => match req.config {
+            .Some(cfg) => match cfg.effort {
+                .Some(e) => .Some(GeminiThinkingLevel.from_effort(e))
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    let .Some(level) = level_opt else {
+        return configured
+    }
+    let configured_level = match configured {
+        .Some(c) => c.thinking_level.is_some()
+        .None => false
+    }
+    let bare = gcli_bare_model(m.model_name)
+    let is_helium = bare == "gemini-helium"
+    let gen_ge_3 = false
+    if bare.starts_with("gemini-") {
+        let rest: view str = bare[7..bare.len()]
+        let end: u64 = 0
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if b < '0' || b > '9' { break }
+            end += 1
+        }
+        if end > 0 {
+            let digits_v: view str = rest[0..end]
+            let major = try { std.num.parse_u64(digits_v.to_owned())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if major >= 3 { gen_ge_3 = true }
+        }
+    }
+    if !configured_level && !is_helium && !gen_ge_3 {
+        return configured
+    }
+    let out = configured ?? GeminiThinkingConfig.new()
+    out.thinking_budget = .None
+    out.thinking_level = .Some(level)
+    .Some(out)
+}
+
+/// Validates local model request contracts before any network I/O.
+pub fn GeminiModel.validate_request_contract(
+    m: GeminiModel,
+    req: badk_core.LlmRequest,
+    stream: bool,
+) fails { badk_core.AdkError } {
+    if m.rag_store.is_some() && !m.vertex_backend {
+        fail badk_core.AdkError.new(
+            .Model,
+            .Unsupported,
+            "model.gemini.rag_store_requires_vertex",
+            "Vertex RAG store grounding requires the Vertex AI backend. Construct the model with new_google_cloud/new_google_cloud_adc (or set GOOGLE_GENAI_USE_VERTEXAI with GOOGLE_CLOUD_PROJECT/GOOGLE_CLOUD_LOCATION) instead of an AI Studio API key.",
+        ).with_provider("gemini")
+    }
+    let model = gcli_bare_model(m.model_name)
+    let implicit_cache_only = !m.supports_explicit_cache()
+    let is_flash_3x = model == "gemini-3.6-flash" || model == "gemini-3.7-flash" || model == "gemini-3.8-flash"
+    if !implicit_cache_only && !is_flash_3x {
+        return
+    }
+    if req.config is .Some(cfg) {
+        if cfg.temperature.is_some() || cfg.top_p.is_some() || cfg.top_k.is_some() {
+            fail badk_core.AdkError.new(
+                .Model,
+                .InvalidInput,
+                "model.gemini.sampling_unsupported",
+                "${model} does not accept temperature, top_p, or top_k; remove explicit sampling parameters",
+            ).with_provider("gemini")
+        }
+    }
+    if !implicit_cache_only {
+        if m.thinking_cfg is .Some(tc) {
+            if tc.thinking_budget.is_some() {
+                fail badk_core.AdkError.new(
+                    .Model,
+                    .InvalidInput,
+                    "model.gemini.thinking_budget_unsupported",
+                    "${model} uses thinking levels instead of token budgets; set thinking_level and clear thinking_budget",
+                ).with_provider("gemini")
+            }
+        }
+        return
+    }
+
+    let is_helium = model == "gemini-helium"
+    let carbon_or_argon = model == "gemini-4-carbon" || model == "gemini-4-argon"
+    let refused_level: Option<str> = match m.request_thinking_config(req) {
+        .Some(tc) => match tc.thinking_level {
+            .Some(.Minimal) => if !is_helium { .Some("minimal") } else { .None }
+            .Some(.XHigh) => if carbon_or_argon { .Some("xhigh") } else { .None }
+            _ => .None
+        }
+        .None => .None
+    }
+    if refused_level is .Some(lv) {
+        fail badk_core.AdkError.new(
+            .Model,
+            .InvalidInput,
+            "model.gemini.thinking_level_unsupported",
+            "${model} does not accept thinking level ${lv}; set low, medium or high (xhigh runs on gemini-4-neon, gemini-4-hydrogen and gemini-helium, and minimal on gemini-helium)",
+        ).with_provider("gemini")
+    }
+    if req.config is .Some(cfg) {
+        if cfg.cached_content.is_some() {
+            fail badk_core.AdkError.new(
+                .Model,
+                .Unsupported,
+                "model.gemini.explicit_cache_unsupported",
+                "${model} does not support explicit context caching; remove cached_content (implicit caching applies to prompts of at least 4,096 tokens)",
+            ).with_provider("gemini")
+        }
+    }
+    let interactions = m.transport_kind == .Interactions
+    if carbon_or_argon && !stream && !interactions {
+        if req.config is .Some(cfg) {
+            if cfg.max_output_tokens is .Some(max_out) {
+                if max_out > 32_768 {
+                    fail badk_core.AdkError.new(
+                        .Model,
+                        .InvalidInput,
+                        "model.gemini.output_cap_exceeded",
+                        "${model} returns at most 32,768 output tokens on a non-streaming call; set max_output_tokens to 32768 or less, or stream the request",
+                    ).with_provider("gemini")
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool declarations and generateContent request JSON builder
+// ---------------------------------------------------------------------------
+
+priv fn gcli_merge_object_fields(
+    mut keys: Vec<str>,
+    mut vals: Vec<badk_core.JsonValue>,
+    obj: badk_core.JsonValue,
+) {
+    match obj.inner {
+        .Object { keys: ok, values: ov } => {
+            let i: u64 = 0
+            while i < std.buf.len(ok) {
+                let k = std.buf.get(ok, i)
+                let v = badk_core.JsonValue.from_raw(std.buf.get(ov, i).clone())
+                let replaced = false
+                let j: u64 = 0
+                while j < keys.len() {
+                    if keys[j] == k {
+                        vals[j] = v.clone()
+                        replaced = true
+                        break
+                    }
+                    j += 1
+                }
+                if !replaced {
+                    keys.push(k.clone())
+                    vals.push(move v)
+                }
+                i += 1
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Converts `ToolDeclarations` into Gemini `(tools, toolConfig)` JSON arrays/objects,
+/// normalizing both `parameters` and `response` schemas and merging `x-adk-gemini-tool*`.
+pub fn gemini_build_tools_json(
+    tools: badk_core.ToolDeclarations,
+    adapter: badk_gemini.GeminiSchemaAdapter,
+) -> (Vec<badk_core.JsonValue>, Option<badk_core.JsonValue>) {
+    let gemini_tools: Vec<badk_core.JsonValue> = []
+    let fn_decls: Vec<badk_core.JsonValue> = []
+    let has_native = false
+    let tc_keys: Vec<str> = []
+    let tc_vals: Vec<badk_core.JsonValue> = []
+
+    let i: u64 = 0
+    while i < tools.len() {
+        if tools.at_view(i) is .Some(entry) {
+            let name = entry.name
+            let decl = entry.schema
+            if decl.get_cloned("x-adk-gemini-tool") is .Some(native_tool) {
+                has_native = true
+                gemini_tools.push(native_tool)
+            } else {
+                let norm_name = adapter.normalize_tool_name(name)
+                let raw_schema = decl.get_cloned("parameters") ?? adapter.empty_schema()
+                let norm_schema = adapter.normalize_schema(raw_schema)
+                let desc = match decl.get_raw_view("description") {
+                    .Some(dv) => dv.as_str() ?? ""
+                    .None => ""
+                }
+                let fk: Vec<str> = ["name", "description", "parameters"]
+                let fv: Vec<badk_core.JsonValue> = [
+                    badk_core.JsonValue.from_str(norm_name)
+                    badk_core.JsonValue.from_str(desc)
+                    norm_schema
+                ]
+                if decl.get_cloned("response") is .Some(resp_schema) {
+                    fk.push("response")
+                    fv.push(adapter.normalize_schema(resp_schema))
+                }
+                if decl.get_cloned("behavior") is .Some(beh) {
+                    fk.push("behavior")
+                    fv.push(beh)
+                }
+                fn_decls.push(badk_core.JsonValue.from_entries(move fk, move fv))
+            }
+            if decl.get_cloned("x-adk-gemini-tool-config") is .Some(tc) {
+                gcli_merge_object_fields(mut tc_keys, mut tc_vals, tc)
+            }
+        }
+        i += 1
+    }
+
+    if !fn_decls.is_empty() {
+        gemini_tools.push(badk_core.JsonValue.from_entries(
+            ["functionDeclarations"],
+            [badk_core.JsonValue.from_list(move fn_decls)],
+        ))
+    }
+    if has_native {
+        let found = false
+        let j: u64 = 0
+        while j < tc_keys.len() {
+            if tc_keys[j] == "includeServerSideToolInvocations" {
+                tc_vals[j] = badk_core.JsonValue.from_bool(true)
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            tc_keys.push("includeServerSideToolInvocations")
+            tc_vals.push(badk_core.JsonValue.from_bool(true))
+        }
+    }
+    let tool_config: Option<badk_core.JsonValue> = if tc_keys.is_empty() {
+        .None
+    } else {
+        .Some(badk_core.JsonValue.from_entries(move tc_keys, move tc_vals))
+    }
+    (gemini_tools, tool_config)
+}
+
+priv fn gcli_native_server_part_json(payload: badk_core.JsonValue) -> Option<badk_core.JsonValue> {
+    if !payload.is_object() {
+        return .None
+    }
+    let sig: Option<str> = match payload.get_raw_view("thoughtSignature") { .Some(v) => v.as_str(), .None => .None }
+    if payload.get_cloned("vertexExecutableCode") is .Some(vc) {
+        let k: Vec<str> = ["executableCode"]
+        let v: Vec<badk_core.JsonValue> = [vc]
+        if sig is .Some(s) { k.push("thoughtSignature"); v.push(badk_core.JsonValue.from_str(s)) }
+        return .Some(badk_core.JsonValue.from_entries(move k, move v))
+    }
+    if payload.get_cloned("vertexCodeExecutionResult") is .Some(vr) {
+        let k: Vec<str> = ["codeExecutionResult"]
+        let v: Vec<badk_core.JsonValue> = [vr]
+        if sig is .Some(s) { k.push("thoughtSignature"); v.push(badk_core.JsonValue.from_str(s)) }
+        return .Some(badk_core.JsonValue.from_entries(move k, move v))
+    }
+    if payload.get_raw_view("toolCall").is_some()
+        || payload.get_raw_view("toolResponse").is_some()
+        || payload.get_raw_view("executableCode").is_some()
+        || payload.get_raw_view("codeExecutionResult").is_some()
+    {
+        return .Some(payload.clone())
+    }
+    .None
+}
+
+/// Builds the full `generateContent` JSON request body for `req`, validating `RequestOptions`
+/// and mapping system instructions, video metadata, generation config, tools, and Vertex RAG.
+pub fn GeminiModel.build_generate_content_json(
+    m: GeminiModel,
+    req: badk_core.LlmRequest,
+) -> badk_core.JsonValue fails { badk_core.AdkError } {
+    let thinking_config = m.request_thinking_config(req)
+    let options = badk_core.RequestOptions.from_request(req)?
+    match options.service_tier {
+        .None => ()
+        .Some(.Auto) => ()
+        .Some(.Standard) => ()
+        .Some(other) => {
+            let label = other.as_str_view()
+            fail badk_core.AdkError.new(
+                .Model,
+                .InvalidInput,
+                "model.gemini.service_tier_unsupported",
+                "GeminiModel's generateContent transport sends no service tier, so it cannot run ${label}; use the Interactions transport (use_interactions_api) for flex or priority, or the Batch API",
+            ).with_provider("gemini")
+        }
+    }
+
+    // Recover function_name -> thought_signature for Gemini 3.x strict replay
+    let fn_call_sigs: Map<str, str> = Map.new()
+    for c in req.contents {
+        if c.role == .Model {
+            for p in c.parts {
+                if p is .FunctionCall { name, thought_signature: .Some(sig), .. } {
+                    fn_call_sigs.insert(name.clone(), sig.clone())
+                }
+            }
+        }
+    }
+
+    let on_cache = match req.config {
+        .Some(cfg) => cfg.cached_content.is_some()
+        .None => false
+    }
+
+    let root_keys: Vec<str> = []
+    let root_vals: Vec<badk_core.JsonValue> = []
+
+    if !on_cache {
+        let sys_texts: Vec<str> = []
+        if req.global_instruction is .Some(gi) {
+            if !gi.trim().is_empty() { sys_texts.push(gi.clone()) }
+        }
+        if req.agent_instruction is .Some(ai) {
+            if !ai.trim().is_empty() { sys_texts.push(ai.clone()) }
+        }
+        for c in req.contents {
+            if c.role == .System {
+                for p in c.parts {
+                    if p is .Text { text } {
+                        if !text.trim().is_empty() {
+                            sys_texts.push(text.clone())
+                        }
+                    }
+                }
+            }
+        }
+        if !sys_texts.is_empty() {
+            let joined = std.text.join(sys_texts, "\n\n")
+            let sp = badk_core.JsonValue.from_entries(["text"], [badk_core.JsonValue.from_str(joined)])
+            root_keys.push("systemInstruction")
+            root_vals.push(badk_core.JsonValue.from_entries(["parts"], [badk_core.JsonValue.from_list([move sp])]))
+        }
+    }
+
+    let contents_json: Vec<badk_core.JsonValue> = []
+    for c in gemini_join_function_responses(req.contents.view_of()) {
+        match c.role {
+            .System => {
+                if !on_cache {
+                    continue
+                }
+                let parts_json: Vec<badk_core.JsonValue> = []
+                for p in c.parts {
+                    if p is .Text { text } {
+                        parts_json.push(badk_core.JsonValue.from_entries(["text"], [badk_core.JsonValue.from_str(text)]))
+                    }
+                }
+                if !parts_json.is_empty() {
+                    contents_json.push(badk_core.JsonValue.from_entries(
+                        ["role", "parts"],
+                        [badk_core.JsonValue.from_str("user"), badk_core.JsonValue.from_list(move parts_json)],
+                    ))
+                }
+            }
+            .User => {
+                let parts_json: Vec<badk_core.JsonValue> = []
+                for p in c.parts {
+                    match p {
+                        .Text { text } => {
+                            parts_json.push(badk_core.JsonValue.from_entries(["text"], [badk_core.JsonValue.from_str(text)]))
+                        }
+                        .InlineData { mime_type, data, annotations, .. } => {
+                            let encoded = encode_base64(data.view_of())
+                            let blob = badk_core.JsonValue.from_entries(
+                                ["mimeType", "data"],
+                                [badk_core.JsonValue.from_str(mime_type), badk_core.JsonValue.from_str(encoded)],
+                            )
+                            let pk: Vec<str> = ["inlineData"]
+                            let pv: Vec<badk_core.JsonValue> = [move blob]
+                            if gemini_video_metadata(annotations) is .Some(vm) {
+                                pk.push("videoMetadata")
+                                pv.push(vm.to_json_value())
+                            }
+                            parts_json.push(badk_core.JsonValue.from_entries(move pk, move pv))
+                        }
+                        .FileData { mime_type, file_uri, annotations } => {
+                            if gcli_is_fetchable_uri(file_uri) {
+                                let fd = badk_core.JsonValue.from_entries(
+                                    ["mimeType", "fileUri"],
+                                    [badk_core.JsonValue.from_str(mime_type), badk_core.JsonValue.from_str(file_uri)],
+                                )
+                                let pk: Vec<str> = ["fileData"]
+                                let pv: Vec<badk_core.JsonValue> = [move fd]
+                                if gemini_video_metadata(annotations) is .Some(vm) {
+                                    pk.push("videoMetadata")
+                                    pv.push(vm.to_json_value())
+                                }
+                                parts_json.push(badk_core.JsonValue.from_entries(move pk, move pv))
+                            } else {
+                                let fallback = file_attachment_to_text(mime_type, file_uri)
+                                parts_json.push(badk_core.JsonValue.from_entries(["text"], [badk_core.JsonValue.from_str(fallback)]))
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                if !parts_json.is_empty() {
+                    contents_json.push(badk_core.JsonValue.from_entries(
+                        ["role", "parts"],
+                        [badk_core.JsonValue.from_str("user"), badk_core.JsonValue.from_list(move parts_json)],
+                    ))
+                }
+            }
+            .Model => {
+                let parts_json: Vec<badk_core.JsonValue> = []
+                for p in c.parts {
+                    match p {
+                        .Text { text } => {
+                            parts_json.push(badk_core.JsonValue.from_entries(["text"], [badk_core.JsonValue.from_str(text)]))
+                        }
+                        .Thinking { thinking, signature } => {
+                            let pk: Vec<str> = ["text", "thought"]
+                            let pv: Vec<badk_core.JsonValue> = [
+                                badk_core.JsonValue.from_str(thinking)
+                                badk_core.JsonValue.from_bool(true)
+                            ]
+                            if signature is .Some(sig) {
+                                pk.push("thoughtSignature")
+                                pv.push(badk_core.JsonValue.from_str(sig))
+                            }
+                            parts_json.push(badk_core.JsonValue.from_entries(move pk, move pv))
+                        }
+                        .FunctionCall { name, args, id, thought_signature } => {
+                            let fck: Vec<str> = ["name", "args"]
+                            let fcv: Vec<badk_core.JsonValue> = [
+                                badk_core.JsonValue.from_str(name)
+                                args.clone()
+                            ]
+                            if id is .Some(cid) {
+                                fck.push("id")
+                                fcv.push(badk_core.JsonValue.from_str(cid))
+                            }
+                            let pk: Vec<str> = ["functionCall"]
+                            let pv: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_entries(move fck, move fcv)]
+                            if thought_signature is .Some(sig) {
+                                pk.push("thoughtSignature")
+                                pv.push(badk_core.JsonValue.from_str(sig))
+                            }
+                            parts_json.push(badk_core.JsonValue.from_entries(move pk, move pv))
+                        }
+                        .ServerToolCall { server_tool_call } => {
+                            if gcli_native_server_part_json(server_tool_call) is .Some(np) {
+                                parts_json.push(move np)
+                            }
+                        }
+                        .ServerToolResponse { server_tool_response } => {
+                            if gcli_native_server_part_json(server_tool_response) is .Some(np) {
+                                parts_json.push(move np)
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                if !parts_json.is_empty() {
+                    contents_json.push(badk_core.JsonValue.from_entries(
+                        ["role", "parts"],
+                        [badk_core.JsonValue.from_str("model"), badk_core.JsonValue.from_list(move parts_json)],
+                    ))
+                }
+            }
+            .Tool => {
+                let parts_json: Vec<badk_core.JsonValue> = []
+                for p in c.parts {
+                    if p is .FunctionResponse { function_response, id, .. } {
+                        let sig = fn_call_sigs.get_cloned(function_response.name)
+                        let frk: Vec<str> = ["name", "response"]
+                        let frv: Vec<badk_core.JsonValue> = [
+                            badk_core.JsonValue.from_str(function_response.name)
+                            gemini_function_response_payload(function_response.response.clone())
+                        ]
+                        if id is .Some(cid) {
+                            frk.push("id")
+                            frv.push(badk_core.JsonValue.from_str(cid))
+                        }
+                        let nested: Vec<badk_core.JsonValue> = []
+                        for ip in function_response.inline_data {
+                            let blob = badk_core.JsonValue.from_entries(
+                                ["mimeType", "data"],
+                                [
+                                    badk_core.JsonValue.from_str(ip.mime_type)
+                                    badk_core.JsonValue.from_str(encode_base64(ip.data.view_of()))
+                                ],
+                            )
+                            nested.push(badk_core.JsonValue.from_entries(["inlineData"], [move blob]))
+                        }
+                        for fp in function_response.file_data {
+                            let fd = badk_core.JsonValue.from_entries(
+                                ["mimeType", "fileUri"],
+                                [
+                                    badk_core.JsonValue.from_str(fp.mime_type)
+                                    badk_core.JsonValue.from_str(fp.file_uri)
+                                ],
+                            )
+                            nested.push(badk_core.JsonValue.from_entries(["fileData"], [move fd]))
+                        }
+                        if !nested.is_empty() {
+                            frk.push("parts")
+                            frv.push(badk_core.JsonValue.from_list(move nested))
+                        }
+                        let pk: Vec<str> = ["functionResponse"]
+                        let pv: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_entries(move frk, move frv)]
+                        if sig is .Some(s) {
+                            pk.push("thoughtSignature")
+                            pv.push(badk_core.JsonValue.from_str(s))
+                        }
+                        parts_json.push(badk_core.JsonValue.from_entries(move pk, move pv))
+                    }
+                }
+                if !parts_json.is_empty() {
+                    contents_json.push(badk_core.JsonValue.from_entries(
+                        ["role", "parts"],
+                        [badk_core.JsonValue.from_str("user"), badk_core.JsonValue.from_list(move parts_json)],
+                    ))
+                }
+            }
+        }
+    }
+    root_keys.push("contents")
+    root_vals.push(badk_core.JsonValue.from_list(move contents_json))
+
+    let adapter = if m.vertex_backend { badk_gemini.GeminiSchemaAdapter.vertex() } else { badk_gemini.GeminiSchemaAdapter.studio() }
+
+    // generationConfig and cachedContent
+    let gk: Vec<str> = []
+    let gv: Vec<badk_core.JsonValue> = []
+    if req.config is .Some(cfg) {
+        if cfg.temperature is .Some(t) { gk.push("temperature"); gv.push(badk_core.JsonValue.from_f64(t.to_f64())) }
+        if cfg.top_p is .Some(p) { gk.push("topP"); gv.push(badk_core.JsonValue.from_f64(p.to_f64())) }
+        if cfg.top_k is .Some(tk) { gk.push("topK"); gv.push(badk_core.JsonValue.from_i64(tk.to_i64())) }
+        if cfg.max_output_tokens is .Some(mo) { gk.push("maxOutputTokens"); gv.push(badk_core.JsonValue.from_i64(mo.to_i64())) }
+        if !cfg.stop_sequences.is_empty() {
+            let items: Vec<badk_core.JsonValue> = []
+            for s in cfg.stop_sequences { items.push(badk_core.JsonValue.from_str(s)) }
+            gk.push("stopSequences")
+            gv.push(badk_core.JsonValue.from_list(move items))
+        }
+        if cfg.seed is .Some(sd) { gk.push("seed"); gv.push(badk_core.JsonValue.from_i64(sd)) }
+        if cfg.presence_penalty is .Some(pp) { gk.push("presencePenalty"); gv.push(badk_core.JsonValue.from_f64(pp.to_f64())) }
+        if cfg.frequency_penalty is .Some(fp) { gk.push("frequencyPenalty"); gv.push(badk_core.JsonValue.from_f64(fp.to_f64())) }
+        if cfg.top_logprobs is .Some(tl) {
+            gk.push("responseLogprobs")
+            gv.push(badk_core.JsonValue.from_bool(true))
+            gk.push("logprobs")
+            gv.push(badk_core.JsonValue.from_u64(tl.to_u64()))
+        }
+        if cfg.response_schema is .Some(rs) {
+            gk.push("responseMimeType")
+            gv.push(badk_core.JsonValue.from_str("application/json"))
+            gk.push("responseSchema")
+            gv.push(adapter.normalize_schema(rs))
+        }
+        if cfg.response_modalities is .Some(mods) {
+            let items: Vec<badk_core.JsonValue> = []
+            for md in mods { items.push(badk_core.JsonValue.from_str(md)) }
+            gk.push("responseModalities")
+            gv.push(badk_core.JsonValue.from_list(move items))
+        }
+        if thinking_config is .Some(tc) {
+            let tcj = tc.to_json_value()
+            if tcj.len() > 0 {
+                gk.push("thinkingConfig")
+                gv.push(move tcj)
+            }
+        }
+        let g_opts = GeminiRequestOptions.from_config(cfg)
+        if g_opts.media_resolution is .Some(mr) {
+            gk.push("mediaResolution")
+            gv.push(badk_core.JsonValue.from_str(mr.to_wire_str()))
+        }
+        if cfg.cached_content is .Some(cc) {
+            root_keys.push("cachedContent")
+            root_vals.push(badk_core.JsonValue.from_str(cc))
+        }
+    } else if thinking_config is .Some(tc) {
+        let tcj = tc.to_json_value()
+        if tcj.len() > 0 {
+            gk.push("thinkingConfig")
+            gv.push(move tcj)
+        }
+    }
+    if !gk.is_empty() {
+        root_keys.push("generationConfig")
+        root_vals.push(badk_core.JsonValue.from_entries(move gk, move gv))
+    }
+
+    // Tools and toolConfig
+    let all_tools: Vec<badk_core.JsonValue> = []
+    let tc_opt: Option<badk_core.JsonValue> = .None
+    if !req.tools.is_empty() {
+        let (gt, built_tc) = gemini_build_tools_json(req.tools, adapter)
+        all_tools = gt
+        tc_opt = built_tc
+        let has_fcc = match tc_opt {
+            .Some(tc) => tc.get_raw_view("function_calling_config").is_some() || tc.get_raw_view("functionCallingConfig").is_some()
+            .None => false
+        }
+        if !has_fcc {
+            if options.tool_choice is .Some(choice) {
+                let mode_str: view str = match choice {
+                    .Auto => "AUTO"
+                    .None => "NONE"
+                    .Required => "ANY"
+                    .Only { tools: names } => {
+                        if names.is_empty() {
+                            "NONE"
+                        } else {
+                            fail badk_core.AdkError.new(
+                                .Model,
+                                .InvalidInput,
+                                "model.gemini.tool_choice_unsupported",
+                                "Gemini has no confirmed mode that lets the model call only the named tools without forcing a call on every turn; declare only those tools, or use ToolChoice.Required to force a call",
+                            ).with_provider("gemini")
+                        }
+                    }
+                }
+                let fcc = badk_core.JsonValue.from_entries(["mode"], [badk_core.JsonValue.from_str(mode_str)])
+                let tck: Vec<str> = []
+                let tcv: Vec<badk_core.JsonValue> = []
+                if tc_opt is .Some(existing) {
+                    gcli_merge_object_fields(mut tck, mut tcv, existing)
+                }
+                tck.push("function_calling_config")
+                tcv.push(move fcc)
+                tc_opt = .Some(badk_core.JsonValue.from_entries(move tck, move tcv))
+            }
+        }
+    }
+    if m.rag_store is .Some(store) {
+        all_tools.push(store.to_tool_json())
+    }
+    if !all_tools.is_empty() {
+        root_keys.push("tools")
+        root_vals.push(badk_core.JsonValue.from_list(move all_tools))
+    }
+    if tc_opt is .Some(tc) {
+        root_keys.push("toolConfig")
+        root_vals.push(move tc)
+    }
+
+    badk_core.JsonValue.from_entries(move root_keys, move root_vals)
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint URL & auth header helpers
+// ---------------------------------------------------------------------------
+
+priv fn gcli_model_url(m: GeminiModel, method: view str, sse: bool) -> str {
+    let base = gcli_strip_trailing_slash(m.base_url)
+    let bare = gcli_bare_model(m.model_name)
+    let url = "${base}/models/${bare}:${method}"
+    if sse { "${url}?alt=sse" } else { url }
+}
+
+priv fn gcli_interactions_url(m: GeminiModel) -> str {
+    let base = gcli_strip_trailing_slash(m.base_url)
+    "${base}/interactions"
+}
+
+priv fn gcli_interaction_get_url(m: GeminiModel, id: view str) -> str {
+    let base = gcli_strip_trailing_slash(m.base_url)
+    "${base}/interactions/${id}"
+}
+
+priv fn gcli_cached_contents_url(m: GeminiModel) -> str {
+    let base = gcli_strip_trailing_slash(m.base_url)
+    "${base}/cachedContents"
+}
+
+priv fn gcli_upload_files_url(m: GeminiModel) -> str {
+    let base = gcli_strip_trailing_slash(m.base_url)
+    // Turn https://host/v1beta into https://host/upload/v1beta/files
+    let idx_opt: Option<u64> = try { .Some(base.find("/v1")?) } catch { NotFound { .. } => .None }
+    match idx_opt {
+        .Some(pos) => {
+            let head: view str = base[0..pos]
+            let tail: view str = base[pos..base.len()]
+            "${head}/upload${tail}/files"
+        }
+        .None => "${base}/upload/v1beta/files"
+    }
+}
+
+priv fn gcli_file_url(m: GeminiModel, name: view str) -> str {
+    let base = gcli_strip_trailing_slash(m.base_url)
+    let clean: view str = if name.starts_with("/") { name[1..name.len()] } else { name }
+    "${base}/${clean}"
+}
+
+priv fn gcli_auth_headers(m: GeminiModel, extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    if m.vertex_backend {
+        if !m.api_key.is_empty() {
+            headers.push(("authorization", "Bearer ${m.api_key}"))
+        }
+    } else {
+        headers.push(("x-goog-api-key", m.api_key.clone()))
+    }
+    for (k, v) in extra {
+        headers.push((k.clone(), v.clone()))
+    }
+    headers
+}
+
+priv fn gcli_http_error_from_resp(resp: GeminiHttpResponse, now_ms: i64) -> badk_core.AdkError {
+    let body = match (try resp.body_text()) {
+        .Ok(t) => t
+        .Err(e) => "HTTP ${resp.status}: ${e.message}"
+    }
+    let ra = resp.header("retry-after")
+    let ce: badk_gemini.ClientError = .BadResponse {
+        code: resp.status
+        description: .Some(body)
+        retry_after: ra
+    }
+    gemini_error_to_adk_at(ce, now_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Core execution over `GeminiHttpTransport` and `http.Client`
+// ---------------------------------------------------------------------------
+
+priv fn gcli_prepare_request(m: GeminiModel, mut req: badk_core.LlmRequest, stream: bool) fails { badk_core.AdkError } {
+    badk_core.retain_replayable(mut req.contents, badk_core.ProviderOrigin.new("gemini", m.model_name))
+    let options = badk_core.RequestOptions.from_request(req)?
+    if options.effort is .Some(level) {
+        let resolved = gemini_validate_effort(m.model_name, level, options.effort_policy)?
+        options.with_effort(resolved).apply_to_request(mut req)
+    }
+    m.validate_request_contract(req, stream)?
+}
+
+priv fn gcli_run_generate_content_once(
+    m: GeminiModel,
+    req: badk_core.LlmRequest,
+    stream: bool,
+) -> Vec<badk_core.LlmResponse> needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let payload = m.build_generate_content_json(req)?.encode()
+    let method_name: view str = if stream { "streamGenerateContent" } else { "generateContent" }
+    let url = gcli_model_url(m, method_name, stream)
+    let extra: Vec<(str, str)> = [("content-type", "application/json")]
+    if stream {
+        extra.push(("accept", "text/event-stream"))
+    }
+    let http_req = GeminiHttpRequest {
+        method: .Post
+        url
+        headers: gcli_auth_headers(m, extra)
+        body: std.bytes.of_str(payload)
+        timeout_ms: .Some(m.timeouts.idle_ms)
+    }
+    let resp = GeminiHttpTransport.send(http_req)?
+    let now_ms = badk_core.SystemClock {}.now_host().millis
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcli_http_error_from_resp(resp, now_ms)
+    }
+    if !stream {
+        let text = resp.body_text()?
+        let root = try { std.json.Value.parse(text)? } catch {
+            _ => fail badk_core.AdkError.new(.Model, .Internal, "model.gemini.parse", "invalid Gemini JSON response").with_provider("gemini")
+        }
+        let llm_resp = gemini_convert_generation_response(root, now_ms)?
+        return [llm_resp]
+    }
+
+    // Streaming SSE decode
+    let dec = SseFrameDecoder.new()
+    let frames = dec.feed(resp.body.view_of())?
+    for tail in dec.finish()? {
+        frames.push(tail.clone())
+    }
+    let out: Vec<badk_core.LlmResponse> = []
+    let saw_partial = false
+    let deferred_calls: Vec<badk_core.Part> = []
+    let finished = false
+    let builtin_uses = gcli_builtin_uses_new()
+    for frame in frames {
+        let data = frame.data.trim()
+        if data.is_empty() || data == "[DONE]" {
+            continue
+        }
+        let root = try { std.json.Value.parse(data)? } catch {
+            _ => fail badk_core.AdkError.new(.Model, .Internal, "model.gemini.sse", "invalid Gemini SSE chunk").with_provider("gemini")
+        }
+        gcli_builtin_uses_observe(mut builtin_uses, root)
+        let llm_resp = gemini_convert_generation_response(root, now_ms)?
+        if llm_resp.usage_metadata is .Some(u) {
+            let nu = u.clone()
+            nu.builtin_tool_uses = gcli_builtin_uses_list(builtin_uses)
+            llm_resp.usage_metadata = .Some(nu)
+        }
+        if llm_resp.finish_reason.is_some() {
+            finished = true
+        }
+        let (chunks, next_saw) = gemini_stream_chunks_from_response(move llm_resp, saw_partial, mut deferred_calls)
+        saw_partial = next_saw
+        for ch in move chunks {
+            out.push(move ch)
+        }
+    }
+    if !finished {
+        fail badk_core.AdkError.new(
+            .Model,
+            .Unavailable,
+            "model.gemini.unfinished_stream",
+            "Gemini stream ended before any chunk carried a finish reason",
+        ).with_provider("gemini")
+    }
+    out
+}
+
+priv fn gcli_send_interaction_request(
+    m: GeminiModel,
+    ix_req: IxCreateRequest,
+    stream: bool,
+) -> GeminiHttpResponse needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let req_with_stream = ix_req
+    if stream {
+        req_with_stream.stream = .Some(true)
+    }
+    let payload = req_with_stream.to_json_value().encode()
+    let extra: Vec<(str, str)> = [("content-type", "application/json")]
+    if stream {
+        extra.push(("accept", "text/event-stream"))
+    }
+    let http_req = GeminiHttpRequest {
+        method: .Post
+        url: gcli_interactions_url(m)
+        headers: gcli_auth_headers(m, extra)
+        body: std.bytes.of_str(payload)
+        timeout_ms: .Some(m.timeouts.idle_ms)
+    }
+    let resp = GeminiHttpTransport.send(http_req)?
+    let now_ms = badk_core.SystemClock {}.now_host().millis
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcli_http_error_from_resp(resp, now_ms)
+    }
+    resp
+}
+
+priv fn gcli_send_interaction_continuing(
+    m: GeminiModel,
+    req: badk_core.LlmRequest,
+    background: bool,
+    stream: bool,
+) -> GeminiHttpResponse needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let .Some(target) = m.interaction_target else {
+        fail badk_core.AdkError.new(
+            .Model,
+            .InvalidInput,
+            "model.gemini.interactions.missing_target",
+            "the Interactions transport is active but no validated target is configured",
+        ).with_provider("gemini")
+    }
+    let thinking_level: Option<GeminiThinkingLevel> = match m.request_thinking_config(req) {
+        .Some(tc) => tc.thinking_level
+        .None => .None
+    }
+    let held: Option<HeldInteraction> = match req.previous_response_id {
+        .Some(pid) => m.held_interactions.get(pid)
+        .None => .None
+    }
+    let ix_req = gemini_interaction_build_request_after(
+        req,
+        target,
+        thinking_level,
+        m.interaction_opts,
+        held,
+    )?
+    ix_req.background = .Some(background)
+    let continues = ix_req.previous_interaction_id.is_some()
+    let first_res: Result<GeminiHttpResponse, badk_core.AdkError> = try gcli_send_interaction_request(m, ix_req, stream)
+    match first_res {
+        .Ok(r) => r
+        .Err(err) => {
+            if continues && err.category == .NotFound {
+                let fallback_opts = m.interaction_opts
+                fallback_opts.stateful = false
+                let fallback_req = gemini_interaction_build_request_after(
+                    req,
+                    target,
+                    thinking_level,
+                    fallback_opts,
+                    .None,
+                )?
+                fallback_req.background = .Some(background)
+                return gcli_send_interaction_request(m, fallback_req, stream)?
+            }
+            fail err
+        }
+    }
+}
+
+priv fn gcli_poll_interaction(
+    m: GeminiModel,
+    move initial: IxInteraction,
+) -> IxInteraction needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let current = initial
+    let attempts: u32 = 0
+    while !current.status.is_terminal() && !current.status.requires_action() {
+        if attempts >= 600 {
+            fail badk_core.AdkError.new(
+                .Model,
+                .Timeout,
+                "model.gemini.interactions.poll_timeout",
+                "the Gemini interaction did not reach a terminal or requires_action state after 600 poll attempts",
+            ).with_provider("gemini")
+        }
+        attempts += 1
+        if m.interaction_opts.poll_interval_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(m.interaction_opts.poll_interval_ms.to_i64()))
+        }
+        let get_req = GeminiHttpRequest {
+            method: .Get
+            url: gcli_interaction_get_url(m, current.id)
+            headers: gcli_auth_headers(m, [])
+            body: []
+            timeout_ms: .Some(m.timeouts.idle_ms)
+        }
+        let resp = GeminiHttpTransport.send(get_req)?
+        let now_ms = badk_core.SystemClock {}.now_host().millis
+        if resp.status < 200 || resp.status >= 300 {
+            fail gcli_http_error_from_resp(resp, now_ms)
+        }
+        let root = try { std.json.Value.parse(resp.body_text()?)? } catch {
+            _ => fail badk_core.AdkError.new(.Model, .Internal, "model.gemini.interactions.parse", "invalid polled interaction JSON").with_provider("gemini")
+        }
+        current = IxInteraction.from_raw_json(root)
+    }
+    current
+}
+
+priv fn gcli_record_interaction(m: GeminiModel, req: badk_core.LlmRequest, id: Option<str>, reply: [badk_core.Part]) {
+    if m.interaction_opts.store && m.interaction_opts.stateful {
+        if id is .Some(iid) {
+            m.held_interactions.record(iid, req.contents.view_of(), reply)
+        }
+    }
+}
+
+priv fn gcli_run_interactions(
+    m: GeminiModel,
+    req: badk_core.LlmRequest,
+    stream: bool,
+) -> Vec<badk_core.LlmResponse> needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    if !stream {
+        let background = m.resolve_background()
+        let resp = gcli_send_interaction_continuing(m, req, background, false)?
+        let root = try { std.json.Value.parse(resp.body_text()?)? } catch {
+            _ => fail badk_core.AdkError.new(.Model, .Internal, "model.gemini.interactions.parse", "invalid interaction JSON").with_provider("gemini")
+        }
+        let interaction = IxInteraction.from_raw_json(root)
+        let final_ix = if background {
+            gcli_poll_interaction(m, move interaction)?
+        } else {
+            interaction
+        }
+        gemini_interaction_status_to_result(final_ix.status)?
+        let llm_resp = gemini_interaction_to_llm_response(final_ix)
+        let reply_parts: Vec<badk_core.Part> = match llm_resp.content {
+            .Some(c) => c.parts.clone()
+            .None => []
+        }
+        gcli_record_interaction(m, req, llm_resp.interaction_id, reply_parts.view_of())
+        return [llm_resp]
+    }
+
+    // Streaming Interactions SSE
+    let resp = gcli_send_interaction_continuing(m, req, false, true)?
+    let dec = SseFrameDecoder.new()
+    let frames = dec.feed(resp.body.view_of())?
+    for tail in dec.finish()? {
+        frames.push(tail.clone())
+    }
+    let acc = IxSseAccumulator.new()
+    let out: Vec<badk_core.LlmResponse> = []
+    let reply_parts: Vec<badk_core.Part> = []
+    for frame in frames {
+        let data = frame.data.trim()
+        if data.is_empty() || data == "[DONE]" {
+            continue
+        }
+        let ev = parse_ix_sse_event(data)?
+        let is_completed = false
+        let terminal_status: Option<InteractionStatus> = match ev {
+            .InteractionCompleted { interaction, .. } => {
+                is_completed = true
+                .Some(interaction.status)
+            }
+            .InteractionStatusUpdate { status, .. } => {
+                if status == .Failed || status == .BudgetExceeded {
+                    .Some(status)
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        if terminal_status is .Some(st) {
+            gemini_interaction_status_to_result(st)?
+        }
+        if gemini_interaction_sse_event_to_chunk(ev, mut acc) is .Some(res) {
+            match res {
+                .Err(e) => fail e
+                .Ok(chunk) => {
+                    if chunk.content is .Some(c) {
+                        for p in c.parts { reply_parts.push(p.clone()) }
+                    }
+                    if is_completed {
+                        gcli_record_interaction(m, req, chunk.interaction_id, reply_parts.view_of())
+                    }
+                    out.push(move chunk)
+                }
+            }
+        }
+        if is_completed {
+            return out
+        }
+    }
+    fail badk_core.AdkError.new(
+        .Model,
+        .Unavailable,
+        "model.gemini.interactions.unfinished_stream",
+        "Gemini interaction stream ended before interaction.completed",
+    ).with_provider("gemini")
+}
+
+/// Executes `req` over `GeminiHttpTransport`, returning every yielded chunk (single element for
+/// non-streaming; partial->final sequence for streaming).
+pub fn GeminiModel.generate_chunks_via_transport(
+    m: GeminiModel,
+    move req: badk_core.LlmRequest,
+    stream: bool,
+) -> Vec<badk_core.LlmResponse> needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    gcli_prepare_request(m, mut req, stream)?
+    gemini_execute_with_retry<Vec<badk_core.LlmResponse>>(m.retry_cfg, || {
+        if m.transport_kind == .Interactions {
+            try gcli_run_interactions(m, req.clone(), stream)
+        } else {
+            try gcli_run_generate_content_once(m, req.clone(), stream)
+        }
+    })?
+}
+
+/// Executes `req` over `http.Client`, returning every yielded chunk.
+pub fn GeminiModel.generate_chunks(
+    m: GeminiModel,
+    move req: badk_core.LlmRequest,
+    stream: bool,
+) -> Vec<badk_core.LlmResponse> needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    provide { GeminiHttpTransport.Live } {
+        m.generate_chunks_via_transport(move req, stream)?
+    }
+}
+
+/// Executes a non-streaming `LlmRequest` over `GeminiHttpTransport`.
+pub fn GeminiModel.generate_via_transport(
+    m: GeminiModel,
+    move req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let chunks = m.generate_chunks_via_transport(move req, false)?
+    if chunks.is_empty() {
+        fail badk_core.AdkError.model("No responses received from Gemini")
+    }
+    chunks[chunks.len() - 1].clone()
+}
+
+/// Executes a non-streaming `LlmRequest` over `http.Client`.
+pub fn GeminiModel.generate(
+    m: GeminiModel,
+    move req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    provide { GeminiHttpTransport.Live } {
+        m.generate_via_transport(move req)?
+    }
+}
+
+/// Executes a streaming `LlmRequest` over `GeminiHttpTransport`, pushing deltas to `sink` and
+/// returning the final merged `LlmResponse`.
+pub fn GeminiModel.generate_stream_via_transport(
+    m: GeminiModel,
+    move req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let chunks = m.generate_chunks_via_transport(move req, true)?
+    let all_parts: Vec<badk_core.Part> = []
+    let last_resp = badk_core.LlmResponse.empty()
+    for ch in chunks {
+        if ch.content is .Some(c) {
+            for p in c.parts {
+                match p.clone() {
+                    .Text { text } => {
+                        let _ = sink.try_send(.TextDelta { text: text.clone() })
+                        all_parts.push(.Text { text })
+                    }
+                    .Thinking { thinking, signature } => {
+                        let _ = sink.try_send(.ThinkingDelta { text: thinking.clone() })
+                        all_parts.push(.Thinking { thinking, signature })
+                    }
+                    other => all_parts.push(move other)
+                }
+            }
+        }
+        if ch.usage_metadata is .Some(u) {
+            let _ = sink.try_send(.UsageDelta { usage: u.clone() })
+        }
+        last_resp = ch.clone()
+    }
+    if !all_parts.is_empty() {
+        last_resp.content = .Some(badk_core.Content { role: .Model, parts: all_parts })
+    }
+    gemini_set_partial(mut last_resp, false)
+    last_resp.normalized_turn_complete()
+}
+
+/// Executes a streaming `LlmRequest` over `http.Client`.
+pub fn GeminiModel.generate_stream(
+    m: GeminiModel,
+    move req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    provide { GeminiHttpTransport.Live } {
+        m.generate_stream_via_transport(move req, sink)?
+    }
+}
+
+/// Executes `req` over `GeminiHttpTransport`, recording a `Receipt` into `scope`.
+pub fn GeminiModel.generate_chunks_in_scope_via_transport(
+    m: GeminiModel,
+    mut scope: badk_core.ModelCallScope,
+    move req: badk_core.LlmRequest,
+    stream: bool,
+) -> Vec<badk_core.LlmResponse> needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let digest = badk_core.Receipt.digest_request(req)
+    let draft = badk_core.ReceiptDraft.new(m.model_name, digest, scope.acting_agent.clone())
+    let chunks = m.generate_chunks_via_transport(move req, stream)?
+    for ch in chunks {
+        draft.observe(ch)
+    }
+    let now_ms = badk_core.SystemClock {}.now_host().millis
+    if draft.finish(std.sync.next_unique_id(), now_ms) is .Some(rcpt) {
+        let _ = scope.record_receipt(rcpt.with_provider("gemini"))
+    }
+    chunks
+}
+
+// ---------------------------------------------------------------------------
+// Explicit Context Cache & File API
+// ---------------------------------------------------------------------------
+
+/// Creates a Gemini cached content resource over `GeminiHttpTransport`.
+pub fn GeminiModel.create_cached_content_via_transport(
+    m: GeminiModel,
+    system_instruction: view str,
+    tools: badk_core.ToolDeclarations,
+    ttl_seconds: u32,
+) -> str needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    if !m.supports_explicit_cache() {
+        fail badk_core.AdkError.new(
+            .Model,
+            .Unsupported,
+            "model.gemini.explicit_cache_unsupported",
+            "${m.model_name} does not support explicit context caching; it caches prompts of at least 4,096 tokens implicitly",
+        ).with_provider("gemini")
+    }
+    let keys: Vec<str> = ["model", "ttl"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str("models/${gcli_bare_model(m.model_name)}")
+        badk_core.JsonValue.from_str("${ttl_seconds}s")
+    ]
+    if !system_instruction.is_empty() {
+        let sp = badk_core.JsonValue.from_entries(["text"], [badk_core.JsonValue.from_str(system_instruction)])
+        keys.push("systemInstruction")
+        vals.push(badk_core.JsonValue.from_entries(["parts"], [badk_core.JsonValue.from_list([move sp])]))
+    }
+    let adapter = if m.vertex_backend { badk_gemini.GeminiSchemaAdapter.vertex() } else { badk_gemini.GeminiSchemaAdapter.studio() }
+    if !tools.is_empty() {
+        let (gt, tc_opt) = gemini_build_tools_json(tools, adapter)
+        if !gt.is_empty() {
+            keys.push("tools")
+            vals.push(badk_core.JsonValue.from_list(move gt))
+        }
+        if tc_opt is .Some(tc) {
+            keys.push("toolConfig")
+            vals.push(move tc)
+        }
+    }
+    let payload = badk_core.JsonValue.from_entries(move keys, move vals).encode()
+    let http_req = GeminiHttpRequest {
+        method: .Post
+        url: gcli_cached_contents_url(m)
+        headers: gcli_auth_headers(m, [("content-type", "application/json")])
+        body: std.bytes.of_str(payload)
+        timeout_ms: .Some(m.timeouts.idle_ms)
+    }
+    let resp = GeminiHttpTransport.send(http_req)?
+    let now_ms = badk_core.SystemClock {}.now_host().millis
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcli_http_error_from_resp(resp, now_ms)
+    }
+    let parsed = badk_gemini.parse_cached_content(resp.body_text()?)?
+    parsed.name
+}
+
+/// Creates a Gemini cached content resource over `http.Client`.
+pub fn GeminiModel.create_cached_content(
+    m: GeminiModel,
+    system_instruction: view str,
+    tools: badk_core.ToolDeclarations,
+    ttl_seconds: u32,
+) -> str needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    provide { GeminiHttpTransport.Live } {
+        m.create_cached_content_via_transport(system_instruction, tools, ttl_seconds)?
+    }
+}
+
+/// Deletes a cached content resource by name over `GeminiHttpTransport`.
+pub fn GeminiModel.delete_cached_content_via_transport(
+    m: GeminiModel,
+    name: view str,
+) needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let url = gcli_file_url(m, name)
+    let http_req = GeminiHttpRequest {
+        method: .Delete
+        url
+        headers: gcli_auth_headers(m, [])
+        body: []
+        timeout_ms: .Some(m.timeouts.idle_ms)
+    }
+    let resp = GeminiHttpTransport.send(http_req)?
+    let now_ms = badk_core.SystemClock {}.now_host().millis
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcli_http_error_from_resp(resp, now_ms)
+    }
+}
+
+/// Deletes a cached content resource by name over `http.Client`.
+pub fn GeminiModel.delete_cached_content(
+    m: GeminiModel,
+    name: view str,
+) needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    provide { GeminiHttpTransport.Live } {
+        m.delete_cached_content_via_transport(name)?
+    }
+}
+
+/// Uploads `bytes` through the Gemini File API (2-step resumable upload) over `GeminiHttpTransport`.
+pub fn GeminiModel.upload_file_via_transport(
+    m: GeminiModel,
+    bytes: [u8],
+    mime_type: view str,
+    display_name: Option<str>,
+) -> GeminiFile needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    if !gcli_is_valid_mime(mime_type) {
+        fail badk_core.AdkError.new(
+            .Model,
+            .InvalidInput,
+            "model.gemini.invalid_mime",
+            "`${mime_type}` is not a valid MIME type",
+        ).with_provider("gemini")
+    }
+    let meta_keys: Vec<str> = []
+    let meta_vals: Vec<badk_core.JsonValue> = []
+    if display_name is .Some(dn) {
+        meta_keys.push("display_name")
+        meta_vals.push(badk_core.JsonValue.from_str(dn))
+    }
+    let meta_body = badk_core.JsonValue.from_entries(
+        ["file"],
+        [badk_core.JsonValue.from_entries(move meta_keys, move meta_vals)],
+    ).encode()
+    let len_str = std.text.show(bytes.len)
+    let start_req = GeminiHttpRequest {
+        method: .Post
+        url: gcli_upload_files_url(m)
+        headers: gcli_auth_headers(m, [
+            ("content-type", "application/json")
+            ("x-goog-upload-protocol", "resumable")
+            ("x-goog-upload-command", "start")
+            ("x-goog-upload-header-content-length", len_str.clone())
+            ("x-goog-upload-header-content-type", mime_type.to_owned())
+        ])
+        body: std.bytes.of_str(meta_body)
+        timeout_ms: .Some(m.timeouts.idle_ms)
+    }
+    let start_resp = GeminiHttpTransport.send(start_req)?
+    let now_ms = badk_core.SystemClock {}.now_host().millis
+    if start_resp.status < 200 || start_resp.status >= 300 {
+        fail gcli_http_error_from_resp(start_resp, now_ms)
+    }
+    let .Some(upload_url) = start_resp.header("x-goog-upload-url") else {
+        fail badk_core.AdkError.model("file upload failed: missing required response header: x-goog-upload-url")
+    }
+    let payload_vec: Vec<u8> = Vec.with_capacity(bytes.len)
+    payload_vec.push_bytes(bytes)
+    let upload_req = GeminiHttpRequest {
+        method: .Post
+        url: upload_url
+        headers: gcli_auth_headers(m, [
+            ("content-length", len_str)
+            ("x-goog-upload-offset", "0")
+            ("x-goog-upload-command", "upload, finalize")
+        ])
+        body: payload_vec
+        timeout_ms: .Some(m.timeouts.idle_ms)
+    }
+    let upload_resp = GeminiHttpTransport.send(upload_req)?
+    if upload_resp.status < 200 || upload_resp.status >= 300 {
+        fail gcli_http_error_from_resp(upload_resp, now_ms)
+    }
+    let root = try { std.json.Value.parse(upload_resp.body_text()?)? } catch {
+        _ => fail badk_core.AdkError.model("file upload failed: invalid JSON response")
+    }
+    GeminiFile.from_raw_json(root)?
+}
+
+/// Uploads `bytes` through the Gemini File API over `http.Client`.
+pub fn GeminiModel.upload_file(
+    m: GeminiModel,
+    bytes: [u8],
+    mime_type: view str,
+    display_name: Option<str>,
+) -> GeminiFile needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    provide { GeminiHttpTransport.Live } {
+        m.upload_file_via_transport(bytes, mime_type, display_name)?
+    }
+}
+
+/// Fetches the current metadata for an uploaded file over `GeminiHttpTransport`.
+pub fn GeminiModel.get_file_via_transport(
+    m: GeminiModel,
+    name: view str,
+) -> GeminiFile needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let get_req = GeminiHttpRequest {
+        method: .Get
+        url: gcli_file_url(m, name)
+        headers: gcli_auth_headers(m, [])
+        body: []
+        timeout_ms: .Some(m.timeouts.idle_ms)
+    }
+    let resp = GeminiHttpTransport.send(get_req)?
+    let now_ms = badk_core.SystemClock {}.now_host().millis
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcli_http_error_from_resp(resp, now_ms)
+    }
+    let root = try { std.json.Value.parse(resp.body_text()?)? } catch {
+        _ => fail badk_core.AdkError.model("file lookup failed: invalid JSON response")
+    }
+    GeminiFile.from_raw_json(root)?
+}
+
+/// Fetches the current metadata for an uploaded file over `http.Client`.
+pub fn GeminiModel.get_file(
+    m: GeminiModel,
+    name: view str,
+) -> GeminiFile needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    provide { GeminiHttpTransport.Live } {
+        m.get_file_via_transport(name)?
+    }
+}
+
+/// Polls an uploaded file every `interval_ms` until it becomes `Active`, `Failed`, or `timeout_ms` elapses.
+pub fn GeminiModel.wait_for_file_via_transport(
+    m: GeminiModel,
+    name: view str,
+    interval_ms: u64,
+    timeout_ms: u64,
+) -> GeminiFile needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let start_ms: u64 = std.sys.Clock.now() / 1_000_000
+    loop {
+        let file = m.get_file_via_transport(name)?
+        match file.state {
+            .Active => return file
+            .Failed => fail badk_core.AdkError.model("Gemini could not process file ${name}; check that it is a supported format")
+            .Processing => ()
+            .Unknown => ()
+        }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+        if now_ms >= start_ms && (now_ms - start_ms) >= timeout_ms {
+            fail badk_core.AdkError.new(
+                .Model,
+                .Timeout,
+                "model.gemini.file_processing_timeout",
+                "file ${name} was still processing after ${timeout_ms}ms",
+            ).with_provider("gemini")
+        }
+        if interval_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(interval_ms.to_i64()))
+        }
+    }
+}
+
+/// Polls an uploaded file over `http.Client`.
+pub fn GeminiModel.wait_for_file(
+    m: GeminiModel,
+    name: view str,
+    interval_ms: u64,
+    timeout_ms: u64,
+) -> GeminiFile needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    provide { GeminiHttpTransport.Live } {
+        m.wait_for_file_via_transport(name, interval_ms, timeout_ms)?
+    }
+}
+
+/// Deletes an uploaded file over `GeminiHttpTransport`.
+pub fn GeminiModel.delete_file_via_transport(
+    m: GeminiModel,
+    name: view str,
+) needs { GeminiHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let del_req = GeminiHttpRequest {
+        method: .Delete
+        url: gcli_file_url(m, name)
+        headers: gcli_auth_headers(m, [])
+        body: []
+        timeout_ms: .Some(m.timeouts.idle_ms)
+    }
+    let resp = GeminiHttpTransport.send(del_req)?
+    let now_ms = badk_core.SystemClock {}.now_host().millis
+    if resp.status < 200 || resp.status >= 300 {
+        fail gcli_http_error_from_resp(resp, now_ms)
+    }
+}
+
+/// Deletes an uploaded file over `http.Client`.
+pub fn GeminiModel.delete_file(
+    m: GeminiModel,
+    name: view str,
+) needs { http.Client, std.sys.Clock } fails { badk_core.AdkError } {
+    provide { GeminiHttpTransport.Live } {
+        m.delete_file_via_transport(name)?
+    }
+}
+
+/// Wires `GeminiModel` as a `badk_core.LlmService` layer over `http.Client`.
+pub layer GeminiModelLlm(model: GeminiModel): badk_core.LlmService needs { http.Client, std.sys.Clock } {
+    fn model_name() -> str {
+        model.name().to_owned()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        model.generate(req.clone())?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        model.generate_stream(req.clone(), sink)?
+    }
+}
+
+/// Wires `GeminiModel` as a `badk_core.CacheCapable` layer over `http.Client`.
+pub layer GeminiModelCache(model: GeminiModel): badk_core.CacheCapable needs { http.Client, std.sys.Clock } {
+    fn create_cache(system_instruction: str, tools: badk_core.ToolDeclarations, ttl_seconds: u32) -> str fails { badk_core.AdkError } {
+        model.create_cached_content(system_instruction, tools, ttl_seconds)?
+    }
+    fn delete_cache(name: str) fails { badk_core.AdkError } {
+        model.delete_cached_content(name)?
+    }
+}

@@ -1,0 +1,284 @@
+/// Telemetry initialization, lifecycle guard, OTLP pipeline builder, and shutdown flushing
+/// ported from `adk-telemetry/src/init.rs`.
+namespace badk_telemetry
+
+/// Error returned by telemetry initialization and persistence operations.
+@derive(Eq)
+pub enum TelemetryError {
+    Init(str)
+}
+
+impl std.Show for TelemetryError {
+    fn show(e: TelemetryError, mut s: str) {
+        match e {
+            .Init(msg) => {
+                s.push("telemetry init failed: ")
+                s.push(msg)
+            }
+        }
+    }
+}
+
+/// Returns the error message for when an external/application subscriber is already installed.
+pub fn subscriber_already_installed(mode: view str) -> TelemetryError {
+    .Init("a global tracing subscriber is already installed, such as the application's own tracing_subscriber; it stays in place and ${mode} is not installed. Call the adk-telemetry init function instead of installing a subscriber, or skip it")
+}
+
+/// Active telemetry mode tracked by `TelemetryGuard`.
+@derive(Copy, Eq, Hash)
+pub enum TelemetryMode {
+    Uninitialized
+    Console
+    Otlp
+    AdkExporter
+    Sqlite
+    Gcp
+    JsonLogging
+    ExternalSubscriber
+}
+
+/// Composable OTLP tracing + Prometheus metrics pipeline built by `init_with_otlp` or `build_otlp_pipeline`.
+pub struct OtlpPipeline {
+    pub service_name: str
+    pub endpoint: str
+    pub tracer: otel.Tracer
+    pub batch: otel.BatchProcessor
+    pub exporter: otel.OtlpHttpExporter
+}
+
+/// Flushes all buffered spans in `pipeline` via `http.Client` and shuts down the batch processor.
+pub fn OtlpPipeline.flush_and_shutdown(
+    mut pipeline: OtlpPipeline,
+) -> u64 needs { http.Client, std.sys.Clock } {
+    let exported: u64 = 0
+    if !pipeline.batch.is_empty() {
+        let res = try pipeline.exporter.flush_all(mut pipeline.batch)
+        if res is .Ok(stats) {
+            exported = stats.exported
+        }
+    }
+    let _ = pipeline.batch.shutdown()
+    exported
+}
+
+/// Builds an `OtlpPipeline` without claiming a `TelemetryGuard` (mirrors upstream `build_otlp_layer`).
+pub fn build_otlp_pipeline(
+    service_name: view str,
+    endpoint: view str,
+) -> OtlpPipeline needs { std.sys.Random } fails { TelemetryError } {
+    if endpoint.trim().is_empty() {
+        fail TelemetryError.Init("OTLP endpoint must not be empty")
+    }
+    let res = otel.Resource.with_service_name(service_name.to_owned())
+    let batch = otel.BatchProcessor.new(move res, otel.BatchConfig.default())
+    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig {
+        endpoint: otel.normalize_traces_endpoint(endpoint.to_owned())
+        protocol: .Json
+        compression: .None
+        headers: []
+        timeout_ms: 10_000
+        max_retries: 2
+        initial_backoff_ms: 50
+        max_backoff_ms: 500
+        max_response_bytes: 1_048_576
+    })
+    let tracer = try {
+        otel.Tracer.new(otel.TracerConfig {
+            scope: otel.Scope.new("adk-telemetry", package_version(), SCHEMA_URL)
+            sampler: otel.Sampler.always_on()
+        })?
+    } catch {
+        err => fail TelemetryError.Init("failed to build OTLP tracer: ${std.text.show(err)}")
+    }
+    OtlpPipeline {
+        service_name: service_name.to_owned()
+        endpoint: endpoint.to_owned()
+        tracer
+        batch
+        exporter
+    }
+}
+
+/// Explicit lifecycle guard replacing Rust's process-global `Once` / `OnceLock` / `TRACER_PROVIDERS`.
+/// Prevents double-installation over an application subscriber, reuses the registered
+/// `AdkSpanExporter` across repeated `init_with_adk_exporter` calls, and flushes all
+/// retained OTLP batch processors on `shutdown_telemetry`.
+pub struct TelemetryGuard {
+    priv mode: TelemetryMode
+    priv service_name: Option<str>
+    priv adk_exporter: Option<AdkSpanExporter>
+    priv adk_installations: u64
+    priv retained_batches: Vec<(otel.BatchProcessor, otel.OtlpHttpExporter)>
+    priv is_shut_down: bool
+}
+
+/// Creates a fresh uninitialized `TelemetryGuard`.
+pub fn TelemetryGuard.new() -> TelemetryGuard {
+    TelemetryGuard {
+        mode: .Uninitialized
+        service_name: .None
+        adk_exporter: .None
+        adk_installations: 0
+        retained_batches: []
+        is_shut_down: false
+    }
+}
+
+/// Creates a `TelemetryGuard` simulating an application that already installed its own global subscriber.
+pub fn TelemetryGuard.with_external_subscriber() -> TelemetryGuard {
+    TelemetryGuard {
+        mode: .ExternalSubscriber
+        service_name: .None
+        adk_exporter: .None
+        adk_installations: 0
+        retained_batches: []
+        is_shut_down: false
+    }
+}
+
+/// Returns the active telemetry mode.
+pub fn TelemetryGuard.mode(guard: TelemetryGuard) -> TelemetryMode {
+    guard.mode
+}
+
+/// Returns the number of times the ADK exporter was actually installed (at most 1).
+pub fn TelemetryGuard.adk_install_count(guard: TelemetryGuard) -> u64 {
+    guard.adk_installations
+}
+
+/// Claims `target_mode` on `guard`, rejecting installation if another subscriber/mode is active.
+pub fn TelemetryGuard.claim_mode(
+    mut guard: TelemetryGuard,
+    target_mode: TelemetryMode,
+    label: view str,
+) -> () fails { TelemetryError } {
+    if guard.mode == .ExternalSubscriber {
+        fail subscriber_already_installed(label)
+    }
+    if guard.mode != .Uninitialized && guard.mode != target_mode {
+        fail subscriber_already_installed(label)
+    }
+    guard.mode = target_mode
+}
+
+/// Retains an `(otel.BatchProcessor, otel.OtlpHttpExporter)` pair so `shutdown_telemetry` flushes it.
+pub fn TelemetryGuard.retain_otlp(
+    mut guard: TelemetryGuard,
+    move batch: otel.BatchProcessor,
+    move exporter: otel.OtlpHttpExporter,
+) {
+    guard.retained_batches.push((move batch, move exporter))
+}
+
+/// Releases any retained `AdkSpanExporter` handle held by this guard.
+pub fn TelemetryGuard.close(move guard: TelemetryGuard) {
+    let TelemetryGuard { adk_exporter, .. } = move guard
+    match move adk_exporter {
+        .Some(exp) => exp.close()
+        .None => ()
+    }
+}
+
+/// Initializes basic console telemetry on `guard`.
+pub fn init_telemetry(
+    mut guard: TelemetryGuard,
+    service_name: view str,
+) -> () fails { TelemetryError } {
+    guard.claim_mode(.Console, "console telemetry")?
+    guard.service_name = .Some(service_name.to_owned())
+}
+
+/// Initializes telemetry with OpenTelemetry OTLP export on `guard`.
+pub fn init_with_otlp(
+    mut guard: TelemetryGuard,
+    service_name: view str,
+    endpoint: view str,
+) -> OtlpPipeline needs { std.sys.Random } fails { TelemetryError } {
+    guard.claim_mode(.Otlp, "the OpenTelemetry layer")?
+    guard.service_name = .Some(service_name.to_owned())
+    build_otlp_pipeline(service_name, endpoint)?
+}
+
+/// Initializes telemetry with the in-process `AdkSpanExporter`.
+/// Repeated calls reuse the already-registered exporter; calling after a different mode or
+/// an external application subscriber returns an error instead of a disconnected exporter.
+pub fn init_with_adk_exporter(
+    mut guard: TelemetryGuard,
+    service_name: view str,
+) -> AdkSpanExporter fails { TelemetryError } {
+    if guard.mode == .AdkExporter {
+        if guard.adk_exporter is .Some(existing) {
+            return existing.share()
+        }
+    }
+    if guard.mode != .Uninitialized {
+        fail TelemetryError.Init("global telemetry was already initialized without the ADK in-process exporter, by another telemetry mode or the application's own tracing subscriber; initialize the ADK exporter first to record spans for the debug API")
+    }
+    let exp = AdkSpanExporter.new()
+    let handle = exp.share()
+    guard.mode = .AdkExporter
+    guard.service_name = .Some(service_name.to_owned())
+    let prev = std.mem.replace(mut guard.adk_exporter, .Some(move exp))
+    match move prev {
+        .Some(old) => old.close()
+        .None => ()
+    }
+    guard.adk_installations += 1
+    handle
+}
+
+/// Initializes telemetry with direct SQLite span export (`SqliteSpanExporter`).
+pub fn init_with_sqlite(
+    mut guard: TelemetryGuard,
+    service_name: view str,
+    db_path: view str,
+) -> SqliteSpanExporter needs { std.sys.Fs } fails { TelemetryError } {
+    let exporter = SqliteSpanExporter.new(db_path)?
+    let claim_res = try guard.claim_mode(.Sqlite, "the SQLite span exporter")
+    if claim_res is .Err(e) {
+        exporter.close()
+        fail e
+    }
+    guard.service_name = .Some(service_name.to_owned())
+    exporter
+}
+
+/// Flushes and shuts down every retained OTLP batch processor on `guard`.
+/// Idempotent: subsequent calls return `0`.
+pub fn shutdown_telemetry(
+    mut guard: TelemetryGuard,
+) -> u64 needs { http.Client, std.sys.Clock } {
+    if guard.is_shut_down && guard.retained_batches.is_empty() {
+        return 0
+    }
+    let total_exported: u64 = 0
+    let pairs = std.mem.take(mut guard.retained_batches)
+    for pair in move pairs {
+        let (batch, exporter) = move pair
+        if !batch.is_empty() {
+            let res = try exporter.flush_all(mut batch)
+            if res is .Ok(stats) {
+                total_exported += stats.exported
+            }
+        }
+        let _ = batch.shutdown()
+    }
+    guard.is_shut_down = true
+    total_exported
+}
+
+/// Builds a `log.otlp.Config` matching `TelemetryConfig` for structured OTLP log export.
+pub fn create_log_otlp_config(config: TelemetryConfig) -> log.otlp.Config {
+    log.otlp.Config {
+        endpoint: config.otlp_endpoint.clone()
+        service_name: config.service_name.clone()
+        headers: []
+        gzip: false
+        min_level: .Info
+        max_queue: 4096u64
+        batch_size: 256u64
+        flush_ms: 1000u64
+        shutdown_ms: 2000u64
+        max_retries: 2u64
+    }
+}

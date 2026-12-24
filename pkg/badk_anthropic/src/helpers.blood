@@ -1,0 +1,611 @@
+/// Core helpers: base URL validation, exponential backoff, beta headers, JsonSchema,
+/// observability stubs, tool search regex matching, raw tool constructors, and pricing.
+namespace badk_anthropic
+
+// ─── Base URL Validation (`base_url.rs`) ─────────────────────────────────────
+
+/// How a client treats plain `http://` to a non-loopback host.
+@derive(Eq)
+pub enum InsecureHttp {
+    Rejected { opt_in: Option<str> }
+    Acknowledged
+}
+
+/// Validates that a base URL will not leak the Anthropic API key over cleartext HTTP.
+///
+/// Accepts `https://` unconditionally, `http://` on loopback (`localhost`, `127.0.0.0/8`, `[::1]`),
+/// or `http://` when `insecure_http` is `InsecureHttp.Acknowledged`.
+pub fn validate_base_url(base_url: view str, insecure_http: InsecureHttp) fails { AnthropicError } {
+    let parsed = try { std.url.parse(base_url.to_owned())? } catch {
+        e => fail AnthropicError.validation(
+            "base URL '${base_url}' is not a valid absolute URL (${std.text.show(e)}). Provide a full URL such as https://api.anthropic.com.",
+            .Some("base_url"),
+        )
+    }
+    if parsed.scheme == "https" {
+        return
+    }
+    let is_http = parsed.scheme == "http"
+    if is_http && is_loopback_host(parsed.host) {
+        return
+    }
+    let opt_in_msg: str = match insecure_http {
+        .Acknowledged => {
+            if is_http {
+                return
+            }
+            ""
+        }
+        .Rejected { opt_in } => {
+            if is_http {
+                match opt_in {
+                    .Some(hint) => " For a trusted internal gateway that is reachable only over plain HTTP, ${hint}."
+                    .None => ""
+                }
+            } else {
+                ""
+            }
+        }
+    }
+    fail AnthropicError.validation(
+        "base URL '${base_url}' uses scheme '${parsed.scheme}', which would send the Anthropic API key over an unencrypted connection. Use https://, or http:// with a loopback host (localhost, 127.0.0.1, [::1]) for local development.${opt_in_msg}",
+        .Some("base_url"),
+    )
+}
+
+/// Returns true when `host` is `localhost`, an IPv4 `127.x.x.x` address, or IPv6 `[::1]`.
+pub fn is_loopback_host(host: view str) -> bool {
+    let h = host.trim()
+    if h.is_empty() {
+        return false
+    }
+    let lower = to_ascii_lower(h)
+    if lower == "localhost" || lower == "[::1]" || lower == "::1" || lower == "[0:0:0:0:0:0:0:1]" {
+        return true
+    }
+    if lower.starts_with("127.") {
+        // Verify 4 decimal octets 0..=255
+        let parts = lower.split(".")
+        if parts.len() == 4 {
+            let valid = true
+            for p in parts {
+                let n_opt: Option<u64> = try { .Some(std.num.parse_u64(p)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                match n_opt {
+                    .Some(n) => if n > 255 { valid = false }
+                    .None => { valid = false }
+                }
+            }
+            return valid
+        }
+    }
+    false
+}
+
+priv fn to_ascii_lower(s: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { b.push_byte(c + 32) } else { b.push_byte(c) }
+        i += 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.to_owned() }
+}
+
+// ─── Exponential Backoff (`backoff.rs`) ──────────────────────────────────────
+
+/// Headroom-integral exponential backoff calculator matching upstream `ExponentialBackoff`.
+@derive(Copy, Eq)
+pub struct ExponentialBackoff {
+    pub throughput_ops_sec: f64
+    pub reserve_capacity: f64
+    pub start_ns: u64
+    priv rng_state: u64
+}
+
+/// Constructs a new `ExponentialBackoff` anchored at `std.sys.Clock.now()`.
+pub fn ExponentialBackoff.new(throughput_ops_sec: f64, reserve_capacity: f64) -> ExponentialBackoff needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    ExponentialBackoff {
+        throughput_ops_sec
+        reserve_capacity
+        start_ns: now
+        rng_state: now ^ 0x9E37_79B9_7F4A_7C15
+    }
+}
+
+/// Constructs an `ExponentialBackoff` with an explicit start timestamp and RNG seed (for deterministic tests).
+pub fn ExponentialBackoff.with_start_and_seed(
+    throughput_ops_sec: f64,
+    reserve_capacity: f64,
+    start_ns: u64,
+    seed: u64,
+) -> ExponentialBackoff {
+    ExponentialBackoff {
+        throughput_ops_sec
+        reserve_capacity
+        start_ns
+        rng_state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }
+    }
+}
+
+@overflow(wrap)
+priv fn splitmix64_next(mut x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Computes the next jittered backoff delay in microseconds using `now_ns`.
+@overflow(wrap)
+pub fn ExponentialBackoff.next_micros_at(mut b: ExponentialBackoff, now_ns: u64) -> u64 {
+    let elapsed_ns: u64 = if now_ns >= b.start_ns { now_ns - b.start_ns } else { 0 }
+    let elapsed_us: f64 = (elapsed_ns / 1_000).to_f64()
+    let denom: f64 = if b.reserve_capacity <= 0.0 { 1.0 } else { b.reserve_capacity }
+    let recovery_us: f64 = elapsed_us * b.throughput_ops_sec / denom
+    b.rng_state = splitmix64_next(mut b.rng_state ^ now_ns)
+    let mantissa: u64 = b.rng_state & 0x001F_FFFF_FFFF_FFFF
+    let ratio: f64 = mantissa.to_f64() / 9_007_199_254_740_992.0
+    let scaled: f64 = recovery_us * ratio
+    if scaled <= 0.0 { 0 } else { scaled.to_u64() }
+}
+
+/// Computes the next backoff delay as a `std.time.Duration` using `std.sys.Clock.now()`.
+pub fn ExponentialBackoff.next_duration(mut b: ExponentialBackoff) -> std.time.Duration needs { std.sys.Clock } {
+    let us = b.next_micros_at(std.sys.Clock.now())
+    std.time.nanos(std.u64.saturating_mul(us, 1_000))
+}
+
+// ─── Beta Header Utilities (`beta_headers`) ──────────────────────────────────
+
+/// Structured outputs beta header flag.
+pub const BETA_STRUCTURED_OUTPUTS: str = "structured-outputs-2025-11-13"
+/// Context management / edits beta header flag.
+pub const BETA_CONTEXT_MANAGEMENT: str = "context-management-2025-06-27"
+/// Fast mode beta header flag.
+pub const BETA_FAST_MODE: str = "fast-mode-2026-02-01"
+/// Server-side fallback beta header flag.
+pub const BETA_SERVER_FALLBACK: str = "server-side-fallback-2026-07-01"
+/// Files API beta header flag.
+pub const BETA_FILES_API: str = "files-api-2025-04-14"
+/// Skills API beta header flag.
+pub const BETA_SKILLS_API: str = "skills-2025-10-02"
+/// Managed Agents beta header flag.
+pub const BETA_MANAGED_AGENTS: str = "managed-agents-2026-04-01"
+/// Agent Memory beta header flag (mutually exclusive with managed-agents on memory store calls).
+pub const BETA_AGENT_MEMORY: str = "agent-memory-2026-07-22"
+
+/// Merges comma-separated `anthropic-beta` header values without duplicates while preserving order.
+pub fn merge_beta_headers(existing: Option<str>, required: Vec<str>) -> Option<str> {
+    let items: Vec<str> = []
+    if existing is .Some(raw) {
+        for part in raw.split(",") {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() && !items.contains(trimmed) {
+                items.push(trimmed)
+            }
+        }
+    }
+    for req in required {
+        let trimmed = req.trim()
+        if !trimmed.is_empty() && !items.contains(trimmed) {
+            items.push(trimmed)
+        }
+    }
+    if items.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(items, ","))
+    }
+}
+
+// ─── JsonSchema Trait (`json_schema.rs`) ─────────────────────────────────────
+
+/// Trait returning a JSON Schema definition for a Blood type (port of `adk_anthropic::JsonSchema`).
+pub trait AnthropicJsonSchema {
+    fn json_schema() -> badk_core.JsonValue
+}
+
+impl AnthropicJsonSchema for bool {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("boolean")])
+    }
+}
+
+impl AnthropicJsonSchema for i8 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("integer")])
+    }
+}
+
+impl AnthropicJsonSchema for i16 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("integer")])
+    }
+}
+
+impl AnthropicJsonSchema for i32 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("integer")])
+    }
+}
+
+impl AnthropicJsonSchema for i64 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("integer")])
+    }
+}
+
+impl AnthropicJsonSchema for u8 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("integer")])
+    }
+}
+
+impl AnthropicJsonSchema for u16 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("integer")])
+    }
+}
+
+impl AnthropicJsonSchema for u32 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("integer")])
+    }
+}
+
+impl AnthropicJsonSchema for u64 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("integer")])
+    }
+}
+
+impl AnthropicJsonSchema for f32 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("number")])
+    }
+}
+
+impl AnthropicJsonSchema for f64 {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("number")])
+    }
+}
+
+impl AnthropicJsonSchema for str {
+    fn json_schema() -> badk_core.JsonValue {
+        badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("string")])
+    }
+}
+
+/// Builds a nullable JSON Schema for an optional inner schema.
+pub fn nullable_json_schema(inner: badk_core.JsonValue) -> badk_core.JsonValue {
+    badk_core.JsonValue.from_raw(j_obj_set(inner.inner, "nullable", j_bool(true)))
+}
+
+/// Builds an array JSON Schema wrapping an item schema.
+pub fn array_json_schema(item: badk_core.JsonValue) -> badk_core.JsonValue {
+    badk_core.JsonValue.from_raw(j_obj(["type", "items"], [j_str("array"), item.inner.clone()]))
+}
+
+// ─── No-op Observability Stubs (`observability.rs`) ──────────────────────────
+
+/// No-op counter placeholder matching upstream `observability::NoOpCounter`.
+@derive(Copy, Eq)
+pub struct NoOpCounter {}
+
+/// Increments the no-op counter by 1.
+pub fn NoOpCounter.click(_c: NoOpCounter) {}
+
+/// Increments the no-op counter by `n`.
+pub fn NoOpCounter.count(_c: NoOpCounter, _n: u64) {}
+
+/// No-op moments recorder placeholder matching upstream `observability::NoOpMoments`.
+@derive(Copy, Eq)
+pub struct NoOpMoments {}
+
+/// Records a sample into the no-op moments collector.
+pub fn NoOpMoments.add(_m: NoOpMoments, _v: f64) {}
+
+// ─── Unmodeled Tool Version Constructors (`tools.rs`) ────────────────────────
+
+/// The `web_search_20260318` server tool, named `web_search`.
+pub fn tool_web_search_20260318() -> badk_core.JsonValue {
+    badk_core.JsonValue.from_raw(j_obj(["type", "name"], [j_str("web_search_20260318"), j_str("web_search")]))
+}
+
+/// The `web_fetch_20260318` server tool, named `web_fetch`.
+pub fn tool_web_fetch_20260318() -> badk_core.JsonValue {
+    badk_core.JsonValue.from_raw(j_obj(["type", "name"], [j_str("web_fetch_20260318"), j_str("web_fetch")]))
+}
+
+/// The `wait_20261101` tool, named `wait`, for async tool calls.
+pub fn tool_wait_20261101() -> badk_core.JsonValue {
+    badk_core.JsonValue.from_raw(j_obj(["type", "name"], [j_str("wait_20261101"), j_str("wait")]))
+}
+
+/// The `code_execution_20260521` server tool, named `code_execution`.
+pub fn tool_code_execution_20260521() -> badk_core.JsonValue {
+    badk_core.JsonValue.from_raw(j_obj(["type", "name"], [j_str("code_execution_20260521"), j_str("code_execution")]))
+}
+
+/// The `memory_20250818` client tool, named `memory`.
+pub fn tool_memory_20250818() -> badk_core.JsonValue {
+    badk_core.JsonValue.from_raw(j_obj(["type", "name"], [j_str("memory_20250818"), j_str("memory")]))
+}
+
+// ─── Regex Tool Search (`tool_search.rs`) ────────────────────────────────────
+
+/// Provider-level regex configuration for dynamic tool discovery.
+@derive(Eq)
+pub struct ToolSearchConfig {
+    pub pattern: str
+}
+
+/// Constructs a new `ToolSearchConfig` with the given regex pattern.
+pub fn ToolSearchConfig.new(pattern: view str) -> ToolSearchConfig {
+    ToolSearchConfig { pattern: pattern.to_owned() }
+}
+
+/// Checks whether `tool_name` matches the configured regex pattern.
+///
+/// Supports `^`, `$`, `.`, `*`, `+`, `?`, `|`, `(...)`, `[abc]`, `[a-z]`, `[^...]`,
+/// `\d`, `\w`, `\s`, and escaped literals. Fails with `AnthropicError.Validation` on syntax errors.
+pub fn ToolSearchConfig.matches(config: ToolSearchConfig, tool_name: view str) -> bool fails { AnthropicError } {
+    regex_is_match(config.pattern, tool_name)?
+}
+
+priv enum RxAtom {
+    Any
+    Lit { ch: u8 }
+    Class { negated: bool, chars: Vec<u8>, ranges: Vec<(u8, u8)> }
+    Digit
+    Word
+    Space
+    Group { alts: Vec<Vec<RxTok>> }
+    AnchorStart
+    AnchorEnd
+}
+
+priv struct RxTok {
+    priv atom: RxAtom
+    priv min: u64
+    priv max: Option<u64>
+}
+
+priv fn rx_parse_alt(pat: view str, mut pos: u64, in_group: bool) -> Vec<Vec<RxTok>> fails { AnthropicError } {
+    let alts: Vec<Vec<RxTok>> = []
+    let cur: Vec<RxTok> = []
+    loop {
+        if pos >= pat.len() {
+            if in_group {
+                fail AnthropicError.validation("unclosed '(' in regex pattern", .Some("pattern"))
+            }
+            alts.push(cur)
+            return alts
+        }
+        let b = pat.byte(pos)
+        if b == 41 {
+            // ')'
+            if !in_group {
+                fail AnthropicError.validation("unmatched ')' in regex pattern", .Some("pattern"))
+            }
+            pos += 1
+            alts.push(cur)
+            return alts
+        }
+        if b == 124 {
+            // '|'
+            pos += 1
+            alts.push(cur)
+            cur = []
+            continue
+        }
+        let atom: RxAtom = if b == 94 {
+            pos += 1
+            .AnchorStart
+        } else if b == 36 {
+            pos += 1
+            .AnchorEnd
+        } else if b == 46 {
+            pos += 1
+            .Any
+        } else if b == 40 {
+            // '('
+            pos += 1
+            let sub = rx_parse_alt(pat, mut pos, true)?
+            .Group { alts: sub }
+        } else if b == 91 {
+            // '['
+            pos += 1
+            rx_parse_class(pat, mut pos)?
+        } else if b == 92 {
+            // '\'
+            pos += 1
+            if pos >= pat.len() {
+                fail AnthropicError.validation("trailing backslash in regex pattern", .Some("pattern"))
+            }
+            let esc = pat.byte(pos)
+            pos += 1
+            match esc {
+                100 => .Digit
+                119 => .Word
+                115 => .Space
+                _ => .Lit { ch: esc }
+            }
+        } else if b == 42 || b == 43 || b == 63 {
+            fail AnthropicError.validation("unexpected quantifier in regex pattern", .Some("pattern"))
+        } else {
+            pos += 1
+            .Lit { ch: b }
+        }
+        let min_q: u64 = 1
+        let max_q: Option<u64> = .Some(1)
+        if pos < pat.len() {
+            let qb = pat.byte(pos)
+            if qb == 42 {
+                min_q = 0
+                max_q = .None
+                pos += 1
+            } else if qb == 43 {
+                min_q = 1
+                max_q = .None
+                pos += 1
+            } else if qb == 63 {
+                min_q = 0
+                max_q = .Some(1)
+                pos += 1
+            }
+        }
+        cur.push(RxTok { atom, min: min_q, max: max_q })
+    }
+}
+
+priv fn rx_parse_class(pat: view str, mut pos: u64) -> RxAtom fails { AnthropicError } {
+    let negated = false
+    if pos < pat.len() && pat.byte(pos) == 94 {
+        negated = true
+        pos += 1
+    }
+    let chars: Vec<u8> = []
+    let ranges: Vec<(u8, u8)> = []
+    let closed = false
+    while pos < pat.len() {
+        let b = pat.byte(pos)
+        if b == 93 {
+            pos += 1
+            closed = true
+            break
+        }
+        let ch = if b == 92 && pos + 1 < pat.len() {
+            pos += 2
+            pat.byte(pos - 1)
+        } else {
+            pos += 1
+            b
+        }
+        if pos + 1 < pat.len() && pat.byte(pos) == 45 && pat.byte(pos + 1) != 93 {
+            pos += 1
+            let hi = pat.byte(pos)
+            pos += 1
+            ranges.push((ch, hi))
+        } else {
+            chars.push(ch)
+        }
+    }
+    if !closed {
+        fail AnthropicError.validation("unclosed '[' character class in regex pattern", .Some("pattern"))
+    }
+    .Class { negated, chars, ranges }
+}
+
+priv fn rx_byte_matches(atom: RxAtom, ch: u8) -> bool {
+    match atom {
+        .Any => ch != 10
+        .Lit { ch: c } => ch == c
+        .Digit => ch >= 48 && ch <= 57
+        .Word => (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+        .Space => ch == 32 || ch == 9 || ch == 10 || ch == 13
+        .Class { negated, chars, ranges } => {
+            let in_chars = for c in chars {
+                if c == ch { break true }
+            } else {
+                false
+            }
+            let hit = if in_chars {
+                true
+            } else {
+                for (lo, hi) in ranges {
+                    if ch >= lo && ch <= hi { break true }
+                } else {
+                    false
+                }
+            }
+            if negated { !hit } else { hit }
+        }
+        _ => false
+    }
+}
+
+priv fn rx_match_seq(seq: Vec<RxTok>, idx: u64, text: view str, pos: u64) -> Option<u64> {
+    if idx >= seq.len() {
+        return .Some(pos)
+    }
+    let tok = seq[idx]
+    match tok.atom {
+        .AnchorStart => if pos == 0 { rx_match_seq(seq, idx + 1, text, pos) } else { .None }
+        .AnchorEnd => if pos == text.len() { rx_match_seq(seq, idx + 1, text, pos) } else { .None }
+        .Group { alts } => {
+            // Greedy match 0..=max repetitions of the group
+            let positions: Vec<u64> = [pos]
+            let count: u64 = 0
+            loop {
+                if tok.max is .Some(mx) {
+                    if count >= mx { break }
+                }
+                let cur_p = positions[positions.len() - 1]
+                let next_p: Option<u64> = .None
+                for alt in alts {
+                    if rx_match_seq(alt, 0, text, cur_p) is .Some(np) {
+                        next_p = .Some(np)
+                        break
+                    }
+                }
+                match next_p {
+                    .Some(np) => {
+                        if np == cur_p && count >= tok.min { break }
+                        positions.push(np)
+                        count += 1
+                    }
+                    .None => break
+                }
+            }
+            let k: u64 = positions.len()
+            while k > 0 {
+                k -= 1
+                if k >= tok.min {
+                    if rx_match_seq(seq, idx + 1, text, positions[k]) is .Some(end_p) {
+                        return .Some(end_p)
+                    }
+                }
+            }
+            .None
+        }
+        _ => {
+            let max_step: u64 = 0
+            loop {
+                if tok.max is .Some(mx) {
+                    if max_step >= mx { break }
+                }
+                if pos + max_step >= text.len() { break }
+                if !rx_byte_matches(tok.atom, text.byte(pos + max_step)) { break }
+                max_step += 1
+            }
+            let take: u64 = max_step
+            loop {
+                if take < tok.min { return .None }
+                if rx_match_seq(seq, idx + 1, text, pos + take) is .Some(end_p) {
+                    return .Some(end_p)
+                }
+                if take == 0 { return .None }
+                take -= 1
+            }
+        }
+    }
+}
+
+priv fn regex_is_match(pattern: view str, text: view str) -> bool fails { AnthropicError } {
+    let pos: u64 = 0
+    let alts = rx_parse_alt(pattern, mut pos, false)?
+    let start: u64 = 0
+    while start <= text.len() {
+        for alt in alts {
+            if rx_match_seq(alt, 0, text, start).is_some() {
+                return true
+            }
+        }
+        start += 1
+    }
+    false
+}

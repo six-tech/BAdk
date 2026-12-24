@@ -1,0 +1,336 @@
+/// Production-hardened UTF-8-safe SSE byte-stream framing (port of `adk-anthropic::sse`).
+///
+/// Handles split multi-byte UTF-8 sequences across arbitrary network chunks, rejects invalid
+/// UTF-8 and truncated trailing UTF-8 characters once, enforces per-event and unread buffer
+/// byte limits (default 8 MiB), strips comment-only keepalives, normalizes spaceless
+/// `event:name` headers, and joins multi-line `data:` payloads.
+namespace badk_anthropic
+
+/// Default maximum SSE event size in bytes (8 MiB).
+pub const DEFAULT_MAX_EVENT_BYTES: u64 = 8 * 1024 * 1024
+/// Default SSE idle chunk timeout in milliseconds (10 minutes).
+pub const DEFAULT_SSE_IDLE_TIMEOUT_MS: u64 = 600_000
+
+priv const RAISE_LIMIT_HINT: str = "Raise the limit with `Anthropic.with_max_stream_event_bytes` if the event is expected."
+
+/// Bounds applied while reading an SSE stream.
+@derive(Copy, Eq)
+pub struct SseLimits {
+    pub idle_timeout_ms: u64
+    pub event_bytes: u64
+}
+
+/// Constructs `SseLimits` using default 10-minute idle timeout when `idle_timeout_ms` is `.None`.
+pub fn SseLimits.new(idle_timeout_ms: Option<u64>, event_bytes: u64) -> SseLimits {
+    SseLimits {
+        idle_timeout_ms: idle_timeout_ms ?? DEFAULT_SSE_IDLE_TIMEOUT_MS
+        event_bytes
+    }
+}
+
+/// Default `SseLimits` (10-minute idle timeout, 8 MiB max event size).
+pub fn SseLimits.default() -> SseLimits {
+    SseLimits {
+        idle_timeout_ms: DEFAULT_SSE_IDLE_TIMEOUT_MS
+        event_bytes: DEFAULT_MAX_EVENT_BYTES
+    }
+}
+
+/// One framed SSE event after comment stripping and `event:` / `data:` extraction.
+@derive(Eq)
+pub struct RawSseFrame {
+    /// Normalized event header line, e.g. `"event: content_block_delta"` or `"event: ping"`.
+    pub event_type: str
+    /// Joined `data:` payload lines.
+    pub event_data: str
+}
+
+/// Incremental linear-time SSE event buffer matching upstream `sse::EventBuffer`.
+pub struct SseEventBuffer {
+    priv text: str
+    priv start: u64
+    priv searched: u64
+}
+
+/// Constructs an empty `SseEventBuffer`.
+pub fn SseEventBuffer.new() -> SseEventBuffer {
+    SseEventBuffer {
+        text: ""
+        start: 0
+        searched: 0
+    }
+}
+
+/// Returns unread byte count held in the buffer.
+pub fn SseEventBuffer.unread(b: SseEventBuffer) -> u64 {
+    b.text.len() - b.start
+}
+
+/// Appends validated UTF-8 text into the buffer, compacting consumed prefix in amortized O(1).
+pub fn SseEventBuffer.push_str(mut b: SseEventBuffer, chunk: view str) {
+    if b.start > b.unread() {
+        let rest: view str = b.text[b.start..b.text.len()]
+        b.text = rest.to_owned()
+        b.searched -= b.start
+        b.start = 0
+    }
+    b.text.push(chunk)
+}
+
+/// Extracts the next complete event (delimited by `\n\n`, normalizing `\r\n\r\n` as needed).
+pub fn SseEventBuffer.next_event(mut b: SseEventBuffer) -> Option<str> {
+    let tail: view str = b.text[b.searched..b.text.len()]
+    let found: Option<u64> = try { .Some(tail.find("\n\n")?) } catch { NotFound { .. } => .None }
+    match found {
+        .Some(offset) => {
+            let end = b.searched + offset
+            let ev: view str = b.text[b.start..end]
+            let out = ev.to_owned()
+            b.start = end + 2
+            b.searched = b.start
+            .Some(out)
+        }
+        .None => {
+            let half: u64 = if b.unread() > 0 && b.text.ends_with("\n") { 1 } else { 0 }
+            b.searched = b.text.len() - half
+            .None
+        }
+    }
+}
+
+/// Classification of a UTF-8 byte sequence prefix for streaming validation.
+@derive(Copy, Eq)
+priv enum Utf8Scan {
+    AllValid
+    IncompleteAt { valid_up_to: u64 }
+    InvalidAt { valid_up_to: u64 }
+}
+
+/// Scans `bytes` strictly per RFC 3629 UTF-8 rules, distinguishing an incomplete trailing
+/// multi-byte character from an invalid byte sequence.
+priv fn scan_utf8_stream(bytes: [u8]) -> Utf8Scan {
+    let i: u64 = 0
+    let n = bytes.len
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80 {
+            i += 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= n { return .IncompleteAt { valid_up_to: i } }
+            let b1 = bytes[i + 1]
+            if (b1 & 0xC0) != 0x80 { return .InvalidAt { valid_up_to: i } }
+            i += 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 1 >= n { return .IncompleteAt { valid_up_to: i } }
+            let b1 = bytes[i + 1]
+            if (b1 & 0xC0) != 0x80 { return .InvalidAt { valid_up_to: i } }
+            if b0 == 0xE0 && b1 < 0xA0 { return .InvalidAt { valid_up_to: i } }
+            if b0 == 0xED && b1 >= 0xA0 { return .InvalidAt { valid_up_to: i } }
+            if i + 2 >= n { return .IncompleteAt { valid_up_to: i } }
+            let b2 = bytes[i + 2]
+            if (b2 & 0xC0) != 0x80 { return .InvalidAt { valid_up_to: i } }
+            i += 3
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if i + 1 >= n { return .IncompleteAt { valid_up_to: i } }
+            let b1 = bytes[i + 1]
+            if (b1 & 0xC0) != 0x80 { return .InvalidAt { valid_up_to: i } }
+            if b0 == 0xF0 && b1 < 0x90 { return .InvalidAt { valid_up_to: i } }
+            if b0 == 0xF4 && b1 >= 0x90 { return .InvalidAt { valid_up_to: i } }
+            if i + 2 >= n { return .IncompleteAt { valid_up_to: i } }
+            let b2 = bytes[i + 2]
+            if (b2 & 0xC0) != 0x80 { return .InvalidAt { valid_up_to: i } }
+            if i + 3 >= n { return .IncompleteAt { valid_up_to: i } }
+            let b3 = bytes[i + 3]
+            if (b3 & 0xC0) != 0x80 { return .InvalidAt { valid_up_to: i } }
+            i += 4
+        } else {
+            return .InvalidAt { valid_up_to: i }
+        }
+    }
+    .AllValid
+}
+
+/// Parses one raw SSE event block into a `RawSseFrame`, or `.None` for comment-only keepalives.
+pub fn parse_raw_sse_block(event_text: view str, max_bytes: u64) -> Option<Result<RawSseFrame, AnthropicError>> {
+    if event_text.len() > max_bytes {
+        return .Some(.Err(AnthropicError.streaming(
+            "SSE event size ${event_text.len()} exceeds maximum limit of ${max_bytes} bytes. ${RAISE_LIMIT_HINT}",
+        )))
+    }
+    let all_lines = event_text.lines()
+    let lines: Vec<str> = []
+    let had_comment = false
+    for ln in all_lines {
+        let clean = if ln.ends_with("\r") {
+            let t: view str = ln[0..(ln.len() - 1)]
+            t.to_owned()
+        } else {
+            ln.clone()
+        }
+        if clean.starts_with(":") {
+            had_comment = true
+        } else {
+            lines.push(clean)
+        }
+    }
+    let all_blank = for ln in lines {
+        if !ln.trim().is_empty() {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_blank {
+        if had_comment {
+            return .None
+        }
+        return .Some(.Ok(RawSseFrame { event_type: "event: ping", event_data: "{}" }))
+    }
+    if lines.len() < 2 {
+        return .Some(.Err(AnthropicError.serialization("Malformed SSE event: missing newline separator in event")))
+    }
+    let raw_ev_type = lines[0].clone()
+    let data_lines: Vec<str> = []
+    let i: u64 = 1
+    while i < lines.len() {
+        let ln = lines[i]
+        if ln.starts_with("data:") {
+            let tail: view str = ln[5..ln.len()]
+            data_lines.push(tail.trim())
+        }
+        i += 1
+    }
+    if data_lines.is_empty() {
+        return .Some(.Err(AnthropicError.serialization("Malformed SSE event: missing data lines")))
+    }
+    let event_data = std.text.join(data_lines, "\n")
+    let norm_type: str = if raw_ev_type.starts_with("event:") {
+        let rest: view str = raw_ev_type[6..raw_ev_type.len()]
+        if !rest.starts_with(" ") {
+            "event: ${rest}"
+        } else {
+            raw_ev_type
+        }
+    } else {
+        raw_ev_type
+    }
+    .Some(.Ok(RawSseFrame { event_type: norm_type, event_data }))
+}
+
+/// Incremental UTF-8-safe SSE byte-chunk decoder with bounded buffer and terminal error semantics.
+pub struct SseFrameDecoder {
+    priv limits: SseLimits
+    priv buffer: SseEventBuffer
+    priv pending: Vec<u8>
+    pub total_bytes_processed: u64
+    pub finished: bool
+}
+
+/// Constructs a new `SseFrameDecoder` with `limits`.
+pub fn SseFrameDecoder.new(limits: SseLimits) -> SseFrameDecoder {
+    SseFrameDecoder {
+        limits
+        buffer: SseEventBuffer.new()
+        pending: []
+        total_bytes_processed: 0
+        finished: false
+    }
+}
+
+/// Feeds one network byte chunk and appends any complete frames (or a single terminal error) to `out`.
+pub fn SseFrameDecoder.push_chunk(
+    mut dec: SseFrameDecoder,
+    chunk: [u8],
+    mut out: Vec<Result<RawSseFrame, AnthropicError>>,
+) {
+    if dec.finished {
+        return
+    }
+    dec.total_bytes_processed += chunk.len
+    dec.pending.push_bytes(chunk)
+    match scan_utf8_stream(dec.pending.view_of()) {
+        .AllValid => {
+            let text = try { std.text.from_utf8(dec.pending)? } catch {
+                e => {
+                    dec.finished = true
+                    out.push(.Err(AnthropicError.encoding("Invalid UTF-8 in stream: ${std.text.show(e)}")))
+                    return
+                }
+            }
+            dec.buffer.push_str(text)
+            dec.pending.clear()
+        }
+        .IncompleteAt { valid_up_to } => {
+            if valid_up_to > 0 {
+                let prefix = dec.pending.slice(0, valid_up_to)
+                let text = try { std.text.from_utf8(prefix)? } catch {
+                    e => {
+                        dec.finished = true
+                        out.push(.Err(AnthropicError.encoding("Invalid UTF-8 in stream: ${std.text.show(e)}")))
+                        return
+                    }
+                }
+                dec.buffer.push_str(text)
+                dec.pending = dec.pending.slice(valid_up_to, dec.pending.len())
+            }
+        }
+        .InvalidAt { valid_up_to } => {
+            dec.finished = true
+            out.push(.Err(AnthropicError.encoding("Invalid UTF-8 in stream at byte offset ${valid_up_to}")))
+            return
+        }
+    }
+    loop {
+        if dec.buffer.next_event() is .Some(ev_text) {
+            if parse_raw_sse_block(ev_text, dec.limits.event_bytes) is .Some(res) {
+                out.push(res)
+            }
+            continue
+        }
+        if dec.buffer.unread() > dec.limits.event_bytes {
+            dec.finished = true
+            out.push(.Err(AnthropicError.streaming(
+                "SSE buffer size exceeded maximum limit: ${dec.limits.event_bytes} bytes. ${RAISE_LIMIT_HINT}",
+            )))
+        }
+        break
+    }
+}
+
+/// Signals EOF on the byte stream, reporting an encoding error once if a multi-byte UTF-8
+/// character was cut off at the end of the stream.
+pub fn SseFrameDecoder.finish(
+    mut dec: SseFrameDecoder,
+    mut out: Vec<Result<RawSseFrame, AnthropicError>>,
+) {
+    if dec.finished {
+        return
+    }
+    dec.finished = true
+    if !dec.pending.is_empty() {
+        out.push(.Err(AnthropicError.encoding("SSE stream ended inside a UTF-8 character")))
+    }
+}
+
+/// Decodes a sequence of byte chunks into `RawSseFrame` results (with optional trailing transport error).
+pub fn decode_sse_chunks(
+    chunks: Vec<Vec<u8>>,
+    trailing_error: Option<AnthropicError>,
+    limits: SseLimits,
+) -> Vec<Result<RawSseFrame, AnthropicError>> {
+    let dec = SseFrameDecoder.new(limits)
+    let out: Vec<Result<RawSseFrame, AnthropicError>> = []
+    for ch in chunks {
+        dec.push_chunk(ch.view_of(), mut out)
+        if dec.finished {
+            return out
+        }
+    }
+    if trailing_error is .Some(err) {
+        dec.finished = true
+        out.push(.Err(err.clone()))
+        return out
+    }
+    dec.finish(mut out)
+    out
+}

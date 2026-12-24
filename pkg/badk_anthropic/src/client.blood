@@ -1,5 +1,13 @@
-/// `AnthropicClient` over `http.Client`, `http.SseParser`, and `schedule.Schedule` retry.
+/// Anthropic Messages, Batches, Models, Files, Skills, and Server-Fallback HTTP clients.
+///
+/// Preserves the existing `AnthropicClient` + `AnthropicLlm` (`badk_core.LlmService`) layer
+/// additively, and provides the full upstream `Anthropic` client over the swappable
+/// `AnthropicHttpTransport` Blood `service`/`layer` seam.
 namespace badk_anthropic
+
+// ============================================================================
+// Existing `AnthropicClient` + `AnthropicLlm` (preserved 100% additively)
+// ============================================================================
 
 /// Reusable Anthropic Messages, Files, and token-counting HTTP client.
 pub struct AnthropicClient {
@@ -218,4 +226,1458 @@ pub layer AnthropicLlm(client: AnthropicClient): badk_core.LlmService needs { ht
     fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
         client.generate_stream(req, sink)?
     }
+}
+
+// ============================================================================
+// Full Upstream `Anthropic` Client (`adk-anthropic/src/client.rs`)
+// ============================================================================
+
+/// Default non-streaming request timeout (10 minutes in milliseconds).
+pub const DEFAULT_CLIENT_TIMEOUT_MS: u64 = 600_000
+/// Default connect timeout cap (60 seconds in milliseconds).
+pub const MAX_CONNECT_TIMEOUT_MS: u64 = 60_000
+/// Default longest `retry-after` delay waited before returning error (60 seconds).
+pub const DEFAULT_MAX_RETRY_AFTER_SECS: u64 = 60
+/// First `anthropic-version` that rejects sampling parameters (`temperature`, `top_p`, `top_k`).
+pub const SAMPLING_REMOVED_VERSION: str = "2026-10-21"
+
+priv const CODE_INSECURE_HTTP_OPT_IN: str = "call `allow_insecure_http()` on the client before setting the base URL"
+priv const ENV_INSECURE_HTTP_OPT_IN: str = "set ANTHROPIC_ALLOW_INSECURE_HTTP=1 alongside ANTHROPIC_BASE_URL"
+
+/// Full typed Anthropic API client over swappable `AnthropicHttpTransport`.
+@derive(Eq)
+pub struct Anthropic {
+    priv api_key: str
+    priv base_url: str
+    priv timeout_ms: u64
+    priv connect_timeout_ms: u64
+    priv stream_timeout_ms: Option<u64>
+    priv idle_timeout_ms: Option<u64>
+    pub max_retries: u64
+    pub throughput_ops_sec: f64
+    pub reserve_capacity: f64
+    priv default_headers: Vec<(str, str)>
+    priv allow_insecure_http: bool
+    pub detailed_errors: bool
+    pub max_retry_after_secs: u64
+    pub max_stream_event_bytes: u64
+}
+
+priv fn c_ascii_lower(s: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 65 && ch <= 90 { b.push_byte(ch + 32) } else { b.push_byte(ch) }
+        i += 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.to_owned() }
+}
+
+priv fn c_header_validate(value: view str, param: view str) fails { AnthropicError } {
+    if value.contains("\r") || value.contains("\n") {
+        fail AnthropicError.validation("Invalid HTTP header value for ${param}", .Some(param.to_owned()))
+    }
+}
+
+priv fn hdr_get(headers: Vec<(str, str)>, name: view str) -> Option<str> {
+    let target = c_ascii_lower(name)
+    for (k, v) in headers {
+        if c_ascii_lower(k) == target {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn hdr_set(mut headers: Vec<(str, str)>, name: view str, value: view str) {
+    let target = c_ascii_lower(name)
+    let out: Vec<(str, str)> = []
+    let replaced = false
+    for (k, v) in headers {
+        if c_ascii_lower(k) == target {
+            if !replaced {
+                out.push((name.to_owned(), value.to_owned()))
+                replaced = true
+            }
+        } else {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    if !replaced {
+        out.push((name.to_owned(), value.to_owned()))
+    }
+    headers = out
+}
+
+priv fn hdr_remove(mut headers: Vec<(str, str)>, name: view str) {
+    let target = c_ascii_lower(name)
+    let out: Vec<(str, str)> = []
+    for (k, v) in headers {
+        if c_ascii_lower(k) != target {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    headers = out
+}
+
+priv fn version_rejects_sampling(headers: Vec<(str, str)>) -> bool {
+    match hdr_get(headers, "anthropic-version") {
+        .Some(raw) => {
+            let v = raw.trim()
+            if v.len() != 10 { return false }
+            let i: u64 = 0
+            while i < 10 {
+                let b = v.byte(i)
+                if i == 4 || i == 7 {
+                    if b != 45 { return false }
+                } else {
+                    if b < 48 || b > 57 { return false }
+                }
+                i += 1
+            }
+            v >= SAMPLING_REMOVED_VERSION
+        }
+        .None => false
+    }
+}
+
+/// Resolves an API key value, reading from disk when prefixed with `"file://"`.
+pub fn resolve_api_key_value(key_value: view str) -> str needs { std.sys.Fs } fails { AnthropicError } {
+    if key_value.starts_with("file://") {
+        let path: view str = key_value[7..key_value.len()]
+        let raw = try { std.sys.Fs.read_text(path.to_owned())? } catch {
+            std.sys.IoError { .. } => fail AnthropicError.validation(
+                "Failed to read API key from file '${path}': I/O error",
+                .Some("api_key"),
+            )
+            std.Malformed { .. } => fail AnthropicError.validation(
+                "Failed to read API key from file '${path}': invalid UTF-8",
+                .Some("api_key"),
+            )
+        }
+        raw.trim()
+    } else {
+        key_value.to_owned()
+    }
+}
+
+/// Resolves an optional `ANTHROPIC_BASE_URL` with optional `ANTHROPIC_ALLOW_INSECURE_HTTP`.
+pub fn resolve_env_base_url(
+    env_value: Option<str>,
+    insecure_http_env: Option<str>,
+) -> str fails { AnthropicError } {
+    match env_value {
+        .Some(value) => {
+            let acknowledged = match insecure_http_env {
+                .Some(flag) => {
+                    let f = c_ascii_lower(flag.trim())
+                    f == "1" || f == "true"
+                }
+                .None => false
+            }
+            let policy: InsecureHttp = if acknowledged {
+                .Acknowledged
+            } else {
+                .Rejected { opt_in: .Some(ENV_INSECURE_HTTP_OPT_IN) }
+            }
+            validate_base_url(value, policy)?
+            value.clone()
+        }
+        .None => ANTHROPIC_API_BASE
+    }
+}
+
+priv fn build_default_headers_for_key(api_key: view str) -> Vec<(str, str)> fails { AnthropicError } {
+    c_header_validate(api_key, "api_key")?
+    [
+        ("content-type", "application/json")
+        ("accept", "application/json")
+        ("x-api-key", api_key.to_owned())
+        ("anthropic-version", ANTHROPIC_API_VERSION)
+    ]
+}
+
+priv fn anthropic_from_values(api_key: view str, base_url: view str) -> Anthropic fails { AnthropicError } {
+    let hdrs = build_default_headers_for_key(api_key)?
+    Anthropic {
+        api_key: api_key.to_owned()
+        base_url: base_url.to_owned()
+        timeout_ms: DEFAULT_CLIENT_TIMEOUT_MS
+        connect_timeout_ms: MAX_CONNECT_TIMEOUT_MS
+        stream_timeout_ms: .None
+        idle_timeout_ms: .None
+        max_retries: 3
+        throughput_ops_sec: 1.0 / 60.0
+        reserve_capacity: 1.0 / 60.0
+        default_headers: hdrs
+        allow_insecure_http: false
+        detailed_errors: false
+        max_retry_after_secs: DEFAULT_MAX_RETRY_AFTER_SECS
+        max_stream_event_bytes: DEFAULT_MAX_EVENT_BYTES
+    }
+}
+
+/// Creates a new `Anthropic` client from an explicit API key (or `ANTHROPIC_API_KEY` env var)
+/// and optional `ANTHROPIC_BASE_URL` / `ANTHROPIC_ALLOW_INSECURE_HTTP`.
+pub fn Anthropic.new(api_key: Option<str>) -> Anthropic needs { std.sys.Env, std.sys.Fs } fails { AnthropicError } {
+    let resolved_key = match api_key {
+        .Some(k) => resolve_api_key_value(k)?
+        .None => match std.sys.Env.var("ANTHROPIC_API_KEY") {
+            .Some(ek) => resolve_api_key_value(ek)?
+            .None => fail AnthropicError.authentication("API key not provided and ANTHROPIC_API_KEY environment variable not set")
+        }
+    }
+    let resolved_url = resolve_env_base_url(
+        std.sys.Env.var("ANTHROPIC_BASE_URL"),
+        std.sys.Env.var("ANTHROPIC_ALLOW_INSECURE_HTTP"),
+    )?
+    anthropic_from_values(resolved_key, resolved_url)?
+}
+
+/// Creates an `Anthropic` client with an explicit API key and base URL (does not read env vars).
+pub fn Anthropic.new_with_base_url(
+    api_key: view str,
+    base_url: view str,
+) -> Anthropic needs { std.sys.Fs } fails { AnthropicError } {
+    validate_base_url(base_url, .Rejected { opt_in: .Some(CODE_INSECURE_HTTP_OPT_IN) })?
+    let resolved_key = resolve_api_key_value(api_key)?
+    anthropic_from_values(resolved_key, base_url)?
+}
+
+/// Creates an `Anthropic` client using a direct API key without reading env or filesystem.
+pub fn Anthropic.from_key(api_key: view str) -> Anthropic fails { AnthropicError } {
+    anthropic_from_values(api_key, ANTHROPIC_API_BASE)?
+}
+
+/// Creates an `Anthropic` client authenticated with a bearer token (omitting `x-api-key`).
+pub fn Anthropic.new_with_auth_token(auth_token: view str) -> Anthropic fails { AnthropicError } {
+    anthropic_from_values("", ANTHROPIC_API_BASE)?.with_auth_token(auth_token)?
+}
+
+/// Replaces API-key authentication with `Authorization: Bearer <token>`.
+pub fn Anthropic.with_auth_token(move c: Anthropic, auth_token: view str) -> Anthropic fails { AnthropicError } {
+    if auth_token.trim().is_empty() {
+        fail AnthropicError.validation("Auth token cannot be empty", .Some("auth_token"))
+    }
+    c_header_validate(auth_token, "auth_token")?
+    hdr_remove(mut c.default_headers, "x-api-key")
+    hdr_set(mut c.default_headers, "authorization", "Bearer ${auth_token}")
+    c.api_key = ""
+    c
+}
+
+/// Overrides the `anthropic-version` header.
+pub fn Anthropic.with_api_version(move c: Anthropic, api_version: view str) -> Anthropic fails { AnthropicError } {
+    if api_version.trim().is_empty() {
+        fail AnthropicError.validation("API version cannot be empty", .Some("api_version"))
+    }
+    c_header_validate(api_version, "api_version")?
+    hdr_set(mut c.default_headers, "anthropic-version", api_version)
+    c
+}
+
+/// Opts into accepting non-loopback plain `http://` base URLs on subsequent `with_base_url` calls.
+pub fn Anthropic.allow_insecure_http(move c: Anthropic) -> Anthropic {
+    c.allow_insecure_http = true
+    c
+}
+
+/// Sets a custom base URL (validated against `https://`, loopback `http://`, or `allow_insecure_http`).
+pub fn Anthropic.with_base_url(move c: Anthropic, base_url: view str) -> Anthropic fails { AnthropicError } {
+    let policy: InsecureHttp = if c.allow_insecure_http {
+        .Acknowledged
+    } else {
+        .Rejected { opt_in: .Some(CODE_INSECURE_HTTP_OPT_IN) }
+    }
+    validate_base_url(base_url, policy)?
+    c.base_url = base_url.to_owned()
+    c
+}
+
+/// Returns the effective base URL.
+pub fn Anthropic.base_url(c: Anthropic) -> view str {
+    c.base_url
+}
+
+/// Returns the API key configured on this client (empty when using bearer auth).
+pub fn Anthropic.api_key(c: Anthropic) -> view str {
+    c.api_key
+}
+
+/// Returns a redacted summary that never leaks API keys or bearer tokens.
+pub fn Anthropic.redacted_summary(c: Anthropic) -> str {
+    "Anthropic { base_url: ${c.base_url}, api_key: [REDACTED], max_retries: ${c.max_retries}, detailed_errors: ${c.detailed_errors} }"
+}
+
+/// Returns the request body limit: 128 MB on `api.anthropic.com`, 32 MB on gateways/platforms.
+pub fn Anthropic.max_request_bytes(c: Anthropic) -> u64 {
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(c.base_url)?) } catch { std.Malformed { .. } => .None }
+    let first_party = match parsed {
+        .Some(u) => {
+            let h = u.host.clone()
+            while h.ends_with(".") && h.len() > 1 {
+                let t: view str = h[0..(h.len() - 1)]
+                h = t.to_owned()
+            }
+            c_ascii_lower(h) == "api.anthropic.com"
+        }
+        .None => false
+    }
+    if first_party { FIRST_PARTY_MAX_REQUEST_BYTES } else { PLATFORM_MAX_REQUEST_BYTES }
+}
+
+/// Sets total non-streaming request timeout in milliseconds.
+pub fn Anthropic.with_timeout_ms(move c: Anthropic, timeout_ms: u64) -> Anthropic {
+    c.timeout_ms = timeout_ms
+    c.connect_timeout_ms = if timeout_ms < MAX_CONNECT_TIMEOUT_MS { timeout_ms } else { MAX_CONNECT_TIMEOUT_MS }
+    c.idle_timeout_ms = .None
+    c
+}
+
+/// Sets connect and byte-inactivity timeouts in milliseconds without a total request cap.
+pub fn Anthropic.with_http_timeouts_ms(move c: Anthropic, connect_ms: u64, idle_ms: u64) -> Anthropic {
+    c.connect_timeout_ms = connect_ms
+    c.timeout_ms = idle_ms
+    c.idle_timeout_ms = .Some(idle_ms)
+    c
+}
+
+/// Returns the configured request timeout in milliseconds.
+pub fn Anthropic.timeout_ms(c: Anthropic) -> u64 {
+    c.timeout_ms
+}
+
+/// Sets maximum SSE event byte size.
+pub fn Anthropic.with_max_stream_event_bytes(move c: Anthropic, bytes: u64) -> Anthropic {
+    c.max_stream_event_bytes = bytes
+    c
+}
+
+/// Sets optional total stream duration timeout in milliseconds.
+pub fn Anthropic.with_stream_timeout_ms(move c: Anthropic, stream_timeout_ms: Option<u64>) -> Anthropic {
+    c.stream_timeout_ms = stream_timeout_ms
+    c
+}
+
+/// Sets maximum retry attempts.
+pub fn Anthropic.with_max_retries(move c: Anthropic, max_retries: u64) -> Anthropic {
+    c.max_retries = max_retries
+    c
+}
+
+/// Sets maximum `retry-after` delay in seconds waited before returning the error.
+pub fn Anthropic.with_max_retry_after_secs(move c: Anthropic, secs: u64) -> Anthropic {
+    c.max_retry_after_secs = secs
+    c
+}
+
+/// Enables/disables returning every HTTP error response as `AnthropicError.Api`.
+pub fn Anthropic.with_detailed_errors(move c: Anthropic, detailed: bool) -> Anthropic {
+    c.detailed_errors = detailed
+    c
+}
+
+/// Configures exponential backoff parameters.
+pub fn Anthropic.with_backoff_params(move c: Anthropic, throughput_ops_sec: f64, reserve_capacity: f64) -> Anthropic {
+    c.throughput_ops_sec = throughput_ops_sec
+    c.reserve_capacity = reserve_capacity
+    c
+}
+
+/// Sets both base URL and timeout in milliseconds.
+pub fn Anthropic.with_base_url_and_timeout_ms(move c: Anthropic, base_url: view str, timeout_ms: u64) -> Anthropic fails { AnthropicError } {
+    c.with_base_url(base_url)?.with_timeout_ms(timeout_ms)
+}
+
+/// Merges additional default HTTP headers (replacing defaults with the same name).
+pub fn Anthropic.with_default_headers(move c: Anthropic, headers: Vec<(str, str)>) -> Anthropic {
+    for (k, v) in headers {
+        hdr_set(mut c.default_headers, k, v)
+    }
+    c
+}
+
+/// Returns a copy of the client's default headers.
+pub fn Anthropic.default_headers_for_request(c: Anthropic) -> Vec<(str, str)> {
+    c.default_headers.clone()
+}
+
+/// Builds the full endpoint URL `{base_url}/v1/{endpoint}`.
+pub fn Anthropic.build_url(c: Anthropic, endpoint: view str) -> str {
+    let base = c.base_url.clone()
+    while base.ends_with("/") && base.len() > 1 {
+        let t: view str = base[0..(base.len() - 1)]
+        base = t.to_owned()
+    }
+    let clean: view str = if endpoint.starts_with("/") { endpoint[1..endpoint.len()] } else { endpoint }
+    "${base}/v1/${clean}"
+}
+
+priv fn append_beta_to_headers(mut headers: Vec<(str, str)>, beta: view str) fails { AnthropicError } {
+    let trimmed = beta.trim()
+    if trimmed.is_empty() {
+        fail AnthropicError.validation("Beta identifier cannot be empty", .Some("anthropic-beta"))
+    }
+    c_header_validate(trimmed, "anthropic-beta")?
+    let merged = merge_beta_headers(hdr_get(headers, "anthropic-beta"), [trimmed])
+    if merged is .Some(val) {
+        hdr_set(mut headers, "anthropic-beta", val)
+    }
+}
+
+priv fn build_message_headers(
+    c: Anthropic,
+    params: MessageCreateParams,
+    extra_betas: Vec<str>,
+    streaming: bool,
+) -> Vec<(str, str)> fails { AnthropicError } {
+    let headers = c.default_headers.clone()
+    if streaming {
+        hdr_set(mut headers, "accept", "text/event-stream")
+    }
+    for beta in params.required_betas() {
+        append_beta_to_headers(mut headers, beta)?
+    }
+    for beta in params.betas {
+        append_beta_to_headers(mut headers, beta)?
+    }
+    for beta in extra_betas {
+        append_beta_to_headers(mut headers, beta)?
+    }
+    headers
+}
+
+/// Returns the headers `send` or `stream` sends for `params` (including required betas).
+pub fn Anthropic.message_headers_for_request(
+    c: Anthropic,
+    params: MessageCreateParams,
+    streaming: bool,
+) -> Vec<(str, str)> fails { AnthropicError } {
+    build_message_headers(c, params, [], streaming)?
+}
+
+priv fn sse_limits_of(c: Anthropic) -> SseLimits {
+    SseLimits.new(c.idle_timeout_ms, c.max_stream_event_bytes)
+}
+
+priv struct ErrorWithRetryHint {
+    priv error: AnthropicError
+    priv should_retry: Option<bool>
+}
+
+priv fn parse_should_retry(headers: Vec<(str, str)>) -> Option<bool> {
+    match hdr_get(headers, "x-should-retry") {
+        .Some(raw) => match raw.trim() {
+            "true" => .Some(true)
+            "false" => .Some(false)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn process_error_parts(
+    c: Anthropic,
+    status_code: u16,
+    headers: Vec<(str, str)>,
+    body_text: view str,
+    now_unix_secs: u64,
+) -> ErrorWithRetryHint {
+    let header_req_id: Option<str> = match hdr_get(headers, "request-id") {
+        .Some(id) => .Some(id)
+        .None => hdr_get(headers, "x-request-id")
+    }
+    let retry_after_secs: Option<u64> = match hdr_get(headers, "retry-after") {
+        .Some(raw) => parse_retry_after_secs(raw, now_unix_secs)
+        .None => .None
+    }
+    let should_retry = parse_should_retry(headers)
+
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body_text.to_owned())?) } catch { std.json.Bad { .. } => .None }
+    let error_type: Option<str> = match parsed {
+        .Some(v) => match v.get_view("error") { .Some(e) => j_opt_str(e.to_owned(), "type"), .None => .None }
+        .None => .None
+    }
+    let error_message: str = match parsed {
+        .Some(v) => match v.get_view("error") { .Some(e) => j_opt_str(e.to_owned(), "message") ?? body_text.to_owned(), .None => body_text.to_owned() }
+        .None => body_text.to_owned()
+    }
+    let error_param: Option<str> = match parsed {
+        .Some(v) => match v.get_view("error") { .Some(e) => j_opt_str(e.to_owned(), "param"), .None => .None }
+        .None => .None
+    }
+    let request_id: Option<str> = match header_req_id {
+        .Some(id) => .Some(id)
+        .None => match parsed {
+            .Some(v) => j_opt_str(v, "request_id")
+            .None => .None
+        }
+    }
+
+    let err: AnthropicError = if c.detailed_errors {
+        AnthropicError.api_with_retry_after(status_code, error_type, error_message, request_id, retry_after_secs)
+    } else {
+        match status_code {
+            400 => AnthropicError.bad_request(error_message, error_param)
+            401 => AnthropicError.authentication(error_message)
+            403 => AnthropicError.permission(error_message)
+            404 => AnthropicError.not_found(error_message, .None, .None)
+            408 => AnthropicError.timeout_with_status(.Some(408), error_message, .None)
+            429 => .RateLimit { status_code: 429, message: error_message, retry_after: retry_after_secs }
+            529 => .RateLimit { status_code: 529, message: error_message, retry_after: retry_after_secs }
+            500 => .InternalServer { message: error_message, request_id, retry_after: retry_after_secs }
+            502 => .ServiceUnavailable { status_code: 502, message: error_message, retry_after: retry_after_secs }
+            503 => .ServiceUnavailable { status_code: 503, message: error_message, retry_after: retry_after_secs }
+            504 => .ServiceUnavailable { status_code: 504, message: error_message, retry_after: retry_after_secs }
+            _ => AnthropicError.api_with_retry_after(status_code, error_type, error_message, request_id, retry_after_secs)
+        }
+    }
+    ErrorWithRetryHint { error: err, should_retry }
+}
+
+priv fn should_retry_decision(hint: ErrorWithRetryHint) -> bool {
+    let is_4xx = match hint.error.status_code() {
+        .Some(sc) => sc >= 400 && sc < 500
+        .None => false
+    }
+    match hint.should_retry {
+        .Some(true) => if is_4xx { hint.error.is_retryable() } else { true }
+        .Some(false) => false
+        .None => hint.error.is_retryable()
+    }
+}
+
+priv fn now_unix_secs_from_clock() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    if wall.ns <= 0 { 0 } else { (wall.ns / 1_000_000_000).to_u64() }
+}
+
+priv fn execute_unary_with_retry(
+    c: Anthropic,
+    req: TransportRequest,
+) -> TransportResponse needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let backoff = ExponentialBackoff.new(c.throughput_ops_sec, c.reserve_capacity)
+    let attempt: u64 = 0
+    loop {
+        let res: Result<TransportResponse, AnthropicError> = try { .Ok(AnthropicHttpTransport.send(req)?) } catch { e => .Err(e) }
+        let hint: ErrorWithRetryHint = match res {
+            .Ok(resp) => {
+                if resp.status >= 200 && resp.status < 300 {
+                    return resp
+                }
+                let body_text = try { resp.body_text()? } catch { e => "HTTP ${resp.status}: ${e.display_text()}" }
+                process_error_parts(c, resp.status, resp.headers, body_text, now_unix_secs_from_clock())
+            }
+            .Err(err) => ErrorWithRetryHint { error: err, should_retry: .None }
+        }
+        if !should_retry_decision(hint.clone()) {
+            fail hint.error
+        }
+        if attempt >= c.max_retries {
+            fail hint.error
+        }
+        if hint.error.retry_after() is .Some(ra_secs) {
+            if ra_secs > c.max_retry_after_secs {
+                fail hint.error
+            }
+        }
+        let exp_us = backoff.next_micros_at(std.sys.Clock.now())
+        let hdr_us = match hint.error.retry_after() {
+            .Some(secs) => std.u64.saturating_mul(secs, 1_000_000)
+            .None => 0
+        }
+        let sleep_us = if hdr_us > exp_us { hdr_us } else { exp_us }
+        if sleep_us > 0 {
+            std.sys.Clock.sleep(std.time.nanos(std.u64.saturating_mul(sleep_us, 1_000)))
+        }
+        attempt += 1
+    }
+}
+
+priv fn execute_stream_with_retry(
+    c: Anthropic,
+    req: TransportRequest,
+) -> TransportStreamResponse needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let backoff = ExponentialBackoff.new(c.throughput_ops_sec, c.reserve_capacity)
+    let attempt: u64 = 0
+    loop {
+        let res: Result<TransportStreamResponse, AnthropicError> = try { .Ok(AnthropicHttpTransport.stream_collect(req)?) } catch { e => .Err(e) }
+        let hint: ErrorWithRetryHint = match res {
+            .Ok(resp) => {
+                if resp.status >= 200 && resp.status < 300 {
+                    return resp
+                }
+                let merged: Vec<u8> = []
+                for ch in resp.chunks { merged.push_bytes(ch.view_of()) }
+                let body_text = try { std.text.from_utf8(merged)? } catch { std.Malformed { .. } => "HTTP ${resp.status}" }
+                process_error_parts(c, resp.status, resp.headers, body_text, now_unix_secs_from_clock())
+            }
+            .Err(err) => ErrorWithRetryHint { error: err, should_retry: .None }
+        }
+        if !should_retry_decision(hint.clone()) {
+            fail hint.error
+        }
+        if attempt >= c.max_retries {
+            fail hint.error
+        }
+        if hint.error.retry_after() is .Some(ra_secs) {
+            if ra_secs > c.max_retry_after_secs {
+                fail hint.error
+            }
+        }
+        let exp_us = backoff.next_micros_at(std.sys.Clock.now())
+        let hdr_us = match hint.error.retry_after() {
+            .Some(secs) => std.u64.saturating_mul(secs, 1_000_000)
+            .None => 0
+        }
+        let sleep_us = if hdr_us > exp_us { hdr_us } else { exp_us }
+        if sleep_us > 0 {
+            std.sys.Clock.sleep(std.time.nanos(std.u64.saturating_mul(sleep_us, 1_000)))
+        }
+        attempt += 1
+    }
+}
+
+priv fn append_query_params(url: view str, query: Vec<(str, str)>) -> str {
+    if query.is_empty() {
+        return url.to_owned()
+    }
+    let out = url.to_owned()
+    let i: u64 = 0
+    while i < query.len() {
+        let (k, v) = query[i]
+        out.push(if i == 0 { "?" } else { "&" })
+        std.url.encode_component(mut out, k)
+        out.push("=")
+        std.url.encode_component(mut out, v)
+        i += 1
+    }
+    out
+}
+
+priv fn make_json_post_req(
+    c: Anthropic,
+    endpoint: view str,
+    body_json: std.json.Value,
+    headers: Vec<(str, str)>,
+) -> TransportRequest {
+    TransportRequest {
+        method: .Post
+        url: c.build_url(endpoint)
+        headers: headers.clone()
+        body: std.bytes.of_str(body_json.encode())
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+}
+
+priv fn make_stream_post_req(
+    c: Anthropic,
+    endpoint: view str,
+    body_json: std.json.Value,
+    headers: Vec<(str, str)>,
+) -> TransportRequest {
+    TransportRequest {
+        method: .Post
+        url: c.build_url(endpoint)
+        headers: headers.clone()
+        body: std.bytes.of_str(body_json.encode())
+        timeout_ms: c.stream_timeout_ms
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+}
+
+/// Prewarms pooled connections with `GET /v1/models?limit=1` (fails only on 401/403 or transport error).
+pub fn Anthropic.prewarm(c: Anthropic) needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let url = append_query_params(c.build_url("models"), [("limit", "1")])
+    let req = TransportRequest {
+        method: .Get
+        url
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    // Warm both unary and streaming pools matching upstream `try_join(open(client), open(stream_client))`.
+    let i: u64 = 0
+    while i < 2 {
+        let resp = AnthropicHttpTransport.send(req)?
+        if resp.status == 401 || resp.status == 403 {
+            let body_text = try { resp.body_text()? } catch { e => "HTTP ${resp.status}: ${e.display_text()}" }
+            let hint = process_error_parts(c, resp.status, resp.headers, body_text, now_unix_secs_from_clock())
+            fail hint.error
+        }
+        i += 1
+    }
+}
+
+priv fn send_resolved(
+    c: Anthropic,
+    move params: MessageCreateParams,
+    replacement_headers: Option<Vec<(str, str)>>,
+) -> Message needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    params.validate_within(c.max_request_bytes())?
+    params.stream = false
+    let headers = match replacement_headers {
+        .Some(h) => h
+        .None => build_message_headers(c, params, [], false)?
+    }
+    if params.thinking is .Some(.Enabled { .. }) {
+        if !version_rejects_sampling(headers) {
+            params.temperature = .Some(1.0)
+        }
+    }
+    let req = make_json_post_req(c, "messages", params.to_json(), headers)
+    let resp = execute_unary_with_retry(c, req)?
+    Message.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Sends a non-streaming message via `POST /v1/messages`.
+pub fn Anthropic.send(
+    c: Anthropic,
+    move params: MessageCreateParams,
+) -> Message needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    send_resolved(c, move params, .None)?
+}
+
+/// Sends a non-streaming message with an exact replacement header list.
+pub fn Anthropic.send_with_headers(
+    c: Anthropic,
+    move params: MessageCreateParams,
+    move headers: Vec<(str, str)>,
+) -> Message needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    send_resolved(c, move params, .Some(headers))?
+}
+
+/// Sends a non-streaming message with caller-selected beta headers merged into `anthropic-beta`.
+pub fn Anthropic.send_with_betas(
+    c: Anthropic,
+    move params: MessageCreateParams,
+    betas: Vec<str>,
+) -> Message needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let headers = build_message_headers(c, params, betas, false)?
+    send_resolved(c, move params, .Some(headers))?
+}
+
+/// Sends a non-streaming message and logs successful responses via `logger`.
+pub fn Anthropic.send_with_logger<L: ClientLogger>(
+    c: Anthropic,
+    move params: MessageCreateParams,
+    mut logger: L,
+) -> Message needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let msg = c.send(move params)?
+    logger.log_response(msg.clone())
+    msg
+}
+
+priv fn stream_resolved(
+    c: Anthropic,
+    params: MessageCreateParams,
+    replacement_headers: Option<Vec<(str, str)>>,
+) -> Vec<Result<MessageStreamEvent, AnthropicError>> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    params.validate_within(c.max_request_bytes())?
+    let p = params.clone()
+    p.stream = true
+    let headers = match replacement_headers {
+        .Some(h) => h
+        .None => build_message_headers(c, p, [], true)?
+    }
+    if p.thinking is .Some(.Enabled { .. }) {
+        if !version_rejects_sampling(headers) {
+            p.temperature = .Some(1.0)
+        }
+    }
+    let req = make_stream_post_req(c, "messages", p.to_json(), headers)
+    let resp = execute_stream_with_retry(c, req)?
+    process_sse_chunks(resp.chunks, resp.trailing_error, sse_limits_of(c))
+}
+
+/// Streams a message via `POST /v1/messages`, returning parsed `MessageStreamEvent` results.
+pub fn Anthropic.stream(
+    c: Anthropic,
+    params: MessageCreateParams,
+) -> Vec<Result<MessageStreamEvent, AnthropicError>> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    stream_resolved(c, params, .None)?
+}
+
+/// Streams a message with an exact replacement header list.
+pub fn Anthropic.stream_with_headers(
+    c: Anthropic,
+    params: MessageCreateParams,
+    move headers: Vec<(str, str)>,
+) -> Vec<Result<MessageStreamEvent, AnthropicError>> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    stream_resolved(c, params, .Some(headers))?
+}
+
+/// Streams a message with caller-selected beta headers.
+pub fn Anthropic.stream_with_betas(
+    c: Anthropic,
+    params: MessageCreateParams,
+    betas: Vec<str>,
+) -> Vec<Result<MessageStreamEvent, AnthropicError>> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let headers = build_message_headers(c, params, betas, true)?
+    stream_resolved(c, params, .Some(headers))?
+}
+
+/// Streams a message, accumulates it, and logs all events and reconstructed message via `logger`.
+pub fn Anthropic.stream_with_logger<L: ClientLogger>(
+    c: Anthropic,
+    params: MessageCreateParams,
+    mut logger: L,
+) -> (Vec<Result<MessageStreamEvent, AnthropicError>>, Result<Message, AnthropicError>) needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let events = c.stream(params)?
+    accumulate_and_log_stream(events, mut logger)
+}
+
+priv fn prepare_raw_body(c: Anthropic, body: badk_core.JsonValue, stream: bool) -> std.json.Value fails { AnthropicError } {
+    if !body.is_object() {
+        fail AnthropicError.validation("A raw Messages request body must be a JSON object", .Some("body"))
+    }
+    let updated = j_obj_set(body.inner, "stream", j_bool(stream))
+    let encoded = updated.encode()
+    let max_bytes = c.max_request_bytes()
+    if encoded.len() > max_bytes {
+        fail AnthropicError.validation(
+            "The request body of ${encoded.len()} bytes exceeds the Messages API request limit of ${max_bytes} bytes; upload large images or PDFs through the Files API and reference them by file ID",
+            .Some("body"),
+        )
+    }
+    updated
+}
+
+/// Sends a raw JSON Messages body (forcing `"stream": false`) and decodes the typed `Message`.
+pub fn Anthropic.send_raw(
+    c: Anthropic,
+    body: badk_core.JsonValue,
+) -> Message needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let prepared = prepare_raw_body(c, body, false)?
+    let req = make_json_post_req(c, "messages", prepared, c.default_headers)
+    let resp = execute_unary_with_retry(c, req)?
+    Message.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Sends a raw JSON Messages body with exact replacement headers.
+pub fn Anthropic.send_raw_with_headers(
+    c: Anthropic,
+    body: badk_core.JsonValue,
+    move headers: Vec<(str, str)>,
+) -> Message needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let prepared = prepare_raw_body(c, body, false)?
+    let req = make_json_post_req(c, "messages", prepared, headers)
+    let resp = execute_unary_with_retry(c, req)?
+    Message.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Streams a raw JSON Messages body (forcing `"stream": true` and `accept: text/event-stream`).
+pub fn Anthropic.stream_raw(
+    c: Anthropic,
+    body: badk_core.JsonValue,
+) -> Vec<Result<MessageStreamEvent, AnthropicError>> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let prepared = prepare_raw_body(c, body, true)?
+    let headers = c.default_headers.clone()
+    hdr_set(mut headers, "accept", "text/event-stream")
+    let req = make_stream_post_req(c, "messages", prepared, headers)
+    let resp = execute_stream_with_retry(c, req)?
+    process_sse_chunks(resp.chunks, resp.trailing_error, sse_limits_of(c))
+}
+
+/// Streams a raw JSON Messages body with exact replacement headers.
+pub fn Anthropic.stream_raw_with_headers(
+    c: Anthropic,
+    body: badk_core.JsonValue,
+    move headers: Vec<(str, str)>,
+) -> Vec<Result<MessageStreamEvent, AnthropicError>> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let prepared = prepare_raw_body(c, body, true)?
+    let req = make_stream_post_req(c, "messages", prepared, headers)
+    let resp = execute_stream_with_retry(c, req)?
+    process_sse_chunks(resp.chunks, resp.trailing_error, sse_limits_of(c))
+}
+
+/// Sends a message with server-side refusal fallback enabled (`server-side-fallback-2026-07-01`).
+pub fn Anthropic.send_with_server_fallbacks(
+    c: Anthropic,
+    move request: ServerFallbackRequest,
+) -> ServerFallbackMessage needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    request.validate_within(c.max_request_bytes())?
+    request.params.stream = false
+    let headers = build_message_headers(c, request.params, [BETA_SERVER_FALLBACK], false)?
+    if request.params.thinking is .Some(.Enabled { .. }) {
+        if !version_rejects_sampling(headers) {
+            request.params.temperature = .Some(1.0)
+        }
+    }
+    let req = make_json_post_req(c, "messages", request.to_json(), headers)
+    let resp = execute_unary_with_retry(c, req)?
+    ServerFallbackMessage.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Streams a message with server-side refusal fallback enabled.
+pub fn Anthropic.stream_with_server_fallbacks(
+    c: Anthropic,
+    request: ServerFallbackRequest,
+) -> Vec<Result<ServerFallbackStreamEvent, AnthropicError>> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    request.validate_within(c.max_request_bytes())?
+    let r = request.clone()
+    r.params.stream = true
+    let headers = build_message_headers(c, r.params, [BETA_SERVER_FALLBACK], true)?
+    if r.params.thinking is .Some(.Enabled { .. }) {
+        if !version_rejects_sampling(headers) {
+            r.params.temperature = .Some(1.0)
+        }
+    }
+    let req = make_stream_post_req(c, "messages", r.to_json(), headers)
+    let resp = execute_stream_with_retry(c, req)?
+    process_fallback_sse_chunks(resp.chunks, resp.trailing_error, sse_limits_of(c))
+}
+
+/// Counts tokens via `POST /v1/messages/count_tokens`.
+pub fn Anthropic.count_tokens(
+    c: Anthropic,
+    params: MessageCountTokensParams,
+) -> MessageTokensCount needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = make_json_post_req(c, "messages/count_tokens", params.to_json(), c.default_headers)
+    let resp = execute_unary_with_retry(c, req)?
+    MessageTokensCount.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Lists available models via `GET /v1/models`.
+pub fn Anthropic.list_models(
+    c: Anthropic,
+    params: Option<ModelListParams>,
+) -> ModelListResponse needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let query: Vec<(str, str)> = []
+    if params is .Some(p) {
+        if p.after_id is .Some(a) { query.push(("after_id", a.clone())) }
+        if p.before_id is .Some(b) { query.push(("before_id", b.clone())) }
+        if p.limit is .Some(lim) { query.push(("limit", "${lim}")) }
+    }
+    let req = TransportRequest {
+        method: .Get
+        url: append_query_params(c.build_url("models"), query)
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    ModelListResponse.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Retrieves metadata for one model via `GET /v1/models/{model_id}`.
+pub fn Anthropic.get_model(
+    c: Anthropic,
+    model_id: view str,
+) -> ModelInfo needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Get
+        url: c.build_url("models/${model_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    ModelInfo.from_json(j_parse(resp.body_text()?)?)?
+}
+
+// ─── Batches API ─────────────────────────────────────────────────────────────
+
+/// Creates a message batch via `POST /v1/messages/batches`.
+pub fn Anthropic.create_batch(
+    c: Anthropic,
+    requests: Vec<BatchRequest>,
+) -> MessageBatch needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let items: Vec<std.json.Value> = []
+    for r in requests { items.push(r.to_json()) }
+    let body = j_obj(["requests"], [j_list(move items)])
+    let req = make_json_post_req(c, "messages/batches", body, c.default_headers)
+    let resp = execute_unary_with_retry(c, req)?
+    MessageBatch.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Gets status of a message batch via `GET /v1/messages/batches/{batch_id}`.
+pub fn Anthropic.get_batch(
+    c: Anthropic,
+    batch_id: view str,
+) -> MessageBatch needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Get
+        url: c.build_url("messages/batches/${batch_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    MessageBatch.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Fetches NDJSON batch results via `GET /v1/messages/batches/{batch_id}/results`.
+pub fn Anthropic.batch_results(
+    c: Anthropic,
+    batch_id: view str,
+) -> Vec<BatchResultItem> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Get
+        url: c.build_url("messages/batches/${batch_id}/results")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    let text = resp.body_text()?
+    let out: Vec<BatchResultItem> = []
+    for ln in text.lines() {
+        let trimmed = ln.trim()
+        if !trimmed.is_empty() {
+            out.push(BatchResultItem.from_json(j_parse(trimmed)?)?)
+        }
+    }
+    out
+}
+
+/// Cancels an in-progress batch via `POST /v1/messages/batches/{batch_id}/cancel`.
+pub fn Anthropic.cancel_batch(
+    c: Anthropic,
+    batch_id: view str,
+) -> MessageBatch needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = make_json_post_req(c, "messages/batches/${batch_id}/cancel", j_obj([], []), c.default_headers)
+    let resp = execute_unary_with_retry(c, req)?
+    MessageBatch.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Deletes a batch via `DELETE /v1/messages/batches/{batch_id}`.
+pub fn Anthropic.delete_batch(
+    c: Anthropic,
+    batch_id: view str,
+) needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Delete
+        url: c.build_url("messages/batches/${batch_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let _ = execute_unary_with_retry(c, req)?
+}
+
+priv fn pagination_query(before_id: Option<str>, after_id: Option<str>, limit: Option<u32>) -> Vec<(str, str)> {
+    let q: Vec<(str, str)> = []
+    if before_id is .Some(b) { q.push(("before_id", b.clone())) }
+    if after_id is .Some(a) { q.push(("after_id", a.clone())) }
+    if limit is .Some(lim) { q.push(("limit", "${lim}")) }
+    q
+}
+
+/// Lists message batches with pagination via `GET /v1/messages/batches`.
+pub fn Anthropic.list_batches(
+    c: Anthropic,
+    before_id: Option<str>,
+    after_id: Option<str>,
+    limit: Option<u32>,
+) -> PaginatedList<MessageBatch> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let url = append_query_params(c.build_url("messages/batches"), pagination_query(before_id, after_id, limit))
+    let req = TransportRequest {
+        method: .Get
+        url
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    PaginatedList.from_json_with<MessageBatch, AnthropicError>(j_parse(resp.body_text()?)?) { v => MessageBatch.from_json(v)? }?
+}
+
+// ─── Files API (GA & legacy) ─────────────────────────────────────────────────
+
+priv fn post_multipart_once(
+    c: Anthropic,
+    endpoint: view str,
+    parts: Vec<MultipartPart>,
+) -> std.json.Value needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    // Multipart uploads are sent strictly once (never retried — no idempotency key).
+    let (ct, body) = encode_multipart_form(parts, "badk-anthropic-upload-boundary")
+    let headers = c.default_headers.clone()
+    hdr_remove(mut headers, "content-type")
+    hdr_set(mut headers, "content-type", ct)
+    let req = TransportRequest {
+        method: .Post
+        url: c.build_url(endpoint)
+        headers
+        body
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = AnthropicHttpTransport.send(req)?
+    let text = resp.body_text()?
+    if resp.status < 200 || resp.status >= 300 {
+        let hint = process_error_parts(c, resp.status, resp.headers, text, now_unix_secs_from_clock())
+        fail hint.error
+    }
+    j_parse(text)?
+}
+
+/// Uploads a file via multipart form upload (sent once, never retried).
+pub fn Anthropic.upload_file(
+    c: Anthropic,
+    move data: Vec<u8>,
+    mime_type: view str,
+    filename: view str,
+    purpose: view str,
+) -> FileObject needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    validate_mime_type(mime_type)?
+    let parts: Vec<MultipartPart> = [
+        MultipartPart.text("purpose", purpose)
+        MultipartPart.file("file", filename, .Some(mime_type.to_owned()), move data)
+    ]
+    FileObject.from_json(post_multipart_once(c, "files", parts)?)?
+}
+
+/// Gets file metadata via `GET /v1/files/{file_id}`.
+pub fn Anthropic.get_file(
+    c: Anthropic,
+    file_id: view str,
+) -> FileObject needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Get
+        url: c.build_url("files/${file_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    FileObject.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Deletes a file via `DELETE /v1/files/{file_id}`.
+pub fn Anthropic.delete_file(
+    c: Anthropic,
+    file_id: view str,
+) needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Delete
+        url: c.build_url("files/${file_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let _ = execute_unary_with_retry(c, req)?
+}
+
+/// Lists files with legacy `before_id`/`after_id`/`limit` pagination.
+pub fn Anthropic.list_files(
+    c: Anthropic,
+    before_id: Option<str>,
+    after_id: Option<str>,
+    limit: Option<u32>,
+) -> PaginatedList<FileObject> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let url = append_query_params(c.build_url("files"), pagination_query(before_id, after_id, limit))
+    let req = TransportRequest {
+        method: .Get
+        url
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    PaginatedList.from_json_with<FileObject, AnthropicError>(j_parse(resp.body_text()?)?) { v => FileObject.from_json(v)? }?
+}
+
+/// Lists files using the generally available `{data, next_page}` page shape.
+pub fn Anthropic.list_files_page(
+    c: Anthropic,
+    params: FileListParams,
+) -> FilePage needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let query: Vec<(str, str)> = []
+    if params.page is .Some(p) { query.push(("page", p.clone())) }
+    if params.limit is .Some(lim) { query.push(("limit", "${lim}")) }
+    for id in params.ids { query.push(("ids[]", id.clone())) }
+    let req = TransportRequest {
+        method: .Get
+        url: append_query_params(c.build_url("files"), query)
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    FilePage.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Gets file metadata in the generally available `FileMetadata` shape.
+pub fn Anthropic.get_file_metadata(
+    c: Anthropic,
+    file_id: view str,
+) -> FileMetadata needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Get
+        url: c.build_url("files/${file_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    FileMetadata.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Uploads a file with optional `expires_in_seconds` returning GA `FileMetadata` (sent once).
+pub fn Anthropic.upload_file_with_expiry(
+    c: Anthropic,
+    move data: Vec<u8>,
+    mime_type: view str,
+    filename: view str,
+    expires_in_seconds: Option<u64>,
+) -> FileMetadata needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    validate_mime_type(mime_type)?
+    let parts: Vec<MultipartPart> = [
+        MultipartPart.file("file", filename, .Some(mime_type.to_owned()), move data)
+    ]
+    if expires_in_seconds is .Some(secs) {
+        parts.push(MultipartPart.text("expires_in_seconds", "${secs}"))
+    }
+    FileMetadata.from_json(post_multipart_once(c, "files", parts)?)?
+}
+
+// ─── Skills API (GA & legacy) ────────────────────────────────────────────────
+
+/// Creates a skill using legacy base64 JSON body.
+pub fn Anthropic.create_skill(
+    c: Anthropic,
+    name: view str,
+    description: view str,
+    content: Vec<u8>,
+) -> SkillObject needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let b64 = std.enc.base64_str(content.view_of(), .Standard)
+    let body = j_obj(["name", "description", "content"], [j_str(name), j_str(description), j_str(b64)])
+    let req = make_json_post_req(c, "skills", body, c.default_headers)
+    let resp = execute_unary_with_retry(c, req)?
+    SkillObject.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Gets a skill in legacy `SkillObject` shape.
+pub fn Anthropic.get_skill(
+    c: Anthropic,
+    skill_id: view str,
+) -> SkillObject needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Get
+        url: c.build_url("skills/${skill_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    SkillObject.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Updates a skill via legacy base64 JSON body.
+pub fn Anthropic.update_skill(
+    c: Anthropic,
+    skill_id: view str,
+    content: Vec<u8>,
+) -> SkillObject needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let b64 = std.enc.base64_str(content.view_of(), .Standard)
+    let body = j_obj(["content"], [j_str(b64)])
+    let req = make_json_post_req(c, "skills/${skill_id}", body, c.default_headers)
+    let resp = execute_unary_with_retry(c, req)?
+    SkillObject.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Deletes a skill via `DELETE /v1/skills/{skill_id}`.
+pub fn Anthropic.delete_skill(
+    c: Anthropic,
+    skill_id: view str,
+) needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Delete
+        url: c.build_url("skills/${skill_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let _ = execute_unary_with_retry(c, req)?
+}
+
+/// Lists skills with legacy pagination.
+pub fn Anthropic.list_skills(
+    c: Anthropic,
+    before_id: Option<str>,
+    after_id: Option<str>,
+    limit: Option<u32>,
+) -> PaginatedList<SkillObject> needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let url = append_query_params(c.build_url("skills"), pagination_query(before_id, after_id, limit))
+    let req = TransportRequest {
+        method: .Get
+        url
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    PaginatedList.from_json_with<SkillObject, AnthropicError>(j_parse(resp.body_text()?)?) { v => SkillObject.from_json(v)? }?
+}
+
+priv fn skill_file_parts(files: Vec<SkillFile>) -> Vec<MultipartPart> fails { AnthropicError } {
+    if files.is_empty() {
+        fail AnthropicError.validation("A Skill upload needs at least its SKILL.md file", .Some("files"))
+    }
+    let parts: Vec<MultipartPart> = []
+    for f in files {
+        parts.push(MultipartPart.file("files[]", f.path, .None, f.data.clone()))
+    }
+    parts
+}
+
+/// Creates a GA Skill from multipart `files[]` parts (sent once, never retried).
+pub fn Anthropic.create_skill_files(
+    c: Anthropic,
+    files: Vec<SkillFile>,
+    display_name: Option<str>,
+) -> Skill needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let parts = skill_file_parts(files)?
+    if display_name is .Some(name) {
+        parts.push(MultipartPart.text("display_name", name))
+    }
+    Skill.from_json(post_multipart_once(c, "skills", parts)?)?
+}
+
+/// Uploads a new version of a Skill via `POST /v1/skills/{skill_id}/versions` (sent once).
+pub fn Anthropic.create_skill_version(
+    c: Anthropic,
+    skill_id: view str,
+    files: Vec<SkillFile>,
+) -> SkillVersion needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let parts = skill_file_parts(files)?
+    SkillVersion.from_json(post_multipart_once(c, "skills/${skill_id}/versions", parts)?)?
+}
+
+/// Retrieves a GA Skill via `GET /v1/skills/{skill_id}`.
+pub fn Anthropic.retrieve_skill(
+    c: Anthropic,
+    skill_id: view str,
+) -> Skill needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Get
+        url: c.build_url("skills/${skill_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    Skill.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Lists GA Skills a page at a time via `GET /v1/skills`.
+pub fn Anthropic.list_skills_page(
+    c: Anthropic,
+    page: Option<str>,
+    limit: Option<u32>,
+    source: Option<str>,
+) -> SkillPage needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let query: Vec<(str, str)> = []
+    if page is .Some(p) { query.push(("page", p.clone())) }
+    if limit is .Some(lim) { query.push(("limit", "${lim}")) }
+    if source is .Some(s) { query.push(("source", s.clone())) }
+    let req = TransportRequest {
+        method: .Get
+        url: append_query_params(c.build_url("skills"), query)
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    SkillPage.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Lists versions of a GA Skill via `GET /v1/skills/{skill_id}/versions`.
+pub fn Anthropic.list_skill_versions(
+    c: Anthropic,
+    skill_id: view str,
+    page: Option<str>,
+    limit: Option<u32>,
+) -> SkillVersionPage needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let query: Vec<(str, str)> = []
+    if page is .Some(p) { query.push(("page", p.clone())) }
+    if limit is .Some(lim) { query.push(("limit", "${lim}")) }
+    let req = TransportRequest {
+        method: .Get
+        url: append_query_params(c.build_url("skills/${skill_id}/versions"), query)
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    SkillVersionPage.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Retrieves one version of a GA Skill via `GET /v1/skills/{skill_id}/versions/{version_id}`.
+pub fn Anthropic.retrieve_skill_version(
+    c: Anthropic,
+    skill_id: view str,
+    version_id: view str,
+) -> SkillVersion needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Get
+        url: c.build_url("skills/${skill_id}/versions/${version_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let resp = execute_unary_with_retry(c, req)?
+    SkillVersion.from_json(j_parse(resp.body_text()?)?)?
+}
+
+/// Deletes one version of a GA Skill via `DELETE /v1/skills/{skill_id}/versions/{version_id}`.
+pub fn Anthropic.delete_skill_version(
+    c: Anthropic,
+    skill_id: view str,
+    version_id: view str,
+) needs { AnthropicHttpTransport, std.sys.Clock } fails { AnthropicError } {
+    let req = TransportRequest {
+        method: .Delete
+        url: c.build_url("skills/${skill_id}/versions/${version_id}")
+        headers: c.default_headers.clone()
+        body: []
+        timeout_ms: .Some(c.timeout_ms)
+        connect_timeout_ms: .Some(c.connect_timeout_ms)
+        idle_timeout_ms: c.idle_timeout_ms
+    }
+    let _ = execute_unary_with_retry(c, req)?
 }

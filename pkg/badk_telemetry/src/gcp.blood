@@ -1,0 +1,459 @@
+/// Google Cloud OTLP telemetry export, ADC header supplier seam, GCP resource detection,
+/// and Cloud Logging structured JSON formatting ported from `adk-telemetry/src/gcp.rs`.
+namespace badk_telemetry
+
+/// Google Cloud OTLP ingest endpoint (Telemetry API over HTTPS).
+pub const GCP_OTLP_ENDPOINT: str = "https://telemetry.googleapis.com"
+/// Default OAuth scope for Google Cloud Telemetry ingest.
+pub const GCP_CLOUD_PLATFORM_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+/// Billing/quota header naming the Google Cloud project receiving telemetry.
+pub const GCP_USER_PROJECT_HEADER: str = "x-goog-user-project"
+
+/// Environment variable naming the Google Cloud project receiving telemetry.
+pub const ENV_GOOGLE_CLOUD_PROJECT: str = "GOOGLE_CLOUD_PROJECT"
+/// Environment variable set by Cloud Run and Knative-shaped runtimes.
+pub const ENV_K_SERVICE: str = "K_SERVICE"
+/// Environment variable set by Vertex AI Agent Engine in deployed containers.
+pub const ENV_AGENT_ENGINE_ID: str = "GOOGLE_CLOUD_AGENT_ENGINE_ID"
+
+/// Cloud Logging structured-log trace correlation keys.
+pub const LOG_TRACE_KEY: str = "logging.googleapis.com/trace"
+pub const LOG_SPAN_ID_KEY: str = "logging.googleapis.com/spanId"
+pub const LOG_TRACE_SAMPLED_KEY: str = "logging.googleapis.com/trace_sampled"
+
+/// Swappable credential provider seam for GCP telemetry OTLP auth headers.
+pub shareable service GcpTelemetryCredentials {
+    fn fetch_auth_headers() -> Vec<(str, str)> fails { TelemetryError }
+}
+
+/// Static header-list `GcpTelemetryCredentials` layer for tests and explicit tokens.
+pub layer StaticGcpCredentials(headers: Vec<(str, str)>): GcpTelemetryCredentials {
+    fn fetch_auth_headers() -> Vec<(str, str)> fails { TelemetryError } {
+        headers.clone()
+    }
+}
+
+/// Static bearer token `GcpTelemetryCredentials` layer emitting `("authorization", "Bearer <token>")`.
+pub layer BearerGcpCredentials(token: str): GcpTelemetryCredentials {
+    fn fetch_auth_headers() -> Vec<(str, str)> fails { TelemetryError } {
+        if token.trim().is_empty() {
+            fail TelemetryError.Init("gcp telemetry bearer token must not be empty")
+        }
+        [("authorization", "Bearer ${token}")]
+    }
+}
+
+priv fn is_valid_header_name(name: view str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_printable_ascii_value(val: view str) -> bool {
+    let i: u64 = 0
+    while i < val.len() {
+        let b = val.byte(i)
+        if b < 0x20u8 || b > 0x7eu8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Validates HTTP/gRPC metadata header name/value pairs (rejecting whitespace/non-token names
+/// and non-printable ASCII values).
+pub fn validate_header_pairs(headers: [(str, str)]) -> Vec<(str, str)> fails { TelemetryError } {
+    let out: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for pair in headers {
+        let (name, value) = pair
+        if !is_valid_header_name(name) {
+            fail TelemetryError.Init("invalid gcp telemetry header name `${name}`")
+        }
+        if !is_printable_ascii_value(value) {
+            fail TelemetryError.Init("invalid gcp telemetry header value for `${name}`")
+        }
+        out.push((name.clone(), value.clone()))
+    }
+    out
+}
+
+/// Supplies Google Cloud authorization headers plus `x-goog-user-project` for OTLP export.
+@derive(Eq)
+pub struct GcpHeaderSupplier {
+    pub user_project: str
+}
+
+/// Creates a `GcpHeaderSupplier` targeting `user_project`.
+pub fn GcpHeaderSupplier.new(user_project: view str) -> GcpHeaderSupplier {
+    GcpHeaderSupplier { user_project: user_project.to_owned() }
+}
+
+/// Mints the current header set from `GcpTelemetryCredentials` and appends `x-goog-user-project`.
+pub fn GcpHeaderSupplier.headers(
+    supplier: GcpHeaderSupplier,
+) -> Vec<(str, str)> needs { GcpTelemetryCredentials } fails { TelemetryError } {
+    let raw = GcpTelemetryCredentials.fetch_auth_headers()?
+    let validated = validate_header_pairs(raw.view_of())?
+    if supplier.user_project.trim().is_empty() {
+        fail TelemetryError.Init("gcp telemetry user_project must not be empty")
+    }
+    if !is_printable_ascii_value(supplier.user_project) {
+        fail TelemetryError.Init("invalid gcp telemetry user_project header value")
+    }
+    validated.push((GCP_USER_PROJECT_HEADER, supplier.user_project.clone()))
+    validated
+}
+
+priv struct AuthSlotState {
+    priv headers: Vec<(str, str)>
+}
+
+/// Thread-safe refreshable header slot for per-request OTLP auth header injection
+/// (Blood-native equivalent of upstream `AuthHeaderInterceptor`).
+pub struct AuthHeaderSlot {
+    priv state: std.sync.Shared<std.sync.Mutex<AuthSlotState>>
+}
+
+/// Creates a validated `AuthHeaderSlot` pre-populated with `headers`.
+pub fn AuthHeaderSlot.new(headers: [(str, str)]) -> AuthHeaderSlot fails { TelemetryError } {
+    let valid = validate_header_pairs(headers)?
+    AuthHeaderSlot {
+        state: std.sync.Shared.new_mutex<AuthSlotState>(AuthSlotState { headers: valid })
+    }
+}
+
+/// Returns a snapshot of the current header pairs.
+pub fn AuthHeaderSlot.headers(slot: AuthHeaderSlot) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    std.sync.Shared.with_mutex<AuthSlotState, ()>(slot.state, |mut st: AuthSlotState| {
+        out = st.headers.clone()
+    })
+    out
+}
+
+/// Appends the current header pairs into `target`.
+pub fn AuthHeaderSlot.inject_into(slot: AuthHeaderSlot, mut target: Vec<(str, str)>) {
+    let current = slot.headers()
+    for pair in current {
+        target.push(pair.clone())
+    }
+}
+
+/// Refreshes the stored headers from `supplier`.
+pub fn AuthHeaderSlot.refresh(
+    slot: AuthHeaderSlot,
+    supplier: GcpHeaderSupplier,
+) -> () needs { GcpTelemetryCredentials } fails { TelemetryError } {
+    let fresh = supplier.headers()?
+    std.sync.Shared.with_mutex<AuthSlotState, ()>(slot.state, |mut st: AuthSlotState| {
+        st.headers = fresh.clone()
+    })
+}
+
+/// Releases the shared handle owned by this header slot.
+pub fn AuthHeaderSlot.close(move slot: AuthHeaderSlot) {
+    let AuthHeaderSlot { state } = move slot
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn non_empty_opt(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) }
+        .None => .None
+    }
+}
+
+/// Pure GCP resource-attribute resolver taking explicit env inputs:
+/// - `service.name`: `k_service`, else `engine_id`, else `fallback_service_name`
+/// - `gcp.project_id`: `project_id` when non-empty
+/// - `cloud.platform`: `"gcp.agent_engine"` when `engine_id` is non-empty
+pub fn gcp_resource_attributes_from(
+    fallback_service_name: view str,
+    k_service: Option<str>,
+    engine_id: Option<str>,
+    project_id: Option<str>,
+) -> Vec<otel.Attribute> {
+    let ks = non_empty_opt(k_service)
+    let eid = non_empty_opt(engine_id)
+    let pid = non_empty_opt(project_id)
+    let service_name: str = match ks {
+        .Some(v) => v
+        .None => match eid {
+            .Some(e) => e.clone()
+            .None => fallback_service_name.to_owned()
+        }
+    }
+    let attrs: Vec<otel.Attribute> = [otel.Attribute.str("service.name", service_name)]
+    if pid is .Some(p) {
+        attrs.push(otel.Attribute.str("gcp.project_id", p))
+    }
+    if eid.is_some() {
+        attrs.push(otel.Attribute.str("cloud.platform", "gcp.agent_engine"))
+    }
+    attrs
+}
+
+/// Detects GCP resource attributes from `K_SERVICE`, `GOOGLE_CLOUD_AGENT_ENGINE_ID`, and `GOOGLE_CLOUD_PROJECT`.
+pub fn gcp_resource_attributes(fallback_service_name: view str) -> Vec<otel.Attribute> needs { std.sys.Env } {
+    gcp_resource_attributes_from(
+        fallback_service_name,
+        std.sys.Env.var(ENV_K_SERVICE),
+        std.sys.Env.var(ENV_AGENT_ENGINE_ID),
+        std.sys.Env.var(ENV_GOOGLE_CLOUD_PROJECT),
+    )
+}
+
+/// Maps a `std.log.Level` to its Cloud Logging severity string.
+/// `Trace` and `Debug` both map to `"DEBUG"`; `Warn` maps to `"WARNING"`.
+pub fn cloud_severity(level: std.log.Level) -> str {
+    match level.as_str() {
+        "error" => "ERROR"
+        "warn" => "WARNING"
+        "info" => "INFO"
+        _ => "DEBUG"
+    }
+}
+
+/// Formats the Cloud Logging trace resource name `projects/{project_id}/traces/{trace_id_hex}`.
+pub fn cloud_trace_resource(project_id: view str, trace_id: otel.TraceId) -> str {
+    "projects/${project_id}/traces/${trace_id.to_hex()}"
+}
+
+/// Structured JSON formatter emitting one Cloud Logging JSON object per line with severity
+/// mapping, typed event fields, span fields (innermost wins, never overrides event fields),
+/// and optional OpenTelemetry trace correlation fields.
+@derive(Eq)
+pub struct CloudLoggingJsonFormat {
+    pub project_id: Option<str>
+}
+
+/// Creates a `CloudLoggingJsonFormat` with optional `project_id` for `logging.googleapis.com/trace`.
+pub fn CloudLoggingJsonFormat.new(project_id: Option<str>) -> CloudLoggingJsonFormat {
+    CloudLoggingJsonFormat { project_id: project_id.clone() }
+}
+
+priv fn insert_if_absent(
+    mut keys: Vec<str>,
+    mut vals: Vec<badk_core.JsonValue>,
+    key: view str,
+    move val: badk_core.JsonValue,
+) {
+    let k = key.to_owned()
+    for existing in keys {
+        if existing == k {
+            return
+        }
+    }
+    keys.push(k)
+    vals.push(move val)
+}
+
+/// Formats one structured Cloud Logging JSON line.
+pub fn CloudLoggingJsonFormat.format_event(
+    fmt: CloudLoggingJsonFormat,
+    timestamp_rfc3339: view str,
+    level: std.log.Level,
+    target: view str,
+    message: view str,
+    event_fields: Vec<(str, badk_core.JsonValue)>,
+    span_fields: Vec<(str, badk_core.JsonValue)>,
+    span_context: Option<otel.SpanContext>,
+) -> str {
+    let keys: Vec<str> = ["timestamp", "severity", "target", "message"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(timestamp_rfc3339),
+        badk_core.JsonValue.from_str(cloud_severity(level)),
+        badk_core.JsonValue.from_str(target),
+        badk_core.JsonValue.from_str(message),
+    ]
+    for ef in event_fields {
+        let (k, v) = ef
+        insert_if_absent(mut keys, mut vals, k, v.clone())
+    }
+    if span_context is .Some(sc) {
+        if sc.is_valid() {
+            if fmt.project_id is .Some(pid) {
+                insert_if_absent(
+                    mut keys,
+                    mut vals,
+                    LOG_TRACE_KEY,
+                    badk_core.JsonValue.from_str(cloud_trace_resource(pid, sc.trace_id)),
+                )
+            }
+            insert_if_absent(
+                mut keys,
+                mut vals,
+                LOG_SPAN_ID_KEY,
+                badk_core.JsonValue.from_str(sc.span_id.to_hex()),
+            )
+            insert_if_absent(
+                mut keys,
+                mut vals,
+                LOG_TRACE_SAMPLED_KEY,
+                badk_core.JsonValue.from_bool(sc.is_sampled()),
+            )
+        }
+    }
+    for sf in span_fields {
+        let (k, v) = sf
+        insert_if_absent(mut keys, mut vals, k, v.clone())
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals).encode()
+}
+
+/// Formats a `pkg/log` `OwnedRecord` as a Cloud Logging JSON line.
+pub fn CloudLoggingJsonFormat.format_owned_record(
+    fmt: CloudLoggingJsonFormat,
+    record: log.OwnedRecord,
+    span_context: Option<otel.SpanContext>,
+) -> str {
+    let ts = std.time.format_rfc3339(std.time.Timestamp { ns: record.ts_ns })
+    let ev_fields: Vec<(str, badk_core.JsonValue)> = Vec.with_capacity(record.fields.len())
+    for f in record.fields {
+        let jv: badk_core.JsonValue = match f.value {
+            .Str(s) => badk_core.JsonValue.from_str(s)
+            .Int(n) => badk_core.JsonValue.from_i64(n)
+            .Uint(u) => badk_core.JsonValue.from_u64(u)
+            .Float(x) => badk_core.JsonValue.from_f64(x)
+            .Bool(b) => badk_core.JsonValue.from_bool(b)
+        }
+        ev_fields.push((f.key.clone(), move jv))
+    }
+    fmt.format_event(ts, record.level, record.target, record.msg, ev_fields, [], span_context)
+}
+
+/// Builds an `otel.OtlpHttpExporter` configured for `GCP_OTLP_ENDPOINT` with auth & `x-goog-user-project` headers.
+pub fn create_gcp_otlp_exporter(
+    supplier: GcpHeaderSupplier,
+    endpoint: view str = GCP_OTLP_ENDPOINT,
+) -> otel.OtlpHttpExporter needs { GcpTelemetryCredentials } fails { TelemetryError } {
+    let headers = supplier.headers()?
+    otel.OtlpHttpExporter.new(otel.OtlpHttpConfig {
+        endpoint: otel.normalize_traces_endpoint(endpoint.to_owned())
+        protocol: .Json
+        compression: .None
+        headers
+        timeout_ms: 10_000
+        max_retries: 2
+        initial_backoff_ms: 50
+        max_backoff_ms: 500
+        max_response_bytes: 1_048_576
+    })
+}
+
+/// Active Google Cloud telemetry pipeline bundle returned by `init_with_gcp`.
+pub struct GcpTelemetryHandle {
+    pub project_id: str
+    pub tracer: otel.Tracer
+    pub batch: otel.BatchProcessor
+    pub exporter: otel.OtlpHttpExporter
+    pub auth_slot: AuthHeaderSlot
+    pub log_format: CloudLoggingJsonFormat
+}
+
+/// Flushes buffered spans to Google Cloud and shuts down the batch processor.
+pub fn GcpTelemetryHandle.shutdown(
+    mut handle: GcpTelemetryHandle,
+) -> u64 needs { http.Client, std.sys.Clock } {
+    let flushed: u64 = 0
+    if !handle.batch.is_empty() {
+        let res = try handle.exporter.flush_all(mut handle.batch)
+        if res is .Ok(stats) {
+            flushed = stats.exported
+        }
+    }
+    let _ = handle.batch.shutdown()
+    flushed
+}
+
+/// Releases the auth header slot handle owned by `handle`.
+pub fn GcpTelemetryHandle.close(move handle: GcpTelemetryHandle) {
+    let GcpTelemetryHandle { auth_slot, .. } = move handle
+    auth_slot.close()
+}
+
+/// Initializes telemetry for Google Cloud (`GOOGLE_CLOUD_PROJECT`, ADC headers, GCP resource
+/// attributes, OTLP exporter to `GCP_OTLP_ENDPOINT`, and `CloudLoggingJsonFormat`).
+pub fn init_with_gcp(
+    mut guard: TelemetryGuard,
+    service_name: view str,
+    endpoint: view str = GCP_OTLP_ENDPOINT,
+) -> GcpTelemetryHandle needs { std.sys.Env, GcpTelemetryCredentials, std.sys.Random } fails { TelemetryError } {
+    let project_id = match non_empty_opt(std.sys.Env.var(ENV_GOOGLE_CLOUD_PROJECT)) {
+        .Some(p) => p
+        .None => fail TelemetryError.Init("${ENV_GOOGLE_CLOUD_PROJECT} must be set to the project that receives telemetry")
+    }
+    init_with_gcp_project(mut guard, service_name, project_id, endpoint)?
+}
+
+/// Initializes telemetry for an explicit Google Cloud `project_id` (avoids mutating env in tests).
+pub fn init_with_gcp_project(
+    mut guard: TelemetryGuard,
+    service_name: view str,
+    project_id: view str,
+    endpoint: view str = GCP_OTLP_ENDPOINT,
+) -> GcpTelemetryHandle needs { std.sys.Env, GcpTelemetryCredentials, std.sys.Random } fails { TelemetryError } {
+    if project_id.trim().is_empty() {
+        fail TelemetryError.Init("${ENV_GOOGLE_CLOUD_PROJECT} must be set to the project that receives telemetry")
+    }
+    guard.claim_mode(.Gcp, "Google Cloud export")?
+    let supplier = GcpHeaderSupplier.new(project_id)
+    let initial_headers = supplier.headers()?
+    let auth_slot = AuthHeaderSlot.new(initial_headers.view_of())?
+    let attrs = gcp_resource_attributes(service_name)
+    let resource = otel.Resource.new(move attrs, SCHEMA_URL)
+    let batch = otel.BatchProcessor.new(move resource, otel.BatchConfig.default())
+    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig {
+        endpoint: otel.normalize_traces_endpoint(endpoint.to_owned())
+        protocol: .Json
+        compression: .None
+        headers: initial_headers
+        timeout_ms: 10_000
+        max_retries: 2
+        initial_backoff_ms: 50
+        max_backoff_ms: 500
+        max_response_bytes: 1_048_576
+    })
+    let tracer = try {
+        otel.Tracer.new(otel.TracerConfig {
+            scope: otel.Scope.new("adk-telemetry", package_version(), SCHEMA_URL)
+            sampler: otel.Sampler.always_on()
+        })?
+    } catch {
+        err => {
+            auth_slot.close()
+            fail TelemetryError.Init("failed to create gcp tracer: ${std.text.show(err)}")
+        }
+    }
+    GcpTelemetryHandle {
+        project_id: project_id.to_owned()
+        tracer
+        batch
+        exporter
+        auth_slot
+        log_format: CloudLoggingJsonFormat.new(.Some(project_id.to_owned()))
+    }
+}
+
+/// Initializes structured JSON logging for Cloud Logging using `GOOGLE_CLOUD_PROJECT` when set.
+pub fn init_json_logging(
+    mut guard: TelemetryGuard,
+) -> CloudLoggingJsonFormat needs { std.sys.Env } fails { TelemetryError } {
+    guard.claim_mode(.JsonLogging, "Cloud Logging JSON output")?
+    let project_id = non_empty_opt(std.sys.Env.var(ENV_GOOGLE_CLOUD_PROJECT))
+    CloudLoggingJsonFormat.new(project_id)
+}

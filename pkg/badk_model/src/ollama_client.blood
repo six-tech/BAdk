@@ -1,0 +1,454 @@
+/// Ollama `/api/chat` client with swappable `OllamaHttpTransport` seam, NDJSON streaming, and `LlmService` layer.
+namespace badk_model
+
+/// Error code when an Ollama NDJSON stream ends before a `done: true` line.
+pub const OLLAMA_INCOMPLETE_STREAM_CODE: str = "model.ollama.incomplete_stream"
+/// Error code when an Ollama NDJSON line is undecodable JSON.
+pub const OLLAMA_INVALID_CHUNK_CODE: str = "model.ollama.stream_chunk"
+/// Error code when Ollama sends an `{"error": ...}` line inside the stream.
+pub const OLLAMA_STREAM_ERROR_CODE: str = "model.ollama.stream_error"
+
+/// Raw HTTP response returned by `OllamaHttpTransport.post_json`.
+@derive(Eq)
+pub struct OllamaHttpResponse {
+    pub status: u16
+    pub body: str
+}
+
+/// Swappable HTTP transport service seam for Ollama sync and NDJSON streaming requests.
+pub shareable service OllamaHttpTransport {
+    fn post_json(url: str, body: str) -> OllamaHttpResponse fails { badk_core.AdkError }
+    fn post_ndjson(url: str, body: str) -> Vec<Vec<u8>> fails { badk_core.AdkError }
+}
+
+priv fn ol_real_post_json(url: str, body: str) -> OllamaHttpResponse needs { http.Client } fails { badk_core.AdkError } {
+    let hreq = http.ClientRequest.post(url).with_json_body(body)
+    let opened = try { http.Client.open(hreq)? } catch {
+        err => fail ollama_error_to_adk("Ollama error: ${std.text.show(err)}")
+    }
+    let (status, _, resp_body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move resp_body) ?? () }
+    let bytes: Vec<u8> = []
+    loop {
+        let ch = try { http.Client.read_body(mut resp_body, 16_384)? } catch {
+            err => fail ollama_error_to_adk("Ollama error: failed to read response: ${std.text.show(err)}")
+        }
+        if !ch.data.is_empty() {
+            bytes.push_bytes(ch.data.view_of())
+        }
+        if ch.done {
+            break
+        }
+    }
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, "model.ollama.utf8", "invalid UTF-8 in Ollama response").with_provider("ollama")
+    }
+    OllamaHttpResponse { status, body: text }
+}
+
+priv fn ol_real_post_ndjson(url: str, body: str) -> Vec<Vec<u8>> needs { http.Client } fails { badk_core.AdkError } {
+    let hreq = http.ClientRequest.post(url).with_json_body(body)
+    let opened = try { http.Client.open(hreq)? } catch {
+        err => fail ollama_error_to_adk("Ollama stream error: ${std.text.show(err)}")
+    }
+    let (status, _, resp_body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move resp_body) ?? () }
+    if status < 200 || status >= 300 {
+        let eb: Vec<u8> = []
+        loop {
+            let ch = try { http.Client.read_body(mut resp_body, 16_384)? } catch {
+                http.ClientError.Request { .. } => break
+                http.ClientError.Response { .. } => break
+            }
+            if !ch.data.is_empty() { eb.push_bytes(ch.data.view_of()) }
+            if ch.done { break }
+        }
+        let raw_err = try { std.text.from_utf8(eb)? } catch { std.Malformed { .. } => "HTTP ${status}" }
+        fail ol_http_status_error(status, raw_err)
+    }
+    let chunks: Vec<Vec<u8>> = []
+    loop {
+        let ch = try { http.Client.read_body(mut resp_body, 4_096)? } catch {
+            err => fail badk_core.AdkError.new(.Model, .Unavailable, OLLAMA_INCOMPLETE_STREAM_CODE, "Ollama stream interrupted: ${std.text.show(err)}").with_provider("ollama")
+        }
+        if !ch.data.is_empty() {
+            chunks.push(ch.data)
+        }
+        if ch.done {
+            break
+        }
+    }
+    chunks
+}
+
+/// Real `pkg/http` (`http.Client`) layer for `OllamaHttpTransport`.
+pub layer OllamaRealHttpTransport(): OllamaHttpTransport needs { http.Client } {
+    fn post_json(url: str, body: str) -> OllamaHttpResponse fails { badk_core.AdkError } {
+        ol_real_post_json(url, body)?
+    }
+    fn post_ndjson(url: str, body: str) -> Vec<Vec<u8>> fails { badk_core.AdkError } {
+        ol_real_post_ndjson(url, body)?
+    }
+}
+
+/// Recorded outbound Ollama HTTP request captured by `OllamaFakeHttpServer`.
+@derive(Eq)
+pub struct OllamaRecordedRequest {
+    pub url: str
+    pub body: str
+    pub stream: bool
+}
+
+/// Scripted reply queued on `OllamaFakeHttpServer`.
+@derive(Eq)
+pub enum OllamaFakeReply {
+    Json { response: OllamaHttpResponse }
+    Ndjson { chunks: Vec<Vec<u8>> }
+    Fail { error: badk_core.AdkError }
+}
+
+priv struct OllamaFakeState {
+    priv replies: Vec<OllamaFakeReply>
+    priv cursor: u64
+    priv recorded: Vec<OllamaRecordedRequest>
+}
+
+/// Deterministic in-memory fake transport backend for Ollama offline tests.
+pub struct OllamaFakeHttpServer {
+    priv state: std.sync.Shared<std.sync.Mutex<OllamaFakeState>>
+}
+
+/// Creates an `OllamaFakeHttpServer` with an ordered queue of scripted replies.
+pub fn OllamaFakeHttpServer.new(move replies: Vec<OllamaFakeReply>) -> OllamaFakeHttpServer {
+    OllamaFakeHttpServer {
+        state: std.sync.Shared.new_mutex<OllamaFakeState>(OllamaFakeState {
+            replies
+            cursor: 0
+            recorded: []
+        })
+    }
+}
+
+/// Returns all recorded outbound requests in call order.
+pub fn OllamaFakeHttpServer.recorded(srv: OllamaFakeHttpServer) -> Vec<OllamaRecordedRequest> {
+    let out: Vec<OllamaRecordedRequest> = []
+    std.sync.Shared.with_mutex<OllamaFakeState, ()>(srv.state, |mut st: OllamaFakeState| {
+        for r in st.recorded {
+            out.push(r.clone())
+        }
+    })
+    out
+}
+
+/// Releases the underlying shared state handle.
+pub fn OllamaFakeHttpServer.close(move srv: OllamaFakeHttpServer) {
+    let OllamaFakeHttpServer { state } = move srv
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn ol_fake_pop(
+    srv: OllamaFakeHttpServer,
+    url: str,
+    body: str,
+    stream: bool,
+) -> OllamaFakeReply fails { badk_core.AdkError } {
+    let found: Option<OllamaFakeReply> = .None
+    std.sync.Shared.with_mutex<OllamaFakeState, ()>(srv.state, |mut st: OllamaFakeState| {
+        st.recorded.push(OllamaRecordedRequest { url: url.clone(), body: body.clone(), stream })
+        if st.cursor < st.replies.len() {
+            found = .Some(st.replies[st.cursor].clone())
+            st.cursor += 1
+        }
+    })
+    let .Some(reply) = found else {
+        fail badk_core.AdkError.new(.Model, .Internal, "model.ollama.fake_exhausted", "OllamaFakeHttpServer reply queue exhausted").with_provider("ollama")
+    }
+    reply
+}
+
+priv fn ol_fake_post_json(srv: OllamaFakeHttpServer, url: str, body: str) -> OllamaHttpResponse fails { badk_core.AdkError } {
+    match ol_fake_pop(srv, url, body, false)? {
+        .Json { response } => response
+        .Fail { error } => fail error
+        .Ndjson { .. } => fail badk_core.AdkError.new(.Model, .Internal, "model.ollama.fake_mismatch", "expected Json reply, got Ndjson").with_provider("ollama")
+    }
+}
+
+priv fn ol_fake_post_ndjson(srv: OllamaFakeHttpServer, url: str, body: str) -> Vec<Vec<u8>> fails { badk_core.AdkError } {
+    match ol_fake_pop(srv, url, body, true)? {
+        .Ndjson { chunks } => chunks
+        .Fail { error } => fail error
+        .Json { response } => {
+            if response.status < 200 || response.status >= 300 {
+                fail ol_http_status_error(response.status, response.body)
+            }
+            [std.bytes.of_str(response.body)]
+        }
+    }
+}
+
+/// Deterministic in-memory fake layer for `OllamaHttpTransport`.
+pub layer OllamaFakeHttpTransport(srv: OllamaFakeHttpServer): OllamaHttpTransport {
+    fn post_json(url: str, body: str) -> OllamaHttpResponse fails { badk_core.AdkError } {
+        ol_fake_post_json(srv, url, body)?
+    }
+    fn post_ndjson(url: str, body: str) -> Vec<Vec<u8>> fails { badk_core.AdkError } {
+        ol_fake_post_ndjson(srv, url, body)?
+    }
+}
+
+priv fn ol_http_status_error(status: u16, body: view str) -> badk_core.AdkError {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body.to_owned())?) } catch { std.json.Bad { .. } => .None }
+    let detail: str = match parsed {
+        .Some(v) => match v.get_view("error") {
+            .Some(ev) => ev.as_str() ?? body.to_owned()
+            .None => body.to_owned()
+        }
+        .None => body.to_owned()
+    }
+    let msg = "Ollama stream error: HTTP ${status}: ${badk_core.upstream_excerpt(detail)}"
+    ollama_error_to_adk(msg).with_upstream_status(status)
+}
+
+/// Full Ollama LLM model client (`src/ollama/client.rs` parity) backed by `OllamaHttpTransport`.
+@derive(Eq)
+pub struct OllamaModel {
+    pub config: OllamaModelConfig
+}
+
+/// Creates a new `OllamaModel` validating non-empty host and model.
+pub fn OllamaModel.new(move config: OllamaModelConfig) -> OllamaModel fails { badk_core.AdkError } {
+    if config.host.trim().is_empty() || !config.host.contains("://") {
+        fail badk_core.AdkError.new(.Model, .InvalidInput, "model.ollama.client_init", "Ollama host must be a valid URL").with_provider("ollama")
+    }
+    if config.model.trim().is_empty() {
+        fail badk_core.AdkError.new(.Model, .InvalidInput, "model.ollama.client_init", "Ollama model name must not be empty").with_provider("ollama")
+    }
+    OllamaModel { config }
+}
+
+/// Creates an `OllamaModel` with default host for `model`.
+pub fn OllamaModel.from_model(model: view str) -> OllamaModel fails { badk_core.AdkError } {
+    OllamaModel.new(OllamaModelConfig.new(model))?
+}
+
+/// Updates connect and idle timeouts on `model`.
+pub fn OllamaModel.with_timeouts(move model: OllamaModel, connect_timeout_ms: u64, idle_timeout_ms: u64) -> OllamaModel {
+    model.config = model.config.with_timeouts(connect_timeout_ms, idle_timeout_ms)
+    model
+}
+
+/// Returns the configured model name.
+pub fn OllamaModel.model_name(model: OllamaModel) -> view str {
+    model.config.model
+}
+
+/// Returns the data locality (`Loopback` for local models, `Remote` for `-cloud` or remote hosts).
+pub fn OllamaModel.data_locality(model: OllamaModel) -> badk_core.DataLocality {
+    model.config.data_locality()
+}
+
+/// Returns the data destinations contacted by this Ollama model.
+pub fn OllamaModel.data_destinations(model: OllamaModel) -> Vec<badk_core.DataDestination> {
+    model.config.data_destinations()
+}
+
+/// Builds the `/api/chat` wire JSON body after filtering foreign replay items.
+pub fn OllamaModel.build_request_json(
+    model: OllamaModel,
+    req: badk_core.LlmRequest,
+    stream: bool,
+) -> badk_core.JsonValue {
+    let filtered = req.clone()
+    badk_core.retain_replayable(mut filtered.contents, badk_core.ProviderOrigin.new("ollama", model.config.model))
+    ollama_build_request_json(model.config, filtered, stream)
+}
+
+priv fn ol_declared_tool_set(req: badk_core.LlmRequest) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for name in move req.tools.keys() {
+        let _ = s.insert(move name)
+    }
+    s
+}
+
+/// Executes a non-streaming Ollama `/api/chat` request.
+pub fn OllamaModel.generate(
+    model: OllamaModel,
+    req: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { OllamaHttpTransport } fails { badk_core.AdkError } {
+    let declared = ol_declared_tool_set(req)
+    let payload = model.build_request_json(req, false).encode()
+    let url = model.config.chat_url()
+    let resp = OllamaHttpTransport.post_json(url, payload)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail ol_http_status_error(resp.status, resp.body)
+    }
+    let root = try { std.json.Value.parse(resp.body)? } catch {
+        _ => fail ollama_error_to_adk("Ollama error: invalid response JSON")
+    }
+    let (llm_resp, _) = ollama_parse_chat_line(root, declared)?
+    llm_resp
+}
+
+priv struct OlStreamAcc {
+    priv parts: Vec<badk_core.Part>
+    priv acc_text: str
+    priv all_logprobs: Vec<badk_core.JsonValue>
+    priv last_usage: Option<badk_core.UsageMetadata>
+    priv last_finish: Option<badk_core.FinishReason>
+    priv done_seen: bool
+}
+
+priv fn ol_process_stream_line(
+    raw_line: view str,
+    mut tool_buf: OllamaTextToolCallBuffer,
+    mut acc: OlStreamAcc,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) fails { badk_core.AdkError } {
+    let root = try { std.json.Value.parse(raw_line.to_owned())? } catch {
+        _ => fail badk_core.AdkError.new(.Model, .Internal, OLLAMA_INVALID_CHUNK_CODE, "invalid Ollama NDJSON line").with_provider("ollama")
+    }
+    if root.get_view("error") is .Some(ev) {
+        if !ev.is_null() {
+            let msg = ev.as_str() ?? ev.encode()
+            fail badk_core.AdkError.new(.Model, .Internal, OLLAMA_STREAM_ERROR_CODE, msg).with_provider("ollama")
+        }
+    }
+    for lp in move ollama_take_logprobs(root) {
+        acc.all_logprobs.push(move lp)
+    }
+    let is_done = match root.get_view("done") { .Some(v) => v.as_bool() ?? false, .None => false }
+    if root.get_view("message") is .Some(msg) {
+        if msg.get_view("thinking") is .Some(th) {
+            if th.as_str() is .Some(ts) {
+                if !ts.is_empty() {
+                    let _ = sink.try_send(.ThinkingDelta { text: ts.clone() })
+                    acc.parts.push(.Thinking { thinking: ts, signature: .None })
+                }
+            }
+        }
+        if msg.get_view("content") is .Some(cv) {
+            if cv.as_str() is .Some(cs) {
+                if !cs.is_empty() {
+                    match tool_buf.push(cs) {
+                        .Emit { parts: emitted } => {
+                            for ep in move emitted {
+                                match ep {
+                                    .Text { text } => {
+                                        acc.acc_text.push(text)
+                                        let _ = sink.try_send(.TextDelta { text })
+                                    }
+                                    other => acc.parts.push(move other)
+                                }
+                            }
+                        }
+                        .Buffering => ()
+                    }
+                }
+            }
+        }
+        if msg.get_view("tool_calls") is .Some(tcs) {
+            let i: u64 = 0
+            while i < tcs.len() {
+                if tcs.at_view(i) is .Some(tc) {
+                    if tc.get_view("function") is .Some(fn_obj) {
+                        let name = match fn_obj.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+                        let args_opt: Option<std.json.Value> = match fn_obj.get_view("arguments") {
+                            .Some(a) => .Some(a.to_owned())
+                            .None => .None
+                        }
+                        acc.parts.push(.FunctionCall { name, args: tool_call_arguments(args_opt), id: .None, thought_signature: .None })
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    if is_done {
+        acc.done_seen = true
+        for fp in move tool_buf.flush() {
+            match fp {
+                .Text { text } => {
+                    acc.acc_text.push(text)
+                    let _ = sink.try_send(.TextDelta { text })
+                }
+                other => acc.parts.push(move other)
+            }
+        }
+        acc.last_finish = .Some(ollama_finish_reason_from_line(root))
+        if ollama_usage_from_line(root) is .Some(u) {
+            let _ = sink.try_send(.UsageDelta { usage: u.clone() })
+            acc.last_usage = .Some(u)
+        }
+    }
+}
+
+/// Executes a streaming Ollama `/api/chat` request over NDJSON with UTF-8 byte framing (`#349`) and text tool-call buffering.
+pub fn OllamaModel.generate_stream(
+    model: OllamaModel,
+    req: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { OllamaHttpTransport } fails { badk_core.AdkError } {
+    let declared = ol_declared_tool_set(req)
+    let payload = model.build_request_json(req, true).encode()
+    let url = model.config.chat_url()
+    let chunks = OllamaHttpTransport.post_ndjson(url, payload)?
+
+    let dec = NdjsonDecoder.new()
+    let tool_buf = OllamaTextToolCallBuffer.for_declared_tools(declared.clone())
+    let acc = OlStreamAcc {
+        parts: []
+        acc_text: ""
+        all_logprobs: []
+        last_usage: .None
+        last_finish: .None
+        done_seen: false
+    }
+
+    for chunk in chunks {
+        for line in dec.feed(chunk.view_of())? {
+            ol_process_stream_line(line, mut tool_buf, mut acc, sink)?
+        }
+    }
+    if dec.finish()? is .Some(tail) {
+        ol_process_stream_line(tail, mut tool_buf, mut acc, sink)?
+    }
+    if !acc.done_seen {
+        fail badk_core.AdkError.new(.Model, .Unavailable, OLLAMA_INCOMPLETE_STREAM_CODE, "Ollama stream ended before done: true").with_provider("ollama")
+    }
+    if !acc.acc_text.is_empty() {
+        acc.parts.push(.Text { text: acc.acc_text })
+    }
+    let resp = badk_core.LlmResponse {
+        content: if acc.parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts: acc.parts }) }
+        usage_metadata: acc.last_usage
+        finish_reason: acc.last_finish
+        citation_metadata: .None
+        turn_complete: true
+        interrupted: false
+        error_code: .None
+        error_message: .None
+        provider_metadata: ollama_logprobs_metadata(move acc.all_logprobs)
+        interaction_id: .None
+        model: .Some(model.config.model.clone())
+        provider: .Some("ollama")
+    }
+    resp.normalized_turn_complete()
+}
+
+/// Wires `OllamaModel` as a `badk_core.LlmService` layer over `OllamaHttpTransport`.
+pub layer OllamaLlmService(model: OllamaModel): badk_core.LlmService needs { OllamaHttpTransport } {
+    fn model_name() -> str {
+        model.config.model.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        model.generate(req)?
+    }
+    fn generate_stream(
+        req: badk_core.LlmRequest,
+        sink: std.sync.Sink<badk_core.StreamDelta>,
+    ) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        model.generate_stream(req, sink)?
+    }
+}

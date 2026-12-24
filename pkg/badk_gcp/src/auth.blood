@@ -1,5 +1,18 @@
-/// GCP `AuthProvider` service seam and caching wrapper (keeps ADC/OAuth replaceable and unaudited-safe).
+/// GCP `AuthProvider` & `CredentialsProvider` service seams, ADC/metadata/service-account helpers, and token/header caching.
 namespace badk_gcp
+
+/// Default OAuth scope requested by Vertex AI / Google Cloud REST clients.
+pub const CLOUD_PLATFORM_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+/// Billing / quota user-project header (`x-goog-user-project`).
+pub const USER_PROJECT_HEADER: str = "x-goog-user-project"
+/// API key credential header (`x-goog-api-key`).
+pub const API_KEY_HEADER: str = "x-goog-api-key"
+/// GCE / Cloud Run metadata server required request header name.
+pub const METADATA_FLAVOR_HEADER: str = "Metadata-Flavor"
+/// GCE / Cloud Run metadata server required request header value.
+pub const METADATA_FLAVOR_GOOGLE: str = "Google"
+/// Default GCE / Cloud Run metadata server token endpoint.
+pub const DEFAULT_METADATA_TOKEN_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 
 /// Bearer token returned by `AuthProvider`, with optional expiration timestamp (`unix_ms` or monotonic ms).
 @derive(Eq)
@@ -97,5 +110,336 @@ pub fn AdcTokenCache.fetch_count(cache: AdcTokenCache) -> u64 {
 /// Releases the underlying shared cache handle.
 pub fn AdcTokenCache.close(move cache: AdcTokenCache) {
     let AdcTokenCache { state, .. } = move cache
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// One HTTP header name/value pair returned by a `CredentialsProvider`.
+@derive(Eq)
+pub struct AuthHeaderPair {
+    pub name: str
+    pub value: str
+}
+
+/// Mirrors `google_cloud_auth::credentials::CacheableResource<HeaderMap>`.
+@derive(Eq)
+pub enum CacheableAuthHeaders {
+    New {
+        headers: Vec<AuthHeaderPair>
+        entity_tag: Option<str>
+        expires_at_ms: Option<u64>
+    }
+    NotModified
+}
+
+/// Transient vs permanent classification for credential acquisition failures.
+@derive(Copy, Eq, Hash)
+pub enum CredentialErrorKind {
+    Transient
+    Permanent
+}
+
+/// Typed failure surfaced by a `CredentialsProvider`.
+@derive(Eq)
+pub struct CredentialFailure {
+    pub kind: CredentialErrorKind
+    pub message: str
+}
+
+/// Swappable GCP credentials seam returning full `CacheableAuthHeaders`
+/// (supports Bearer OAuth, `x-goog-api-key`, metadata server, and service-account signers).
+pub shareable service CredentialsProvider {
+    fn fetch_headers(entity_tag: Option<str>, scopes: Vec<str>) -> CacheableAuthHeaders fails { CredentialFailure }
+}
+
+/// Static bearer token `CredentialsProvider` emitting `authorization: Bearer <token>`.
+pub layer BearerCredentialsProvider(token: str, expires_at_ms: Option<u64>): CredentialsProvider {
+    fn fetch_headers(entity_tag: Option<str>, scopes: Vec<str>) -> CacheableAuthHeaders fails { CredentialFailure } {
+        let _ = entity_tag
+        let _ = scopes
+        if token.trim().is_empty() {
+            fail CredentialFailure { kind: .Permanent, message: "GCP bearer token must not be empty" }
+        }
+        .New {
+            headers: [AuthHeaderPair { name: "authorization", value: "Bearer ${token}" }]
+            entity_tag: .Some("static-bearer")
+            expires_at_ms
+        }
+    }
+}
+
+/// Static API key `CredentialsProvider` emitting `x-goog-api-key: <api_key>`, matching upstream `api_key_credentials`.
+pub layer ApiKeyCredentialsProvider(api_key: str): CredentialsProvider {
+    fn fetch_headers(entity_tag: Option<str>, scopes: Vec<str>) -> CacheableAuthHeaders fails { CredentialFailure } {
+        let _ = entity_tag
+        let _ = scopes
+        if api_key.trim().is_empty() {
+            fail CredentialFailure { kind: .Permanent, message: "GCP API key must not be empty" }
+        }
+        .New {
+            headers: [AuthHeaderPair { name: API_KEY_HEADER, value: api_key.clone() }]
+            entity_tag: .Some("static-api-key")
+            expires_at_ms: .None
+        }
+    }
+}
+
+/// Always returns `NotModified` — useful for testing cache-hit vs cold-cache error handling.
+pub layer NotModifiedCredentialsProvider(): CredentialsProvider {
+    fn fetch_headers(entity_tag: Option<str>, scopes: Vec<str>) -> CacheableAuthHeaders fails { CredentialFailure } {
+        let _ = entity_tag
+        let _ = scopes
+        .NotModified
+    }
+}
+
+/// Always fails with the configured `CredentialErrorKind` and message.
+pub layer FailingCredentialsProvider(kind: CredentialErrorKind, message: str): CredentialsProvider {
+    fn fetch_headers(entity_tag: Option<str>, scopes: Vec<str>) -> CacheableAuthHeaders fails { CredentialFailure } {
+        let _ = entity_tag
+        let _ = scopes
+        fail CredentialFailure { kind, message: message.clone() }
+    }
+}
+
+/// Adapts an existing `AuthProvider` into a `CredentialsProvider`.
+pub layer AuthProviderCredentials(): CredentialsProvider needs { AuthProvider } {
+    fn fetch_headers(entity_tag: Option<str>, scopes: Vec<str>) -> CacheableAuthHeaders fails { CredentialFailure } {
+        let _ = entity_tag
+        let _ = scopes
+        let tok = try { AuthProvider.fetch_token()? } catch {
+            e => {
+                let kind: CredentialErrorKind = if e.is_retryable() { .Transient } else { .Permanent }
+                fail CredentialFailure { kind, message: e.message }
+            }
+        }
+        .New {
+            headers: [AuthHeaderPair { name: "authorization", value: "Bearer ${tok.bearer_token}" }]
+            entity_tag: .None
+            expires_at_ms: tok.expires_at_ms
+        }
+    }
+}
+
+priv fn fetch_metadata_token_impl(
+    token_url: view str,
+) -> CacheableAuthHeaders needs { http.Client, std.sys.Clock } fails { CredentialFailure } {
+    let req = http.ClientRequest.new(.Get, token_url.to_owned())
+    let req = try { req.with_header(METADATA_FLAVOR_HEADER, METADATA_FLAVOR_GOOGLE)? } catch {
+        _ => fail CredentialFailure { kind: .Permanent, message: "failed to attach Metadata-Flavor header" }
+    }
+    let opened = try { http.Client.open(req)? } catch {
+        err => fail CredentialFailure { kind: .Transient, message: "metadata server request failed: ${err.describe()}" }
+    }
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move body) ?? () }
+    let raw: Vec<u8> = []
+    loop {
+        let chunk = try { http.Client.read_body(mut body, 8_192)? } catch {
+            err => fail CredentialFailure { kind: .Transient, message: "metadata body read failed: ${err.describe()}" }
+        }
+        if raw.len() + chunk.data.len() > 65_536 {
+            fail CredentialFailure { kind: .Permanent, message: "metadata server response exceeded 64 KiB" }
+        }
+        if !chunk.data.is_empty() {
+            raw.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done {
+            break
+        }
+    }
+    if status < 200 || status >= 300 {
+        let transient = is_retryable_http_status(status)
+        fail CredentialFailure {
+            kind: if transient { .Transient } else { .Permanent }
+            message: "metadata server returned HTTP ${status}"
+        }
+    }
+    let text = try { std.text.from_utf8(raw)? } catch {
+        _ => fail CredentialFailure { kind: .Permanent, message: "metadata response was not valid UTF-8" }
+    }
+    let parsed = try { badk_core.JsonValue.parse(text)? } catch {
+        _ => fail CredentialFailure { kind: .Permanent, message: "metadata response was not valid JSON" }
+    }
+    let access_token = match parsed.get_cloned("access_token") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if access_token.trim().is_empty() {
+        fail CredentialFailure { kind: .Permanent, message: "metadata response missing access_token" }
+    }
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+    let expires_at_ms: Option<u64> = match parsed.get_cloned("expires_in") {
+        .Some(v) => match v.as_u64() {
+            .Some(secs) => .Some(now_ms + secs * 1_000)
+            .None => .None
+        }
+        .None => .None
+    }
+    .New {
+        headers: [AuthHeaderPair { name: "authorization", value: "Bearer ${access_token}" }]
+        entity_tag: .None
+        expires_at_ms
+    }
+}
+
+/// GCP GCE / Cloud Run metadata-server `CredentialsProvider` (`Metadata-Flavor: Google`).
+pub layer MetadataServerCredentialsProvider(token_url: str): CredentialsProvider needs { http.Client, std.sys.Clock } {
+    fn fetch_headers(entity_tag: Option<str>, scopes: Vec<str>) -> CacheableAuthHeaders fails { CredentialFailure } {
+        let _ = entity_tag
+        let _ = scopes
+        fetch_metadata_token_impl(token_url)?
+    }
+}
+
+/// Parsed metadata from a GCP service-account ADC JSON key file (kept behind `CredentialsProvider`
+/// without claiming production-audited RSA/JWT signing).
+@derive(Eq)
+pub struct ServiceAccountKey {
+    pub client_email: str
+    pub private_key_id: str
+    pub token_uri: str
+    pub project_id: Option<str>
+}
+
+/// Parses a GCP service-account JSON key file, validating required fields (`type == "service_account"`,
+/// `client_email`, `private_key_id`, `token_uri`).
+pub fn ServiceAccountKey.parse_json(raw_json: view str) -> ServiceAccountKey fails { badk_core.AdkError } {
+    let parsed = try { badk_core.JsonValue.parse(raw_json)? } catch {
+        _ => fail badk_core.AdkError.new(.Auth, .InvalidInput, "gcp.auth.invalid_key_json", "service account key is not valid JSON")
+    }
+    let key_type = match parsed.get_cloned("type") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if key_type != "service_account" {
+        fail badk_core.AdkError.new(.Auth, .InvalidInput, "gcp.auth.invalid_key_type", "expected service_account credential JSON")
+    }
+    let client_email = match parsed.get_cloned("client_email") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let private_key_id = match parsed.get_cloned("private_key_id") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let token_uri = match parsed.get_cloned("token_uri") {
+        .Some(v) => v.as_str() ?? "https://oauth2.googleapis.com/token"
+        .None => "https://oauth2.googleapis.com/token"
+    }
+    if client_email.trim().is_empty() || private_key_id.trim().is_empty() {
+        fail badk_core.AdkError.new(.Auth, .InvalidInput, "gcp.auth.missing_key_fields", "service account key missing client_email or private_key_id")
+    }
+    let project_id: Option<str> = match parsed.get_cloned("project_id") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    ServiceAccountKey { client_email, private_key_id, token_uri, project_id }
+}
+
+priv struct HeaderCacheState {
+    priv headers: Option<Vec<AuthHeaderPair>>
+    priv entity_tag: Option<str>
+    priv expires_at_ms: Option<u64>
+    priv fetches: u64
+}
+
+/// Thread-safe `CacheableResource`-aware header cache mirroring upstream `GcpHttpClient.auth_headers`.
+pub struct AuthHeaderCache {
+    priv state: std.sync.Shared<std.sync.Mutex<HeaderCacheState>>
+    priv skew_ms: u64
+}
+
+/// Constructs an empty `AuthHeaderCache` refreshing `skew_ms` before expiration.
+pub fn AuthHeaderCache.new(skew_ms: u64 = 60_000) -> AuthHeaderCache {
+    AuthHeaderCache {
+        state: std.sync.Shared.new_mutex<HeaderCacheState>(HeaderCacheState {
+            headers: .None
+            entity_tag: .None
+            expires_at_ms: .None
+            fetches: 0
+        })
+        skew_ms
+    }
+}
+
+/// Acquires credential headers, honoring expiry and `NotModified` caching semantics.
+pub fn AuthHeaderCache.headers(
+    cache: AuthHeaderCache,
+    scopes: Vec<str>,
+    now_ms: u64,
+    ctx: GcpErrorContext,
+) -> Vec<AuthHeaderPair> needs { CredentialsProvider } fails { badk_core.AdkError } {
+    let hit: Option<Vec<AuthHeaderPair>> = .None
+    let prev_tag: Option<str> = .None
+    let skew = cache.skew_ms
+    std.sync.Shared.with_mutex<HeaderCacheState, ()>(cache.state, |mut st: HeaderCacheState| {
+        prev_tag = st.entity_tag.clone()
+        if st.headers is .Some(cached) {
+            let valid = match st.expires_at_ms {
+                .None => true
+                .Some(exp) => now_ms + skew < exp
+            }
+            if valid {
+                hit = .Some(cached.clone())
+            }
+        }
+    })
+    if hit is .Some(h) {
+        return h
+    }
+    let fetched = try { CredentialsProvider.fetch_headers(prev_tag, scopes)? } catch {
+        err => {
+            let is_transient = err.kind == .Transient
+            fail ctx.credentials_error(is_transient, err.message)
+        }
+    }
+    match fetched {
+        .New { headers, entity_tag, expires_at_ms } => {
+            let result = headers.clone()
+            std.sync.Shared.with_mutex<HeaderCacheState, ()>(cache.state, |mut st: HeaderCacheState| {
+                st.headers = .Some(headers.clone())
+                st.entity_tag = entity_tag.clone()
+                st.expires_at_ms = expires_at_ms
+                st.fetches += 1
+            })
+            result
+        }
+        .NotModified => {
+            let cached_hit: Option<Vec<AuthHeaderPair>> = .None
+            std.sync.Shared.with_mutex<HeaderCacheState, ()>(cache.state, |mut st: HeaderCacheState| {
+                st.fetches += 1
+                if st.headers is .Some(cached) {
+                    cached_hit = .Some(cached.clone())
+                }
+            })
+            match cached_hit {
+                .Some(h) => h
+                .None => fail ctx.unauthorized("google cloud credentials returned NotModified before any cached auth headers were available")
+            }
+        }
+    }
+}
+
+/// Invalidates cached headers and entity tag.
+pub fn AuthHeaderCache.invalidate(cache: AuthHeaderCache) {
+    std.sync.Shared.with_mutex<HeaderCacheState, ()>(cache.state, |mut st: HeaderCacheState| {
+        st.headers = .None
+        st.entity_tag = .None
+        st.expires_at_ms = .None
+    })
+}
+
+/// Number of upstream credential fetches performed so far.
+pub fn AuthHeaderCache.fetch_count(cache: AuthHeaderCache) -> u64 {
+    let n: u64 = 0
+    std.sync.Shared.with_mutex<HeaderCacheState, ()>(cache.state, |mut st: HeaderCacheState| {
+        n = st.fetches
+    })
+    n
+}
+
+/// Releases the underlying shared cache handle.
+pub fn AuthHeaderCache.close(move cache: AuthHeaderCache) {
+    let AuthHeaderCache { state, .. } = move cache
     std.sync.Shared.release_mutex(move state)
 }

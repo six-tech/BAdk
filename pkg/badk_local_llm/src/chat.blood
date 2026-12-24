@@ -1,0 +1,638 @@
+/// Chat request builder, streaming chunk reducer, and Jinja-style chat template formatter
+/// shared by text, vision, and adapter models (`caps: []`) mirroring `adk-mistralrs/src/chat.rs`.
+namespace badk_local_llm
+
+/// Message author role in a mistral.rs chat request.
+@derive(Copy, Eq, Hash)
+pub enum ChatMessageRole {
+    System
+    User
+    Assistant
+    Tool
+}
+
+/// Returns the lowercase OpenAI/mistral.rs role string.
+pub fn ChatMessageRole.as_str_view(r: ChatMessageRole) -> view str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+/// Structured tool call attached to an assistant history message.
+@derive(Eq)
+pub struct ChatMessageToolCall {
+    pub id: str
+    pub call_type: str
+    pub name: str
+    pub arguments: badk_core.JsonValue
+}
+
+/// Encodes a `ChatMessageToolCall` into wire JSON.
+pub fn ChatMessageToolCall.to_json_value(tc: ChatMessageToolCall) -> badk_core.JsonValue {
+    let fn_obj = badk_core.JsonValue.from_entries(
+        ["name", "arguments"],
+        [badk_core.JsonValue.from_str(tc.name), tc.arguments.clone()],
+    )
+    badk_core.JsonValue.from_entries(
+        ["id", "type", "function"],
+        [badk_core.JsonValue.from_str(tc.id), badk_core.JsonValue.from_str(tc.call_type), move fn_obj],
+    )
+}
+
+/// Single chat message in a prepared `ChatRequest`.
+@derive(Eq)
+pub struct ChatMessage {
+    pub role: ChatMessageRole
+    pub content: str
+    pub tool_calls: Vec<ChatMessageToolCall>
+    pub tool_call_id: Option<str>
+    pub name: Option<str>
+    pub images: Vec<DecodedImage>
+    pub audios: Vec<DecodedAudio>
+}
+
+/// Encodes a `ChatMessage` into the exact JSON map shape expected by mistral.rs chat templates.
+pub fn ChatMessage.to_json_value(msg: ChatMessage) -> badk_core.JsonValue {
+    let keys: Vec<str> = ["role", "content"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(msg.role.as_str_view()),
+        badk_core.JsonValue.from_str(msg.content),
+    ]
+    if !msg.tool_calls.is_empty() {
+        let items: Vec<badk_core.JsonValue> = Vec.with_capacity(msg.tool_calls.len())
+        for tc in msg.tool_calls {
+            items.push(tc.to_json_value())
+        }
+        keys.push("tool_calls")
+        vals.push(badk_core.JsonValue.from_list(move items))
+    }
+    if msg.tool_call_id is .Some(tid) {
+        keys.push("tool_call_id")
+        vals.push(badk_core.JsonValue.from_str(tid))
+    }
+    if msg.name is .Some(n) {
+        keys.push("name")
+        vals.push(badk_core.JsonValue.from_str(n))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+/// Resolved sampling parameters attached to a `ChatRequest`.
+@derive(Eq)
+pub struct SamplingParams {
+    pub temperature: Option<f64>
+    pub top_p: Option<f64>
+    pub top_k: Option<u64>
+    pub max_len: Option<u64>
+    pub stop_sequences: Vec<str>
+    pub frequency_penalty: Option<f32>
+    pub presence_penalty: Option<f32>
+}
+
+/// Returns greedy deterministic sampling (`top_k: Some(1)`).
+pub fn SamplingParams.deterministic() -> SamplingParams {
+    SamplingParams {
+        temperature: .None
+        top_p: .None
+        top_k: .Some(1)
+        max_len: .None
+        stop_sequences: []
+        frequency_penalty: .None
+        presence_penalty: .None
+    }
+}
+
+/// Tool choice mode attached to a `ChatRequest`.
+@derive(Copy, Eq, Hash)
+pub enum ToolChoice {
+    Auto
+    None
+}
+
+/// Output grammar constraint mode (response_schema is intentionally omitted as in upstream).
+@derive(Eq)
+pub enum ConstraintKind {
+    None
+    JsonSchema { schema: badk_core.JsonValue }
+}
+
+/// Prepared local chat request built from a `badk_core.LlmRequest` and `MistralRsConfig`.
+@derive(Eq)
+pub struct ChatRequest {
+    pub messages: Vec<ChatMessage>
+    pub images: Vec<DecodedImage>
+    pub audios: Vec<DecodedAudio>
+    pub tools: Option<Vec<MistralTool>>
+    pub tool_choice: ToolChoice
+    pub sampling: SamplingParams
+    pub constraint: ConstraintKind
+    pub enable_thinking: Option<bool>
+    pub adapters: Option<Vec<str>>
+}
+
+priv struct PendingCall {
+    priv name: str
+    priv id: str
+}
+
+priv fn invalid_chat_req(message: view str, code: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(.Model, .InvalidInput, code, message).with_provider(PROVIDER)
+}
+
+priv fn require_positive_i32(field: view str, value: i32) -> u64 fails { badk_core.AdkError } {
+    if value <= 0 {
+        fail invalid_chat_req("${field} must be positive, got ${value}", "model.mistralrs.invalid_request")
+    }
+    value.to_u64()
+}
+
+/// Builds a `ChatRequest` from `request` and `config` enforcing exact upstream conversion rules:
+/// - Rejects `seed`, `top_logprobs`, `response_modalities` with `model.unsupported_config`
+/// - Pairs ID-less `FunctionCall` and `FunctionResponse` parts by function name (`call_1`, `call_2`, ...)
+/// - Drops images/audio unless `media == true` (when `true`, decodes or fails with `model.mistralrs.{image,audio}_processing`)
+/// - Overrides config sampling defaults with request settings; greedy `top_k = Some(1)` if none set
+/// - Leaves `constraint = .None` even when `response_schema` is set (matching upstream Qwen 3 GGUF workaround)
+pub fn build_chat_request(
+    request: badk_core.LlmRequest,
+    config: MistralRsConfig,
+    media: bool,
+    adapter: Option<str>,
+) -> ChatRequest fails { badk_core.AdkError } {
+    if request.config is .Some(gen) {
+        let unsupported: Vec<str> = []
+        if gen.seed.is_some() { unsupported.push("`seed`") }
+        if gen.top_logprobs.is_some() { unsupported.push("`top_logprobs`") }
+        if gen.response_modalities.is_some() { unsupported.push("`response_modalities`") }
+        if !unsupported.is_empty() {
+            let joined = std.text.join(unsupported, ", ")
+            fail invalid_chat_req(
+                "the mistralrs client does not support ${joined}; remove it from the GenerateContentConfig, or use a provider that supports it",
+                "model.unsupported_config",
+            )
+        }
+    }
+
+    let messages: Vec<ChatMessage> = []
+    let all_images: Vec<DecodedImage> = []
+    let all_audios: Vec<DecodedAudio> = []
+    let unanswered: Vec<PendingCall> = []
+    let generated_ids: u64 = 0
+
+    for content in request.contents {
+        let role: ChatMessageRole = match content.role {
+            .Model => .Assistant
+            .System => .System
+            .User => .User
+            .Tool => .User
+        }
+        let text_parts: Vec<str> = []
+        let msg_images: Vec<DecodedImage> = []
+        let msg_audios: Vec<DecodedAudio> = []
+        let calls: Vec<ChatMessageToolCall> = []
+
+        for part in content.parts {
+            match part {
+                .Text { text } => text_parts.push(text.clone())
+                .Thinking { .. } => ()
+                .InlineData { mime_type, data, .. } => {
+                    let is_img = ImageFormat.is_supported_mime_type(mime_type)
+                    let is_aud = AudioFormat.is_supported_mime_type(mime_type)
+                    if media && is_img {
+                        let img = try { image_from_bytes(data.view_of())? } catch {
+                            err => fail err.to_adk_error()
+                        }
+                        all_images.push(img.clone())
+                        msg_images.push(move img)
+                    } else if media && is_aud {
+                        let aud = try { audio_from_bytes(data.view_of())? } catch {
+                            err => fail err.to_adk_error()
+                        }
+                        all_audios.push(aud.clone())
+                        msg_audios.push(move aud)
+                    }
+                }
+                .FileData { .. } => ()
+                .FunctionCall { name, args, id, .. } => {
+                    let call_id = match id {
+                        .Some(existing) => existing.clone()
+                        .None => {
+                            generated_ids += 1
+                            let cid = "call_${generated_ids}"
+                            unanswered.push(PendingCall { name: name.clone(), id: cid.clone() })
+                            cid
+                        }
+                    }
+                    calls.push(ChatMessageToolCall {
+                        id: call_id
+                        call_type: "function"
+                        name: name.clone()
+                        arguments: args.clone()
+                    })
+                }
+                .FunctionResponse { function_response, id, .. } => {
+                    let fname = function_response.name.clone()
+                    let call_id: str = match id {
+                        .Some(existing) => existing.clone()
+                        .None => {
+                            let found_idx: Option<u64> = .None
+                            let k: u64 = 0
+                            while k < unanswered.len() {
+                                if unanswered[k].name == fname {
+                                    found_idx = .Some(k)
+                                    break
+                                }
+                                k += 1
+                            }
+                            match found_idx {
+                                .Some(pos) => {
+                                    let matched_id = unanswered[pos].id.clone()
+                                    let rebuilt: Vec<PendingCall> = []
+                                    let m: u64 = 0
+                                    while m < unanswered.len() {
+                                        if m != pos {
+                                            rebuilt.push(PendingCall {
+                                                name: unanswered[m].name.clone()
+                                                id: unanswered[m].id.clone()
+                                            })
+                                        }
+                                        m += 1
+                                    }
+                                    unanswered = rebuilt
+                                    matched_id
+                                }
+                                .None => {
+                                    generated_ids += 1
+                                    "call_${generated_ids}"
+                                }
+                            }
+                        }
+                    }
+                    let body = match function_response.response.as_str() {
+                        .Some(s) => s
+                        .None => function_response.response.encode()
+                    }
+                    messages.push(ChatMessage {
+                        role: .Tool
+                        content: body
+                        tool_calls: []
+                        tool_call_id: .Some(call_id)
+                        name: .Some(fname)
+                        images: []
+                        audios: []
+                    })
+                }
+                .Resource { resource } => match resource {
+                    .Text { contents } => text_parts.push(contents.text.clone())
+                    .Blob { .. } => ()
+                }
+                .ServerToolCall { .. } => ()
+                .ServerToolResponse { .. } => ()
+            }
+        }
+
+        let text = std.text.join(text_parts, "\n")
+        if !calls.is_empty() {
+            messages.push(ChatMessage {
+                role: .Assistant
+                content: text
+                tool_calls: calls
+                tool_call_id: .None
+                name: .None
+                images: []
+                audios: []
+            })
+        } else if !msg_images.is_empty() || !msg_audios.is_empty() {
+            messages.push(ChatMessage {
+                role
+                content: text
+                tool_calls: []
+                tool_call_id: .None
+                name: .None
+                images: msg_images
+                audios: msg_audios
+            })
+        } else if !text.is_empty() {
+            messages.push(ChatMessage {
+                role
+                content: text
+                tool_calls: []
+                tool_call_id: .None
+                name: .None
+                images: []
+                audios: []
+            })
+        }
+    }
+
+    let tools_opt: Option<Vec<MistralTool>> = if !request.tools.is_empty() {
+        let converted = try { tools_to_mistralrs(request.tools)? } catch {
+            err => fail err.to_adk_error()
+        }
+        .Some(converted)
+    } else {
+        .None
+    }
+
+    let req_temp: Option<f32> = match request.config { .Some(g) => g.temperature, .None => .None }
+    let req_top_p: Option<f32> = match request.config { .Some(g) => g.top_p, .None => .None }
+    let req_top_k: Option<i32> = match request.config { .Some(g) => g.top_k, .None => .None }
+    let req_max: Option<i32> = match request.config { .Some(g) => g.max_output_tokens, .None => .None }
+
+    let temp: Option<f32> = if req_temp.is_some() { req_temp } else { config.temperature }
+    let top_p: Option<f32> = if req_top_p.is_some() { req_top_p } else { config.top_p }
+    let top_k: Option<i32> = if req_top_k.is_some() { req_top_k } else { config.top_k }
+    let max_out: Option<i32> = if req_max.is_some() { req_max } else { config.max_tokens }
+
+    let sampling = SamplingParams.deterministic()
+    if temp.is_some() || top_p.is_some() || top_k.is_some() {
+        sampling.top_k = match top_k {
+            .Some(k) => .Some(require_positive_i32("top_k", k)?)
+            .None => .None
+        }
+        sampling.temperature = match temp {
+            .Some(t) => .Some(t.to_f64())
+            .None => .None
+        }
+        sampling.top_p = match top_p {
+            .Some(p) => .Some(p.to_f64())
+            .None => .None
+        }
+    }
+    sampling.max_len = match max_out {
+        .Some(m) => .Some(require_positive_i32("max_output_tokens", m)?)
+        .None => .None
+    }
+    if request.config is .Some(g) {
+        if !g.stop_sequences.is_empty() {
+            sampling.stop_sequences = g.stop_sequences.clone()
+        }
+        sampling.frequency_penalty = g.frequency_penalty
+        sampling.presence_penalty = g.presence_penalty
+    }
+
+    let adapters: Option<Vec<str>> = match adapter {
+        .Some(a) => .Some([a.clone()])
+        .None => .None
+    }
+
+    ChatRequest {
+        messages
+        images: all_images
+        audios: all_audios
+        tools: tools_opt
+        tool_choice: if request.tools.is_empty() { .None } else { .Auto }
+        sampling
+        constraint: .None
+        enable_thinking: config.enable_thinking
+        adapters
+    }
+}
+
+// ============================================================================
+// Streaming Response Reducer (exact upstream `stream_responses` semantics)
+// ============================================================================
+
+/// Incremental delta carried inside a streamed chat completion chunk.
+@derive(Eq)
+pub struct StreamChunkDelta {
+    pub content: Option<str>
+    pub role: str
+    pub reasoning_content: Option<str>
+    pub tool_calls: Option<Vec<ToolCallResponse>>
+}
+
+/// Choice carried inside a streamed chat completion chunk.
+@derive(Eq)
+pub struct StreamChunkChoice {
+    pub index: u64
+    pub finish_reason: Option<str>
+    pub delta: StreamChunkDelta
+}
+
+/// Streamed chat completion chunk matching mistral.rs `ChatCompletionChunkResponse`.
+@derive(Eq)
+pub struct ChatCompletionChunk {
+    pub id: str
+    pub model: str
+    pub choices: Vec<StreamChunkChoice>
+    pub usage: Option<ChatUsage>
+}
+
+/// Engine-level error classification mapped to canonical `model.mistralrs.*` ADK errors.
+@derive(Eq)
+pub enum EngineErrorKind {
+    RequestValidation { message: str }
+    ModelError { message: str }
+    Inference { message: str }
+    Channel { message: str }
+    Management { message: str }
+    ModelLoad { message: str }
+    Json { message: str }
+    UnexpectedResponse { message: str }
+    Unknown { message: str }
+}
+
+/// Maps a low-level engine error into a structured `badk_core.AdkError`.
+pub fn map_engine_error(err: EngineErrorKind) -> badk_core.AdkError {
+    match err {
+        .RequestValidation { message } =>
+            badk_core.AdkError.new(.Model, .InvalidInput, "model.mistralrs.invalid_request", message).with_provider(PROVIDER)
+        .ModelError { message } =>
+            badk_core.AdkError.new(.Model, .Internal, "model.mistralrs.model_error", message).with_provider(PROVIDER)
+        .Inference { message } =>
+            badk_core.AdkError.new(.Model, .Internal, "model.mistralrs.inference_failed", message).with_provider(PROVIDER)
+        .Channel { message } =>
+            badk_core.AdkError.new(.Model, .Unavailable, "model.mistralrs.engine_unavailable", message).with_provider(PROVIDER)
+        .Management { message } =>
+            badk_core.AdkError.new(.Model, .Unavailable, "model.mistralrs.engine_unavailable", message).with_provider(PROVIDER)
+        .ModelLoad { message } =>
+            badk_core.AdkError.new(.Model, .Internal, "model.mistralrs.load_failed", message).with_provider(PROVIDER)
+        .Json { message } =>
+            badk_core.AdkError.new(.Model, .Internal, "model.mistralrs.unexpected_response", message).with_provider(PROVIDER)
+        .UnexpectedResponse { message } =>
+            badk_core.AdkError.new(.Model, .Internal, "model.mistralrs.unexpected_response", message).with_provider(PROVIDER)
+        .Unknown { message } =>
+            badk_core.AdkError.new(.Model, .Internal, "model.mistralrs.error", message).with_provider(PROVIDER)
+    }
+}
+
+/// Single item emitted by a local streaming engine.
+@derive(Eq)
+pub enum EngineStreamItem {
+    Chunk { chunk: ChatCompletionChunk }
+    Done { response: ChatCompletionResponse }
+    NonChatResponse
+    Error { error: EngineErrorKind }
+}
+
+/// Reduces a sequence of `EngineStreamItem`s into ADK `LlmResponse` items following upstream
+/// `stream_responses` semantics:
+/// - Partial deltas carry `provider_metadata: {"adk_partial": true}` and `turn_complete: false`
+/// - Final chunk carries accumulated `[Thinking?, Text?, FunctionCall...]` with
+///   `provider_metadata: {"content_complete": true}`
+/// - Premature EOF yields `model.mistralrs.unfinished_stream` (`ErrorCategory.Unavailable`)
+pub fn reduce_stream_chunks(items: Vec<EngineStreamItem>) -> Vec<Result<badk_core.LlmResponse, badk_core.AdkError>> {
+    let out: Vec<Result<badk_core.LlmResponse, badk_core.AdkError>> = []
+    let thinking: str = ""
+    let text: str = ""
+    let calls: Vec<badk_core.Part> = []
+
+    for item in items {
+        match item {
+            .Done { response } => {
+                let resp = chat_response_to_llm(response)
+                resp.provider_metadata = .Some(badk_core.JsonValue.from_entries(
+                    ["content_complete"],
+                    [badk_core.JsonValue.from_bool(true)],
+                ))
+                out.push(.Ok(move resp))
+                return out
+            }
+            .NonChatResponse => {
+                out.push(.Err(badk_core.AdkError.new(
+                    .Model,
+                    .Internal,
+                    "model.mistralrs.unexpected_response",
+                    "mistral.rs answered a chat request with a non-chat response",
+                ).with_provider(PROVIDER)))
+                return out
+            }
+            .Error { error } => {
+                out.push(.Err(map_engine_error(error)))
+                return out
+            }
+            .Chunk { chunk } => {
+                if chunk.choices.is_empty() {
+                    continue
+                }
+                let choice = chunk.choices[0]
+                let delta_parts: Vec<badk_core.Part> = []
+                if choice.delta.reasoning_content is .Some(d) {
+                    if !d.is_empty() {
+                        thinking.push(d)
+                        delta_parts.push(.Thinking { thinking: d.clone(), signature: .None })
+                    }
+                }
+                if choice.delta.content is .Some(d) {
+                    if !d.is_empty() {
+                        text.push(d)
+                        delta_parts.push(.Text { text: d.clone() })
+                    }
+                }
+                if choice.delta.tool_calls is .Some(tcs) {
+                    for tc in tcs {
+                        calls.push(tool_call_to_part(tc))
+                    }
+                }
+                if choice.finish_reason is .Some(reason) {
+                    let final_parts: Vec<badk_core.Part> = []
+                    if !thinking.is_empty() {
+                        final_parts.push(.Thinking { thinking: thinking.clone(), signature: .None })
+                    }
+                    if !text.is_empty() {
+                        final_parts.push(.Text { text: text.clone() })
+                    }
+                    for c in calls {
+                        final_parts.push(c.clone())
+                    }
+                    let resp = build_final_response(move final_parts, .Some(reason.clone()), chunk.usage, chunk.model)
+                    resp.provider_metadata = .Some(badk_core.JsonValue.from_entries(
+                        ["content_complete"],
+                        [badk_core.JsonValue.from_bool(true)],
+                    ))
+                    out.push(.Ok(move resp))
+                    return out
+                }
+                if !delta_parts.is_empty() {
+                    let model_opt: Option<str> = if chunk.model.is_empty() { .None } else { .Some(chunk.model.clone()) }
+                    out.push(.Ok(badk_core.LlmResponse {
+                        content: .Some(badk_core.Content { role: .Model, parts: delta_parts })
+                        usage_metadata: .None
+                        finish_reason: .None
+                        citation_metadata: .None
+                        turn_complete: false
+                        interrupted: false
+                        error_code: .None
+                        error_message: .None
+                        provider_metadata: .Some(badk_core.JsonValue.from_entries(
+                            ["adk_partial"],
+                            [badk_core.JsonValue.from_bool(true)],
+                        ))
+                        interaction_id: .None
+                        model: model_opt
+                        provider: .Some(PROVIDER.clone())
+                    }))
+                }
+            }
+        }
+    }
+
+    out.push(.Err(badk_core.AdkError.new(
+        .Model,
+        .Unavailable,
+        "model.mistralrs.unfinished_stream",
+        "mistral.rs closed the stream before its final chunk",
+    ).with_provider(PROVIDER)))
+    out
+}
+
+// ============================================================================
+// Pure Jinja-Style Chat Template Formatter
+// ============================================================================
+
+/// Renders a standard HuggingFace Jinja2-style chat template containing `{{ bos_token }}`
+/// and `{% for message in messages %}...{% endfor %}` blocks with `{{ message.role }}` /
+/// `{{ message.content }}` substitutions.
+pub fn apply_chat_template(
+    template: view str,
+    messages: Vec<ChatMessage>,
+    bos_token: view str,
+    add_generation_prompt: bool,
+) -> str fails { MistralRsError } {
+    if template.trim().is_empty() {
+        fail MistralRsError.chat_template("Chat template must not be empty")
+    }
+    let with_bos = template.to_owned().replace("{{ bos_token }}", bos_token.to_owned())
+    let loop_open = "{% for message in messages %}"
+    let loop_close = "{% endfor %}"
+    let open_pos: Option<u64> = try { .Some(with_bos.find(loop_open)?) } catch { NotFound { .. } => .None }
+    let close_pos: Option<u64> = try { .Some(with_bos.find(loop_close)?) } catch { NotFound { .. } => .None }
+    let rendered: str = match open_pos {
+        .Some(op) => match close_pos {
+            .Some(cp) => {
+                if cp < op + loop_open.len() {
+                    fail MistralRsError.chat_template("Mismatched {% for %} / {% endfor %} tags in chat template")
+                }
+                let prefix_v: view str = with_bos[0..op]
+                let body_v: view str = with_bos[(op + loop_open.len())..cp]
+                let suffix_v: view str = with_bos[(cp + loop_close.len())..with_bos.len()]
+                let out: str = prefix_v.to_owned()
+                let body_str = body_v.to_owned()
+                for msg in messages {
+                    let expanded = body_str
+                        .replace("{{ message.role }}", msg.role.as_str_view().to_owned())
+                        .replace("{{ message['role'] }}", msg.role.as_str_view().to_owned())
+                        .replace("{{ message.content }}", msg.content)
+                        .replace("{{ message['content'] }}", msg.content)
+                    out.push(expanded)
+                }
+                out.push(suffix_v)
+                out
+            }
+            .None => fail MistralRsError.chat_template("Unclosed {% for message in messages %} tag in chat template")
+        }
+        .None => {
+            if close_pos.is_some() {
+                fail MistralRsError.chat_template("Unexpected {% endfor %} without matching {% for %}")
+            }
+            with_bos
+        }
+    }
+    if add_generation_prompt {
+        rendered.push("assistant:")
+    }
+    rendered
+}

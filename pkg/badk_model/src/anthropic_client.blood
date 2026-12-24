@@ -1,0 +1,1459 @@
+/// Anthropic Messages API client, model discovery, token counting, retry/rate-limit handling,
+/// and `badk_core.LlmService` layer (`anthropic/client.rs` + `models.rs` + `token_count.rs` parity).
+namespace badk_model
+
+// ===========================================================================
+// 1. Model Discovery & Token Counting Types (models.rs, token_count.rs)
+// ===========================================================================
+
+/// Descriptor for an Anthropic model returned by `GET /v1/models` and `GET /v1/models/{model_id}`.
+@derive(Eq)
+pub struct AnthropicModelInfo {
+    pub id: str
+    pub display_name: str
+    pub created_at: str
+}
+
+/// Encodes `AnthropicModelInfo` to JSON.
+pub fn AnthropicModelInfo.to_json_value(info: AnthropicModelInfo) -> badk_core.JsonValue {
+    badk_core.JsonValue.from_entries(
+        ["id", "display_name", "created_at"],
+        [
+            badk_core.JsonValue.from_str(info.id)
+            badk_core.JsonValue.from_str(info.display_name)
+            badk_core.JsonValue.from_str(info.created_at)
+        ],
+    )
+}
+
+/// Decodes `AnthropicModelInfo` from wire JSON.
+pub fn AnthropicModelInfo.from_json_value(v: badk_core.JsonValue) -> AnthropicModelInfo fails { badk_core.AdkError } {
+    if !v.is_object() {
+        fail convert_anthropic_error(.Serialization { message: "Failed to parse model info: expected JSON object" })
+    }
+    let id = match v.get_raw_view("id") {
+        .Some(f) => f.as_str() ?? fail convert_anthropic_error(.Serialization { message: "Failed to parse model info: missing field `id`" })
+        .None => fail convert_anthropic_error(.Serialization { message: "Failed to parse model info: missing field `id`" })
+    }
+    let display_name = match v.get_raw_view("display_name") { .Some(f) => f.as_str() ?? "", .None => "" }
+    let created_at = match v.get_raw_view("created_at") { .Some(f) => f.as_str() ?? "", .None => "" }
+    AnthropicModelInfo { id, display_name, created_at }
+}
+
+/// Input token count returned by `POST /v1/messages/count_tokens`.
+@derive(Copy, Eq, Hash)
+pub struct AnthropicTokenCount {
+    pub input_tokens: u32
+}
+
+// ===========================================================================
+// 2. Retry Configuration
+// ===========================================================================
+
+/// Retry policy for `AnthropicClient` HTTP attempts (honors server `Retry-After` hints up to `max_delay_ms`).
+@derive(Copy, Eq, Hash)
+pub struct AnthropicRetryConfig {
+    pub max_retries: u32
+    pub initial_delay_ms: u64
+    pub max_delay_ms: u64
+}
+
+/// Default retry policy (3 retries, 250ms initial backoff, 30s max backoff).
+pub fn AnthropicRetryConfig.default() -> AnthropicRetryConfig {
+    AnthropicRetryConfig { max_retries: 3, initial_delay_ms: 250, max_delay_ms: 30_000 }
+}
+
+/// Disabled retry policy (`max_retries: 0`).
+pub fn AnthropicRetryConfig.disabled() -> AnthropicRetryConfig {
+    AnthropicRetryConfig { max_retries: 0, initial_delay_ms: 0, max_delay_ms: 0 }
+}
+
+/// Sets maximum retry count.
+pub fn AnthropicRetryConfig.with_max_retries(c: AnthropicRetryConfig, max_retries: u32) -> AnthropicRetryConfig {
+    AnthropicRetryConfig { max_retries, ..c }
+}
+
+/// Sets initial backoff delay in milliseconds.
+pub fn AnthropicRetryConfig.with_initial_delay_ms(c: AnthropicRetryConfig, initial_delay_ms: u64) -> AnthropicRetryConfig {
+    AnthropicRetryConfig { initial_delay_ms, ..c }
+}
+
+/// Sets maximum backoff delay in milliseconds.
+pub fn AnthropicRetryConfig.with_max_delay_ms(c: AnthropicRetryConfig, max_delay_ms: u64) -> AnthropicRetryConfig {
+    AnthropicRetryConfig { max_delay_ms, ..c }
+}
+
+/// Computes the effective retry delay in milliseconds for retry `attempt` (`0`-based),
+/// honoring a server `retry_after_ms` hint up to `cfg.max_delay_ms`.
+pub fn anthropic_compute_retry_delay_ms(
+    config: AnthropicRetryConfig,
+    attempt: u32,
+    retry_after_ms: Option<u64>,
+) -> u64 {
+    let shift: u32 = if attempt > 20 { 20 } else { attempt }
+    let exp = std.u64.saturating_mul(config.initial_delay_ms, 1u64 << shift)
+    let backoff = if exp > config.max_delay_ms { config.max_delay_ms } else { exp }
+    match retry_after_ms {
+        .Some(hint) => {
+            let capped_hint = if config.max_delay_ms > 0 && hint > config.max_delay_ms { config.max_delay_ms } else { hint }
+            if capped_hint > backoff { capped_hint } else { backoff }
+        }
+        .None => backoff
+    }
+}
+
+// ===========================================================================
+// 3. AnthropicClient
+// ===========================================================================
+
+/// Full-featured Anthropic Messages API client for Claude models.
+pub struct AnthropicClient {
+    pub config: AnthropicConfig
+    pub model: str
+    pub max_tokens: u32
+    priv resolved_base_url: str
+    priv auth_mode: AnthropicAuthMode
+    priv default_headers: Map<str, str>
+    priv retry_cfg: AnthropicRetryConfig
+    priv timeouts: HttpTimeouts
+    priv max_stream_event_bytes: u64
+    priv request_adapter_enabled: bool
+    priv async_tools: Option<bool>
+    priv latest_rate_limit: AnthropicRateLimitInfo
+    priv tool_ledgers: AnthropicToolLedgers
+    priv threads: AnthropicThreads
+}
+
+priv fn ac_strip_trailing_slash(s: view str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let prefix: view str = s[0..end]
+    prefix.to_owned()
+}
+
+priv fn ac_validate_base_url(raw: view str, allow_insecure_http: bool) -> str fails { badk_core.AdkError } {
+    let trimmed = raw.to_owned().trim()
+    if trimmed.is_empty() {
+        fail badk_core.AdkError.model("Failed to create Anthropic client: base_url cannot be empty").with_provider("anthropic")
+    }
+    if trimmed.starts_with("https://") {
+        return ac_strip_trailing_slash(trimmed)
+    }
+    if trimmed.starts_with("http://") {
+        let locality = badk_core.DataLocality.from_url(trimmed)
+        if locality == .Loopback || allow_insecure_http {
+            return ac_strip_trailing_slash(trimmed)
+        }
+        fail badk_core.AdkError.model(
+            "Failed to create Anthropic client: plain http:// base_url '${trimmed}' on a non-loopback host requires allow_insecure_http()",
+        ).with_provider("anthropic")
+    }
+    fail badk_core.AdkError.model(
+        "Failed to create Anthropic client: invalid base_url '${trimmed}' (expected https:// or http://)",
+    ).with_provider("anthropic")
+}
+
+/// Constructs a new `AnthropicClient`, validating `base_url` and initializing model-aware defaults.
+pub fn AnthropicClient.new(move config: AnthropicConfig) -> AnthropicClient fails { badk_core.AdkError } {
+    let base_url = match config.base_url {
+        .Some(u) => ac_validate_base_url(u, config.allow_insecure_http)?
+        .None => ANTHROPIC_API_BASE_URL.clone()
+    }
+    let max_tokens = config.max_tokens ?? anthropic_default_max_tokens(config.model)
+    let timeout_secs = config.request_timeout_secs ?? ANTHROPIC_DEFAULT_REQUEST_TIMEOUT_SECS
+    let auth_mode: AnthropicAuthMode = .ApiKey { key: config.api_key.clone() }
+    let model = config.model.clone()
+    AnthropicClient {
+        config
+        model
+        max_tokens
+        resolved_base_url: base_url
+        auth_mode
+        default_headers: Map.new()
+        retry_cfg: AnthropicRetryConfig.default()
+        timeouts: HttpTimeouts.from_secs(30, timeout_secs)
+        max_stream_event_bytes: ANTHROPIC_DEFAULT_MAX_STREAM_EVENT_BYTES
+        request_adapter_enabled: false
+        async_tools: .None
+        latest_rate_limit: AnthropicRateLimitInfo.default()
+        tool_ledgers: AnthropicToolLedgers.new()
+        threads: AnthropicThreads.new()
+    }
+}
+
+/// Constructs an `AnthropicClient` using `api_key` and `ANTHROPIC_DEFAULT`.
+pub fn AnthropicClient.from_api_key(api_key: view str) -> AnthropicClient fails { badk_core.AdkError } {
+    AnthropicClient.new(AnthropicConfig.new(api_key, ANTHROPIC_DEFAULT))?
+}
+
+/// Constructs an `AnthropicClient` from environment variables (`ANTHROPIC_API_KEY`, else `ANTHROPIC_AUTH_TOKEN`,
+/// plus optional `ANTHROPIC_BASE_URL`).
+pub fn AnthropicClient.from_env(model: view str) -> AnthropicClient needs { std.sys.Env } fails { badk_core.AdkError } {
+    let base_url_opt: Option<str> = match std.sys.Env.var("ANTHROPIC_BASE_URL") {
+        .Some(v) => if v.trim().is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+    let allow_http = match std.sys.Env.var("ANTHROPIC_ALLOW_INSECURE_HTTP") {
+        .Some(v) => v.trim() == "1"
+        .None => false
+    }
+    let api_key_opt: Option<str> = match std.sys.Env.var("ANTHROPIC_API_KEY") {
+        .Some(v) => if v.trim().is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+    if api_key_opt is .Some(key) {
+        let cfg = AnthropicConfig.new(key, model)
+        if base_url_opt is .Some(u) { cfg.base_url = .Some(u) }
+        cfg.allow_insecure_http = allow_http
+        return AnthropicClient.new(move cfg)?
+    }
+    let token_opt: Option<str> = match std.sys.Env.var("ANTHROPIC_AUTH_TOKEN") {
+        .Some(v) => if v.trim().is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+    let .Some(token) = token_opt else {
+        fail badk_core.AdkError.new(
+            .Model,
+            .InvalidInput,
+            "model.anthropic.missing_credentials",
+            "neither ANTHROPIC_API_KEY nor ANTHROPIC_AUTH_TOKEN is set; set one, or pass a key to AnthropicConfig.new",
+        ).with_provider("anthropic")
+    }
+    let cfg = AnthropicConfig.new("", model)
+    if base_url_opt is .Some(u) { cfg.base_url = .Some(u) }
+    cfg.allow_insecure_http = allow_http
+    let client = AnthropicClient.new(move cfg)?
+    client.with_auth_token(token)?
+}
+
+/// Replaces `x-api-key` authentication with a fixed `Authorization: Bearer <token>`.
+pub fn AnthropicClient.with_auth_token(move c: AnthropicClient, token: view str) -> AnthropicClient fails { badk_core.AdkError } {
+    let valid = anthropic_validate_bearer_token(token)?
+    c.auth_mode = .BearerToken { token: valid }
+    c
+}
+
+/// Enables dynamic bearer token resolution via the ambient `AnthropicTokenProvider` service seam before every attempt.
+pub fn AnthropicClient.with_token_provider(move c: AnthropicClient) -> AnthropicClient {
+    c.auth_mode = .TokenProvider
+    c
+}
+
+/// Explicitly enables or disables Anthropic async tools (`wait_20261101`).
+pub fn AnthropicClient.with_async_tools(move c: AnthropicClient, enabled: bool) -> AnthropicClient {
+    c.async_tools = .Some(enabled)
+    c
+}
+
+/// Attaches default HTTP headers (preserving `anthropic-version` sync onto `config.api_version`).
+pub fn AnthropicClient.with_default_headers(move c: AnthropicClient, headers: Map<str, str>) -> AnthropicClient {
+    headers.for_each { k, v =>
+        let lk = ac_ascii_lower(k)
+        if lk == "anthropic-version" {
+            c.config.api_version = .Some(v.clone())
+        }
+        c.default_headers.insert(lk, v.clone())
+    }
+    c
+}
+
+/// Enables invocation of the ambient `AnthropicRequestAdapterService` before every HTTP attempt.
+pub fn AnthropicClient.with_request_adapter(move c: AnthropicClient) -> AnthropicClient {
+    c.request_adapter_enabled = true
+    c
+}
+
+/// Sets connect and idle read timeouts for HTTP requests.
+pub fn AnthropicClient.with_timeouts(move c: AnthropicClient, timeouts: HttpTimeouts) -> AnthropicClient {
+    c.timeouts = timeouts
+    c
+}
+
+/// Sets the maximum byte size of a single streamed SSE event (default: 8 MiB).
+pub fn AnthropicClient.with_max_stream_event_bytes(move c: AnthropicClient, bytes: u64) -> AnthropicClient {
+    c.max_stream_event_bytes = bytes
+    c
+}
+
+/// Sets the retry configuration (builder style).
+pub fn AnthropicClient.with_retry_config(move c: AnthropicClient, retry_cfg: AnthropicRetryConfig) -> AnthropicClient {
+    c.retry_cfg = retry_cfg
+    c
+}
+
+/// Updates the retry configuration in place.
+pub fn AnthropicClient.set_retry_config(mut c: AnthropicClient, retry_cfg: AnthropicRetryConfig) {
+    c.retry_cfg = retry_cfg
+}
+
+/// Returns the active retry configuration.
+pub fn AnthropicClient.retry_config(c: AnthropicClient) -> AnthropicRetryConfig {
+    c.retry_cfg
+}
+
+/// Returns the client's `AnthropicConfig`.
+pub fn AnthropicClient.anthropic_config(c: AnthropicClient) -> AnthropicConfig {
+    c.config.clone()
+}
+
+/// Returns the resolved base URL.
+pub fn AnthropicClient.base_url(c: AnthropicClient) -> view str {
+    c.resolved_base_url
+}
+
+/// Returns the configured model identifier.
+pub fn AnthropicClient.name(c: AnthropicClient) -> view str {
+    c.model
+}
+
+/// Returns the request timeout in seconds (`request_timeout_secs` or 600s default).
+pub fn AnthropicClient.request_timeout_secs(c: AnthropicClient) -> u64 {
+    c.config.request_timeout_secs ?? ANTHROPIC_DEFAULT_REQUEST_TIMEOUT_SECS
+}
+
+/// Returns the latest rate-limit metadata captured from API responses.
+pub fn AnthropicClient.latest_rate_limit_info(c: AnthropicClient) -> AnthropicRateLimitInfo {
+    c.latest_rate_limit.clone()
+}
+
+/// Returns the `AnthropicSchemaAdapter` for this client.
+pub fn AnthropicClient.schema_adapter(c: AnthropicClient) -> AnthropicSchemaAdapter {
+    let _ = c
+    AnthropicSchemaAdapter.new()
+}
+
+/// Returns the documented context window for this client's model, if known.
+pub fn AnthropicClient.context_window(c: AnthropicClient) -> Option<u64> {
+    anthropic_context_window(c.model)
+}
+
+/// Returns the `DataDestination` list for this client's endpoint URL.
+pub fn AnthropicClient.data_destinations(c: AnthropicClient) -> Vec<badk_core.DataDestination> {
+    [badk_core.DataDestination.from_url("anthropic", c.resolved_base_url)]
+}
+
+/// Returns native web search capability based on the configured endpoint host.
+pub fn AnthropicClient.native_web_search(c: AnthropicClient) -> Option<badk_core.NativeWebSearch> {
+    match c.config.base_url {
+        .None => .Some(badk_core.NativeWebSearch.new("anthropic", .AnthropicWebSearch, true))
+        .Some(u) => match url_host(u) {
+            .Some("api.anthropic.com") => .Some(badk_core.NativeWebSearch.new("anthropic", .AnthropicWebSearch, true))
+            .Some("api.deepseek.com") => .Some(badk_core.NativeWebSearch.new("deepseek", .AnthropicWebSearch, false))
+            _ => .None
+        }
+    }
+}
+
+/// Returns native compaction capability for first-party models supporting `compact-2026-09-04`.
+pub fn AnthropicClient.native_compaction(c: AnthropicClient) -> Option<badk_core.NativeCompaction> {
+    let first_party = match c.config.base_url {
+        .None => true
+        .Some(u) => url_host(u) == .Some("api.anthropic.com")
+    }
+    if first_party && anthropic_compacts_on_demand(c.model) {
+        .Some(badk_core.NativeCompaction.new("anthropic").keeping_thinking())
+    } else {
+        .None
+    }
+}
+
+/// Computes the default output token cap for `request`, raising the model default to 128K at `xhigh`/`max` effort.
+pub fn AnthropicClient.default_output_cap(
+    model: view str,
+    max_tokens: u32,
+    request: badk_core.LlmRequest,
+    config: AnthropicConfig,
+) -> u32 {
+    let posture_res: Result<(Option<AnthropicThinkingMode>, Option<AnthropicEffort>), badk_core.AdkError> = try {
+        anthropic_resolve_posture(model, request, config)?
+    }
+    let deep = match posture_res {
+        .Ok((_, .Some(.XHigh))) => true
+        .Ok((_, .Some(.Max))) => true
+        _ => false
+    }
+    if deep && config.max_tokens.is_none() {
+        anthropic_deep_effort_max_tokens(model)
+    } else {
+        max_tokens
+    }
+}
+
+/// Computes the worst-case micro-USD cost bound for `request` (executor + priority tier + advisor calls).
+pub fn AnthropicClient.max_cost_micro_usd(c: AnthropicClient, request: badk_core.LlmRequest) -> Option<u64> {
+    let output_cap: u64 = match request.config {
+        .Some(cfg) => match cfg.max_output_tokens {
+            .Some(m) => if m > 0 { m.to_u64() } else { AnthropicClient.default_output_cap(c.model, c.max_tokens, request, c.config).to_u64() }
+            .None => AnthropicClient.default_output_cap(c.model, c.max_tokens, request, c.config).to_u64()
+        }
+        .None => AnthropicClient.default_output_cap(c.model, c.max_tokens, request, c.config).to_u64()
+    }
+    let req_tier: Option<badk_core.ServiceTier> = match (try { badk_core.RequestOptions.from_request(request)? }) {
+        .Ok(opts) => opts.service_tier
+        .Err(_) => .None
+    }
+    let fast = match (try { anthropic_resolve_fast_mode(c.model, req_tier, c.config.fast_mode)? }) {
+        .Ok(f) => f
+        .Err(_) => false
+    }
+    anthropic_max_cost_micro_usd(c.model, request, output_cap, fast)
+}
+
+priv fn ac_ascii_lower(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? s.to_owned()
+}
+
+priv fn ac_is_version_ge_2026_10_21(version_opt: Option<str>) -> bool {
+    let .Some(raw) = version_opt else { return false }
+    let v = raw.trim()
+    if v.len() != 10 { return false }
+    let i: u64 = 0
+    while i < 10 {
+        let b = v.byte(i)
+        if i == 4 || i == 7 {
+            if b != '-' { return false }
+        } else if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    let target = "2026-10-21"
+    let k: u64 = 0
+    while k < 10 {
+        let vb = v.byte(k)
+        let tb = target.byte(k)
+        if vb > tb { return true }
+        if vb < tb { return false }
+        k += 1
+    }
+    true
+}
+
+/// Splits `config.extensions["anthropic"]["built_in_tools"]` into `(modelled_tools, unmodelled_tools)`.
+/// Fails with `model.anthropic.invalid_tool` for entries that have neither a string `type` nor a string `name`.
+pub fn AnthropicClient.built_in_tools(
+    request: badk_core.LlmRequest,
+) -> (Vec<badk_core.JsonValue>, Vec<badk_core.JsonValue>) fails { badk_core.AdkError } {
+    let modelled: Vec<badk_core.JsonValue> = []
+    let unmodelled: Vec<badk_core.JsonValue> = []
+    let .Some(cfg) = request.config else {
+        return (modelled, unmodelled)
+    }
+    let .Some(anth) = cfg.extensions.get_view("anthropic") else {
+        return (modelled, unmodelled)
+    }
+    let .Some(entries) = anth.get_cloned("built_in_tools") else {
+        return (modelled, unmodelled)
+    }
+    if !entries.is_array() {
+        return (modelled, unmodelled)
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries.at_cloned(i) is .Some(entry) {
+            if req_is_modelled_tool(entry) {
+                modelled.push(move entry)
+            } else {
+                let has_type = match entry.get_raw_view("type") { .Some(v) => v.is_str(), .None => false }
+                let has_name = match entry.get_raw_view("name") { .Some(v) => v.is_str(), .None => false }
+                if entry.is_object() && (has_type || has_name) {
+                    unmodelled.push(move entry)
+                } else {
+                    fail anthropic_refuse(
+                        "model.anthropic.invalid_tool",
+                        "Anthropic built-in tool at index ${i} is not a tool definition; give a JSON object with the tool's `type` and `name`",
+                    )
+                }
+            }
+        }
+        i += 1
+    }
+    (modelled, unmodelled)
+}
+
+/// Merges consecutive `AnthropicMessageParam` entries sharing the same role into one message.
+pub fn anthropic_merge_consecutive_messages(mut messages: Vec<AnthropicMessageParam>) {
+    if messages.len() < 2 {
+        return
+    }
+    let old = std.mem.replace(mut messages, [])
+    let merged: Vec<AnthropicMessageParam> = Vec.with_capacity(old.len())
+    for msg in move old {
+        if merged.is_empty() || merged[merged.len() - 1].role != msg.role {
+            merged.push(move msg)
+        } else {
+            let last_idx = merged.len() - 1
+            let prev = std.mem.replace(mut merged[last_idx], AnthropicMessageParam.with_text("", ""))
+            let blocks: Vec<badk_core.JsonValue> = match prev.content {
+                .Text { text } => if text.is_empty() { [] } else {
+                    [badk_core.JsonValue.from_entries(["type", "text"], [badk_core.JsonValue.from_str("text"), badk_core.JsonValue.from_str(text)])]
+                }
+                .Blocks { blocks } => blocks
+            }
+            match msg.content {
+                .Text { text } => {
+                    if !text.is_empty() {
+                        blocks.push(badk_core.JsonValue.from_entries(["type", "text"], [badk_core.JsonValue.from_str("text"), badk_core.JsonValue.from_str(text)]))
+                    }
+                }
+                .Blocks { blocks: extra } => {
+                    for eb in move extra { blocks.push(move eb) }
+                }
+            }
+            let _ = std.mem.replace(mut merged[last_idx], AnthropicMessageParam { role: prev.role, content: .Blocks { blocks } })
+        }
+    }
+    messages = move merged
+}
+
+priv fn ac_keep_compaction_block_first(mut messages: Vec<AnthropicMessageParam>) {
+    let mi: u64 = 0
+    while mi < messages.len() {
+        match std.mem.replace(mut messages[mi].content, .Blocks { blocks: [] }) {
+            .Blocks { blocks } => {
+                let bi: u64 = 0
+                while bi < blocks.len() {
+                    let is_comp = match blocks[bi].get_raw_view("type") {
+                        .Some(tv) => tv.as_str_view() == .Some("compaction")
+                        .None => false
+                    }
+                    if is_comp && (mi != 0 || bi != 0) {
+                        let summary = match blocks[bi].get_raw_view("content") { .Some(cv) => cv.as_str() ?? "", .None => "" }
+                        let replacement = badk_core.JsonValue.from_entries(
+                            ["type", "text"],
+                            [
+                                badk_core.JsonValue.from_str("text")
+                                badk_core.JsonValue.from_str(badk_core.compaction_summary_text(summary))
+                            ],
+                        )
+                        let _ = std.mem.replace(mut blocks[bi], move replacement)
+                    }
+                    bi += 1
+                }
+                messages[mi].content = .Blocks { blocks }
+            }
+            other => { messages[mi].content = other }
+        }
+        mi += 1
+    }
+}
+
+/// Builds validated `AnthropicMessageParams` from `LlmRequest` and `AnthropicConfig`.
+/// Enforces all Claude 5 / API-version / fast-mode / generation-config / option / toolset / compaction guards.
+pub fn AnthropicClient.build_message_params(
+    model: view str,
+    max_tokens: u32,
+    request: badk_core.LlmRequest,
+    anthropic_config: AnthropicConfig,
+) -> AnthropicMessageParams fails { badk_core.AdkError } {
+    let has_sampling = match request.config {
+        .Some(c) => c.temperature.is_some() || c.top_p.is_some() || c.top_k.is_some()
+        .None => false
+    }
+    if anthropic_rejects_sampling(model) {
+        if has_sampling {
+            fail anthropic_refuse(
+                "model.anthropic.claude5_sampling_unsupported",
+                "model '${model}' rejects explicit temperature, top_p, and top_k values; remove sampling parameters and use adaptive thinking effort instead",
+            )
+        }
+        if anthropic_config.thinking is .Some(.Enabled { .. }) {
+            fail anthropic_refuse(
+                "model.anthropic.claude5_manual_thinking_unsupported",
+                "model '${model}' rejects budget-based extended thinking; use AnthropicThinkingMode.Adaptive with an effort level",
+            )
+        }
+    }
+
+    let version_rejects_sampling = ac_is_version_ge_2026_10_21(anthropic_config.api_version)
+    if version_rejects_sampling && has_sampling {
+        let ver = anthropic_config.api_version ?? ""
+        fail anthropic_refuse(
+            "model.anthropic.sampling_unsupported",
+            "anthropic-version ${ver} rejects temperature, top_p and top_k on every model; remove the sampling parameters, or set an earlier version with AnthropicConfig.with_api_version",
+        )
+    }
+
+    let options = badk_core.RequestOptions.from_request(request)?
+    let fast_mode = anthropic_resolve_fast_mode(model, options.service_tier, anthropic_config.fast_mode)?
+    if fast_mode && !anthropic_supports_fast_mode(model) {
+        fail anthropic_refuse(
+            "model.anthropic.fast_mode_unsupported",
+            "model '${model}' does not support Anthropic fast mode; use claude-opus-5-5, claude-fable-5-2, claude-mythos-5-2, or claude-opus-5, or disable fast_mode",
+        )
+    }
+
+    let supports = GenerationConfigSupports {
+        stop_sequences: true
+        seed: false
+        penalties: false
+        top_logprobs: false
+    }
+    reject_unsupported_config("anthropic", request.config, supports)?
+
+    // Convert declared tools (filtering via tool_search when configured)
+    let tools: Vec<badk_core.JsonValue> = if request.tools.is_empty() {
+        []
+    } else {
+        let filtered = match anthropic_config.tool_search {
+            .Some(ts) => {
+                let d = badk_core.ToolDeclarations.new()
+                let ti: u64 = 0
+                while ti < request.tools.len() {
+                    if request.tools.at_view(ti) is .Some(entry) {
+                        if ts.matches(entry.name) {
+                            d.insert(entry.name, entry.schema.clone())
+                        }
+                    }
+                    ti += 1
+                }
+                d
+            }
+            .None => request.tools.clone()
+        }
+        if filtered.is_empty() {
+            []
+        } else {
+            try { anthropic_convert_tools(model, filtered)? } catch { err => fail err.into_adk_error() }
+        }
+    }
+
+    let (built_in_tools, unmodelled_tools) = AnthropicClient.built_in_tools(request)?
+    for bt in move built_in_tools {
+        tools.push(move bt)
+    }
+    let tool_choice = anthropic_resolve_tool_choice(
+        model,
+        options.tool_choice,
+        !tools.is_empty() || !unmodelled_tools.is_empty(),
+    )?
+    try { anthropic_resolve_toolsets_for_model(model, mut tools)? } catch { err => fail err.into_adk_error() }
+    let forms = AnthropicToolsetForms.from_tools(tools.view_of())
+
+    // Extract system instructions (global, agent, dynamic skills, and system-role contents)
+    let system_parts: Vec<str> = []
+    if request.global_instruction is .Some(gi) {
+        if !gi.is_empty() { system_parts.push(gi.clone()) }
+    }
+    if request.agent_instruction is .Some(ai) {
+        if !ai.is_empty() { system_parts.push(ai.clone()) }
+    }
+    for sk in request.dynamic_skills {
+        if !sk.is_empty() { system_parts.push(sk.clone()) }
+    }
+
+    let messages: Vec<AnthropicMessageParam> = []
+    let content_messages: Vec<Option<u64>> = Vec.with_capacity(request.contents.len())
+    let ci: u64 = 0
+    while ci < request.contents.len() {
+        content_messages.push(.None)
+        ci += 1
+    }
+
+    let pos: u64 = 0
+    while pos < request.contents.len() {
+        let content = request.contents[pos]
+        if content.role == .System {
+            let texts: Vec<str> = []
+            for p in content.parts {
+                if p is .Text { text } {
+                    texts.push(text.clone())
+                }
+            }
+            let joined = std.text.join(texts, "\n")
+            if !joined.is_empty() {
+                system_parts.push(move joined)
+            }
+        } else {
+            let msg = anthropic_content_to_message(content, anthropic_config.prompt_caching, forms)
+            if !msg.is_empty() {
+                content_messages[pos] = .Some(messages.len())
+                messages.push(move msg)
+            }
+        }
+        pos += 1
+    }
+
+    // 2026-10-21 rejects document blocks in assistant turns
+    if version_rejects_sampling {
+        for m in messages {
+            if m.role == "assistant" {
+                if m.content is .Blocks { blocks } {
+                    for b in blocks {
+                        if b.get_raw_view("type") is .Some(tv) {
+                            if tv.as_str_view() == .Some("document") {
+                                let ver = anthropic_config.api_version ?? ""
+                                fail anthropic_refuse(
+                                    "model.anthropic.version_unsupported_content",
+                                    "anthropic-version ${ver} rejects a document block in an assistant turn; move the document to a user turn, or set an earlier version with AnthropicConfig.with_api_version",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Cache policy & breakpoints
+    let request_ttl: Option<AnthropicCacheTtl> = match options.cache {
+        .Some(cp) => match cp.ttl {
+            .Some(t) => anthropic_resolve_cache_ttl(t)
+            .None => .None
+        }
+        .None => .None
+    }
+    let prompt_caching = anthropic_config.prompt_caching || request_ttl.is_some()
+    let prompt_cache_ttl: Option<AnthropicCacheTtl> = match request_ttl {
+        .Some(t) => .Some(t)
+        .None => anthropic_config.prompt_cache_ttl
+    }
+    let breakpoint_json = anthropic_cache_control_json(prompt_cache_ttl)
+    let system_breakpoint = false
+    if options.cache is .Some(cp) {
+        for bp_pos in cp.breakpoints {
+            if bp_pos >= request.contents.len() {
+                fail anthropic_refuse(
+                    ANTHROPIC_INVALID_CACHE_BREAKPOINT,
+                    "cache breakpoint ${bp_pos} is past the request's ${request.contents.len()} contents; give the index of a content in LlmRequest.contents",
+                )
+            }
+            if request.contents[bp_pos].role == .System {
+                system_breakpoint = true
+            } else if content_messages[bp_pos] is .Some(midx) {
+                let target = std.mem.replace(mut messages[midx], AnthropicMessageParam.with_text("", ""))
+                let _ = anthropic_mark_message_cache_control(mut target, breakpoint_json)
+                let _ = std.mem.replace(mut messages[midx], move target)
+            }
+        }
+    }
+
+    let system_prompt: Option<str> = if system_parts.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(system_parts, "\n"))
+    }
+
+    let (thinking, effort) = anthropic_resolve_posture(model, request, anthropic_config)?
+    let temperature: Option<f32> = if anthropic_rejects_sampling(model) || version_rejects_sampling {
+        .None
+    } else if thinking.is_some() {
+        .Some(1.0)
+    } else {
+        match request.config { .Some(c) => c.temperature, .None => .None }
+    }
+    let top_p: Option<f32> = match request.config { .Some(c) => c.top_p, .None => .None }
+    let top_k: Option<i32> = match request.config { .Some(c) => c.top_k, .None => .None }
+    let effective_max_tokens: u32 = match request.config {
+        .Some(c) => match c.max_output_tokens {
+            .Some(mt) => if mt > 0 { mt.to_u32() } else { AnthropicClient.default_output_cap(model, max_tokens, request, anthropic_config) }
+            .None => AnthropicClient.default_output_cap(model, max_tokens, request, anthropic_config)
+        }
+        .None => AnthropicClient.default_output_cap(model, max_tokens, request, anthropic_config)
+    }
+
+    anthropic_merge_consecutive_messages(mut messages)
+
+    let params = anthropic_build_message_params_raw(
+        model,
+        effective_max_tokens,
+        move messages,
+        move tools,
+        move system_prompt,
+        temperature,
+        top_p,
+        top_k,
+        prompt_caching,
+        prompt_cache_ttl,
+        thinking,
+        effort,
+        fast_mode,
+        anthropic_config.inference_geo.clone(),
+        anthropic_config.service_tier.clone(),
+        anthropic_config.context_management.clone(),
+    )
+    if system_breakpoint {
+        anthropic_mark_system_cache_control(mut params.system, breakpoint_json)
+    }
+    params.tool_choice = tool_choice
+    for beta in anthropic_config.beta_features {
+        if !params.betas.contains(beta) {
+            params.betas.push(beta.clone())
+        }
+    }
+    if options.end_user is .Some(user) {
+        let meta = params.metadata ?? badk_core.JsonValue.empty_object()
+        params.metadata = .Some(anthropic_json_set_field(meta, "user_id", badk_core.JsonValue.from_str(user.id)))
+    }
+    if anthropic_config.thinking_display is .Some(display) {
+        if params.thinking is .Some(th_json) {
+            let th_type: str = match th_json.get_raw_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if th_type == "enabled" || th_type == "adaptive" {
+                params.thinking = .Some(anthropic_json_set_field(
+                    th_json,
+                    "display",
+                    badk_core.JsonValue.from_str(display.as_str_view()),
+                ))
+            }
+        }
+    }
+    if request.config is .Some(cfg) {
+        if !cfg.stop_sequences.is_empty() {
+            params.stop_sequences = .Some(cfg.stop_sequences.clone())
+        }
+        if cfg.response_schema is .Some(schema) {
+            if anthropic_structured_output_schema(schema) is .Some(closed) {
+                let fmt = badk_core.JsonValue.from_entries(
+                    ["type", "schema"],
+                    [badk_core.JsonValue.from_str("json_schema"), move closed],
+                )
+                let oc = params.output_config ?? badk_core.JsonValue.empty_object()
+                params.output_config = .Some(anthropic_json_set_field(oc, "format", move fmt))
+            }
+        }
+    }
+
+    // Advisory task budget
+    let task_budget: Option<u32> = match anthropic_config.task_budget {
+        .Some(tb) => .Some(tb)
+        .None => {
+            let is_deep = effort == .Some(.XHigh) || effort == .Some(.Max)
+            if anthropic_config.automatic_task_budget && is_deep && anthropic_takes_task_budget(model) {
+                let half = effective_max_tokens / 2
+                if half >= ANTHROPIC_TASK_BUDGET_MINIMUM { .Some(half) } else { .None }
+            } else {
+                .None
+            }
+        }
+    }
+    if task_budget is .Some(tokens) {
+        let tb_obj = badk_core.JsonValue.from_entries(
+            ["type", "total"],
+            [badk_core.JsonValue.from_str("tokens"), badk_core.JsonValue.from_u64(tokens.to_u64())],
+        )
+        let oc = params.output_config ?? badk_core.JsonValue.empty_object()
+        params.output_config = .Some(anthropic_json_set_field(oc, "task_budget", move tb_obj))
+    }
+
+    // On-demand native compaction
+    if badk_core.NativeCompactionRequest.of(request) is .Some(ask) {
+        let ck: Vec<str> = ["type"]
+        let cv: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str("summarize")]
+        if ask.instructions is .Some(instr) {
+            ck.push("instructions")
+            cv.push(badk_core.JsonValue.from_str(instr))
+        }
+        params.compaction = .Some(badk_core.JsonValue.from_entries(move ck, move cv))
+        params.stop_sequences = .None
+        params.context_management = .None
+        if params.output_config is .Some(oc) {
+            let cleaned = anthropic_json_remove_field(anthropic_json_remove_field(oc, "format"), "task_budget")
+            params.output_config = if cleaned.len() == 0 { .None } else { .Some(move cleaned) }
+        }
+    }
+
+    ac_keep_compaction_block_first(mut params.messages)
+    params
+}
+
+/// Returns the default HTTP headers this client attaches to requests (including auth and `anthropic-version`).
+pub fn AnthropicClient.default_headers_for_request(c: AnthropicClient) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let api_ver: str = match c.config.api_version {
+        .Some(v) => v.clone()
+        .None => ANTHROPIC_DEFAULT_API_VERSION.clone()
+    }
+    out.insert("anthropic-version", move api_ver)
+    match c.auth_mode {
+        .ApiKey { key } => {
+            if !key.is_empty() {
+                out.insert("x-api-key", key.clone())
+            }
+        }
+        .BearerToken { token } => {
+            out.insert("authorization", "Bearer ${token}")
+        }
+        .TokenProvider => ()
+    }
+    c.default_headers.for_each { k, v =>
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+/// Computes the complete outgoing HTTP headers for `params` (merging default headers, `accept`, and beta headers).
+pub fn AnthropicClient.message_headers_for_request(
+    c: AnthropicClient,
+    params: AnthropicMessageParams,
+    streaming: bool,
+) -> Map<str, str> {
+    let headers = c.default_headers_for_request()
+    headers.insert("content-type", "application/json")
+    headers.insert("accept", if streaming { "text/event-stream" } else { "application/json" })
+
+    // Merge beta headers preserving order: default_headers["anthropic-beta"] -> params.required_betas() -> params.betas
+    let betas: Vec<str> = []
+    if headers.get_cloned("anthropic-beta") is .Some(existing) {
+        let parts = existing.split(",")
+        for part in parts {
+            let t = part.trim()
+            if !t.is_empty() {
+                conv_push_unique(mut betas, t)
+            }
+        }
+    }
+    for rb in params.required_betas() {
+        conv_push_unique(mut betas, rb)
+    }
+    for eb in params.betas {
+        conv_push_unique(mut betas, eb)
+    }
+    if !betas.is_empty() {
+        headers.insert("anthropic-beta", std.text.join(betas, ","))
+    }
+    headers
+}
+
+priv fn ac_inline_tools_active(c: AnthropicClient) -> bool {
+    let first_party = match c.config.base_url {
+        .None => true
+        .Some(u) => url_host(u) == .Some("api.anthropic.com")
+    }
+    c.config.inline_tool_changes && first_party && anthropic_supports_inline_tools(c.model)
+}
+
+priv fn ac_thread_refused(err: badk_core.AdkError) -> bool {
+    err.category == .NotFound || err.category == .InvalidInput
+}
+
+priv fn ac_map_http_client_err(err: http.ClientError) -> badk_core.AdkError {
+    match err {
+        .Request { kind: .Timeout { phase }, .. } => {
+            convert_anthropic_error(.Timeout {
+                status_code: .None
+                message: "HTTP request timed out (${std.text.show(phase)})"
+            })
+        }
+        .Request { kind: .Connect { detail }, .. } => {
+            convert_anthropic_error(.Connection { message: detail.clone() })
+        }
+        .Request { kind: .Dns { host, detail }, .. } => {
+            convert_anthropic_error(.Connection { message: "DNS failed for ${host}: ${detail}" })
+        }
+        other => {
+            let msg = std.text.show(other)
+            let low = ac_ascii_lower(msg)
+            if low.contains("timeout") || low.contains("timed out") {
+                convert_anthropic_error(.Timeout { status_code: .None, message: msg })
+            } else if low.contains("connect") || low.contains("refused") {
+                convert_anthropic_error(.Connection { message: msg })
+            } else {
+                convert_anthropic_error(.HttpClient { message: msg })
+            }
+        }
+    }
+}
+
+priv fn ac_build_http_req(
+    method: http.Method,
+    url: view str,
+    body_opt: Option<str>,
+    headers: Map<str, str>,
+) -> http.ClientRequest fails { badk_core.AdkError } {
+    let r: http.ClientRequest = match method {
+        .Post => http.ClientRequest.post(url.to_owned())
+        .Get => http.ClientRequest.get(url.to_owned())
+        _ => http.ClientRequest.get(url.to_owned())
+    }
+    if body_opt is .Some(body) {
+        r = r.with_json_body(body)
+    }
+    let keys = headers.keys_view()
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        if headers.lookup(k) is .Some(v) {
+            r = try { r.with_header(k, v)? } catch {
+                _ => fail convert_anthropic_error(.Validation { message: "invalid HTTP header '${k}'" })
+            }
+        }
+        ki += 1
+    }
+    r
+}
+
+priv fn ac_read_full_body(
+    move opened: http.OpenedResponse,
+) -> (u16, http.ClientHeaders, Vec<u8>) needs { http.Client } fails { badk_core.AdkError } {
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move body) ?? () }
+    let out: Vec<u8> = []
+    loop {
+        let ch = try { http.Client.read_body(mut body, 16_384)? } catch {
+            err => fail ac_map_http_client_err(err)
+        }
+        if !ch.data.is_empty() {
+            out.push_bytes(ch.data.view_of())
+        }
+        if ch.done {
+            break
+        }
+    }
+    (status, headers, out)
+}
+
+priv fn ac_record_rate_limit(mut c: AnthropicClient, headers: http.ClientHeaders) {
+    let info = AnthropicRateLimitInfo.from_client_headers(headers)
+    if info.has_any() {
+        c.latest_rate_limit = info
+    }
+}
+
+priv fn ac_apply_pricing(mut resp: badk_core.LlmResponse, model: view str, fast_mode: bool) {
+    if resp.usage_metadata is .Some(u_view) {
+        let u = u_view.clone()
+        if u.cost.is_none() {
+            let served_fast = match u.provider_usage {
+                .Some(pu) => match pu.get_raw_view("speed") {
+                    .Some(sv) => sv.as_str_view() == .Some("fast")
+                    .None => fast_mode
+                }
+                .None => fast_mode
+            }
+            u.cost = anthropic_cost_usd_with_tier(model, u, served_fast)
+        }
+        resp.usage_metadata = .Some(move u)
+    }
+    anthropic_add_advisor_cost(mut resp)
+}
+
+priv fn ac_send_single_attempt(
+    mut c: AnthropicClient,
+    params: AnthropicMessageParams,
+    unmodelled_tools: [badk_core.JsonValue],
+    async_state: Option<AnthropicAsyncTools>,
+    forms: AnthropicToolsetForms,
+    stream: bool,
+) -> (Vec<badk_core.LlmResponse>, Option<str>, Option<badk_core.JsonValue>) needs { http.Client, std.sys.Clock, AnthropicTokenProvider, AnthropicRequestAdapterService } fails { badk_core.AdkError } {
+    let headers = c.message_headers_for_request(params, stream)
+    // Resolve auth header dynamically before every attempt
+    if c.auth_mode is .TokenProvider {
+        let _ = headers.remove("x-api-key")
+        if anthropic_resolve_auth_header(c.auth_mode, c.request_timeout_secs())? is .Some((ak, av)) {
+            headers.insert(ak, av)
+        }
+    }
+
+    let outgoing = anthropic_prepare_outgoing(
+        headers,
+        params,
+        unmodelled_tools,
+        async_state,
+        c.request_adapter_enabled,
+    )?
+    let (wire_body, wire_headers): (str, Map<str, str>) = match outgoing {
+        .Built => (params.to_json_value().encode(), headers)
+        .Typed { params: tp, headers: th } => (tp.to_json_value().encode(), th)
+        .Raw { body: rb, headers: rh } => (rb.encode(), rh)
+    }
+    let url = "${c.resolved_base_url}/v1/messages"
+    let hreq = ac_build_http_req(.Post, url, .Some(wire_body), wire_headers)?
+
+    let opened = try { http.Client.open(hreq)? } catch {
+        err => fail ac_map_http_client_err(err)
+    }
+
+    if !stream {
+        let (status, resp_headers, bytes) = ac_read_full_body(move opened)?
+        ac_record_rate_limit(mut c, resp_headers)
+        let text = try { std.text.from_utf8(bytes)? } catch {
+            std.Malformed { .. } => fail convert_anthropic_error(.Encoding { message: "UTF-8 error in Anthropic response body" })
+        }
+        if status < 200 || status >= 300 {
+            let rid = resp_headers.get("request-id")
+            let ra = resp_headers.get("retry-after")
+            fail convert_anthropic_error(anthropic_error_from_http_response(status, rid, ra, text))
+        }
+        let root_val = try { badk_core.JsonValue.parse(text)? } catch {
+            std.json.Bad { .. } => fail convert_anthropic_error(.Serialization { message: "Failed to parse response: invalid JSON" })
+        }
+        let msg = AnthropicMessage.from_json_value(root_val)?
+        let first_compaction: Option<badk_core.JsonValue> = if !msg.content.is_empty() {
+            match msg.content[0].get_raw_view("type") {
+                .Some(tv) => if tv.as_str_view() == .Some("compaction") { .Some(msg.content[0].clone()) } else { .None }
+                .None => .None
+            }
+        } else { .None }
+        let msg_id: Option<str> = if msg.id.is_empty() { .None } else { .Some(msg.id.clone()) }
+        let (resp, _) = anthropic_from_message(msg, forms)
+        return ([resp], msg_id, first_compaction)
+    }
+
+    // Streaming SSE path
+    let (status, resp_headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer { http.Client.close_body(move body) ?? () }
+    ac_record_rate_limit(mut c, resp_headers)
+    if status < 200 || status >= 300 {
+        let eb: Vec<u8> = []
+        loop {
+            let ch_res: Result<http.ClientBodyChunk, http.ClientError> = try { http.Client.read_body(mut body, 16_384)? }
+            match ch_res {
+                .Ok(ch) => {
+                    if !ch.data.is_empty() { eb.push_bytes(ch.data.view_of()) }
+                    if ch.done { break }
+                }
+                .Err(read_err) => {
+                    let _ = read_err
+                    break
+                }
+            }
+        }
+        let text = try { std.text.from_utf8(eb)? } catch { std.Malformed { .. } => "HTTP ${status}" }
+        let rid = resp_headers.get("request-id")
+        let ra = resp_headers.get("retry-after")
+        fail convert_anthropic_error(anthropic_error_from_http_response(status, rid, ra, text))
+    }
+
+    let decoder = SseFrameDecoder.new()
+    let acc = AnthropicStreamAccumulator.new(forms, c.max_stream_event_bytes)
+    let emitted: Vec<badk_core.LlmResponse> = []
+    loop {
+        let ch = try { http.Client.read_body(mut body, 4_096)? } catch {
+            err => fail ac_map_http_client_err(err)
+        }
+        if !ch.data.is_empty() {
+            let frames = decoder.feed(ch.data.view_of())?
+            for fr in frames {
+                let resps = acc.apply_frame(fr)?
+                for r in move resps {
+                    emitted.push(move r)
+                }
+            }
+        }
+        if ch.done {
+            break
+        }
+    }
+    for fr in decoder.finish()? {
+        let resps = acc.apply_frame(fr)?
+        for r in move resps {
+            emitted.push(move r)
+        }
+    }
+    acc.finish()?
+    let msg_id: Option<str> = if acc.message_id.is_empty() { .None } else { .Some(acc.message_id.clone()) }
+    (emitted, msg_id, .None)
+}
+
+/// Executes a Messages API call (unary or streaming), returning all emitted `LlmResponse` values
+/// (partial deltas followed by the complete final response).
+/// Handles replay filtering, async tools, inline tool changes, message threads (with fallback),
+/// retries respecting `Retry-After`, rate-limit header tracking, and executor+advisor pricing.
+pub fn AnthropicClient.generate_responses(
+    mut c: AnthropicClient,
+    request: badk_core.LlmRequest,
+    stream: bool,
+) -> Vec<badk_core.LlmResponse> needs { http.Client, std.sys.Clock, AnthropicTokenProvider, AnthropicRequestAdapterService } fails { badk_core.AdkError } {
+    let req = request.clone()
+    badk_core.retain_replayable(mut req.contents, badk_core.ProviderOrigin.new("anthropic", c.model))
+
+    let attempt: u32 = 0
+    loop {
+        let params = AnthropicClient.build_message_params(c.model, c.max_tokens, req, c.config)?
+        let (_, unmodelled_tools) = AnthropicClient.built_in_tools(req)?
+        let async_state = anthropic_async_tools_plan(anthropic_claude_id(c.model), c.async_tools, req, mut unmodelled_tools)?
+        let holds_waits = async_state.is_some()
+        match move async_state {
+            .Some(st_val) => {
+                let st = st_val
+                st.prepare_messages(mut params.messages)
+                st.check_compaction(params.compaction.is_some())?
+                async_state = .Some(st)
+            }
+            .None => {
+                if anthropic_drop_wait_calls(req, mut params.messages) {
+                    anthropic_merge_consecutive_messages(mut params.messages)
+                }
+                async_state = .None
+            }
+        }
+        params.stream = stream
+        let forms = match params.tools {
+            .Some(ts) => AnthropicToolsetForms.from_tools(ts.view_of())
+            .None => AnthropicToolsetForms.default()
+        }
+
+        let compaction_tools: Option<(AnthropicCompactionTools, AnthropicMessageParams)> = if ac_inline_tools_active(c) {
+            let ct: Option<AnthropicCompactionTools> = if params.compaction.is_some() { c.tool_ledgers.compaction_tools(params) } else { .None }
+            c.tool_ledgers.apply(mut params)
+            match ct {
+                .Some(t) => .Some((t, params.clone()))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+
+        let thread_plan: Option<AnthropicThreadPlan> = if c.config.message_threads {
+            c.threads.prepare(mut params, unmodelled_tools.view_of())
+        } else {
+            .None
+        }
+
+        let fast_mode = params.speed == .Some("fast")
+        let res: Result<(Vec<badk_core.LlmResponse>, Option<str>, Option<badk_core.JsonValue>), badk_core.AdkError> = try {
+            ac_send_single_attempt(mut c, params, unmodelled_tools.view_of(), async_state, forms, stream)?
+        }
+
+        let final_res: Result<(Vec<badk_core.LlmResponse>, Option<str>, Option<badk_core.JsonValue>), badk_core.AdkError> = match res {
+            .Ok(ok_val) => .Ok(ok_val)
+            .Err(err) => {
+                // Automatic unthreaded fallback when the server refuses a thread request
+                if thread_plan.clone() is .Some(plan) {
+                    if ac_thread_refused(err) {
+                        if !plan.continues {
+                            c.threads.unthread(plan)
+                        }
+                        thread_plan = .None
+                        try {
+                            ac_send_single_attempt(mut c, plan.unthreaded(), unmodelled_tools.view_of(), async_state, forms, stream)?
+                        }
+                    } else {
+                        .Err(err)
+                    }
+                } else {
+                    .Err(err)
+                }
+            }
+        }
+
+        match final_res {
+            .Ok((responses, msg_id_opt, first_compaction)) => {
+                if ac_inline_tools_active(c) {
+                    match (compaction_tools, first_compaction) {
+                        (.Some((ct, sent)), .Some(cblk)) => {
+                            c.tool_ledgers.continue_after(sent.model, sent, cblk, ct)
+                        }
+                        _ => ()
+                    }
+                }
+                let out: Vec<badk_core.LlmResponse> = Vec.with_capacity(responses.len())
+                for resp in move responses {
+                    let cur = resp
+                    if holds_waits {
+                        anthropic_hold_wait_calls(mut cur)
+                    }
+                    if !cur.is_partial() {
+                        ac_apply_pricing(mut cur, c.model, fast_mode)
+                        if cur.error_code.is_none() {
+                            if thread_plan is .Some(plan) {
+                                if msg_id_opt is .Some(mid) {
+                                    if cur.content is .Some(rc) {
+                                        let reply_msg = anthropic_content_to_message(rc, c.config.prompt_caching, forms)
+                                        c.threads.record(plan, mid, move reply_msg)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out.push(move cur)
+                }
+                return out
+            }
+            .Err(err) => {
+                if err.is_retryable() && attempt < c.retry_cfg.max_retries {
+                    let delay_ms = anthropic_compute_retry_delay_ms(c.retry_cfg, attempt, err.retry.retry_after_ms)
+                    if delay_ms > 0 {
+                        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+                    }
+                    attempt += 1
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+/// Non-streaming generation returning the final `badk_core.LlmResponse`.
+pub fn AnthropicClient.generate(
+    mut c: AnthropicClient,
+    request: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { http.Client, std.sys.Clock, AnthropicTokenProvider, AnthropicRequestAdapterService } fails { badk_core.AdkError } {
+    let list = c.generate_responses(request, false)?
+    if list.is_empty() {
+        fail badk_core.AdkError.model("Anthropic returned no response").with_provider("anthropic")
+    }
+    list[list.len() - 1].clone()
+}
+
+/// Streaming generation delivering deltas to `sink` and returning the final `badk_core.LlmResponse`.
+pub fn AnthropicClient.generate_stream(
+    mut c: AnthropicClient,
+    request: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { http.Client, std.sys.Clock, AnthropicTokenProvider, AnthropicRequestAdapterService } fails { badk_core.AdkError } {
+    let list = c.generate_responses(request, true)?
+    if list.is_empty() {
+        fail badk_core.AdkError.model("Anthropic stream returned no response").with_provider("anthropic")
+    }
+    for r in list {
+        if r.is_partial() {
+            if r.content is .Some(rc) {
+                for p in rc.parts {
+                    match p {
+                        .Text { text } => { let _ = sink.try_send(.TextDelta { text: text.clone() }) }
+                        .Thinking { thinking, .. } => { let _ = sink.try_send(.ThinkingDelta { text: thinking.clone() }) }
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    list[list.len() - 1].clone()
+}
+
+/// Counts input tokens for `request` via `POST /v1/messages/count_tokens`.
+pub fn AnthropicClient.count_tokens(
+    c: AnthropicClient,
+    request: badk_core.LlmRequest,
+) -> AnthropicTokenCount needs { http.Client, std.sys.Clock, AnthropicTokenProvider } fails { badk_core.AdkError } {
+    let params = AnthropicClient.build_message_params(c.model, c.max_tokens, request, c.config)?
+    let msg_vals: Vec<badk_core.JsonValue> = Vec.with_capacity(params.messages.len())
+    for m in params.messages { msg_vals.push(m.to_json_value()) }
+    let keys: Vec<str> = ["model", "messages"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(c.model)
+        badk_core.JsonValue.from_list(move msg_vals)
+    ]
+    if params.system is .Some(sp) { keys.push("system"); vals.push(sp.to_json_value()) }
+    if params.tools is .Some(ts) { keys.push("tools"); vals.push(badk_core.JsonValue.from_list(ts.clone())) }
+    if params.thinking is .Some(th) { keys.push("thinking"); vals.push(th.clone()) }
+    let body_json = badk_core.JsonValue.from_entries(move keys, move vals).encode()
+
+    let headers = c.message_headers_for_request(params, false)
+    if c.auth_mode is .TokenProvider {
+        let _ = headers.remove("x-api-key")
+        if anthropic_resolve_auth_header(c.auth_mode, c.request_timeout_secs())? is .Some((ak, av)) {
+            headers.insert(ak, av)
+        }
+    }
+    let url = "${c.resolved_base_url}/v1/messages/count_tokens"
+    let hreq = ac_build_http_req(.Post, url, .Some(body_json), headers)?
+    let opened = try { http.Client.open(hreq)? } catch { err => fail ac_map_http_client_err(err) }
+    let (status, resp_headers, bytes) = ac_read_full_body(move opened)?
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail convert_anthropic_error(.Encoding { message: "UTF-8 error in count_tokens response" })
+    }
+    if status < 200 || status >= 300 {
+        fail convert_anthropic_error(anthropic_error_from_http_response(status, resp_headers.get("request-id"), resp_headers.get("retry-after"), text))
+    }
+    let root = try { badk_core.JsonValue.parse(text)? } catch {
+        std.json.Bad { .. } => fail convert_anthropic_error(.Serialization { message: "Failed to parse count_tokens JSON" })
+    }
+    let count = match root.get_raw_view("input_tokens") {
+        .Some(v) => v.as_u64() ?? fail convert_anthropic_error(.Serialization { message: "missing input_tokens" })
+        .None => fail convert_anthropic_error(.Serialization { message: "missing input_tokens" })
+    }
+    AnthropicTokenCount { input_tokens: count.to_u32() }
+}
+
+/// Lists available Claude models via `GET /v1/models`.
+pub fn AnthropicClient.list_models(
+    c: AnthropicClient,
+) -> Vec<AnthropicModelInfo> needs { http.Client, std.sys.Clock, AnthropicTokenProvider } fails { badk_core.AdkError } {
+    let headers = c.default_headers_for_request()
+    headers.insert("accept", "application/json")
+    if c.auth_mode is .TokenProvider {
+        let _ = headers.remove("x-api-key")
+        if anthropic_resolve_auth_header(c.auth_mode, c.request_timeout_secs())? is .Some((ak, av)) {
+            headers.insert(ak, av)
+        }
+    }
+    let url = "${c.resolved_base_url}/v1/models"
+    let hreq = ac_build_http_req(.Get, url, .None, headers)?
+    let opened = try { http.Client.open(hreq)? } catch { err => fail ac_map_http_client_err(err) }
+    let (status, resp_headers, bytes) = ac_read_full_body(move opened)?
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail convert_anthropic_error(.Encoding { message: "UTF-8 error in list_models response" })
+    }
+    if status < 200 || status >= 300 {
+        fail convert_anthropic_error(anthropic_error_from_http_response(status, resp_headers.get("request-id"), resp_headers.get("retry-after"), text))
+    }
+    let root = try { badk_core.JsonValue.parse(text)? } catch {
+        std.json.Bad { .. } => fail convert_anthropic_error(.Serialization { message: "Failed to parse list_models JSON" })
+    }
+    let out: Vec<AnthropicModelInfo> = []
+    if root.get_cloned("data") is .Some(arr) {
+        if arr.is_array() {
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_cloned(i) is .Some(item) {
+                    out.push(AnthropicModelInfo.from_json_value(item)?)
+                }
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+/// Fetches a single Claude model descriptor via `GET /v1/models/{model_id}`.
+pub fn AnthropicClient.get_model(
+    c: AnthropicClient,
+    model_id: view str,
+) -> AnthropicModelInfo needs { http.Client, std.sys.Clock, AnthropicTokenProvider } fails { badk_core.AdkError } {
+    let headers = c.default_headers_for_request()
+    headers.insert("accept", "application/json")
+    if c.auth_mode is .TokenProvider {
+        let _ = headers.remove("x-api-key")
+        if anthropic_resolve_auth_header(c.auth_mode, c.request_timeout_secs())? is .Some((ak, av)) {
+            headers.insert(ak, av)
+        }
+    }
+    let url = "${c.resolved_base_url}/v1/models/${model_id}"
+    let hreq = ac_build_http_req(.Get, url, .None, headers)?
+    let opened = try { http.Client.open(hreq)? } catch { err => fail ac_map_http_client_err(err) }
+    let (status, resp_headers, bytes) = ac_read_full_body(move opened)?
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail convert_anthropic_error(.Encoding { message: "UTF-8 error in get_model response" })
+    }
+    if status < 200 || status >= 300 {
+        fail convert_anthropic_error(anthropic_error_from_http_response(status, resp_headers.get("request-id"), resp_headers.get("retry-after"), text))
+    }
+    let root = try { badk_core.JsonValue.parse(text)? } catch {
+        std.json.Bad { .. } => fail convert_anthropic_error(.Serialization { message: "Failed to parse get_model JSON" })
+    }
+    AnthropicModelInfo.from_json_value(root)?
+}
+
+/// Prewarms the HTTP connection pool with `GET /v1/models` without spending tokens.
+pub fn AnthropicClient.prewarm(
+    c: AnthropicClient,
+) needs { http.Client, std.sys.Clock, AnthropicTokenProvider } fails { badk_core.AdkError } {
+    let _ = c.list_models()?
+}
+
+/// Wires `AnthropicClient` as a `badk_core.LlmService` layer over `http.Client`.
+pub layer AnthropicLlm(client: AnthropicClient): badk_core.LlmService needs { http.Client, std.sys.Clock, AnthropicTokenProvider, AnthropicRequestAdapterService } {
+    fn model_name() -> str {
+        client.model.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        let cur = client.clone()
+        cur.generate(req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        let cur = client.clone()
+        cur.generate_stream(req, sink)?
+    }
+}

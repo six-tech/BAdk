@@ -1,0 +1,1053 @@
+/// Meta Muse `MuseClient` (Chat Completions + Responses API modes) and `MuseLlm` service layer.
+namespace badk_model
+
+/// Stream error code when a Muse SSE stream ends before completing.
+pub const MUSE_INCOMPLETE_STREAM_CODE: str = "model.muse.incomplete_stream"
+/// Stream error code when a Muse SSE chunk cannot be decoded.
+pub const MUSE_INVALID_CHUNK_CODE: str = "model.muse.invalid_chunk"
+/// Stream error code when Muse reports an error inside a stream.
+pub const MUSE_STREAM_ERROR_CODE: str = "model.muse.stream_error"
+
+/// Unified Meta Muse client supporting both `MuseApi.ChatCompletions` and `MuseApi.Responses`.
+@derive(Eq)
+pub struct MuseClient {
+    pub config: MuseConfig
+    pub retry_config: MuseRetryConfig
+}
+
+/// Creates a new `MuseClient` from `config`.
+pub fn MuseClient.new(move config: MuseConfig) -> MuseClient {
+    MuseClient { config, retry_config: MuseRetryConfig.default() }
+}
+
+/// Returns the configured API surface (`ChatCompletions` or `Responses`).
+pub fn MuseClient.api(client: MuseClient) -> MuseApi {
+    client.config.api
+}
+
+/// Returns the model identifier.
+pub fn MuseClient.name(client: MuseClient) -> view str {
+    client.config.model
+}
+
+/// Sets connect and idle HTTP timeouts.
+pub fn MuseClient.with_timeouts(move client: MuseClient, timeouts: HttpTimeouts) -> MuseClient {
+    client.config.timeouts = timeouts
+    client
+}
+
+/// Sets retry configuration (builder).
+pub fn MuseClient.with_retry_config(move client: MuseClient, retry_config: MuseRetryConfig) -> MuseClient {
+    client.retry_config = retry_config
+    client
+}
+
+/// Sets retry configuration in place.
+pub fn MuseClient.set_retry_config(mut client: MuseClient, retry_config: MuseRetryConfig) {
+    client.retry_config = retry_config
+}
+
+/// Returns the Chat Completions endpoint URL (`{base}/chat/completions`).
+pub fn MuseClient.api_url(client: MuseClient) -> str {
+    "${client.config.trimmed_base_url()}/chat/completions"
+}
+
+/// Returns the Responses endpoint URL (`{base}/responses`).
+pub fn MuseClient.responses_url(client: MuseClient) -> str {
+    "${client.config.trimmed_base_url()}/responses"
+}
+
+/// Returns the data destinations for this client.
+pub fn MuseClient.data_destinations(client: MuseClient) -> Vec<badk_core.DataDestination> {
+    [badk_core.DataDestination.from_url("muse", client.config.effective_base_url())]
+}
+
+/// Estimates upper-bound micro-USD cost for `request` using the effective output cap raised to `MUSE_MIN_MAX_TOKENS`.
+pub fn MuseClient.max_cost_micro_usd(client: MuseClient, request: badk_core.LlmRequest) -> Option<u64> {
+    let req_cap: Option<u32> = match request.config {
+        .Some(cfg) => match cfg.max_output_tokens {
+            .Some(t) => if t >= 0 { .Some(t.to_u32()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let raw_cap: Option<u32> = match req_cap {
+        .Some(n) => .Some(n)
+        .None => client.config.max_tokens
+    }
+    let raised: Option<u64> = match muse_apply_min_max_tokens(raw_cap) {
+        .Some(c) => .Some(c.to_u64())
+        .None => .None
+    }
+    muse_max_cost_micro_usd(client.config.model, request, raised)
+}
+
+priv fn ms_requested_effort(
+    model: view str,
+    request: badk_core.LlmRequest,
+    wire: Option<str>,
+) -> Option<badk_core.EffortLevel> fails { badk_core.AdkError } {
+    let options = badk_core.RequestOptions.from_request(request)?
+    let named: Option<badk_core.EffortLevel> = match wire {
+        .Some(w) => badk_core.EffortLevel.from_str(w)
+        .None => .None
+    }
+    let level: Option<badk_core.EffortLevel> = match named {
+        .Some(lv) => .Some(lv)
+        .None => {
+            let cfg_eff: Option<badk_core.Effort> = match request.config {
+                .Some(c) => c.effort
+                .None => .None
+            }
+            options.effective_effort(cfg_eff)
+        }
+    }
+    match level {
+        .Some(lv) => .Some(muse_validate_effort(model, lv, options.effort_policy)?)
+        .None => .None
+    }
+}
+
+priv fn ms_unsupported(message: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(.Model, .InvalidInput, UNSUPPORTED_CONFIG_CODE, message).with_provider("muse")
+}
+
+/// Builds a validated `MuseChatCompletionRequest` from `request`, refusing unsupported settings before sending.
+pub fn MuseClient.build_chat_request(
+    client: MuseClient,
+    request: badk_core.LlmRequest,
+    stream: bool,
+) -> MuseChatCompletionRequest fails { badk_core.AdkError } {
+    reject_unsupported_config(
+        "muse",
+        request.config,
+        GenerationConfigSupports {
+            stop_sequences: false
+            seed: true
+            penalties: false
+            top_logprobs: false
+        },
+    )?
+    let muse_opts: Option<badk_core.JsonValue> = match request.config {
+        .Some(c) => c.extensions.get_cloned("muse")
+        .None => .None
+    }
+    muse_refuse_forced_tool_choice(muse_opts)?
+
+    // Built-in tools (web_search, code_interpreter, computer) run on Responses only.
+    let ti: u64 = 0
+    while ti < request.tools.len() {
+        if request.tools.at_view(ti) is .Some(entry) {
+            if muse_builtin_tool_payload(entry.schema).is_some() {
+                fail ms_unsupported(
+                    "Meta's Chat Completions has no built-in tools, so `${entry.name}` cannot run; built-in tools run on Responses: set MuseConfig.with_api(MuseApi.Responses)",
+                )
+            }
+        }
+        ti += 1
+    }
+
+    let expanded = expand_tool_result_images(request.contents.view_of())
+    let messages: Vec<MuseMessage> = []
+    if request.global_instruction is .Some(gi) {
+        messages.push(MuseMessage {
+            role: "system"
+            content: .Some(.Text { text: gi.clone() })
+            name: .None
+            tool_calls: .None
+            tool_call_id: .None
+        })
+    }
+    if request.agent_instruction is .Some(ai) {
+        messages.push(MuseMessage {
+            role: "system"
+            content: .Some(.Text { text: ai.clone() })
+            name: .None
+            tool_calls: .None
+            tool_call_id: .None
+        })
+    }
+    for sk in request.dynamic_skills {
+        messages.push(MuseMessage {
+            role: "system"
+            content: .Some(.Text { text: sk.clone() })
+            name: .None
+            tool_calls: .None
+            tool_call_id: .None
+        })
+    }
+    for c in expanded {
+        for m in muse_content_to_messages(c) {
+            messages.push(m.clone())
+        }
+    }
+
+    let tools: Option<Vec<MuseTool>> = if request.tools.is_empty() {
+        .None
+    } else {
+        .Some(muse_convert_tools(request.tools))
+    }
+
+    let temperature: Option<f32> = match request.config { .Some(c) => c.temperature, .None => .None }
+    let top_p: Option<f32> = match request.config { .Some(c) => c.top_p, .None => .None }
+    let seed: Option<i64> = match request.config { .Some(c) => c.seed, .None => .None }
+    let req_cap: Option<u32> = match request.config {
+        .Some(c) => match c.max_output_tokens {
+            .Some(t) => if t >= 0 { .Some(t.to_u32()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let raw_cap: Option<u32> = match req_cap {
+        .Some(n) => .Some(n)
+        .None => client.config.max_tokens
+    }
+    let max_tokens = muse_apply_min_max_tokens(raw_cap)
+
+    let reasoning_effort: Option<str> = match ms_requested_effort(client.config.model, request, .None)? {
+        .Some(lv) => .Some(lv.as_str_view().to_owned())
+        .None => .None
+    }
+
+    let neutral = muse_option_fields(badk_core.RequestOptions.from_request(request)?, muse_opts)?
+    let pck: Option<str> = ms_opt_str_field(muse_opts, neutral, "prompt_cache_key")
+    let pcr: Option<str> = ms_opt_str_field(muse_opts, neutral, "prompt_cache_retention")
+    let safety_id: Option<str> = ms_opt_str_field(muse_opts, neutral, "safety_identifier")
+
+    let response_format: Option<MuseResponseFormat> = match request.config {
+        .Some(c) => match c.response_schema {
+            .Some(schema) => .Some(muse_response_format_for(client.config.model, schema))
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let tool_choice: Option<badk_core.JsonValue> = match muse_opts {
+        .Some(opts) => match opts.get_cloned("tool_choice") {
+            .Some(v) => if v.is_null() { .None } else { .Some(v) }
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let parallel_tool_calls: Option<bool> = match muse_opts {
+        .Some(opts) => match opts.get_raw_view("parallel_tool_calls") {
+            .Some(v) => v.as_bool()
+            .None => .None
+        }
+        .None => .None
+    }
+
+    MuseChatCompletionRequest {
+        model: client.config.model.clone()
+        messages
+        temperature
+        top_p
+        max_tokens
+        stream: .Some(stream)
+        tools
+        seed
+        reasoning_effort
+        response_format
+        tool_choice
+        parallel_tool_calls
+        prompt_cache_key: pck
+        prompt_cache_retention: pcr
+        safety_identifier: safety_id
+    }
+}
+
+priv fn ms_opt_str_field(
+    muse_opts: Option<badk_core.JsonValue>,
+    neutral: Map<str, badk_core.JsonValue>,
+    key: view str,
+) -> Option<str> {
+    if muse_opts is .Some(opts) {
+        if opts.get_raw_view(key) is .Some(v) {
+            if !v.is_null() {
+                if v.as_str() is .Some(s) {
+                    return .Some(s)
+                }
+            }
+        }
+    }
+    match neutral.get_view(key.to_owned()) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+priv fn ms_content_to_responses_items(content: badk_core.Content) -> Vec<badk_core.JsonValue> {
+    let items: Vec<badk_core.JsonValue> = []
+    let role: str = match content.role {
+        .Model => "assistant"
+        .System => "system"
+        .User => "user"
+        .Tool => "user"
+    }
+    let msg_parts: Vec<badk_core.JsonValue> = []
+    for p in content.parts {
+        match p {
+            .Text { text } => {
+                let ptype: str = if content.role == .Model { "output_text" } else { "input_text" }
+                msg_parts.push(badk_core.JsonValue.from_entries(
+                    ["type", "text"],
+                    [badk_core.JsonValue.from_str(ptype), badk_core.JsonValue.from_str(text)],
+                ))
+            }
+            .InlineData { mime_type, data, .. } => {
+                if mime_type.starts_with("image/") {
+                    let b64 = encode_base64(data.view_of())
+                    msg_parts.push(badk_core.JsonValue.from_entries(
+                        ["type", "image_url"],
+                        [badk_core.JsonValue.from_str("data:${mime_type};base64,${b64}")],
+                    ))
+                } else {
+                    msg_parts.push(badk_core.JsonValue.from_entries(
+                        ["type", "input_text"],
+                        [badk_core.JsonValue.from_str("input_text"), badk_core.JsonValue.from_str(inline_attachment_to_text(mime_type, data.view_of()))],
+                    ))
+                }
+            }
+            .FileData { mime_type, file_uri, .. } => {
+                if mime_type.starts_with("image/") {
+                    msg_parts.push(badk_core.JsonValue.from_entries(
+                        ["type", "input_image", "image_url"],
+                        [
+                            badk_core.JsonValue.from_str("input_image"),
+                            badk_core.JsonValue.from_str(file_uri),
+                        ],
+                    ))
+                } else {
+                    msg_parts.push(badk_core.JsonValue.from_entries(
+                        ["type", "input_file", "file_url"],
+                        [
+                            badk_core.JsonValue.from_str("input_file"),
+                            badk_core.JsonValue.from_str(file_uri),
+                        ],
+                    ))
+                }
+            }
+            .FunctionCall { name, args, id, .. } => {
+                let cid = id ?? "call_${items.len()}"
+                items.push(badk_core.JsonValue.from_entries(
+                    ["type", "call_id", "name", "arguments"],
+                    [
+                        badk_core.JsonValue.from_str("function_call"),
+                        badk_core.JsonValue.from_str(cid),
+                        badk_core.JsonValue.from_str(name),
+                        badk_core.JsonValue.from_str(args.encode()),
+                    ],
+                ))
+            }
+            .FunctionResponse { function_response, id, .. } => {
+                let cid = id ?? "call_0"
+                items.push(badk_core.JsonValue.from_entries(
+                    ["type", "call_id", "output"],
+                    [
+                        badk_core.JsonValue.from_str("function_call_output"),
+                        badk_core.JsonValue.from_str(cid),
+                        badk_core.JsonValue.from_str(serialize_tool_result(function_response.response.inner)),
+                    ],
+                ))
+            }
+            _ => ()
+        }
+    }
+    if !msg_parts.is_empty() {
+        let head = badk_core.JsonValue.from_entries(
+            ["type", "role", "content"],
+            [
+                badk_core.JsonValue.from_str("message"),
+                badk_core.JsonValue.from_str(role),
+                badk_core.JsonValue.from_list(move msg_parts),
+            ],
+        )
+        let out: Vec<badk_core.JsonValue> = [move head]
+        for it in items { out.push(it.clone()) }
+        return out
+    }
+    items
+}
+
+/// Builds a validated `MuseResponseRequest` for `MuseApi.Responses` mode, enforcing every Meta
+/// Responses API constraint (rejects `stop_sequences`, `seed`, penalties, `top_logprobs`,
+/// `background` with `stream`, effort `"none"`, `reasoning.encrypted_content` with
+/// `previous_response_id`, forced `tool_choice`, and drops any `extensions["openai"]` namespace).
+pub fn MuseClient.build_responses_request(
+    client: MuseClient,
+    request: badk_core.LlmRequest,
+    stream: bool,
+) -> MuseResponseRequest fails { badk_core.AdkError } {
+    reject_unsupported_config(
+        "muse",
+        request.config,
+        GenerationConfigSupports {
+            stop_sequences: false
+            seed: false
+            penalties: false
+            top_logprobs: false
+        },
+    )?
+    let muse_opts: Option<badk_core.JsonValue> = match request.config {
+        .Some(c) => c.extensions.get_cloned("muse")
+        .None => .None
+    }
+    let background: Option<bool> = match muse_opts {
+        .Some(o) => match o.get_raw_view("background") { .Some(v) => v.as_bool(), .None => .None }
+        .None => .None
+    }
+    if stream && background == .Some(true) {
+        fail ms_unsupported(
+            "the Meta Responses API rejects `background` with streaming; send the background request without streaming and poll it",
+        )
+    }
+
+    let wire_effort: Option<str> = match muse_opts {
+        .Some(o) => match o.get_raw_view("reasoning") {
+            .Some(rv) => match rv.get_view("effort") {
+                .Some(ev) => ev.as_str()
+                .None => .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    if wire_effort == .Some("none") {
+        fail ms_unsupported("the Meta Responses API rejects reasoning effort `none`; use `low`")
+    }
+
+    muse_refuse_forced_tool_choice(muse_opts)?
+
+    let include_list: Option<Vec<str>> = match muse_opts {
+        .Some(o) => match o.get_raw_view("include") {
+            .Some(arr) => {
+                if arr.is_array() {
+                    let list: Vec<str> = []
+                    let i: u64 = 0
+                    while i < arr.len() {
+                        if arr.at_view(i) is .Some(el) {
+                            if el.as_str() is .Some(s) { list.push(s) }
+                        }
+                        i += 1
+                    }
+                    .Some(list)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let prev_id: Option<str> = match muse_opts {
+        .Some(o) => match o.get_raw_view("previous_response_id") {
+            .Some(v) => v.as_str()
+            .None => request.previous_response_id.clone()
+        }
+        .None => request.previous_response_id.clone()
+    }
+
+    let has_encrypted = match include_list {
+        .Some(list) => list.contains("reasoning.encrypted_content")
+        .None => false
+    }
+    if has_encrypted && prev_id.is_some() {
+        fail ms_unsupported(
+            "the Meta Responses API rejects `reasoning.encrypted_content` with `previous_response_id`; chain turns with `previous_response_id` alone",
+        )
+    }
+
+    let neutral = muse_option_fields(badk_core.RequestOptions.from_request(request)?, muse_opts)?
+    let effort_opt = ms_requested_effort(client.config.model, request, wire_effort)?
+
+    let req = MuseResponseRequest.new(client.config.model)
+    req.stream = .Some(stream)
+    req.previous_response_id = prev_id
+    req.background = background
+    req.include = include_list
+
+    if muse_opts is .Some(o) {
+        if o.get_raw_view("store") is .Some(v) { req.store = v.as_bool() }
+        if o.get_raw_view("parallel_tool_calls") is .Some(v) { req.parallel_tool_calls = v.as_bool() }
+        if o.get_raw_view("max_tool_calls") is .Some(v) {
+            if v.as_u64() is .Some(n) { req.max_tool_calls = .Some(n.to_u32()) }
+        }
+        if o.get_cloned("tool_choice") is .Some(v) {
+            if !v.is_null() { req.tool_choice = .Some(v) }
+        }
+    }
+
+    req.prompt_cache_key = ms_opt_str_field(muse_opts, neutral, "prompt_cache_key")
+    req.prompt_cache_retention = ms_opt_str_field(muse_opts, neutral, "prompt_cache_retention")
+    req.safety_identifier = ms_opt_str_field(muse_opts, neutral, "safety_identifier")
+
+    // Merge reasoning object from extensions["muse"]["reasoning"] + validated effort.
+    let base_reasoning: Option<badk_core.JsonValue> = match muse_opts {
+        .Some(o) => match o.get_cloned("reasoning") {
+            .Some(rv) => if rv.is_object() { .Some(rv) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    if effort_opt is .Some(eff) {
+        let rk: Vec<str> = []
+        let rv: Vec<badk_core.JsonValue> = []
+        let wrote_eff = false
+        if base_reasoning is .Some(br) {
+            match br.inner {
+                .Object { keys, values } => {
+                    let n = std.buf.len(keys)
+                    let i: u64 = 0
+                    while i < n {
+                        let k = std.buf.get(keys, i)
+                        if k == "effort" {
+                            rk.push("effort")
+                            rv.push(badk_core.JsonValue.from_str(eff.as_str_view()))
+                            wrote_eff = true
+                        } else {
+                            rk.push(k.clone())
+                            rv.push(badk_core.JsonValue.from_raw(std.buf.get(values, i).clone()))
+                        }
+                        i += 1
+                    }
+                }
+                _ => ()
+            }
+        }
+        if !wrote_eff {
+            rk.push("effort")
+            rv.push(badk_core.JsonValue.from_str(eff.as_str_view()))
+        }
+        req.reasoning = .Some(badk_core.JsonValue.from_entries(move rk, move rv))
+    } else if base_reasoning is .Some(br) {
+        req.reasoning = .Some(br)
+    }
+
+    // Instructions
+    let ins_parts: Vec<str> = []
+    if request.global_instruction is .Some(gi) { ins_parts.push(gi.clone()) }
+    if request.agent_instruction is .Some(ai) { ins_parts.push(ai.clone()) }
+    for sk in request.dynamic_skills { ins_parts.push(sk.clone()) }
+    if !ins_parts.is_empty() {
+        req.instructions = .Some(std.text.join(ins_parts, "\n\n"))
+    }
+
+    // Input items
+    let input_items: Vec<badk_core.JsonValue> = []
+    for c in request.contents {
+        for it in ms_content_to_responses_items(c) {
+            input_items.push(it.clone())
+        }
+    }
+    req.input = .Some(badk_core.JsonValue.from_list(move input_items))
+
+    // Tools: built-in (`x-adk-openai-tool`) or function tools
+    if !request.tools.is_empty() {
+        let wire_tools: Vec<badk_core.JsonValue> = []
+        let ti: u64 = 0
+        while ti < request.tools.len() {
+            if request.tools.at_view(ti) is .Some(entry) {
+                match muse_builtin_tool_payload(entry.schema) {
+                    .Some(native) => wire_tools.push(native)
+                    .None => {
+                        let name = match entry.schema.get_raw_view("name") {
+                            .Some(v) => v.as_str() ?? entry.name.clone()
+                            .None => entry.name.clone()
+                        }
+                        let desc = match entry.schema.get_raw_view("description") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
+                        let params = match entry.schema.get_cloned("parameters") {
+                            .Some(p) => p
+                            .None => badk_core.JsonValue.from_entries(
+                                ["type", "properties"],
+                                [badk_core.JsonValue.from_str("object"), badk_core.JsonValue.empty_object()],
+                            )
+                        }
+                        wire_tools.push(badk_core.JsonValue.from_entries(
+                            ["type", "name", "description", "parameters"],
+                            [
+                                badk_core.JsonValue.from_str("function"),
+                                badk_core.JsonValue.from_str(name),
+                                badk_core.JsonValue.from_str(desc),
+                                params,
+                            ],
+                        ))
+                    }
+                }
+            }
+            ti += 1
+        }
+        if !wire_tools.is_empty() {
+            req.tools = .Some(wire_tools)
+        }
+    }
+
+    // Structured output `text.format` with strict-mode fitting
+    if request.config is .Some(c) {
+        req.temperature = c.temperature
+        req.top_p = c.top_p
+        if c.response_schema is .Some(schema) {
+            let (fitted, strict) = muse_fit_strict_mode(schema)
+            let fmt = badk_core.JsonValue.from_entries(
+                ["type", "name", "schema", "strict"],
+                [
+                    badk_core.JsonValue.from_str("json_schema"),
+                    badk_core.JsonValue.from_str(muse_schema_name_for(client.config.model)),
+                    fitted,
+                    badk_core.JsonValue.from_bool(strict),
+                ],
+            )
+            req.text = .Some(badk_core.JsonValue.from_entries(["format"], [move fmt]))
+        }
+    }
+
+    // Output cap raised to MUSE_MIN_MAX_TOKENS
+    let req_cap: Option<u32> = match request.config {
+        .Some(c) => match c.max_output_tokens {
+            .Some(t) => if t >= 0 { .Some(t.to_u32()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let raw_cap: Option<u32> = match req_cap {
+        .Some(n) => .Some(n)
+        .None => client.config.max_tokens
+    }
+    req.max_output_tokens = muse_apply_min_max_tokens(raw_cap)
+
+    req
+}
+
+priv fn ms_attach_muse_pricing_and_echo(
+    mut resp: badk_core.LlmResponse,
+    model: view str,
+    response_id: Option<str>,
+) {
+    resp.provider = .Some("muse")
+    resp.model = .Some(model.to_owned())
+    if std.mem.replace(mut resp.usage_metadata, .None) is .Some(u) {
+        if u.cost.is_none() {
+            u.cost = muse_cost_usd(model, u)
+        }
+        resp.usage_metadata = .Some(u)
+    }
+    if response_id is .Some(rid) {
+        if !rid.is_empty() {
+            let echo = badk_core.ProviderEcho.new().with_request_id(rid)
+            echo.attach(mut resp.provider_metadata)
+        }
+    }
+}
+
+priv struct MuseToolSlot {
+    priv id: str
+    priv name: str
+    priv arguments: str
+}
+
+/// Decodes a Chat Completions SSE byte-chunk stream into `(partial_responses, final_response, stream_deltas)`.
+pub fn muse_decode_chat_sse_stream(
+    chunks: [Vec<u8>],
+    trailing_error: Option<badk_core.AdkError>,
+    model: view str,
+) -> (Vec<badk_core.LlmResponse>, badk_core.LlmResponse, Vec<badk_core.StreamDelta>) fails { badk_core.AdkError } {
+    let lb = ByteLineBuffer.new()
+    let partials: Vec<badk_core.LlmResponse> = []
+    let deltas: Vec<badk_core.StreamDelta> = []
+    let final_resp: Option<badk_core.LlmResponse> = .None
+    let finished = false
+    let response_id: Option<str> = .None
+    let tool_acc: Map<u32, MuseToolSlot> = Map.new()
+    let tool_indices: Vec<u32> = []
+    let last_usage: Option<badk_core.UsageMetadata> = .None
+    let all_lines: Vec<str> = []
+
+    let ci: u64 = 0
+    while ci < chunks.len {
+        lb.push_bytes(chunks[ci].view_of())
+        loop {
+            let .Some(line) = lb.take_line()? else { break }
+            all_lines.push(line)
+        }
+        ci += 1
+    }
+    if trailing_error is .Some(err) {
+        fail stream_error_interrupted("muse", MUSE_INCOMPLETE_STREAM_CODE, err.category == .Timeout, err.message)
+    }
+    if lb.flush_remaining()? is .Some(tail) {
+        all_lines.push(tail)
+    }
+
+    let li: u64 = 0
+    while li < all_lines.len() {
+        let is_last = (li + 1) == all_lines.len()
+        let .Some(data) = sse_data_value(all_lines[li]) else {
+            li += 1
+            continue
+        }
+        if data == "[DONE]" {
+            if tool_acc.len() > 0 {
+                fail stream_error_incomplete("muse", MUSE_INCOMPLETE_STREAM_CODE, "its tool calls finished")
+            }
+            finished = true
+            li += 1
+            continue
+        }
+        let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(data)
+        let val = match parsed_res {
+            .Ok(v) => v
+            .Err(_) => {
+                if is_last && finished {
+                    li += 1
+                    continue
+                }
+                fail stream_error_undecodable("muse", MUSE_INVALID_CHUNK_CODE, .Syntax, 0, 0)
+            }
+        }
+        if val.get_view("error") is .Some(ev) {
+            if !ev.is_null() {
+                fail stream_error_reported("muse", MUSE_STREAM_ERROR_CODE, ev.to_owned())
+            }
+        }
+        let chunk_resp = muse_parse_chat_response_value(val)?
+        if !chunk_resp.id.is_empty() {
+            response_id = .Some(chunk_resp.id.clone())
+        }
+        if chunk_resp.usage_metadata() is .Some(u) {
+            last_usage = .Some(u)
+        }
+        if !chunk_resp.choices.is_empty() {
+            let choice = chunk_resp.choices[0]
+            if choice.delta is .Some(delta) {
+                if delta.tool_calls is .Some(tcs) {
+                    for tc in tcs {
+                        let idx = tc.index
+                        if !tool_acc.contains(idx) {
+                            tool_indices.push(idx)
+                        }
+                        let slot = tool_acc.get_cloned(idx) ?? MuseToolSlot {
+                            id: match tc.id { .Some(s) => s.clone(), .None => "call_${idx}" }
+                            name: ""
+                            arguments: ""
+                        }
+                        if tc.id is .Some(id_s) { slot.id = id_s.clone() }
+                        if tc.function is .Some(func) {
+                            if func.name is .Some(nm) { slot.name = nm.clone() }
+                            if func.arguments is .Some(ac) {
+                                slot.arguments.push(ac)
+                                deltas.push(.ToolProgress { call_id: slot.id.clone(), stream: "arguments", chunk: ac.clone() })
+                            }
+                        }
+                        tool_acc.insert(idx, slot)
+                    }
+                }
+            }
+            if choice.finish_reason is .Some(reason) {
+                if reason == "error" {
+                    fail stream_error_reported("muse", MUSE_STREAM_ERROR_CODE, .Null)
+                }
+                finished = true
+                let fr = muse_map_finish_reason(reason)
+                if tool_acc.len() > 0 {
+                    tool_indices.sort()
+                    let calls: Vec<(str, str, badk_core.JsonValue)> = []
+                    for idx in tool_indices {
+                        if tool_acc.remove(idx) is .Some(slot) {
+                            let args = streamed_tool_arguments(slot.arguments)
+                            calls.push((slot.id, slot.name, args))
+                        }
+                    }
+                    tool_indices.clear()
+                    let resp = muse_create_tool_call_response(calls, .Some(fr))
+                    resp.usage_metadata = match chunk_resp.usage_metadata() {
+                        .Some(u) => .Some(u)
+                        .None => last_usage.clone()
+                    }
+                    ms_attach_muse_pricing_and_echo(mut resp, model, response_id)
+                    final_resp = .Some(resp)
+                } else {
+                    let parts: Vec<badk_core.Part> = []
+                    if choice.delta is .Some(delta) {
+                        if delta.content is .Some(txt) {
+                            if !txt.is_empty() {
+                                deltas.push(.TextDelta { text: txt.clone() })
+                                parts.push(.Text { text: txt.clone() })
+                            }
+                        }
+                    }
+                    let resp = badk_core.LlmResponse {
+                        content: if parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts }) }
+                        usage_metadata: match chunk_resp.usage_metadata() {
+                            .Some(u) => .Some(u)
+                            .None => last_usage.clone()
+                        }
+                        finish_reason: .Some(fr)
+                        citation_metadata: .None
+                        turn_complete: true
+                        interrupted: false
+                        error_code: .None
+                        error_message: .None
+                        provider_metadata: .None
+                        interaction_id: response_id.clone()
+                        model: .Some(model.to_owned())
+                        provider: .Some("muse")
+                    }
+                    ms_attach_muse_pricing_and_echo(mut resp, model, response_id)
+                    final_resp = .Some(resp)
+                }
+            } else {
+                if choice.delta is .Some(delta) {
+                    if delta.content is .Some(txt) {
+                        if !txt.is_empty() {
+                            deltas.push(.TextDelta { text: txt.clone() })
+                            let pm = badk_core.JsonValue.from_entries(["adk_partial"], [badk_core.JsonValue.from_bool(true)])
+                            partials.push(badk_core.LlmResponse {
+                                content: .Some(badk_core.Content { role: .Model, parts: [.Text { text: txt.clone() }] })
+                                usage_metadata: .None
+                                finish_reason: .None
+                                citation_metadata: .None
+                                turn_complete: false
+                                interrupted: false
+                                error_code: .None
+                                error_message: .None
+                                provider_metadata: .Some(pm)
+                                interaction_id: .None
+                                model: .Some(model.to_owned())
+                                provider: .Some("muse")
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        li += 1
+    }
+
+    if !finished {
+        let msg: view str = if tool_acc.len() == 0 {
+            "the response finished"
+        } else {
+            "its tool calls finished"
+        }
+        fail stream_error_incomplete("muse", MUSE_INCOMPLETE_STREAM_CODE, msg)
+    }
+
+    let out_final = match final_resp {
+        .Some(r) => {
+            if r.usage_metadata.is_none() && last_usage.is_some() {
+                r.usage_metadata = last_usage
+                ms_attach_muse_pricing_and_echo(mut r, model, response_id)
+            }
+            r
+        }
+        .None => {
+            let r = badk_core.LlmResponse {
+                content: .None
+                usage_metadata: last_usage
+                finish_reason: .Some(.Stop)
+                citation_metadata: .None
+                turn_complete: true
+                interrupted: false
+                error_code: .None
+                error_message: .None
+                provider_metadata: .None
+                interaction_id: response_id.clone()
+                model: .Some(model.to_owned())
+                provider: .Some("muse")
+            }
+            ms_attach_muse_pricing_and_echo(mut r, model, response_id)
+            r
+        }
+    }
+    if out_final.usage_metadata is .Some(u) {
+        deltas.push(.UsageDelta { usage: u.clone() })
+    }
+    (partials, out_final, deltas)
+}
+
+/// Executes a non-streaming generation (Chat Completions or Responses according to `client.config.api`).
+pub fn MuseClient.generate(
+    client: MuseClient,
+    request: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { MuseHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let req = request.clone()
+    badk_core.retain_replayable(mut req.contents, badk_core.ProviderOrigin.new("muse", client.config.model))
+    match client.config.api {
+        .Responses => {
+            let rreq = client.build_responses_request(req, false)?
+            let url = client.responses_url()
+            let payload = rreq.to_json_value().encode()
+            let api_key = client.config.api_key.clone()
+            let timeouts = client.config.timeouts
+            let text = muse_retry_execute(
+                client.retry_config,
+                { e => e.is_retryable() },
+                { _attempt =>
+                    try {
+                        let hreq = MuseHttpRequest.new(.Post, url)
+                            .with_bearer(api_key)
+                            .with_json_body(payload)
+                            .with_timeouts(timeouts, .None)
+                        let resp = MuseHttpTransport.send(hreq)?
+                        .Ok(muse_media_read_text(resp, "responses")?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                },
+            )?
+            let obj = MuseResponseObject.from_json_str(text)?
+            muse_response_object_to_llm_response(obj, client.config.model)
+        }
+        .ChatCompletions => {
+            let creq = client.build_chat_request(req, false)?
+            let url = client.api_url()
+            let payload = creq.to_json_value().encode()
+            let api_key = client.config.api_key.clone()
+            let timeouts = client.config.timeouts
+            let text = muse_retry_execute(
+                client.retry_config,
+                { e => e.is_retryable() },
+                { _attempt =>
+                    try {
+                        let hreq = MuseHttpRequest.new(.Post, url)
+                            .with_bearer(api_key)
+                            .with_json_body(payload)
+                            .with_timeouts(timeouts, .None)
+                        let resp = MuseHttpTransport.send(hreq)?
+                        .Ok(muse_media_read_text(resp, "chat")?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                },
+            )?
+            let parsed = try { std.json.Value.parse(text)? } catch {
+                _ => fail badk_core.AdkError.model("Failed to parse response: ${badk_core.json_error_summary(.Syntax, 0, 0)}").with_provider("muse")
+            }
+            let chat_resp = muse_parse_chat_response_value(parsed)?
+            let out = muse_from_chat_response(chat_resp)
+            ms_attach_muse_pricing_and_echo(mut out, client.config.model, .Some(chat_resp.id))
+            out
+        }
+    }
+}
+
+priv fn ms_generate_stream_with_deltas(
+    client: MuseClient,
+    request: badk_core.LlmRequest,
+) -> (Vec<badk_core.LlmResponse>, Vec<badk_core.StreamDelta>) needs { MuseHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let req = request.clone()
+    badk_core.retain_replayable(mut req.contents, badk_core.ProviderOrigin.new("muse", client.config.model))
+    match client.config.api {
+        .Responses => {
+            let rreq = client.build_responses_request(req, true)?
+            let url = client.responses_url()
+            let payload = rreq.to_json_value().encode()
+            let api_key = client.config.api_key.clone()
+            let timeouts = client.config.timeouts
+            let sresp = muse_retry_execute(
+                client.retry_config,
+                { e => e.is_retryable() },
+                { _attempt =>
+                    try {
+                        let hreq = MuseHttpRequest.new(.Post, url)
+                            .with_bearer(api_key)
+                            .with_header("Accept", "text/event-stream")
+                            .with_json_body(payload)
+                            .with_timeouts(timeouts, .None)
+                        let sr = MuseHttpTransport.stream_collect(hreq)?
+                        if sr.status < 200 || sr.status >= 300 {
+                            let body: Vec<u8> = []
+                            for ch in sr.chunks { body.push_bytes(ch.view_of()) }
+                            fail muse_media_api_error(MuseHttpResponse { status: sr.status, headers: sr.headers, body }, "responses")
+                        }
+                        .Ok(sr)
+                    } catch {
+                        e => .Err(e)
+                    }
+                },
+            )?
+            let (partials, final_r, deltas) = muse_decode_responses_sse_stream(sresp.chunks.view_of(), sresp.trailing_error, client.config.model)?
+            let all = partials
+            all.push(final_r)
+            (all, deltas)
+        }
+        .ChatCompletions => {
+            let creq = client.build_chat_request(req, true)?
+            let url = client.api_url()
+            let payload = creq.to_json_value().encode()
+            let api_key = client.config.api_key.clone()
+            let timeouts = client.config.timeouts
+            let sresp = muse_retry_execute(
+                client.retry_config,
+                { e => e.is_retryable() },
+                { _attempt =>
+                    try {
+                        let hreq = MuseHttpRequest.new(.Post, url)
+                            .with_bearer(api_key)
+                            .with_header("Accept", "text/event-stream")
+                            .with_json_body(payload)
+                            .with_timeouts(timeouts, .None)
+                        let sr = MuseHttpTransport.stream_collect(hreq)?
+                        if sr.status < 200 || sr.status >= 300 {
+                            let body: Vec<u8> = []
+                            for ch in sr.chunks { body.push_bytes(ch.view_of()) }
+                            fail muse_media_api_error(MuseHttpResponse { status: sr.status, headers: sr.headers, body }, "chat")
+                        }
+                        .Ok(sr)
+                    } catch {
+                        e => .Err(e)
+                    }
+                },
+            )?
+            let (partials, final_r, deltas) = muse_decode_chat_sse_stream(sresp.chunks.view_of(), sresp.trailing_error, client.config.model)?
+            let all = partials
+            all.push(final_r)
+            (all, deltas)
+        }
+    }
+}
+
+/// Executes a streaming generation and returns all responses in stream order (partials followed by the final response).
+pub fn MuseClient.generate_stream_collect(
+    client: MuseClient,
+    request: badk_core.LlmRequest,
+) -> Vec<badk_core.LlmResponse> needs { MuseHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let (all, _deltas) = ms_generate_stream_with_deltas(client, request)?
+    all
+}
+
+/// Executes a streaming generation pushing `StreamDelta`s to `sink` and returning the final `LlmResponse`.
+pub fn MuseClient.generate_stream(
+    client: MuseClient,
+    request: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { MuseHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let (all, deltas) = ms_generate_stream_with_deltas(client, request)?
+    for d in deltas {
+        let _ = sink.try_send(d.clone())
+    }
+    if all.is_empty() {
+        fail stream_error_incomplete("muse", MUSE_INCOMPLETE_STREAM_CODE, "any response arrived")
+    }
+    all[all.len() - 1].clone()
+}
+
+/// Wires `MuseClient` as a `badk_core.LlmService` layer over `MuseHttpTransport`.
+pub layer MuseLlm(client: MuseClient): badk_core.LlmService needs { MuseHttpTransport, std.sys.Clock } {
+    fn model_name() -> str {
+        client.config.model.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate(req)?
+    }
+    fn generate_stream(
+        req: badk_core.LlmRequest,
+        sink: std.sync.Sink<badk_core.StreamDelta>,
+    ) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate_stream(req, sink)?
+    }
+}

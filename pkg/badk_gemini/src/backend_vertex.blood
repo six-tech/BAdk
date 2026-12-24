@@ -1,0 +1,379 @@
+/// Google Cloud Vertex AI backend (`VertexBackend`) over swappable `GeminiHttpTransport`.
+namespace badk_gemini
+
+/// Google Cloud project and normalized location configuration for Vertex AI.
+@derive(Eq)
+pub struct GoogleCloudConfig {
+    pub project_id: str
+    pub location: str
+}
+
+/// Creates a `GoogleCloudConfig` with `location` trimmed and ASCII-lowercased.
+pub fn GoogleCloudConfig.new(project_id: view str, location: view str) -> GoogleCloudConfig {
+    GoogleCloudConfig {
+        project_id: project_id.to_owned()
+        location: ascii_lower(location.trim())
+    }
+}
+
+/// Resolves the Vertex AI endpoint host for `config.location`
+/// (`global` -> `aiplatform.googleapis.com`, `us`/`eu` -> `aiplatform.{us,eu}.rep.googleapis.com`,
+/// regional -> `{location}-aiplatform.googleapis.com`).
+pub fn GoogleCloudConfig.endpoint(config: GoogleCloudConfig) -> str {
+    match config.location {
+        "global" => "https://aiplatform.googleapis.com"
+        "us" => "https://aiplatform.us.rep.googleapis.com"
+        "eu" => "https://aiplatform.eu.rep.googleapis.com"
+        _ => "https://${config.location}-aiplatform.googleapis.com"
+    }
+}
+
+/// Extracts and trims `project_id` from a Google Cloud service-account JSON string.
+pub fn extract_service_account_project_id(service_account_json: view str) -> str fails { ClientError } {
+    let val = try { std.json.Value.parse(service_account_json.to_owned())? } catch {
+        err => fail ClientError.GoogleCloudCredentialParse { message: std.text.show(err) }
+    }
+    match j_get_str(val, "project_id") {
+        .Some(pid) => {
+            let trimmed = pid.trim()
+            if trimmed.is_empty() {
+                fail ClientError.MissingGoogleCloudProjectId
+            }
+            trimmed
+        }
+        .None => fail ClientError.MissingGoogleCloudProjectId
+    }
+}
+
+/// Authentication material for `VertexBackend` (API key or OAuth bearer token / ADC seam).
+@derive(Eq)
+pub enum VertexAuth {
+    ApiKey { key: str }
+    Bearer { token: str }
+}
+
+/// Vertex AI backend communicating over `GeminiHttpTransport`.
+@derive(Eq)
+pub struct VertexBackend {
+    pub auth: VertexAuth
+    pub endpoint: str
+    pub model: Model
+}
+
+/// Creates a new `VertexBackend`.
+pub fn VertexBackend.new(model: Model, auth: VertexAuth, endpoint: view str) -> VertexBackend {
+    VertexBackend { auth: auth.clone(), endpoint: endpoint.to_owned(), model: model.clone() }
+}
+
+/// Returns true if `message` indicates a transient transport-layer failure safe to retry.
+pub fn VertexBackend.is_transport_error(message: view str) -> bool {
+    let norm = ascii_lower(message)
+    norm.contains("transport reports an error")
+        || norm.contains("http2 error")
+        || norm.contains("client error (sendrequest)")
+        || norm.contains("stream error")
+}
+
+/// Injects a `VertexRagStore` as a `{"retrieval": {"vertexRagStore": ...}}` entry in `request_json["tools"]`.
+pub fn VertexBackend.inject_vertex_rag_store(
+    request_json: std.json.Value,
+    store: VertexRagStore,
+) -> std.json.Value fails { ClientError } {
+    if !request_json.is_object() {
+        fail ClientError.GoogleCloudRequestNotObject
+    }
+    let retrieval_entry = j_obj(["retrieval"], [j_obj(["vertexRagStore"], [store.to_json()])])
+    let (ks, vs) = unpack_obj(request_json)
+    let found = false
+    let i: u64 = 0
+    while i < ks.len() {
+        if ks[i] == "tools" {
+            found = true
+            if !j_is_list(vs[i]) {
+                fail ClientError.GoogleCloudRequestNotObject
+            }
+            let items: Vec<std.json.Value> = []
+            let j: u64 = 0
+            while j < vs[i].len() {
+                if vs[i].at_view(j) is .Some(el) { items.push(el.to_owned()) }
+                j += 1
+            }
+            items.push(retrieval_entry.clone())
+            j_vec_set(mut vs, i, j_list(move items))
+            break
+        }
+        i += 1
+    }
+    if !found {
+        ks.push("tools")
+        vs.push(j_list([retrieval_entry]))
+    }
+    j_obj(move ks, move vs)
+}
+
+priv fn parse_vertex_project_location(full: str) -> Option<(str, str)> {
+    let parts = full.split("/")
+    if parts.len() >= 4 && parts[0] == "projects" && parts[2] == "locations" && !parts[1].is_empty() && !parts[3].is_empty() {
+        return .Some((parts[1].clone(), parts[3].clone()))
+    }
+    .None
+}
+
+/// Extracts `(project, location)` from the full Vertex model resource path.
+pub fn VertexBackend.project_and_location(b: VertexBackend) -> (str, str) fails { ClientError } {
+    let full = b.model.display_wire()
+    if parse_vertex_project_location(full) is .Some(pair) {
+        return pair
+    }
+    fail ClientError.Validation {
+        message: "vertex model path '${full}' does not start with 'projects/{project}/locations/{location}'; cached content on Vertex AI requires the full model resource name — build the client with GeminiBuilder.with_google_cloud"
+    }
+}
+
+/// Returns the Google Cloud location derived from the model path, if present.
+pub fn VertexBackend.google_cloud_location(b: VertexBackend) -> Option<str> {
+    match parse_vertex_project_location(b.model.display_wire()) {
+        .Some((_, loc)) => .Some(loc)
+        .None => .None
+    }
+}
+
+/// Builds the Vertex `cachedContents` REST URL for collection (`None`) or single resource (`Some(name)`).
+/// Resolves bare IDs, `"cachedContents/{id}"`, and full `"projects/.../cachedContents/{id}"` names.
+pub fn VertexBackend.cache_url(b: VertexBackend, name: Option<str>) -> str fails { ClientError } {
+    let (project, location) = b.project_and_location()?
+    let parent = "projects/${project}/locations/${location}"
+    let suffix = match name {
+        .None => "${parent}/cachedContents"
+        .Some(n) => {
+            if n.starts_with("projects/") {
+                n
+            } else if n.starts_with("cachedContents/") {
+                let id: view str = n[15..n.len()]
+                "${parent}/cachedContents/${id}"
+            } else {
+                "${parent}/cachedContents/${n}"
+            }
+        }
+    }
+    "${url_strip_trailing_slash(b.endpoint)}/v1/${suffix}"
+}
+
+priv fn vertex_authed_req(b: VertexBackend, method: GeminiHttpMethod, url: view str) -> GeminiHttpRequest {
+    let req = GeminiHttpRequest.new(method, url)
+    match b.auth {
+        .ApiKey { key } => req.with_header("x-goog-api-key", key)
+        .Bearer { token } => req.with_header("authorization", "Bearer ${token}")
+    }
+}
+
+priv fn vertex_send_json(b: VertexBackend, req: GeminiHttpRequest) -> std.json.Value needs { GeminiHttpTransport } fails { ClientError } {
+    let _ = b
+    let resp = GeminiHttpTransport.send(req)?
+    let resp = check_http_response(resp)?
+    let body = resp.body_text()?
+    try { std.json.Value.parse(body)? } catch {
+        err => fail ClientError.Deserialize { message: std.text.show(err) }
+    }
+}
+
+/// Generates content on Vertex AI (optionally declaring a `VertexRagStore`).
+pub fn VertexBackend.generate_content_impl(
+    b: VertexBackend,
+    request: GenerateContentRequest,
+    store: Option<VertexRagStore>,
+) -> GenerationResponse needs { GeminiHttpTransport } fails { ClientError } {
+    let req_body = request.clone()
+    req_body.strip_vertex_unsupported_fields()
+    let body_val = req_body.to_json()
+    if store is .Some(st) {
+        body_val = VertexBackend.inject_vertex_rag_store(body_val, st)?
+    }
+    let url = "${url_strip_trailing_slash(b.endpoint)}/v1/${b.model.display_wire()}:generateContent"
+    let req = vertex_authed_req(b, .Post, url).with_json_body(body_val.encode())
+    let resp = GeminiHttpTransport.send(req)?
+    let resp = check_http_response(resp)?
+    let body = resp.body_text()?
+    decode_generation_response(body)?
+}
+
+/// Streams content on Vertex AI via REST SSE (optionally declaring a `VertexRagStore`).
+pub fn VertexBackend.generate_content_stream_impl(
+    b: VertexBackend,
+    request: GenerateContentRequest,
+    store: Option<VertexRagStore>,
+) -> Vec<GenerationResponse> needs { GeminiHttpTransport } fails { ClientError } {
+    let req_body = request.clone()
+    req_body.strip_vertex_unsupported_fields()
+    let body_val = req_body.to_json()
+    if store is .Some(st) {
+        body_val = VertexBackend.inject_vertex_rag_store(body_val, st)?
+    }
+    let url = "${url_strip_trailing_slash(b.endpoint)}/v1/${b.model.display_wire()}:streamGenerateContent?alt=sse"
+    let req = vertex_authed_req(b, .Post, url)
+        .with_header("accept", "text/event-stream")
+        .with_json_body(body_val.encode())
+    let resp = GeminiHttpTransport.send(req)?
+    let resp = check_http_response(resp)?
+    let frames = parse_sse_data_frames(resp.body.view_of())?
+    let out: Vec<GenerationResponse> = []
+    for frame in frames {
+        let trimmed = frame.trim()
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            continue
+        }
+        out.push(decode_generation_response(frame)?)
+    }
+    out
+}
+
+/// Generates content (non-streaming) on Vertex AI.
+pub fn VertexBackend.generate_content(b: VertexBackend, request: GenerateContentRequest) -> GenerationResponse needs { GeminiHttpTransport } fails { ClientError } {
+    b.generate_content_impl(request, .None)?
+}
+
+/// Generates content (streaming) on Vertex AI.
+pub fn VertexBackend.generate_content_stream(b: VertexBackend, request: GenerateContentRequest) -> Vec<GenerationResponse> needs { GeminiHttpTransport } fails { ClientError } {
+    b.generate_content_stream_impl(request, .None)?
+}
+
+/// Generates content with Vertex RAG grounding.
+pub fn VertexBackend.generate_content_with_vertex_rag(
+    b: VertexBackend,
+    request: GenerateContentRequest,
+    store: VertexRagStore,
+) -> GenerationResponse needs { GeminiHttpTransport } fails { ClientError } {
+    b.generate_content_impl(request, .Some(store.clone()))?
+}
+
+/// Streams content with Vertex RAG grounding.
+pub fn VertexBackend.generate_content_stream_with_vertex_rag(
+    b: VertexBackend,
+    request: GenerateContentRequest,
+    store: VertexRagStore,
+) -> Vec<GenerationResponse> needs { GeminiHttpTransport } fails { ClientError } {
+    b.generate_content_stream_impl(request, .Some(store.clone()))?
+}
+
+/// Embeds a single content item on Vertex AI.
+pub fn VertexBackend.embed_content(b: VertexBackend, request: EmbedContentRequest) -> ContentEmbeddingResponse needs { GeminiHttpTransport } fails { ClientError } {
+    let ck: Vec<str> = []
+    let cv: Vec<std.json.Value> = []
+    if request.title is .Some(t) { ck.push("title"); cv.push(.Str { value: t.clone() }) }
+    if request.task_type is .Some(tt) { ck.push("taskType"); cv.push(tt.to_json()) }
+    if request.output_dimensionality is .Some(od) { ck.push("outputDimensionality"); cv.push(std.json.Value.from_i64(od.to_i64())) }
+    let payload = j_obj(["content", "embedContentConfig"], [request.content.to_json(), j_obj(move ck, move cv)])
+    let url = "${url_strip_trailing_slash(b.endpoint)}/v1/${b.model.display_wire()}:embedContent?$$alt=json;enum-encoding=int"
+    let req = vertex_authed_req(b, .Post, url).with_json_body(payload.encode())
+    let val = vertex_send_json(b, req)?
+    ContentEmbeddingResponse.from_json(val)?
+}
+
+/// Embeds multiple contents in order (one `embedContent` request per item, as Vertex AI requires).
+pub fn VertexBackend.batch_embed_contents(
+    b: VertexBackend,
+    request: BatchEmbedContentsRequest,
+) -> BatchContentEmbeddingResponse needs { GeminiHttpTransport } fails { ClientError } {
+    let embeddings: Vec<ContentEmbedding> = []
+    for item in request.requests {
+        let resp = b.embed_content(item)?
+        embeddings.push(resp.embedding)
+    }
+    BatchContentEmbeddingResponse { embeddings }
+}
+
+/// Creates cached content on Vertex AI, normalizing `request.model` to the full Vertex resource path.
+pub fn VertexBackend.create_cached_content(
+    b: VertexBackend,
+    request: CreateCachedContentRequest,
+) -> CachedContent needs { GeminiHttpTransport } fails { ClientError } {
+    let (project, location) = b.project_and_location()?
+    let req_body = request.clone()
+    req_body.model = .Custom { id: req_body.model.vertex_model_path(project, location) }
+    let url = b.cache_url(.None)?
+    let req = vertex_authed_req(b, .Post, url).with_json_body(req_body.to_json().encode())
+    let val = vertex_send_json(b, req)?
+    CachedContent.from_json(val)?
+}
+
+/// Gets cached content by bare, prefixed, or full Vertex resource name.
+pub fn VertexBackend.get_cached_content(b: VertexBackend, name: view str) -> CachedContent needs { GeminiHttpTransport } fails { ClientError } {
+    let url = b.cache_url(.Some(name.to_owned()))?
+    let req = vertex_authed_req(b, .Get, url)
+    let val = vertex_send_json(b, req)?
+    CachedContent.from_json(val)?
+}
+
+/// Lists cached contents with pagination.
+pub fn VertexBackend.list_cached_contents(
+    b: VertexBackend,
+    page_size: Option<i32>,
+    page_token: Option<str>,
+) -> ListCachedContentsResponse needs { GeminiHttpTransport } fails { ClientError } {
+    let url = b.cache_url(.None)?
+    if page_size is .Some(sz) { url = url_append_query(url, "pageSize", "${sz}") }
+    if page_token is .Some(tok) { url = url_append_query(url, "pageToken", tok) }
+    let req = vertex_authed_req(b, .Get, url)
+    let val = vertex_send_json(b, req)?
+    ListCachedContentsResponse.from_json(val)?
+}
+
+/// Updates cached content expiration with `updateMask` query parameter.
+pub fn VertexBackend.update_cached_content(
+    b: VertexBackend,
+    name: view str,
+    expiration: CacheExpirationRequest,
+) -> CachedContent needs { GeminiHttpTransport } fails { ClientError } {
+    let url = b.cache_url(.Some(name.to_owned()))?
+    let (mask, payload): (str, std.json.Value) = match expiration {
+        .Ttl { ttl } => ("ttl", j_obj(["ttl"], [.Str { value: ttl.clone() }]))
+        .ExpireTime { expire_time } => ("expireTime", j_obj(["expireTime"], [.Str { value: expire_time.clone() }]))
+    }
+    let url = url_append_query(url, "updateMask", mask)
+    let req = vertex_authed_req(b, .Patch, url).with_json_body(payload.encode())
+    let val = vertex_send_json(b, req)?
+    CachedContent.from_json(val)?
+}
+
+/// Deletes cached content by bare, prefixed, or full Vertex resource name.
+pub fn VertexBackend.delete_cached_content(b: VertexBackend, name: view str) needs { GeminiHttpTransport } fails { ClientError } {
+    let url = b.cache_url(.Some(name.to_owned()))?
+    let req = vertex_authed_req(b, .Delete, url)
+    let resp = GeminiHttpTransport.send(req)?
+    let _ = check_http_response(resp)?
+}
+
+/// Calls Vertex AI Gemini Decisions (`POST /{v1,v1beta1}/projects/{project}/locations/{location}/decisions`).
+pub fn VertexBackend.create_decision(
+    b: VertexBackend,
+    request: CreateDecisionRequest,
+    options: DecisionOptions,
+) -> DecisionResponse needs { GeminiHttpTransport } fails { ClientError } {
+    let (project, location) = b.project_and_location()?
+    validate_for_cloud(request, location)?
+    let api_version = options.api_version ?? .V1
+    let base = if is_google_vertex_endpoint(b.endpoint) {
+        decisions_endpoint(location, api_version)?
+    } else {
+        "${url_strip_trailing_slash(b.endpoint)}/${api_version.as_str()}"
+    }
+    let url = "${base}/projects/${project}/locations/${location}/decisions"
+    let req = vertex_authed_req(b, .Post, url).with_json_body(request.to_json().encode())
+    if options.user_project is .Some(up) {
+        if !validate_header_value(up) {
+            fail ClientError.Validation {
+                message: "user project `${up}` is not a valid header value; pass a project id"
+            }
+        }
+        req = req.with_header("x-goog-user-project", up)
+    }
+    if options.priority {
+        req = req.with_header("x-vertex-ai-llm-shared-request-type", "priority")
+    }
+    let resp = GeminiHttpTransport.send(req)?
+    let checked = try { check_http_response(resp)? } catch {
+        err => return recover_block(err)?
+    }
+    let body = checked.body_text()?
+    decode_decision_body(body)?
+}

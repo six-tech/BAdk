@@ -1,0 +1,1037 @@
+/// Native DeepSeek client supporting V4 Flash/Pro, thinking mode, hosted web tools,
+/// duplicate-text-free SSE streaming, discovery, balance, and `badk_core.LlmService` wiring.
+namespace badk_model
+
+/// Stream ended before a finish reason arrived.
+pub const DEEPSEEK_INCOMPLETE_STREAM: str = "model.deepseek.incomplete_stream"
+/// Stream chunk could not be decoded as JSON or a chat completion chunk.
+pub const DEEPSEEK_INVALID_CHUNK: str = "model.deepseek.invalid_chunk"
+/// Error reported by DeepSeek after HTTP 200 (in a response body or SSE frame).
+pub const DEEPSEEK_STREAM_ERROR: str = "model.deepseek.stream_error"
+/// Generation stopped by DeepSeek for lack of server capacity (`finish_reason: "insufficient_system_resource"`).
+pub const DEEPSEEK_INSUFFICIENT_RESOURCES: str = "model.deepseek.insufficient_system_resource"
+/// Requested effort has no exact DeepSeek level under `EffortPolicy.Refuse`.
+pub const DEEPSEEK_EFFORT_UNSUPPORTED: str = "model.deepseek.effort_unsupported"
+/// Forced `tool_choice` while thinking mode is active.
+pub const DEEPSEEK_TOOL_CHOICE_IN_THINKING: str = "model.deepseek.tool_choice_in_thinking_mode"
+/// `tool_choice` unsupported by DeepSeek or naming an undeclared/hosted tool.
+pub const DEEPSEEK_TOOL_CHOICE_UNSUPPORTED: str = "model.deepseek.tool_choice_unsupported"
+/// JSON Output reply blanked by DeepSeek in place of invalid JSON.
+pub const DEEPSEEK_BLANK_JSON_OUTPUT: str = "model.deepseek.blank_json_output"
+/// End-user identifier rejected by DeepSeek's `user_id` constraints.
+pub const DEEPSEEK_INVALID_USER_ID: str = "model.deepseek.invalid_user_id"
+/// Maximum `user_id` length accepted by DeepSeek (512 ASCII bytes).
+pub const DEEPSEEK_MAX_USER_ID_BYTES: u64 = 512
+
+priv fn ds_client_refused(code: view str, message: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(.Model, .InvalidInput, code, message).with_provider("deepseek")
+}
+
+priv fn ds_with_billed_usage(
+    move err: badk_core.AdkError,
+    usage_val: Option<std.json.Value>,
+    model: view str,
+) -> badk_core.AdkError {
+    let .Some(uv) = usage_val else {
+        return err
+    }
+    let .Some(usage) = deepseek_usage(uv) else {
+        return err
+    }
+    usage.cost = estimate_cost_usd("deepseek", model, usage)
+    err.with_usage_metadata(usage)
+}
+
+priv fn ds_generation_failed(
+    error_val: std.json.Value,
+    usage_val: Option<std.json.Value>,
+    model: view str,
+) -> badk_core.AdkError {
+    let base = stream_error_reported("deepseek", DEEPSEEK_STREAM_ERROR, error_val)
+    ds_with_billed_usage(move base, usage_val, model)
+}
+
+priv fn ds_insufficient_resources(usage_val: Option<std.json.Value>, model: view str) -> badk_core.AdkError {
+    let base = badk_core.AdkError.new(
+        .Model,
+        .Unavailable,
+        DEEPSEEK_INSUFFICIENT_RESOURCES,
+        "DeepSeek stopped the generation for lack of server resources (finish_reason insufficient_system_resource); retry the request",
+    ).with_provider("deepseek")
+    let coded = error_with_provider_code(move base, .Some(DEEPSEEK_INSUFFICIENT_SYSTEM_RESOURCE))
+    ds_with_billed_usage(move coded, usage_val, model)
+}
+
+priv fn ds_blank_json_output(usage_val: Option<std.json.Value>, model: view str) -> badk_core.AdkError {
+    let base = badk_core.AdkError.new(
+        .Model,
+        .Unavailable,
+        DEEPSEEK_BLANK_JSON_OUTPUT,
+        "DeepSeek returned blank content for a JSON Output request (response_format json_object), which it sends in place of invalid JSON; retry the request, or use OpenAIResponsesClient on https://api.deepseek.com for json_schema enforcement",
+    ).with_provider("deepseek")
+    ds_with_billed_usage(move base, usage_val, model)
+}
+
+priv fn ds_is_flash_model(model: view str) -> bool {
+    model == "deepseek-flash" || model == "deepseek-v4-flash" || model == "deepseek-v4-flash-vision-exp"
+}
+
+priv fn ds_is_ascii_str(s: view str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) >= 128 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ds_lower_ascii(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? s.to_owned()
+}
+
+priv fn ds_mentions_json(messages: [DeepSeekMessage]) -> bool {
+    let i: u64 = 0
+    while i < messages.len {
+        if messages[i].content is .Some(text) {
+            if ds_lower_ascii(text).contains("json") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ds_trim_trailing_slashes(s: view str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+/// Native DeepSeek client for V4 (`deepseek-flash`, `deepseek-v4-pro`) and legacy models.
+@derive(Eq)
+pub struct DeepSeekClient {
+    pub config: DeepSeekConfig
+    pub retry_config: DeepSeekRetryConfig
+    pub effort: Option<DeepSeekEffort>
+    pub safety: Option<DeepSeekSafety>
+    pub timeouts: HttpTimeouts
+}
+
+/// Constructs a new `DeepSeekClient`.
+pub fn DeepSeekClient.new(move config: DeepSeekConfig) -> DeepSeekClient {
+    DeepSeekClient {
+        config
+        retry_config: DeepSeekRetryConfig.default()
+        effort: .None
+        safety: .None
+        timeouts: HttpTimeouts.default()
+    }
+}
+
+/// Creates a `DeepSeekClient` targeting `deepseek-v4-pro`.
+pub fn DeepSeekClient.v4_pro(api_key: view str) -> DeepSeekClient {
+    DeepSeekClient.new(DeepSeekConfig.v4_pro(api_key))
+}
+
+/// Creates a `DeepSeekClient` targeting `deepseek-flash`.
+pub fn DeepSeekClient.v4_flash(api_key: view str) -> DeepSeekClient {
+    DeepSeekClient.new(DeepSeekConfig.v4_flash(api_key))
+}
+
+/// Creates a `DeepSeekClient` targeting DeepSeek's default chat model.
+pub fn DeepSeekClient.chat(api_key: view str) -> DeepSeekClient {
+    DeepSeekClient.new(DeepSeekConfig.chat(api_key))
+}
+
+/// Creates a `DeepSeekClient` targeting DeepSeek's reasoning model (`deepseek-v4-pro`).
+pub fn DeepSeekClient.reasoner(api_key: view str) -> DeepSeekClient {
+    DeepSeekClient.new(DeepSeekConfig.reasoner(api_key))
+}
+
+/// Sets per-client reasoning effort on DeepSeek's full scale (`none`/`low`/`high`/`max`).
+pub fn DeepSeekClient.with_effort(move c: DeepSeekClient, effort: DeepSeekEffort) -> DeepSeekClient {
+    c.effort = .Some(effort)
+    c
+}
+
+/// Enables DeepSeek's `safety_check` risk control at `level`.
+pub fn DeepSeekClient.with_safety_check(move c: DeepSeekClient, level: DeepSeekSafety) -> DeepSeekClient {
+    c.safety = .Some(level)
+    c
+}
+
+/// Sets HTTP connect and idle timeouts.
+pub fn DeepSeekClient.with_timeouts(move c: DeepSeekClient, timeouts: HttpTimeouts) -> DeepSeekClient {
+    c.timeouts = timeouts
+    c
+}
+
+/// Sets retry policy for transient failures.
+pub fn DeepSeekClient.with_retry_config(move c: DeepSeekClient, retry_config: DeepSeekRetryConfig) -> DeepSeekClient {
+    c.retry_config = retry_config
+    c
+}
+
+/// Chat Completions endpoint URL.
+pub fn DeepSeekClient.api_url(c: DeepSeekClient) -> str {
+    "${ds_trim_trailing_slashes(c.config.effective_base_url())}/chat/completions"
+}
+
+/// Account/discovery base URL (stays off `/beta` unless `base_url` explicitly set).
+pub fn DeepSeekClient.account_base(c: DeepSeekClient) -> str {
+    match c.config.base_url {
+        .Some(u) => ds_trim_trailing_slashes(u)
+        .None => ds_trim_trailing_slashes(DEEPSEEK_API_BASE)
+    }
+}
+
+/// Returns the data destinations for this client.
+pub fn DeepSeekClient.data_destinations(c: DeepSeekClient) -> Vec<badk_core.DataDestination> {
+    [badk_core.DataDestination.from_url("deepseek", c.config.effective_base_url())]
+}
+
+/// Lists models served by DeepSeek (`GET /models`).
+pub fn DeepSeekClient.list_models(c: DeepSeekClient) -> Vec<DeepSeekDiscoveredModel> needs { DeepSeekHttpTransport } fails { badk_core.AdkError } {
+    let req = DeepSeekHttpRequest {
+        method: "GET"
+        url: "${c.account_base()}/models"
+        headers: [("authorization", "Bearer ${c.config.api_key}")]
+        body: []
+        timeout_ms: .Some(DEEPSEEK_DISCOVERY_TIMEOUT_MS)
+        stream: false
+    }
+    let resp = DeepSeekHttpTransport.send(req)?
+    let root = deepseek_read_json_response(resp)?
+    deepseek_parse_discovered_models_value(root)?
+}
+
+/// Fetches account funding balance (`GET /user/balance`).
+pub fn DeepSeekClient.balance(c: DeepSeekClient) -> DeepSeekBalance needs { DeepSeekHttpTransport } fails { badk_core.AdkError } {
+    let req = DeepSeekHttpRequest {
+        method: "GET"
+        url: "${c.account_base()}/user/balance"
+        headers: [("authorization", "Bearer ${c.config.api_key}")]
+        body: []
+        timeout_ms: .Some(DEEPSEEK_DISCOVERY_TIMEOUT_MS)
+        stream: false
+    }
+    let resp = DeepSeekHttpTransport.send(req)?
+    let root = deepseek_read_json_response(resp)?
+    deepseek_parse_balance_value(root)?
+}
+
+priv fn ds_extension_field(config: Option<badk_core.GenerateContentConfig>, key: view str) -> Option<badk_core.JsonValue> {
+    let .Some(cfg) = config else { return .None }
+    let .Some(ds_ext) = cfg.extensions.get_cloned("deepseek") else { return .None }
+    match ds_ext.get_cloned(key) {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+priv fn ds_tool_is_hosted(t: DeepSeekTool) -> bool {
+    t.function.is_none()
+}
+
+/// Builds and validates a `DeepSeekChatCompletionRequest` from an ADK `LlmRequest`.
+pub fn DeepSeekClient.build_request(
+    c: DeepSeekClient,
+    request: badk_core.LlmRequest,
+    stream: bool,
+) -> DeepSeekChatCompletionRequest fails { badk_core.AdkError } {
+    // Reject unsupported seed and top_logprobs; drop frequency/presence penalties.
+    let supports = GenerationConfigSupports {
+        stop_sequences: true
+        seed: false
+        penalties: true
+        top_logprobs: false
+    }
+    reject_unsupported_config("deepseek", request.config, supports)?
+
+    let flash = ds_is_flash_model(c.config.model)
+    let contents: Vec<badk_core.Content> = if flash {
+        request.contents.clone()
+    } else {
+        expand_tool_result_images(request.contents.view_of())
+    }
+    let messages: Vec<DeepSeekMessage> = []
+    if request.global_instruction is .Some(gi) {
+        messages.push(deepseek_system_message(gi))
+    }
+    if request.agent_instruction is .Some(ai) {
+        messages.push(deepseek_system_message(ai))
+    }
+    for sk in request.dynamic_skills {
+        messages.push(deepseek_system_message(sk))
+    }
+    for content in contents {
+        for m in deepseek_content_to_messages(content, flash) {
+            messages.push(m.clone())
+        }
+    }
+
+    // JSON Output mode: response_schema -> {"type": "json_object"} + ensure "json" keyword in prompt.
+    let response_format: Option<DeepSeekResponseFormat> = match request.config {
+        .Some(cfg) => match cfg.response_schema {
+            .Some(schema) => {
+                if !ds_mentions_json(messages.view_of()) {
+                    let sys = deepseek_system_message("Respond with a single json object matching this schema: ${schema.encode()}")
+                    let updated: Vec<DeepSeekMessage> = Vec.with_capacity(messages.len() + 1)
+                    updated.push(sys)
+                    for m in messages { updated.push(m.clone()) }
+                    messages = updated
+                }
+                .Some(DeepSeekResponseFormat { format_type: "json_object" })
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let tools: Option<Vec<DeepSeekTool>> = if request.tools.is_empty() {
+        .None
+    } else {
+        .Some(deepseek_convert_tools(request.tools, c.config.strict_tools)?)
+    }
+    if tools is .Some(ts) {
+        for t in ts {
+            if ds_tool_is_hosted(t) && !flash {
+                fail ds_client_refused(
+                    DEEPSEEK_HOSTED_TOOL_UNSUPPORTED,
+                    "DeepSeek serves its hosted ${t.tool_type} on deepseek-flash only, not ${c.config.model}; send the request to deepseek-flash, or use DeepSeekWebSearchTool with OpenAIResponsesClient for web search on deepseek-v4-pro",
+                )
+            }
+        }
+    }
+
+    let options = badk_core.RequestOptions.from_request(request)?
+
+    let ext_tool_choice = ds_extension_field(request.config, "tool_choice")
+    let tool_choice: Option<badk_core.JsonValue> = match ext_tool_choice {
+        .Some(raw) => {
+            let named: Option<str> = match raw.get_raw_view("function") {
+                .Some(fv) => match fv.get_view("name") { .Some(nv) => nv.as_str(), .None => .None }
+                .None => match raw.get_raw_view("type") { .Some(tv) => tv.as_str(), .None => .None }
+            }
+            if named is .Some(n) {
+                let is_hosted = deepseek_is_hosted_web_tool(n)
+                if !is_hosted {
+                    if tools is .Some(ts) {
+                        for t in ts {
+                            if ds_tool_is_hosted(t) && t.name == n {
+                                is_hosted = true
+                            }
+                        }
+                    }
+                }
+                if is_hosted {
+                    fail ds_client_refused(
+                        DEEPSEEK_TOOL_CHOICE_UNSUPPORTED,
+                        "DeepSeek returns HTTP 400 for a tool_choice naming the hosted ${n}; send auto, and the model calls it when it needs it",
+                    )
+                }
+            }
+            .Some(raw)
+        }
+        .None => match options.tool_choice {
+            .None => .None
+            .Some(.Auto) => .Some(badk_core.JsonValue.from_str("auto"))
+            .Some(.None) => .Some(badk_core.JsonValue.from_str("none"))
+            .Some(.Required) => .Some(badk_core.JsonValue.from_str("required"))
+            .Some(.Only { tools: names }) => {
+                if names.is_empty() {
+                    .Some(badk_core.JsonValue.from_str("none"))
+                } else {
+                    let declared: Vec<DeepSeekTool> = match tools {
+                        .Some(ts) => ts.clone()
+                        .None => []
+                    }
+                    for wanted in names {
+                        let found = false
+                        for dt in declared {
+                            if dt.name == wanted { found = true }
+                        }
+                        if !found {
+                            fail ds_client_refused(
+                                DEEPSEEK_TOOL_CHOICE_UNSUPPORTED,
+                                "tool_choice names `${wanted}`, which the request does not declare; name only declared tools",
+                            )
+                        }
+                    }
+                    let filtered: Vec<DeepSeekTool> = []
+                    for dt in declared {
+                        if names.contains(dt.name) {
+                            filtered.push(dt.clone())
+                        }
+                    }
+                    tools = .Some(filtered)
+                    .Some(badk_core.JsonValue.from_str("auto"))
+                }
+            }
+        }
+    }
+
+    let user_id: Option<str> = match options.end_user {
+        .None => .None
+        .Some(eu) => {
+            if !eu.id.is_empty() && ds_is_ascii_str(eu.id) && eu.id.len() <= DEEPSEEK_MAX_USER_ID_BYTES {
+                .Some(eu.id.clone())
+            } else {
+                let suffix = if ds_is_ascii_str(eu.id) { "" } else { " with non-ASCII characters" }
+                fail ds_client_refused(
+                    DEEPSEEK_INVALID_USER_ID,
+                    "DeepSeek's user_id takes 1 to ${DEEPSEEK_MAX_USER_ID_BYTES} ASCII bytes, and the end user's identifier has ${eu.id.len()} bytes${suffix}; use EndUser.hashed, which gives 64 hex characters",
+                )
+            }
+        }
+    }
+
+    let safety_check: Option<badk_core.JsonValue> = match ds_extension_field(request.config, "safety_check") {
+        .Some(v) => match v.as_str() {
+            .Some(level) => .Some(badk_core.JsonValue.from_entries(["level"], [badk_core.JsonValue.from_str(level)]))
+            .None => .Some(v)
+        }
+        .None => match c.safety {
+            .Some(level) => .Some(badk_core.JsonValue.from_entries(["level"], [badk_core.JsonValue.from_str(level.as_str_view())]))
+            .None => .None
+        }
+    }
+
+    let title: Option<badk_core.JsonValue> = match ds_extension_field(request.config, "title") {
+        .Some(v) => match v.as_bool() {
+            .Some(true) => .Some(badk_core.JsonValue.from_entries(["enabled"], [badk_core.JsonValue.from_bool(true)]))
+            .Some(false) => .None
+            .None => .Some(v)
+        }
+        .None => .None
+    }
+
+    let temperature: Option<f32> = match request.config { .Some(cfg) => cfg.temperature, .None => .None }
+    let top_p: Option<f32> = match request.config { .Some(cfg) => cfg.top_p, .None => .None }
+    let max_tokens: Option<u32> = match request.config {
+        .Some(cfg) => match cfg.max_output_tokens {
+            .Some(m) => if m >= 0 { .Some(m.to_u32()) } else { c.config.max_tokens }
+            .None => c.config.max_tokens
+        }
+        .None => c.config.max_tokens
+    }
+
+    // Resolve client posture (`with_effort` overrides config thinking + reasoning_effort).
+    let (client_thinking, client_effort): (Option<DeepSeekThinkingMode>, Option<DeepSeekEffort>) = match c.effort {
+        .Some(.None) => (.Some(.Disabled), .None)
+        .Some(eff) => (.Some(.Enabled), .Some(eff))
+        .None => {
+            let ct: Option<DeepSeekThinkingMode> = match c.config.thinking {
+                .Some(tm) => .Some(tm)
+                .None => if c.config.thinking_enabled { .Some(.Enabled) } else { .None }
+            }
+            let ce: Option<DeepSeekEffort> = match c.config.reasoning_effort {
+                .Some(re) => .Some(DeepSeekEffort.from_reasoning_effort(re))
+                .None => .None
+            }
+            (ct, ce)
+        }
+    }
+
+    let cfg_effort: Option<badk_core.Effort> = match request.config { .Some(cfg) => cfg.effort, .None => .None }
+    let (thinking, effort): (Option<DeepSeekThinkingMode>, Option<DeepSeekEffort>) = match options.effective_effort(cfg_effort) {
+        .None => (client_thinking, client_effort)
+        .Some(level) => {
+            if client_thinking == .Some(.Disabled) {
+                (client_thinking, client_effort)
+            } else {
+                let (mapped, exact): (DeepSeekEffort, bool) = match level {
+                    .None => (.None, true)
+                    .Minimal => (.Low, false)
+                    .Low => (.Low, true)
+                    .Medium => (.High, false)
+                    .High => (.High, true)
+                    .XHigh => (.High, false)
+                    .Max => (.Max, true)
+                }
+                if !exact && options.effort_policy == .Refuse {
+                    fail ds_client_refused(
+                        DEEPSEEK_EFFORT_UNSUPPORTED,
+                        "${c.config.model} takes reasoning effort none, low, high or max, not ${level.as_str_view()}; choose one of those, or use EffortPolicy.Clamp to send ${mapped.as_str_view()}",
+                    )
+                }
+                match mapped {
+                    .None => (.Some(.Disabled), .None)
+                    eff => (client_thinking, .Some(eff))
+                }
+            }
+        }
+    }
+
+    // Forced tool_choice is refused in thinking mode (except `required` beside a hosted web tool).
+    let hosted_declared = false
+    if tools is .Some(ts) {
+        for t in ts {
+            if ds_tool_is_hosted(t) { hosted_declared = true }
+        }
+    }
+    let forced = match tool_choice {
+        .Some(tc) => {
+            if tc.is_object() {
+                true
+            } else {
+                match tc.as_str_view() {
+                    .Some("required") => !hosted_declared
+                    _ => false
+                }
+            }
+        }
+        .None => false
+    }
+    if forced && thinking != .Some(.Disabled) {
+        let tc_str = match tool_choice { .Some(tc) => tc.encode(), .None => "" }
+        fail ds_client_refused(
+            DEEPSEEK_TOOL_CHOICE_IN_THINKING,
+            "${c.config.model} returns HTTP 400 for tool_choice ${tc_str} in thinking mode; turn thinking off for this call with effort none, or let the model choose with ToolChoice.Auto",
+        )
+    }
+
+    let thinking_wire: Option<DeepSeekThinkingConfig> = match thinking {
+        .Some(.Enabled) => .Some(DeepSeekThinkingConfig.enabled())
+        .Some(.Disabled) => .Some(DeepSeekThinkingConfig.disabled())
+        .None => .None
+    }
+    let stop: Option<Vec<str>> = match request.config {
+        .Some(cfg) => if cfg.stop_sequences.is_empty() { .None } else { .Some(cfg.stop_sequences.clone()) }
+        .None => .None
+    }
+
+    DeepSeekChatCompletionRequest {
+        model: c.config.model.clone()
+        messages
+        temperature
+        top_p
+        max_tokens
+        stream: .Some(stream)
+        tools
+        response_format
+        thinking: thinking_wire
+        reasoning_effort: match effort { .Some(e) => .Some(e.as_str_view().to_owned()), .None => .None }
+        stop
+        tool_choice
+        safety_check
+        title
+        user_id
+    }
+}
+
+priv fn ds_http_error(resp: DeepSeekHttpResponse, model: view str) -> badk_core.AdkError {
+    let raw = if !resp.body.is_empty() {
+        resp.body.clone()
+    } else {
+        let acc: Vec<u8> = []
+        for ch in resp.chunks { acc.push_bytes(ch.view_of()) }
+        acc
+    }
+    let text = try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => "HTTP ${resp.status}" }
+    if resp.status == 400 && ds_lower_ascii(text).contains("content exists risk") {
+        let stop = badk_core.AdkError.policy_stop_with(
+            "deepseek",
+            "content_exists_risk",
+            "DeepSeek's safety check rejected the input (HTTP 400 Content Exists Risk); review the request before sending it again",
+        ).with_upstream_status(resp.status)
+        let usage_val: Option<std.json.Value> = try {
+            let parsed = std.json.Value.parse(text)?
+            match parsed.get_view("usage") { .Some(u) => .Some(u.to_owned()), .None => .None }
+        } catch { std.json.Bad { .. } => .None }
+        return ds_with_billed_usage(move stop, usage_val, model)
+    }
+    let err = badk_core.AdkError.new(
+        .Model,
+        category_for_status_code(resp.status),
+        "model.deepseek.api_error",
+        "DeepSeek API error (HTTP ${resp.status}): ${badk_core.upstream_excerpt(text)}",
+    ).with_upstream_status(resp.status).with_provider("deepseek")
+    err = classify_quota_error(move err, body_reports_exhausted_quota(text))
+    err = error_from_body(move err, text)
+    if resp.header_value("retry-after") is .Some(ra) {
+        if parse_retry_after_ms(ra) is .Some(ms) {
+            if err.is_retryable() {
+                let next_retry = err.retry.with_retry_after_ms(ms)
+                err = err.with_retry(next_retry)
+            }
+        }
+    }
+    err
+}
+
+priv fn ds_send_with_retry(
+    c: DeepSeekClient,
+    payload: str,
+    stream: bool,
+) -> DeepSeekHttpResponse needs { DeepSeekHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let url = c.api_url()
+    let headers: Vec<(str, str)> = [
+        ("authorization", "Bearer ${c.config.api_key}")
+        ("content-type", "application/json")
+    ]
+    if stream {
+        headers.push(("accept", "text/event-stream"))
+    }
+    let body_bytes = std.bytes.of_str(payload)
+    let rc = c.retry_config
+    let sched = if rc.max_retries == 0 {
+        schedule.recurs(0)
+    } else {
+        let base = schedule.exponential(std.u64.saturating_mul(rc.initial_backoff_ms, 1_000_000))
+        let capped = base.capped(std.u64.saturating_mul(rc.max_backoff_ms, 1_000_000)) ?? base
+        capped.intersect(schedule.recurs(rc.max_retries.to_u64())) ?? schedule.recurs(rc.max_retries.to_u64())
+    }
+    let res: Result<DeepSeekHttpResponse, badk_core.AdkError> = schedule.retry_with(
+        sched,
+        0,
+        |_attempt| {
+            let hreq = DeepSeekHttpRequest {
+                method: "POST"
+                url: url.clone()
+                headers: headers.clone()
+                body: body_bytes.clone()
+                timeout_ms: .Some(c.timeouts.idle_ms)
+                stream
+            }
+            let sent: Result<DeepSeekHttpResponse, badk_core.AdkError> = try { DeepSeekHttpTransport.send(hreq)? }
+            match sent {
+                .Err(e) => .Err(e)
+                .Ok(resp) => {
+                    if resp.status >= 200 && resp.status < 300 {
+                        .Ok(resp)
+                    } else {
+                        .Err(ds_http_error(resp, c.config.model))
+                    }
+                }
+            }
+        },
+        |e| e.is_retryable(),
+        |e| match e.retry.retry_after_ms { .Some(ms) => .Some(std.u64.saturating_mul(ms, 1_000_000)), .None => .None },
+    )
+    match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+priv fn ds_stamp_partial(move resp: badk_core.LlmResponse) -> badk_core.LlmResponse {
+    let pm = match resp.provider_metadata {
+        .Some(existing) => existing
+        .None => badk_core.JsonValue.from_entries(["adk_partial"], [badk_core.JsonValue.from_bool(true)])
+    }
+    resp.provider_metadata = .Some(pm)
+    resp
+}
+
+priv fn ds_price_response(move resp: badk_core.LlmResponse, model: view str) -> badk_core.LlmResponse {
+    if resp.usage_metadata is .Some(u) {
+        let priced = u.clone()
+        if priced.cost.is_none() {
+            priced.cost = estimate_cost_usd("deepseek", model, priced)
+        }
+        resp.usage_metadata = .Some(priced)
+    }
+    resp
+}
+
+priv struct DeepSeekToolAcc {
+    priv id: str
+    priv name: str
+    priv args: str
+}
+
+/// Non-streaming DeepSeek chat generation call.
+pub fn DeepSeekClient.generate(
+    c: DeepSeekClient,
+    request: badk_core.LlmRequest,
+) -> badk_core.LlmResponse needs { DeepSeekHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let req_copy = request.clone()
+    badk_core.retain_replayable(mut req_copy.contents, badk_core.ProviderOrigin.new("deepseek", c.config.model))
+    let built = c.build_request(req_copy, false)?
+    let json_output = built.response_format.is_some()
+    let resp = ds_send_with_retry(c, built.to_json_value().encode(), false)?
+    let raw_bytes = if !resp.body.is_empty() {
+        resp.body
+    } else {
+        let acc: Vec<u8> = []
+        for ch in resp.chunks { acc.push_bytes(ch.view_of()) }
+        acc
+    }
+    let text = try { std.text.from_utf8(raw_bytes)? } catch {
+        std.Malformed { .. } => fail badk_core.AdkError.model("DeepSeek returned invalid UTF-8").with_provider("deepseek")
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail badk_core.AdkError.model("failed to parse DeepSeek response").with_provider("deepseek")
+    }
+    if root.get_view("error") is .Some(ev) {
+        if !ev.is_null() {
+            let u: Option<std.json.Value> = match root.get_view("usage") { .Some(uv) => .Some(uv.to_owned()), .None => .None }
+            fail ds_generation_failed(ev.to_owned(), u, c.config.model)
+        }
+    }
+    let parsed = DeepSeekChatCompletionResponse.from_raw(root)?
+    let first_finish: Option<str> = if parsed.choices.is_empty() { .None } else { parsed.choices[0].finish_reason.clone() }
+    let usage_raw: Option<std.json.Value> = match parsed.usage { .Some(u) => .Some(u.inner.clone()), .None => .None }
+    if first_finish == .Some(DEEPSEEK_INSUFFICIENT_SYSTEM_RESOURCE) {
+        fail ds_insufficient_resources(usage_raw, c.config.model)
+    }
+    let llm_resp = ds_price_response(deepseek_from_response(parsed), c.config.model)
+    let is_blank = match llm_resp.content {
+        .None => true
+        .Some(content) => {
+            if content.has_function_calls() {
+                false
+            } else {
+                let any_non_blank = false
+                for p in content.parts {
+                    if p is .Text { text: t } {
+                        if !t.trim().is_empty() { any_non_blank = true }
+                    }
+                }
+                !any_non_blank
+            }
+        }
+    }
+    if json_output && is_blank && first_finish == .Some("stop") {
+        fail ds_blank_json_output(usage_raw, c.config.model)
+    }
+    llm_resp
+}
+
+/// Streaming DeepSeek chat generation returning every partial + terminal `LlmResponse` chunk
+/// (with zero duplicate text replay) and emitting `StreamDelta`s to `sink`.
+pub fn DeepSeekClient.generate_stream_events(
+    c: DeepSeekClient,
+    request: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> Vec<badk_core.LlmResponse> needs { DeepSeekHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let req_copy = request.clone()
+    badk_core.retain_replayable(mut req_copy.contents, badk_core.ProviderOrigin.new("deepseek", c.config.model))
+    let built = c.build_request(req_copy, true)?
+    let json_output = built.response_format.is_some()
+    let thinking_enabled = match built.thinking {
+        .None => true
+        .Some(th) => th.thinking_type != "disabled"
+    }
+    let resp = ds_send_with_retry(c, built.to_json_value().encode(), true)?
+
+    let byte_chunks: Vec<Vec<u8>> = if !resp.chunks.is_empty() {
+        resp.chunks
+    } else if !resp.body.is_empty() {
+        [resp.body]
+    } else {
+        []
+    }
+
+    let decoder = SseFrameDecoder.new()
+    let emitted: Vec<badk_core.LlmResponse> = []
+    let finished = false
+    let tool_accs: Map<u32, DeepSeekToolAcc> = Map.new()
+    let tool_indices: Vec<u32> = []
+    let reasoning_buffer: str = ""
+    let refusal: str = ""
+    let answered = false
+    let rejected: Option<badk_core.AdkError> = .None
+    let response_id: Option<str> = .None
+    let done_break = false
+
+    let all_frames: Vec<SseFrame> = []
+    for bc in byte_chunks {
+        let frames = try { decoder.feed(bc.view_of())? } catch {
+            err => {
+                if finished { break }
+                fail err
+            }
+        }
+        for fr in frames { all_frames.push(fr.clone()) }
+    }
+    if !finished {
+        for fr in decoder.finish()? { all_frames.push(fr.clone()) }
+    }
+
+    for frame in all_frames {
+        if done_break { break }
+        let data = frame.data.trim()
+        if data.is_empty() { continue }
+        if data == "[DONE]" {
+            if finished {
+                done_break = true
+            }
+            continue
+        }
+        let parsed_val_res: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse(data)? }
+        let value = match parsed_val_res {
+            .Ok(v) => v
+            .Err(_) => {
+                if finished { continue }
+                fail stream_error_undecodable("deepseek", DEEPSEEK_INVALID_CHUNK, .Syntax, 0, 0)
+            }
+        }
+        if value.get_view("error") is .Some(ev) {
+            if !ev.is_null() {
+                let u: Option<std.json.Value> = match value.get_view("usage") { .Some(uv) => .Some(uv.to_owned()), .None => .None }
+                fail ds_generation_failed(ev.to_owned(), u, c.config.model)
+            }
+        }
+        let chunk_res: Result<DeepSeekChatCompletionResponse, badk_core.AdkError> = try {
+            DeepSeekChatCompletionResponse.from_raw(value)?
+        }
+        let chunk_resp = match chunk_res {
+            .Ok(cr) => cr
+            .Err(_) => {
+                if finished { continue }
+                fail stream_error_undecodable("deepseek", DEEPSEEK_INVALID_CHUNK, .Data, 0, 0)
+            }
+        }
+        if !chunk_resp.id.is_empty() {
+            response_id = .Some(chunk_resp.id.clone())
+        }
+        let chunk_usage_raw: Option<std.json.Value> = match chunk_resp.usage {
+            .Some(u) => .Some(u.inner.clone())
+            .None => .None
+        }
+        if chunk_resp.choices.is_empty() {
+            if rejected is .Some(err) {
+                rejected = .Some(ds_with_billed_usage(err.clone(), chunk_usage_raw, c.config.model))
+            } else if chunk_usage_raw is .Some(uv) {
+                if deepseek_usage(uv) is .Some(u) {
+                    let _ = sink.try_send(.UsageDelta { usage: u.clone() })
+                    let ur = badk_core.LlmResponse.empty()
+                    ur.usage_metadata = .Some(u)
+                    ur.interaction_id = response_id.clone()
+                    ur.model = .Some(c.config.model.clone())
+                    ur.provider = .Some("deepseek")
+                    emitted.push(ds_price_response(ds_stamp_partial(move ur), c.config.model))
+                }
+            }
+            continue
+        }
+        let choice = chunk_resp.choices[0].clone()
+        if choice.delta is .Some(delta) {
+            if delta.refusal is .Some(blocked) {
+                refusal.push(blocked)
+            }
+            if delta.content is .Some(ct) {
+                if !ct.trim().is_empty() { answered = true }
+            }
+            if delta.reasoning_content is .Some(rc) {
+                if !rc.is_empty() {
+                    reasoning_buffer.push(rc)
+                    if thinking_enabled {
+                        let _ = sink.try_send(.ThinkingDelta { text: rc.clone() })
+                        let pr = badk_core.LlmResponse.empty()
+                        pr.content = .Some(badk_core.Content { role: .Model, parts: [.Thinking { thinking: rc.clone(), signature: .None }] })
+                        pr.provider = .Some("deepseek")
+                        emitted.push(ds_stamp_partial(move pr))
+                    }
+                }
+            }
+            if delta.tool_calls is .Some(tcs) {
+                for tc in tcs {
+                    let idx = tc.index
+                    let acc = match tool_accs.get_cloned(idx) {
+                        .Some(existing) => existing
+                        .None => {
+                            tool_indices.push(idx)
+                            let default_id = match tc.id {
+                                .Some(cid) => cid.clone()
+                                .None => "call_${idx}"
+                            }
+                            DeepSeekToolAcc { id: default_id, name: "", args: "" }
+                        }
+                    }
+                    if tc.id is .Some(cid) {
+                        acc.id = cid.clone()
+                    }
+                    if tc.function is .Some(fn_d) {
+                        if fn_d.name is .Some(n) { acc.name = n.clone() }
+                        if fn_d.arguments is .Some(ag) {
+                            acc.args.push(ag)
+                            let _ = sink.try_send(.ToolProgress { call_id: acc.id.clone(), stream: "arguments", chunk: ag.clone() })
+                        }
+                    }
+                    tool_accs.insert(idx, acc)
+                }
+            }
+        }
+
+        if choice.finish_reason is .Some(fr_str) {
+            if fr_str == "error" {
+                fail ds_generation_failed(.Null, chunk_usage_raw, c.config.model)
+            }
+            finished = true
+            if fr_str == DEEPSEEK_INSUFFICIENT_SYSTEM_RESOURCE {
+                rejected = .Some(ds_insufficient_resources(chunk_usage_raw, c.config.model))
+                continue
+            }
+            if json_output && !answered && tool_indices.is_empty() && fr_str == "stop" {
+                rejected = .Some(ds_blank_json_output(chunk_usage_raw, c.config.model))
+                continue
+            }
+            let interrupted = fr_str == DEEPSEEK_ABORTED
+            let mapped_finish = deepseek_finish_reason(fr_str)
+            let chunk_usage: Option<badk_core.UsageMetadata> = match chunk_usage_raw {
+                .Some(uv) => {
+                    let u_opt = deepseek_usage(uv)
+                    if u_opt is .Some(u) { let _ = sink.try_send(.UsageDelta { usage: u.clone() }) }
+                    u_opt
+                }
+                .None => .None
+            }
+
+            if !tool_indices.is_empty() {
+                tool_indices.sort()
+                let calls: Vec<(str, str, badk_core.JsonValue)> = []
+                for idx in tool_indices {
+                    if tool_accs.get_cloned(idx) is .Some(acc) {
+                        let args = streamed_tool_arguments(acc.args)
+                        calls.push((acc.id, acc.name, args))
+                    }
+                }
+                tool_indices = []
+                tool_accs = Map.new()
+                let pending_r = deepseek_pending_reasoning(mut reasoning_buffer, thinking_enabled)
+                let final_r = deepseek_create_tool_call_response(move calls, .Some(mapped_finish), move pending_r)
+                final_r.usage_metadata = chunk_usage
+                final_r.interrupted = interrupted
+                final_r.interaction_id = response_id.clone()
+                final_r.model = .Some(c.config.model.clone())
+                emitted.push(ds_price_response(move final_r, c.config.model))
+                continue
+            }
+
+            let final_parts = deepseek_final_chunk_parts(choice.delta, mut reasoning_buffer, thinking_enabled)
+            for fp in final_parts {
+                if fp is .Text { text: t } {
+                    let _ = sink.try_send(.TextDelta { text: t.clone() })
+                }
+            }
+            let content_opt: Option<badk_core.Content> = if final_parts.is_empty() {
+                .None
+            } else {
+                .Some(badk_core.Content { role: .Model, parts: final_parts })
+            }
+            let err_msg: Option<str> = if refusal.is_empty() { .None } else { .Some(std.mem.replace<str>(mut refusal, "")) }
+            let final_r = badk_core.LlmResponse {
+                content: content_opt
+                usage_metadata: chunk_usage
+                finish_reason: .Some(mapped_finish)
+                citation_metadata: .None
+                turn_complete: true
+                interrupted
+                error_code: .None
+                error_message: err_msg
+                provider_metadata: .None
+                interaction_id: response_id.clone()
+                model: .Some(c.config.model.clone())
+                provider: .Some("deepseek")
+            }
+            emitted.push(ds_price_response(final_r.normalized_turn_complete(), c.config.model))
+        } else {
+            if choice.delta is .Some(delta) {
+                if delta.content is .Some(ct) {
+                    if !ct.is_empty() {
+                        let _ = sink.try_send(.TextDelta { text: ct.clone() })
+                        let pr = badk_core.LlmResponse.empty()
+                        pr.content = .Some(badk_core.Content { role: .Model, parts: [.Text { text: ct.clone() }] })
+                        pr.provider = .Some("deepseek")
+                        emitted.push(ds_stamp_partial(move pr))
+                    }
+                }
+            }
+        }
+    }
+
+    if rejected is .Some(err) {
+        fail err
+    }
+    if !finished {
+        fail stream_error_incomplete("deepseek", DEEPSEEK_INCOMPLETE_STREAM, "the response finished")
+    }
+    emitted
+}
+
+/// Streaming DeepSeek chat generation returning the merged final `LlmResponse` for `badk_core.LlmService`.
+pub fn DeepSeekClient.generate_stream(
+    c: DeepSeekClient,
+    request: badk_core.LlmRequest,
+    sink: std.sync.Sink<badk_core.StreamDelta>,
+) -> badk_core.LlmResponse needs { DeepSeekHttpTransport, std.sys.Clock } fails { badk_core.AdkError } {
+    let events = c.generate_stream_events(request, sink)?
+    if events.is_empty() {
+        return badk_core.LlmResponse.empty()
+    }
+    let last = events[events.len() - 1].clone()
+    let thinking_all: str = ""
+    let text_all: str = ""
+    let other_parts: Vec<badk_core.Part> = []
+    let latest_usage: Option<badk_core.UsageMetadata> = last.usage_metadata.clone()
+    let latest_finish: Option<badk_core.FinishReason> = last.finish_reason
+    let latest_interrupted = last.interrupted
+    let latest_err_msg = last.error_message.clone()
+    let latest_id = last.interaction_id.clone()
+    for ev in events {
+        if ev.usage_metadata.is_some() { latest_usage = ev.usage_metadata.clone() }
+        if ev.finish_reason.is_some() { latest_finish = ev.finish_reason }
+        if ev.interrupted { latest_interrupted = true }
+        if ev.error_message.is_some() { latest_err_msg = ev.error_message.clone() }
+        if ev.interaction_id.is_some() { latest_id = ev.interaction_id.clone() }
+        if ev.content is .Some(ct) {
+            for p in ct.parts {
+                match p.clone() {
+                    .Thinking { thinking, .. } => thinking_all.push(thinking)
+                    .Text { text } => text_all.push(text)
+                    other => other_parts.push(other)
+                }
+            }
+        }
+    }
+    let parts: Vec<badk_core.Part> = []
+    if !thinking_all.is_empty() { parts.push(.Thinking { thinking: thinking_all, signature: .None }) }
+    if !text_all.is_empty() { parts.push(.Text { text: text_all }) }
+    for op in other_parts { parts.push(op.clone()) }
+    let merged = badk_core.LlmResponse {
+        content: if parts.is_empty() { .None } else { .Some(badk_core.Content { role: .Model, parts }) }
+        usage_metadata: latest_usage
+        finish_reason: latest_finish
+        citation_metadata: last.citation_metadata
+        turn_complete: last.turn_complete
+        interrupted: latest_interrupted
+        error_code: last.error_code
+        error_message: latest_err_msg
+        provider_metadata: .None
+        interaction_id: latest_id
+        model: .Some(c.config.model.clone())
+        provider: .Some("deepseek")
+    }
+    merged.normalized_turn_complete()
+}
+
+/// Wires `DeepSeekClient` as a `badk_core.LlmService` layer.
+pub layer DeepSeekLlm(client: DeepSeekClient): badk_core.LlmService needs { DeepSeekHttpTransport, std.sys.Clock } {
+    fn model_name() -> str {
+        client.config.model.clone()
+    }
+    fn generate(req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate(req)?
+    }
+    fn generate_stream(req: badk_core.LlmRequest, sink: std.sync.Sink<badk_core.StreamDelta>) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        client.generate_stream(req, sink)?
+    }
+}
