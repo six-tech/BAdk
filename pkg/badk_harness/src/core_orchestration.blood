@@ -1,0 +1,1280 @@
+/// Goal engine & stall detector, plan graph compiler (`badk_graph.WorkflowSchema`),
+/// team delegation with circuit breakers, and take-over secret handling (spec 3.1/3.2/3.3).
+namespace badk_harness
+
+/// Default maximum goal iterations before exhaustion.
+pub const DEFAULT_GOAL_ITERATIONS: u32 = 10
+
+/// Default timeout for a goal `until` check command (120s).
+pub const DEFAULT_CHECK_TIMEOUT_MS: u64 = 120000
+
+/// Consecutive unchanged checks required to declare a goal stalled.
+pub const GOAL_STALL_WINDOW: u64 = 3
+
+/// Session state key carrying the active goal record.
+pub const GOAL_STATE_KEY: str = "harness:goal"
+
+/// Queue name used for goal runs.
+pub const GOAL_QUEUE: str = "harness:goals"
+
+/// Target label for goal runs.
+pub const GOAL_TARGET: str = "goal"
+
+/// Built-in agent name for until-check execution.
+pub const UNTIL_CHECK_AGENT: str = "until-check"
+
+/// Minimum fractional duration shift between checks to count as a monotonic trend (10%).
+priv const GOAL_TREND_STEP: f64 = 0.10
+
+/// Name of the held call surfaced by an `Approve` plan-graph gate (spec 3.1 §7.11).
+pub const PLAN_GATE_TOOL: str = "plan_step_gate"
+
+/// Default team member delegation timeout (15 minutes).
+pub const MEMBER_TIMEOUT_MS: u64 = 900000
+
+/// Default maximum model turns per team member delegation.
+pub const MEMBER_MAX_ITERATIONS: u32 = 50
+
+/// Consecutive failures before a team member's circuit breaker opens.
+pub const MEMBER_CIRCUIT_BREAKER_THRESHOLD: u32 = 3
+
+/// Cooldown window before an open team member circuit breaker half-opens (60s).
+pub const MEMBER_CIRCUIT_BREAKER_RESET_MS: u64 = 60000
+
+/// Reserved tool name for take-over inbox entries (denied if invoked directly by a model).
+pub const TAKE_OVER_TOOL: str = "harness:take-over"
+
+/// Placeholder substituted wherever a take-over secret would appear in tool output or errors.
+pub const TAKE_OVER_PLACEHOLDER: str = "[secret typed by the person]"
+
+/// Audit action when a tool requests a take-over secret.
+pub const TAKE_OVER_REQUESTED: str = "harness.take_over.requested"
+
+/// Audit action when the human provides a take-over secret (never contains the value).
+pub const TAKE_OVER_PROVIDED: str = "harness.take_over.provided"
+
+/// Audit action when a take-over ends without a secret.
+pub const TAKE_OVER_ENDED: str = "harness.take_over.ended"
+
+/// Error code: take-over unavailable in current run context.
+pub const TAKE_OVER_UNAVAILABLE_CODE: str = "harness.take_over.unavailable"
+
+/// Error code: take-over declined or timed out.
+pub const TAKE_OVER_DECLINED_CODE: str = "harness.take_over.declined"
+
+/// Error code: no waiting call matches the answered take-over ID.
+pub const TAKE_OVER_NOT_WAITING_CODE: str = "harness.take_over.not_waiting"
+
+/// Error code: typed secret failed length or control-character validation.
+pub const TAKE_OVER_INVALID_SECRET_CODE: str = "harness.take_over.invalid_secret"
+
+/// Minimum allowed secret character length (for safe scrubbing).
+pub const TAKE_OVER_MIN_SECRET_CHARS: u64 = 4
+
+/// Maximum allowed secret character length.
+pub const TAKE_OVER_MAX_SECRET_CHARS: u64 = 4096
+
+/// Lifetime of a take-over scoped token (10 minutes).
+pub const TAKE_OVER_TOKEN_LIFETIME_MS: u64 = 600000
+
+// ── Goal Stall Detector (spec 3.2 §7.3, HK3) ─────────────────────────────────────
+
+/// Normalized fingerprint and duration vector of one goal check run.
+@derive(Eq)
+pub struct CoreCheckResult {
+    pub digest: str
+    pub durations_micros: Vec<u64>
+}
+
+priv fn is_digit_byte(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_alnum_or_under(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_word_boundary_left(s: view str, pos: u64) -> bool {
+    if pos == 0 { true } else { !is_alnum_or_under(s.byte(pos - 1)) }
+}
+
+priv fn match_digits(s: view str, pos: u64, count: u64) -> bool {
+    if pos + count > s.len() { return false }
+    let i: u64 = 0
+    while i < count {
+        if !is_digit_byte(s.byte(pos + i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn match_hex_len(s: view str, pos: u64, count: u64) -> bool {
+    if pos + count > s.len() { return false }
+    let i: u64 = 0
+    while i < count {
+        if !is_hex_byte(s.byte(pos + i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn scan_decimal_end(s: view str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && is_digit_byte(s.byte(i)) { i += 1 }
+    if i < s.len() && (s.byte(i) == 46 || s.byte(i) == 44) && i + 1 < s.len() && is_digit_byte(s.byte(i + 1)) {
+        i += 1
+        while i < s.len() && is_digit_byte(s.byte(i)) { i += 1 }
+    }
+    i
+}
+
+priv fn parse_f64_or_zero(raw: view str) -> f64 {
+    let norm = raw.to_owned().replace(",", ".")
+    let opt: Option<f64> = try std.num.parse_f64(norm)
+    opt ?? 0.0
+}
+
+priv fn unit_factor_seconds(unit: view str) -> Option<f64> {
+    if unit == "ns" || unit == "nanosecond" || unit == "nanoseconds" { .Some(0.000000001) }
+    else if unit == "us" || unit == "microsecond" || unit == "microseconds" { .Some(0.000001) }
+    else if unit == "ms" || unit == "msec" || unit == "msecs" || unit == "millisecond" || unit == "milliseconds" { .Some(0.001) }
+    else if unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds" { .Some(1.0) }
+    else if unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" { .Some(60.0) }
+    else if unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours" { .Some(3600.0) }
+    else { .None }
+}
+
+/// Strips volatile timestamps, UUIDs, hex addresses, PIDs/TIDs/seeds, temp paths, and
+/// replaces durations with `<duration>` while returning extracted durations in seconds.
+pub fn core_normalize_check_output(output: view str) -> (str, Vec<f64>) {
+    let s = output.to_owned()
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let durations: Vec<f64> = []
+    let i: u64 = 0
+    while i < n {
+        // 1. ISO date YYYY-MM-DD (optionally followed by T/space time + tz)
+        if is_word_boundary_left(s, i) && match_digits(s, i, 4) && i + 10 <= n && s.byte(i + 4) == 45 && match_digits(s, i + 5, 2) && s.byte(i + 7) == 45 && match_digits(s, i + 8, 2) {
+            let j = i + 10
+            if j + 6 <= n && (s.byte(j) == 84 || s.byte(j) == 32) && match_digits(s, j + 1, 2) && (s.byte(j + 3) == 58 || s.byte(j + 3) == 95) && match_digits(s, j + 4, 2) {
+                j += 6
+                if j + 3 <= n && (s.byte(j) == 58 || s.byte(j) == 95) && match_digits(s, j + 1, 2) {
+                    j += 3
+                    if j + 1 < n && (s.byte(j) == 46 || s.byte(j) == 44 || s.byte(j) == 95) && is_digit_byte(s.byte(j + 1)) {
+                        j += 1
+                        while j < n && is_digit_byte(s.byte(j)) { j += 1 }
+                    }
+                }
+                if j < n && s.byte(j) == 90 {
+                    j += 1
+                } else if j + 5 <= n && (s.byte(j) == 43 || s.byte(j) == 45) && match_digits(s, j + 1, 2) {
+                    j += 3
+                    if j < n && s.byte(j) == 58 { j += 1 }
+                    if match_digits(s, j, 2) { j += 2 }
+                }
+            }
+            out.push_str("<volatile>")
+            i = j
+            continue
+        }
+        // 2. UUID 8-4-4-4-12
+        if is_word_boundary_left(s, i) && i + 36 <= n && match_hex_len(s, i, 8) && s.byte(i + 8) == 45 && match_hex_len(s, i + 9, 4) && s.byte(i + 13) == 45 && match_hex_len(s, i + 14, 4) && s.byte(i + 18) == 45 && match_hex_len(s, i + 19, 4) && s.byte(i + 23) == 45 && match_hex_len(s, i + 24, 12) {
+            out.push_str("<volatile>")
+            i += 36
+            continue
+        }
+        // 3. Hex address 0x...
+        if is_word_boundary_left(s, i) && i + 3 <= n && s.byte(i) == 48 && s.byte(i + 1) == 120 && is_hex_byte(s.byte(i + 2)) {
+            let j = i + 2
+            while j < n && is_hex_byte(s.byte(j)) { j += 1 }
+            out.push_str("<volatile>")
+            i = j
+            continue
+        }
+        // 4. Temp directory name /.tmpXXXXXX or /tmp.XXXXXX
+        if i + 10 <= n && (s.byte(i) == 47 || s.byte(i) == 92 || s.byte(i) == 46) && s[i + 1..i + 4].clone() == "tmp" {
+            let k = i + 4
+            if k < n && (s.byte(k) == 46 || s.byte(k) == 45 || s.byte(k) == 95) { k += 1 }
+            let start_rand = k
+            while k < n && is_alnum_or_under(s.byte(k)) { k += 1 }
+            if k - start_rand >= 6 {
+                out.push_str(s[i..start_rand].clone())
+                out.push_str("<volatile>")
+                i = k
+                continue
+            }
+        }
+        // 5. Thread id in `thread '...' (12345)`
+        if is_word_boundary_left(s, i) && i + 8 <= n && s[i..i + 8].clone() == "thread '" {
+            let q = i + 8
+            while q < n && s.byte(q) != 39 && s.byte(q) != 10 { q += 1 }
+            if q + 3 < n && s.byte(q) == 39 && s.byte(q + 1) == 32 && s.byte(q + 2) == 40 {
+                let d = q + 3
+                while d < n && is_digit_byte(s.byte(d)) { d += 1 }
+                if d > q + 3 && d < n && s.byte(d) == 41 {
+                    out.push_str(s[i..q + 2].clone())
+                    out.push_str("<volatile>")
+                    i = d + 1
+                    continue
+                }
+            }
+        }
+        // 6. Bare labeled durations: elapsed: 0.5 / took 1.2 / time: 1.5
+        if is_word_boundary_left(s, i) {
+            let matched_bare = false
+            let labels: Vec<str> = ["elapsed", "duration", "took", "time"]
+            for lbl in labels {
+                let ll = lbl.len()
+                if i + ll + 2 <= n && core_ascii_lower(s[i..i + ll].clone()) == lbl {
+                    let k = i + ll
+                    let sep_end = k
+                    while sep_end < n && sep_end < k + 3 && (s.byte(sep_end) == 32 || s.byte(sep_end) == 58 || s.byte(sep_end) == 61) {
+                        sep_end += 1
+                    }
+                    if sep_end > k && sep_end < n && is_digit_byte(s.byte(sep_end)) {
+                        let num_end = scan_decimal_end(s, sep_end)
+                        // Check whether followed by an explicit unit (if so, let duration rule handle it)
+                        let after_ws = num_end
+                        if after_ws < n && s.byte(after_ws) == 32 { after_ws += 1 }
+                        let u_end = after_ws
+                        while u_end < n && ((s.byte(u_end) >= 65 && s.byte(u_end) <= 90) || (s.byte(u_end) >= 97 && s.byte(u_end) <= 122)) { u_end += 1 }
+                        let has_unit = u_end > after_ws && unit_factor_seconds(s[after_ws..u_end].clone()).is_some()
+                        if !has_unit && (num_end == n || !is_alnum_or_under(s.byte(num_end))) {
+                            durations.push(parse_f64_or_zero(s[sep_end..num_end].clone()))
+                            out.push_str(s[i..sep_end].clone())
+                            out.push_str("<duration>")
+                            i = num_end
+                            matched_bare = true
+                            break
+                        }
+                    }
+                }
+            }
+            if matched_bare { continue }
+        }
+        // 7. Compound or simple duration: e.g. `1m 30s`, `0m1.204s`, `250ms`, `1.234 s`, `2 minutes`
+        if is_word_boundary_left(s, i) && is_digit_byte(s.byte(i)) {
+            let cur = i
+            let total_secs: f64 = 0.0
+            let matched_dur = false
+            // Optional Nh
+            let d1 = cur
+            while d1 < n && is_digit_byte(s.byte(d1)) { d1 += 1 }
+            if d1 > cur && d1 < n && s.byte(d1) == 104 && (d1 + 1 == n || !is_alnum_or_under(s.byte(d1 + 1))) {
+                let next_c = d1 + 1
+                if next_c < n && s.byte(next_c) == 32 { next_c += 1 }
+                if next_c < n && is_digit_byte(s.byte(next_c)) {
+                    total_secs = total_secs + parse_f64_or_zero(s[cur..d1].clone()) * 3600.0
+                    cur = next_c
+                }
+            }
+            // Optional Nm
+            let d2 = cur
+            while d2 < n && is_digit_byte(s.byte(d2)) { d2 += 1 }
+            if d2 > cur && d2 < n && s.byte(d2) == 109 && (d2 + 1 == n || s.byte(d2 + 1) == 32 || is_digit_byte(s.byte(d2 + 1))) {
+                let next_c = d2 + 1
+                if next_c < n && s.byte(next_c) == 32 { next_c += 1 }
+                if next_c < n && is_digit_byte(s.byte(next_c)) {
+                    total_secs = total_secs + parse_f64_or_zero(s[cur..d2].clone()) * 60.0
+                    cur = next_c
+                }
+            }
+            let num_end = scan_decimal_end(s, cur)
+            if num_end > cur {
+                let u_start = num_end
+                if u_start < n && s.byte(u_start) == 32 { u_start += 1 }
+                let u_end = u_start
+                while u_end < n && ((s.byte(u_end) >= 65 && s.byte(u_end) <= 90) || (s.byte(u_end) >= 97 && s.byte(u_end) <= 122)) {
+                    u_end += 1
+                }
+                if u_end > u_start && (u_end == n || !is_alnum_or_under(s.byte(u_end))) {
+                    let unit_str = s[u_start..u_end].clone()
+                    if unit_factor_seconds(unit_str) is .Some(factor) {
+                        total_secs = total_secs + parse_f64_or_zero(s[cur..num_end].clone()) * factor
+                        durations.push(total_secs)
+                        out.push_str("<duration>")
+                        i = u_end
+                        matched_dur = true
+                    }
+                }
+            }
+            if matched_dur { continue }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    let normalized = try { out.to_str()? } catch { std.Malformed { .. } => s }
+    (normalized, durations)
+}
+
+/// Creates a `CoreCheckResult` for an `until` command check.
+pub fn CoreCheckResult.command(exit_code: Option<i32>, output: view str) -> CoreCheckResult {
+    let (text, durs) = core_normalize_check_output(output)
+    let code_str = match exit_code {
+        .Some(c) => "Some(${c})"
+        .None => "None"
+    }
+    let digest = badk_core.sha256_digest(std.bytes.of_str("${code_str}\n${text}").view_of())
+    let micros: Vec<u64> = Vec.with_capacity(durs.len())
+    for d in durs {
+        let clamped = if d < 0.0 { 0.0 } else { d }
+        micros.push((clamped * 1000000.0).to_u64())
+    }
+    CoreCheckResult { digest, durations_micros: micros }
+}
+
+/// Creates a `CoreCheckResult` for a rubric-graded round.
+pub fn CoreCheckResult.graded(failed_criteria: [u64], deliverable: view str) -> CoreCheckResult {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < failed_criteria.len {
+        parts.push("${failed_criteria[i]}")
+        i += 1
+    }
+    let joined = std.text.join(parts, ",")
+    let digest = badk_core.sha256_digest(std.bytes.of_str("graded:[${joined}]\n${deliverable}").view_of())
+    CoreCheckResult { digest, durations_micros: [] }
+}
+
+/// Returns true if all checks in `window` (oldest first) found the same result with no
+/// monotonic >=10% duration trend across at least half of tracked durations.
+pub fn core_checks_unchanged(window: [CoreCheckResult]) -> bool {
+    if window.len == 0 { return false }
+    let first = window[0].clone()
+    let i: u64 = 1
+    while i < window.len {
+        if window[i].digest != first.digest || window[i].durations_micros.len() != first.durations_micros.len() {
+            return false
+        }
+        i += 1
+    }
+    let dur_count = first.durations_micros.len()
+    if dur_count == 0 || window.len <= 1 { return true }
+    let trending: u64 = 0
+    let idx: u64 = 0
+    while idx < dur_count {
+        let all_fall = true
+        let all_rise = true
+        let w: u64 = 1
+        while w < window.len {
+            let prev = window[w - 1].durations_micros[idx].to_f64()
+            let cur = window[w].durations_micros[idx].to_f64()
+            if !(cur <= prev * (1.0 - GOAL_TREND_STEP) && cur < prev) { all_fall = false }
+            if !(prev <= cur * (1.0 - GOAL_TREND_STEP) && prev < cur) { all_rise = false }
+            w += 1
+        }
+        if all_fall || all_rise { trending += 1 }
+        idx += 1
+    }
+    trending == 0 || 2 * trending < dur_count
+}
+
+/// Status of an iterative goal run.
+@derive(Copy, Eq, Hash)
+pub enum CoreGoalStatus {
+    Active
+    Satisfied
+    Stalled
+    Exhausted
+    Cancelled
+}
+
+/// Evaluation rubric for graded goals.
+@derive(Eq)
+pub struct CoreGoalRubric {
+    pub criteria: Vec<str>
+    pub pass_threshold: u64
+}
+
+/// Goal specification (command-checked or rubric-graded).
+@derive(Eq)
+pub struct CoreGoalSpec {
+    pub id: str
+    pub objective: str
+    pub until_command: Option<str>
+    pub rubric: Option<CoreGoalRubric>
+    pub max_iterations: u32
+    pub stall_window: u64
+    pub check_timeout_ms: u64
+}
+
+/// Creates a default `CoreGoalSpec` checked by an `until` command.
+pub fn CoreGoalSpec.until_cmd(id: view str, objective: view str, cmd: view str) -> CoreGoalSpec {
+    CoreGoalSpec {
+        id: id.to_owned()
+        objective: objective.to_owned()
+        until_command: .Some(cmd.to_owned())
+        rubric: .None
+        max_iterations: DEFAULT_GOAL_ITERATIONS
+        stall_window: GOAL_STALL_WINDOW
+        check_timeout_ms: DEFAULT_CHECK_TIMEOUT_MS
+    }
+}
+
+/// Persisted progress record of a goal.
+@derive(Eq)
+pub struct CoreGoalRecord {
+    pub spec: CoreGoalSpec
+    pub status: CoreGoalStatus
+    pub iterations: u32
+    pub recent_checks: Vec<CoreCheckResult>
+    pub last_note: str
+}
+
+/// In-memory goal store advancing iterations, checking stall windows, and tracking exhaustion.
+@derive(Eq)
+pub struct CoreGoalStore {
+    priv records: Map<str, CoreGoalRecord>
+}
+
+/// Creates an empty `CoreGoalStore`.
+pub fn CoreGoalStore.new() -> CoreGoalStore {
+    CoreGoalStore { records: Map.new() }
+}
+
+/// Registers a new active goal.
+pub fn CoreGoalStore.start(mut me: CoreGoalStore, move spec: CoreGoalSpec) -> CoreGoalRecord {
+    let id = spec.id.clone()
+    let rec = CoreGoalRecord {
+        spec
+        status: .Active
+        iterations: 0
+        recent_checks: []
+        last_note: ""
+    }
+    me.records.insert(id, rec.clone())
+    rec
+}
+
+/// Records the outcome of one goal iteration and transitions status (`Active` -> `Satisfied` | `Stalled` | `Exhausted`).
+pub fn CoreGoalStore.record_iteration(
+    mut me: CoreGoalStore
+    goal_id: view str
+    passed: bool
+    move check: CoreCheckResult
+    note: view str
+) -> CoreGoalRecord fails { badk_core.AdkError } {
+    let .Some(rec) = me.records.get_cloned(goal_id.to_owned()) else {
+        fail badk_core.AdkError.not_found(.Agent, "harness.goal.not_found", "unknown goal '${goal_id}'")
+    }
+    if rec.status != .Active { return rec }
+    rec.iterations += 1
+    rec.last_note = note.to_owned()
+    if passed {
+        rec.status = .Satisfied
+        me.records.insert(goal_id.to_owned(), rec.clone())
+        return rec
+    }
+    rec.recent_checks.push(move check)
+    let win = rec.spec.stall_window
+    if win > 0 && rec.recent_checks.len() > win {
+        let start = rec.recent_checks.len() - win
+        rec.recent_checks = rec.recent_checks.slice(start, rec.recent_checks.len())
+    }
+    if win > 0 && rec.recent_checks.len() >= win && core_checks_unchanged(rec.recent_checks.view_of()) {
+        rec.status = .Stalled
+    } else if rec.iterations >= rec.spec.max_iterations {
+        rec.status = .Exhausted
+    }
+    me.records.insert(goal_id.to_owned(), rec.clone())
+    rec
+}
+
+/// Fetches a goal record by ID.
+pub fn CoreGoalStore.get(me: CoreGoalStore, goal_id: view str) -> Option<CoreGoalRecord> {
+    me.records.get_cloned(goal_id.to_owned())
+}
+
+// ── Plan Graph Compiler (spec 3.1 §7.11) ─────────────────────────────────────────
+
+/// Gate attached to a plan step.
+@derive(Copy, Eq, Hash)
+pub enum CorePlanGate {
+    None
+    Approve
+    Review
+}
+
+/// One step in an approved plan compiled to a checkpointed `StateGraph`.
+@derive(Eq)
+pub struct CorePlanStep {
+    pub id: str
+    pub title: str
+    pub instruction: str
+    pub depends_on: Vec<str>
+    pub gate: CorePlanGate
+}
+
+/// Returns `"step:<id>"`.
+pub fn core_plan_step_node(id: view str) -> str { "step:${id}" }
+
+/// Returns `"review:<id>"`.
+pub fn core_plan_review_node(id: view str) -> str { "review:${id}" }
+
+/// Directed edge in a compiled plan graph.
+@derive(Eq)
+pub struct CorePlanEdge {
+    pub from: str
+    pub to: str
+}
+
+/// Compiled plan graph shape ready for `badk_graph` execution.
+@derive(Eq)
+pub struct CorePlanGraphShape {
+    pub plan_hash: str
+    pub nodes: Vec<str>
+    pub edges: Vec<CorePlanEdge>
+    pub interrupt_before: Vec<str>
+    pub recursion_limit: u64
+}
+
+/// Converts a `CorePlanGraphShape` to a `badk_graph.WorkflowSchema`.
+pub fn CorePlanGraphShape.to_workflow_schema(me: CorePlanGraphShape) -> badk_graph.WorkflowSchema {
+    let wf = badk_graph.WorkflowSchema.new(me.plan_hash, "plan")
+    for e in me.edges {
+        wf.edges.push(badk_graph.WorkflowEdge.direct(e.from, e.to))
+    }
+    wf.recursion_limit = .Some(me.recursion_limit)
+    wf
+}
+
+priv fn plan_invalid_err(msg: view str) -> badk_core.AdkError {
+    badk_core.AdkError.invalid_input(.Tool, "harness.plan.invalid", msg)
+}
+
+/// Compiles `steps` into a topologically sorted DAG (`CorePlanGraphShape`) via Kahn's algorithm.
+pub fn core_compile_plan(steps: [CorePlanStep], plan_hash: view str) -> CorePlanGraphShape fails { badk_core.AdkError } {
+    if steps.len == 0 {
+        fail plan_invalid_err("a plan graph needs at least one step")
+    }
+    let index: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < steps.len {
+        let sid = steps[i].id.clone()
+        if sid.trim().is_empty() {
+            fail plan_invalid_err("step ids must not be empty")
+        }
+        if index.contains(sid.clone()) {
+            fail plan_invalid_err("step id '${sid}' is used twice")
+        }
+        index.insert(sid, i)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < steps.len {
+        for dep in steps[j].depends_on {
+            if dep == steps[j].id {
+                fail plan_invalid_err("step '${steps[j].id}' depends on itself")
+            }
+            if !index.contains(dep.clone()) {
+                fail plan_invalid_err("step '${steps[j].id}' depends on an unknown step '${dep}'")
+            }
+        }
+        j += 1
+    }
+    let indegree: Vec<u64> = Vec.with_capacity(steps.len)
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(steps.len)
+    let k: u64 = 0
+    while k < steps.len {
+        indegree.push(steps[k].depends_on.len())
+        dependents.push([])
+        k += 1
+    }
+    let m: u64 = 0
+    while m < steps.len {
+        for dep in steps[m].depends_on {
+            if index.get_cloned(dep.clone()) is .Some(dep_idx) {
+                dependents[dep_idx].push(m)
+            }
+        }
+        m += 1
+    }
+    let ready: Vec<u64> = []
+    let r: u64 = 0
+    while r < steps.len {
+        if indegree[r] == 0 { ready.push(r) }
+        r += 1
+    }
+    let order: Vec<u64> = Vec.with_capacity(steps.len)
+    let head: u64 = 0
+    while head < ready.len() {
+        let next = ready[head]
+        head += 1
+        order.push(next)
+        for dep_pos in dependents[next] {
+            indegree[dep_pos] -= 1
+            if indegree[dep_pos] == 0 { ready.push(dep_pos) }
+        }
+    }
+    if order.len() != steps.len {
+        fail plan_invalid_err("the steps' dependencies form a cycle")
+    }
+    let nodes: Vec<str> = []
+    let edges: Vec<CorePlanEdge> = []
+    let interrupt_before: Vec<str> = []
+    for pos in order {
+        let step = steps[pos].clone()
+        let snode = core_plan_step_node(step.id)
+        nodes.push(snode.clone())
+        let exit_node = match step.gate {
+            .Review => {
+                let rnode = core_plan_review_node(step.id)
+                nodes.push(rnode.clone())
+                edges.push(CorePlanEdge { from: snode.clone(), to: rnode.clone() })
+                rnode
+            }
+            .Approve => {
+                interrupt_before.push(snode.clone())
+                snode.clone()
+            }
+            .None => snode.clone()
+        }
+        if step.depends_on.is_empty() {
+            edges.push(CorePlanEdge { from: "__start__", to: snode.clone() })
+        }
+        for dep in step.depends_on {
+            if index.get_cloned(dep.clone()) is .Some(dpos) {
+                let dep_step = steps[dpos].clone()
+                let dep_exit = match dep_step.gate {
+                    .Review => core_plan_review_node(dep_step.id)
+                    _ => core_plan_step_node(dep_step.id)
+                }
+                edges.push(CorePlanEdge { from: dep_exit, to: snode.clone() })
+            }
+        }
+        if dependents[pos].is_empty() {
+            edges.push(CorePlanEdge { from: exit_node, to: "__end__" })
+        }
+    }
+    edges.sort_by { a, b =>
+        if a.from < b.from { .Less }
+        else if a.from > b.from { .Greater }
+        else if a.to < b.to { .Less }
+        else if a.to > b.to { .Greater }
+        else { .Equal }
+    }
+    let deduped: Vec<CorePlanEdge> = []
+    for e in edges {
+        if deduped.is_empty() || deduped[deduped.len() - 1] != e {
+            deduped.push(e.clone())
+        }
+    }
+    let rec_limit = nodes.len() + 1
+    CorePlanGraphShape {
+        plan_hash: plan_hash.to_owned()
+        nodes
+        edges: deduped
+        interrupt_before
+        recursion_limit: rec_limit
+    }
+}
+
+/// Execution state of an installed plan graph.
+@derive(Copy, Eq, Hash)
+pub enum CorePlanRunStatus {
+    Running
+    Done
+    Cancelled
+}
+
+/// Active installed plan bound to a session and graph thread.
+@derive(Eq)
+pub struct CoreActivePlan {
+    pub plan_hash: str
+    pub plan_text: str
+    pub steps: Vec<CorePlanStep>
+    pub thread_id: str
+    pub status: CorePlanRunStatus
+    pub completed_steps: Vec<str>
+    pub rewinds: u32
+}
+
+/// Computes the gate fingerprint binding `(plan_hash, step_id, rewinds)` so rewound steps require fresh approval.
+pub fn CoreActivePlan.gate_fingerprint(me: CoreActivePlan, step_id: view str) -> str {
+    badk_core.sha256_digest(std.bytes.of_str("${PLAN_GATE_TOOL}:${me.plan_hash}:${step_id}:${me.rewinds}").view_of())
+}
+
+/// Store tracking active plan graphs per session, with rewind & thread forking.
+@derive(Eq)
+pub struct CorePlanGraphStore {
+    priv plans: Map<str, CoreActivePlan>
+}
+
+/// Creates an empty `CorePlanGraphStore`.
+pub fn CorePlanGraphStore.new() -> CorePlanGraphStore {
+    CorePlanGraphStore { plans: Map.new() }
+}
+
+/// Installs an approved plan for `session_key` after validating its DAG shape.
+pub fn CorePlanGraphStore.install(
+    mut me: CorePlanGraphStore
+    session_key: view str
+    plan_text: view str
+    move steps: Vec<CorePlanStep>
+) -> (CoreActivePlan, CorePlanGraphShape) fails { badk_core.AdkError } {
+    let plan_hash = badk_core.sha256_digest(std.bytes.of_str(plan_text.to_owned()).view_of())
+    let shape = core_compile_plan(steps.view_of(), plan_hash)?
+    let active = CoreActivePlan {
+        plan_hash: plan_hash.clone()
+        plan_text: plan_text.to_owned()
+        steps
+        thread_id: "${session_key}:plan:0"
+        status: .Running
+        completed_steps: []
+        rewinds: 0
+    }
+    me.plans.insert(session_key.to_owned(), active.clone())
+    (active, shape)
+}
+
+/// Marks `step_id` completed; transitions plan to `.Done` when all steps are complete.
+pub fn CorePlanGraphStore.mark_step_done(mut me: CorePlanGraphStore, session_key: view str, step_id: view str) -> CoreActivePlan fails { badk_core.AdkError } {
+    let .Some(plan) = me.plans.get_cloned(session_key.to_owned()) else {
+        fail plan_invalid_err("no active plan for session")
+    }
+    if !plan.completed_steps.contains(step_id.to_owned()) {
+        plan.completed_steps.push(step_id.to_owned())
+    }
+    if plan.completed_steps.len() >= plan.steps.len() {
+        plan.status = .Done
+    }
+    me.plans.insert(session_key.to_owned(), plan.clone())
+    plan
+}
+
+/// Rewinds an active plan back to before `step_id`, incrementing `rewinds` and forking `thread_id`.
+pub fn CorePlanGraphStore.rewind(mut me: CorePlanGraphStore, session_key: view str, to_step_id: view str) -> CoreActivePlan fails { badk_core.AdkError } {
+    let .Some(plan) = me.plans.get_cloned(session_key.to_owned()) else {
+        fail plan_invalid_err("no active plan for session")
+    }
+    let kept: Vec<str> = []
+    for cid in plan.completed_steps {
+        if cid == to_step_id { break }
+        kept.push(cid.clone())
+    }
+    plan.completed_steps = kept
+    plan.rewinds += 1
+    plan.thread_id = "${session_key}:plan:${plan.rewinds}"
+    plan.status = .Running
+    me.plans.insert(session_key.to_owned(), plan.clone())
+    plan
+}
+
+/// Cancels an active plan (e.g. when an `Approve` gate is denied).
+pub fn CorePlanGraphStore.cancel(mut me: CorePlanGraphStore, session_key: view str) -> bool {
+    let .Some(plan) = me.plans.get_cloned(session_key.to_owned()) else { return false }
+    plan.status = .Cancelled
+    me.plans.insert(session_key.to_owned(), plan)
+    true
+}
+
+/// Looks up the active plan for `session_key`.
+pub fn CorePlanGraphStore.active(me: CorePlanGraphStore, session_key: view str) -> Option<CoreActivePlan> {
+    me.plans.get_cloned(session_key.to_owned())
+}
+
+// ── Team Delegation & Circuit Breaker (spec 3.1 §7.10, spec 3.7 §7.12) ───────────
+
+/// Tool surface granted to a harness team member.
+@derive(Eq)
+pub enum CoreMemberTools {
+    ReadOnly
+    Full
+    Custom { tool_names: Vec<str> }
+    LocalPerception { tool_names: Vec<str> }
+}
+
+/// Kind of harness team member.
+@derive(Eq)
+pub enum CoreMemberKind {
+    Local { instruction: str, model_id: Option<str> }
+    Acp { command: str }
+    Remote { endpoint: str }
+    Agent { agent_id: str }
+    Perceiver { instruction: str, local_model_id: str, is_local_model: bool }
+}
+
+/// Specification of one harness team member.
+@derive(Eq)
+pub struct CoreMemberSpec {
+    pub name: str
+    pub description: str
+    pub kind: CoreMemberKind
+    pub tools: CoreMemberTools
+    pub skills: bool
+    pub max_iterations: u32
+    pub timeout_ms: u64
+    pub output_schema: Option<badk_core.JsonValue>
+}
+
+/// Built-in read-only explorer team member.
+pub fn CoreMemberSpec.explore() -> CoreMemberSpec {
+    CoreMemberSpec {
+        name: "explore"
+        description: "Explores the codebase read-only and reports findings with file paths."
+        kind: .Local { instruction: "Investigate with read-only tools and report file paths.", model_id: .None }
+        tools: .ReadOnly
+        skills: false
+        max_iterations: MEMBER_MAX_ITERATIONS
+        timeout_ms: MEMBER_TIMEOUT_MS
+        output_schema: .None
+    }
+}
+
+/// Built-in general-purpose team member.
+pub fn CoreMemberSpec.general() -> CoreMemberSpec {
+    CoreMemberSpec {
+        name: "general"
+        description: "Handles a self-contained subtask with full tools and reports verified results."
+        kind: .Local { instruction: "Complete the subtask and report what you changed and verified.", model_id: .None }
+        tools: .Full
+        skills: false
+        max_iterations: MEMBER_MAX_ITERATIONS
+        timeout_ms: MEMBER_TIMEOUT_MS
+        output_schema: .None
+    }
+}
+
+/// Built-in ACP reviewer member.
+pub fn CoreMemberSpec.reviewer_acp(command: view str) -> CoreMemberSpec {
+    CoreMemberSpec {
+        name: "reviewer"
+        description: "Reviews changes with an independent ACP coding agent."
+        kind: .Acp { command: command.to_owned() }
+        tools: .ReadOnly
+        skills: false
+        max_iterations: MEMBER_MAX_ITERATIONS
+        timeout_ms: MEMBER_TIMEOUT_MS
+        output_schema: .None
+    }
+}
+
+/// Built-in on-device vision perceiver member (refuses remote models — spec 3.7 §7.12).
+pub fn CoreMemberSpec.perceiver(local_model_id: view str, is_local_model: bool) -> CoreMemberSpec {
+    CoreMemberSpec {
+        name: "perceiver"
+        description: "On-device perception member; never sends images off the device."
+        kind: .Perceiver { instruction: "Inspect images locally without network egress.", local_model_id: local_model_id.to_owned(), is_local_model }
+        tools: .LocalPerception { tool_names: ["vision_detect", "vision_segment", "vision_read"] }
+        skills: false
+        max_iterations: MEMBER_MAX_ITERATIONS
+        timeout_ms: MEMBER_TIMEOUT_MS
+        output_schema: .None
+    }
+}
+
+/// Audit label for a member's kind (`local`, `acp`, `a2a`, `agent`).
+pub fn CoreMemberSpec.kind_label(me: CoreMemberSpec) -> view str {
+    match me.kind {
+        .Local { .. } => "local"
+        .Perceiver { .. } => "local"
+        .Acp { .. } => "acp"
+        .Remote { .. } => "a2a"
+        .Agent { .. } => "agent"
+    }
+}
+
+/// Returns true if a failed delegation to this member may safely retry once (I37: only read-only local).
+pub fn CoreMemberSpec.allows_retry(me: CoreMemberSpec) -> bool {
+    match me.kind {
+        .Local { .. } => me.tools == .ReadOnly
+        .Perceiver { .. } => true
+        _ => false
+    }
+}
+
+/// Circuit breaker state for one team member edge.
+@derive(Copy, Eq)
+pub struct CoreMemberCircuitBreaker {
+    pub consecutive_failures: u32
+    pub open_until_ms: Option<i64>
+    pub failure_threshold: u32
+    pub reset_after_ms: u64
+}
+
+/// Default circuit breaker (`failure_threshold = 3`, `reset_after_ms = 60000`).
+pub fn CoreMemberCircuitBreaker.default() -> CoreMemberCircuitBreaker {
+    CoreMemberCircuitBreaker {
+        consecutive_failures: 0
+        open_until_ms: .None
+        failure_threshold: MEMBER_CIRCUIT_BREAKER_THRESHOLD
+        reset_after_ms: MEMBER_CIRCUIT_BREAKER_RESET_MS
+    }
+}
+
+/// Returns true if the circuit breaker permits a call at `now_ms`.
+pub fn CoreMemberCircuitBreaker.permits(me: CoreMemberCircuitBreaker, now_ms: i64) -> bool {
+    match me.open_until_ms {
+        .Some(until) => now_ms >= until
+        .None => true
+    }
+}
+
+/// Records a successful delegation, closing the circuit breaker.
+pub fn CoreMemberCircuitBreaker.record_success(mut me: CoreMemberCircuitBreaker) {
+    me.consecutive_failures = 0
+    me.open_until_ms = .None
+}
+
+/// Records a failed delegation, opening the breaker once `failure_threshold` is reached.
+pub fn CoreMemberCircuitBreaker.record_failure(mut me: CoreMemberCircuitBreaker, now_ms: i64) {
+    me.consecutive_failures += 1
+    if me.consecutive_failures >= me.failure_threshold {
+        me.open_until_ms = .Some(now_ms + me.reset_after_ms.to_i64())
+    }
+}
+
+/// Validated team of harness members with per-member circuit breakers.
+@derive(Eq)
+pub struct CoreHarnessTeam {
+    priv members: Vec<CoreMemberSpec>
+    priv breakers: Map<str, CoreMemberCircuitBreaker>
+}
+
+/// Creates an empty `CoreHarnessTeam`.
+pub fn CoreHarnessTeam.new() -> CoreHarnessTeam {
+    CoreHarnessTeam { members: [], breakers: Map.new() }
+}
+
+/// Validates and registers a team member (rejects remote perceivers or network tools on perceivers).
+pub fn CoreHarnessTeam.add_member(mut me: CoreHarnessTeam, move spec: CoreMemberSpec) fails { badk_core.AdkError } {
+    if spec.name.trim().is_empty() {
+        fail badk_core.AdkError.invalid_input(.Agent, "harness.team.invalid_member", "member name cannot be empty")
+    }
+    if spec.timeout_ms == 0 {
+        fail badk_core.AdkError.invalid_input(.Agent, "harness.team.invalid_member", "member timeout must be > 0")
+    }
+    if spec.kind is .Perceiver { is_local_model, .. } {
+        if !is_local_model {
+            fail badk_core.AdkError.invalid_input(.Agent, "harness.team.perceiver_remote", "perceiver member requires an on-device local model")
+        }
+        match spec.tools {
+            .Full => fail badk_core.AdkError.invalid_input(.Agent, "harness.team.perceiver_tools", "perceiver cannot hold Full toolset")
+            .Custom { .. } => fail badk_core.AdkError.invalid_input(.Agent, "harness.team.perceiver_tools", "perceiver only allows ReadOnly or LocalPerception")
+            .LocalPerception { tool_names } => {
+                for tn in tool_names {
+                    if tn == "web_fetch" || tn == "web_search" || tn == "bash" || tn.starts_with("browser_") {
+                        fail badk_core.AdkError.invalid_input(.Agent, "harness.team.perceiver_network", "perceiver tool '${tn}' declares network/host access")
+                    }
+                }
+            }
+            .ReadOnly => {}
+        }
+    }
+    let name = spec.name.clone()
+    me.members.push(move spec)
+    me.breakers.insert(name, CoreMemberCircuitBreaker.default())
+}
+
+/// Adds the built-in `explore` member without error.
+pub fn CoreHarnessTeam.add_default_explore(mut me: CoreHarnessTeam) {
+    let spec = CoreMemberSpec.explore()
+    let name = spec.name.clone()
+    me.members.push(move spec)
+    me.breakers.insert(name, CoreMemberCircuitBreaker.default())
+}
+
+/// Checks circuit breaker eligibility for delegating to `member_name` at `now_ms`.
+pub fn CoreHarnessTeam.can_delegate(me: CoreHarnessTeam, member_name: view str, now_ms: i64) -> bool {
+    match me.breakers.get_cloned(member_name.to_owned()) {
+        .Some(b) => b.permits(now_ms)
+        .None => false
+    }
+}
+
+/// Updates circuit breaker state after a delegation finishes.
+pub fn CoreHarnessTeam.record_outcome(mut me: CoreHarnessTeam, member_name: view str, ok: bool, now_ms: i64) {
+    if me.breakers.get_cloned(member_name.to_owned()) is .Some(b) {
+        if ok { b.record_success() } else { b.record_failure(now_ms) }
+        me.breakers.insert(member_name.to_owned(), b)
+    }
+}
+
+/// Returns all registered members.
+pub fn CoreHarnessTeam.members_view(me: CoreHarnessTeam) -> [CoreMemberSpec] {
+    me.members.view_of()
+}
+
+// ── Take Over Secret Exchange & Scrubbing (spec 3.3 §8.2, H2) ────────────────────
+
+/// Category of secret requested through take-over.
+@derive(Copy, Eq, Hash)
+pub enum CoreSecretKind {
+    Password
+    OneTimeCode
+    Other
+}
+
+/// Risk level implied by `CoreSecretKind`.
+pub fn CoreSecretKind.risk(me: CoreSecretKind) -> badk_core.ApprovalRisk {
+    match me {
+        .OneTimeCode => .Medium
+        .Password => .High
+        .Other => .High
+    }
+}
+
+/// Surfaces permitted to submit a take-over secret (chat, voice, and tray are forbidden).
+@derive(Copy, Eq, Hash)
+pub enum CoreTakeOverSurface {
+    Web
+    Phone
+}
+
+/// Wire name for `CoreTakeOverSurface`.
+pub fn CoreTakeOverSurface.as_str_view(me: CoreTakeOverSurface) -> view str {
+    match me {
+        .Web => "web"
+        .Phone => "phone"
+    }
+}
+
+/// Request from a tool asking the human to type a secret for a specific resource.
+@derive(Eq)
+pub struct CoreTakeOverAsk {
+    pub heading: str
+    pub resource: str
+    pub kind: CoreSecretKind
+    pub timeout_ms: Option<u64>
+}
+
+/// Constructs a one-time code ask.
+pub fn CoreTakeOverAsk.one_time_code(heading: view str, resource: view str) -> CoreTakeOverAsk {
+    CoreTakeOverAsk { heading: heading.to_owned(), resource: resource.to_owned(), kind: .OneTimeCode, timeout_ms: .None }
+}
+
+/// Constructs a password ask.
+pub fn CoreTakeOverAsk.password(heading: view str, resource: view str) -> CoreTakeOverAsk {
+    CoreTakeOverAsk { heading: heading.to_owned(), resource: resource.to_owned(), kind: .Password, timeout_ms: .None }
+}
+
+/// Surface-facing inbox view of a pending take-over (never contains the secret).
+@derive(Eq)
+pub struct CoreTakeOverRequest {
+    pub id: str
+    pub version: u64
+    pub tool_name: str
+    pub heading: str
+    pub resource_label: str
+    pub kind: CoreSecretKind
+    pub risk: badk_core.ApprovalRisk
+}
+
+/// Human's answer to a take-over; `Show` always redacts the secret.
+@derive(Eq)
+pub struct CoreTakeOverAnswer {
+    pub by: badk_core.SubjectRef
+    pub surface: CoreTakeOverSurface
+    priv secret: str
+}
+
+impl std.Show for CoreTakeOverAnswer {
+    fn show(me: CoreTakeOverAnswer, mut s: str) {
+        s.push("CoreTakeOverAnswer(by=")
+        std.Show.show(me.by, mut s)
+        s.push(", surface=")
+        s.push(me.surface.as_str_view())
+        s.push(", secret=[REDACTED])")
+    }
+}
+
+/// Constructs a `CoreTakeOverAnswer`.
+pub fn CoreTakeOverAnswer.new(move by: badk_core.SubjectRef, surface: CoreTakeOverSurface, secret: view str) -> CoreTakeOverAnswer {
+    CoreTakeOverAnswer { by, surface, secret: secret.to_owned() }
+}
+
+/// Scoped, resource-bound token delivered to the requesting tool call.
+@derive(Eq)
+pub struct CoreTakeOverToken {
+    pub resource: str
+    pub expires_at_ms: i64
+    priv normalized_secret: str
+    priv raw_secret: str
+}
+
+/// Authorizes the token strictly for `expected_resource` before `now_ms`, returning the secret.
+pub fn CoreTakeOverToken.authorize_for(me: CoreTakeOverToken, expected_resource: view str, now_ms: i64) -> str fails { badk_core.AdkError } {
+    if me.resource != expected_resource {
+        fail badk_core.AdkError.forbidden(.Tool, TAKE_OVER_DECLINED_CODE, "take-over token is bound to a different resource")
+    }
+    if now_ms >= me.expires_at_ms {
+        fail badk_core.AdkError.forbidden(.Tool, TAKE_OVER_DECLINED_CODE, "take-over token expired")
+    }
+    me.normalized_secret.clone()
+}
+
+/// Scrubs every occurrence of both raw and normalized secret values from `text`.
+pub fn CoreTakeOverToken.scrub(me: CoreTakeOverToken, text: view str) -> str {
+    let s = text.to_owned()
+    if !me.raw_secret.is_empty() {
+        s = s.replace(me.raw_secret, TAKE_OVER_PLACEHOLDER)
+    }
+    if !me.normalized_secret.is_empty() && me.normalized_secret != me.raw_secret {
+        s = s.replace(me.normalized_secret, TAKE_OVER_PLACEHOLDER)
+    }
+    s
+}
+
+priv fn strip_query_and_fragment(url: view str) -> str {
+    let s = url.to_owned()
+    let end = s.len()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 63 || b == 35 { end = i; break }
+        i += 1
+    }
+    s[0..end].clone()
+}
+
+priv fn validate_and_normalize_secret(raw: view str, kind: CoreSecretKind) -> str fails { badk_core.AdkError } {
+    let s = raw.to_owned()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            fail badk_core.AdkError.invalid_input(.Tool, TAKE_OVER_INVALID_SECRET_CODE, "secret must not contain control characters")
+        }
+        i += 1
+    }
+    let norm = if kind == .OneTimeCode {
+        s.replace(" ", "").replace("-", "")
+    } else {
+        s
+    }
+    if norm.len() < TAKE_OVER_MIN_SECRET_CHARS || norm.len() > TAKE_OVER_MAX_SECRET_CHARS {
+        fail badk_core.AdkError.invalid_input(.Tool, TAKE_OVER_INVALID_SECRET_CODE, "secret length must be between ${TAKE_OVER_MIN_SECRET_CHARS} and ${TAKE_OVER_MAX_SECRET_CHARS}")
+    }
+    norm
+}
+
+/// Coordinator for pending take-over requests, validation, audit recording, and token issuance.
+@derive(Eq)
+pub struct CoreTakeOverManager {
+    priv pending: Map<str, CoreTakeOverRequest>
+    priv resources: Map<str, str>
+    priv tokens: Map<str, CoreTakeOverToken>
+    priv next_id: u64
+}
+
+/// Creates an empty `CoreTakeOverManager`.
+pub fn CoreTakeOverManager.new() -> CoreTakeOverManager {
+    CoreTakeOverManager {
+        pending: Map.new()
+        resources: Map.new()
+        tokens: Map.new()
+        next_id: 1
+    }
+}
+
+/// Opens a new pending take-over request and writes a `harness.take_over.requested` audit entry.
+pub fn CoreTakeOverManager.request(
+    mut me: CoreTakeOverManager
+    tool_name: view str
+    ask: CoreTakeOverAsk
+    session_id: view str
+    timestamp_ms: i64
+    mut audit: CoreAuditLog
+) -> CoreTakeOverRequest {
+    let id = "to-${me.next_id}"
+    me.next_id += 1
+    let req = CoreTakeOverRequest {
+        id: id.clone()
+        version: 1
+        tool_name: tool_name.to_owned()
+        heading: ask.heading.clone()
+        resource_label: strip_query_and_fragment(ask.resource)
+        kind: ask.kind
+        risk: ask.kind.risk()
+    }
+    me.pending.insert(id.clone(), req.clone())
+    me.resources.insert(id.clone(), ask.resource.clone())
+    audit.record(
+        TAKE_OVER_REQUESTED
+        session_id
+        tool_name
+        timestamp_ms
+        badk_core.JsonValue.from_entries(
+            ["requestId", "tool", "resource"]
+            [badk_core.JsonValue.from_str(id), badk_core.JsonValue.from_str(tool_name), badk_core.JsonValue.from_str(req.resource_label)]
+        )
+    )
+    req
+}
+
+/// Returns true if `request_id` is currently waiting for human input.
+pub fn CoreTakeOverManager.is_waiting(me: CoreTakeOverManager, request_id: view str) -> bool {
+    me.pending.contains(request_id.to_owned())
+}
+
+/// Supplies the human's secret from a permitted surface (`Web` or `Phone`), validating version
+/// and secret rules and auditing without ever recording the secret value.
+pub fn CoreTakeOverManager.provide(
+    mut me: CoreTakeOverManager
+    request_id: view str
+    expected_version: u64
+    answer: CoreTakeOverAnswer
+    session_id: view str
+    now_ms: i64
+    mut audit: CoreAuditLog
+) -> CoreTakeOverToken fails { badk_core.AdkError } {
+    let .Some(req) = me.pending.get_cloned(request_id.to_owned()) else {
+        fail badk_core.AdkError.not_found(.Tool, TAKE_OVER_NOT_WAITING_CODE, "no call waiting for take-over '${request_id}'")
+    }
+    if req.version != expected_version {
+        fail badk_core.AdkError.conflict(.Tool, TAKE_OVER_NOT_WAITING_CODE, "take-over version mismatch")
+    }
+    if answer.by.kind != .Human {
+        fail badk_core.AdkError.forbidden(.Tool, TAKE_OVER_DECLINED_CODE, "only a human subject may answer a take-over")
+    }
+    let normalized = validate_and_normalize_secret(answer.secret, req.kind)?
+    let resource = me.resources.get_cloned(request_id.to_owned()) ?? req.resource_label
+    let _ = me.pending.remove(request_id.to_owned())
+    let _ = me.resources.remove(request_id.to_owned())
+    let token = CoreTakeOverToken {
+        resource
+        expires_at_ms: now_ms + TAKE_OVER_TOKEN_LIFETIME_MS.to_i64()
+        normalized_secret: normalized
+        raw_secret: answer.secret.clone()
+    }
+    me.tokens.insert(request_id.to_owned(), token.clone())
+    audit.record(
+        TAKE_OVER_PROVIDED
+        session_id
+        answer.by.id
+        now_ms
+        badk_core.JsonValue.from_entries(
+            ["requestId", "surface"]
+            [badk_core.JsonValue.from_str(request_id), badk_core.JsonValue.from_str(answer.surface.as_str_view())]
+        )
+    )
+    token
+}
+
+/// Declines or cancels a waiting take-over and emits `harness.take_over.ended`.
+pub fn CoreTakeOverManager.decline(
+    mut me: CoreTakeOverManager
+    request_id: view str
+    reason: view str
+    session_id: view str
+    now_ms: i64
+    mut audit: CoreAuditLog
+) -> bool {
+    let removed = me.pending.remove(request_id.to_owned()).is_some()
+    let _ = me.resources.remove(request_id.to_owned())
+    if removed {
+        audit.record(
+            TAKE_OVER_ENDED
+            session_id
+            "operator"
+            now_ms
+            badk_core.JsonValue.from_entries(
+                ["requestId", "reason"]
+                [badk_core.JsonValue.from_str(request_id), badk_core.JsonValue.from_str(reason)]
+            )
+        )
+    }
+    removed
+}

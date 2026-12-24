@@ -1,0 +1,350 @@
+/// Queue classes, quiet hours, partition quotas, cost-aware admission, preemption, and zero-alloc scheduler tick.
+namespace badk_kernel
+
+/// Default run-store queue name for interactive turns.
+pub const QUEUE_INTERACTIVE: str = "interactive"
+/// Default run-store queue name for background goals/schedules.
+pub const QUEUE_BACKGROUND: str = "background"
+/// Default run-store queue name for kernel maintenance work.
+pub const QUEUE_MAINTENANCE: str = "maintenance"
+
+/// Rich priority queue class matching upstream `adk_kernel::QueueClass` (spec 3.2 §7.9).
+@derive(Eq, Hash)
+pub enum KernelQueueClass {
+    Interactive
+    Background
+    Maintenance
+    Named { name: str }
+}
+
+/// Parses a queue name into its `KernelQueueClass`.
+pub fn KernelQueueClass.from_name(name: view str) -> KernelQueueClass fails { KernelError } {
+    let trimmed = name.to_owned().trim()
+    if trimmed.is_empty() {
+        fail .Config { reason: "a queue name must not be empty; use interactive, background, maintenance or a queue the kernel configures" }
+    }
+    match trimmed {
+        "interactive" => .Interactive
+        "background" => .Background
+        "maintenance" => .Maintenance
+        other => .Named { name: other }
+    }
+}
+
+/// Returns the run-store queue name of `qc`.
+pub fn KernelQueueClass.as_str_view(qc: KernelQueueClass) -> view str {
+    match qc {
+        .Interactive => "interactive"
+        .Background => "background"
+        .Maintenance => "maintenance"
+        .Named { name } => name
+    }
+}
+
+/// Fallback poll interval in milliseconds: 500ms interactive, 2000ms background/named, 5000ms maintenance.
+pub fn KernelQueueClass.poll_interval_ms(qc: KernelQueueClass) -> u64 {
+    match qc {
+        .Interactive => 500
+        .Background => 2000
+        .Maintenance => 5000
+        .Named { .. } => 2000
+    }
+}
+
+/// Priority rank (`0` = highest).
+pub fn KernelQueueClass.priority_rank(qc: KernelQueueClass) -> u8 {
+    match qc {
+        .Interactive => 0u8
+        .Background => 1u8
+        .Named { .. } => 1u8
+        .Maintenance => 2u8
+    }
+}
+
+/// Default queue classes: interactive, background, maintenance.
+pub fn KernelQueueClass.defaults() -> Vec<KernelQueueClass> {
+    [.Interactive, .Background, .Maintenance]
+}
+
+// ── Quiet Hours (spec 3.2 §7.5, §7.9, K-I11) ─────────────────
+
+/// Daily local-time window `[start_minute, end_minute)` during which proactive and maintenance work pauses.
+@derive(Copy, Eq, Hash)
+pub struct QuietHours {
+    pub start_minute: u16
+    pub end_minute: u16
+    pub utc_offset_minutes: i32
+}
+
+priv fn parse_hh_mm(raw: view str) -> Option<u16> {
+    let trimmed = raw.to_owned().trim()
+    let parts = trimmed.split(":")
+    if parts.len() != 2 {
+        return .None
+    }
+    let hh = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let mm = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if hh > 23 || mm > 59 {
+        return .None
+    }
+    .Some((hh * 60 + mm).to_u16())
+}
+
+priv fn format_hh_mm(minutes: u16) -> str {
+    let hh = (minutes / 60u16).to_u64()
+    let mm = (minutes % 60u16).to_u64()
+    let out: str = ""
+    if hh < 10 { out.push("0") }
+    std.text.push_u64(mut out, hh)
+    out.push(":")
+    if mm < 10 { out.push("0") }
+    std.text.push_u64(mut out, mm)
+    out
+}
+
+/// Constructs `QuietHours` from minute-of-day bounds (`0..1440`) and a UTC offset in minutes.
+pub fn QuietHours.new(start_minute: u16, end_minute: u16, utc_offset_minutes: i32) -> QuietHours {
+    QuietHours { start_minute: start_minute % 1440u16, end_minute: end_minute % 1440u16, utc_offset_minutes }
+}
+
+/// Parses `"HH:MM-HH:MM"` with UTC offset `0`.
+pub fn QuietHours.parse(text: view str) -> QuietHours fails { KernelError } {
+    let trimmed = text.to_owned().trim()
+    let parts = trimmed.split("-")
+    if parts.len() != 2 {
+        fail .Config { reason: "invalid quiet hours `${text}`; write them as HH:MM-HH:MM, e.g. 22:00-07:00" }
+    }
+    let start = parse_hh_mm(parts[0]) ?? fail .Config { reason: "invalid quiet hours start in `${text}`" }
+    let end = parse_hh_mm(parts[1]) ?? fail .Config { reason: "invalid quiet hours end in `${text}`" }
+    QuietHours { start_minute: start, end_minute: end, utc_offset_minutes: 0 }
+}
+
+/// Returns a copy with `utc_offset_minutes` east of UTC.
+pub fn QuietHours.with_utc_offset_minutes(qh: QuietHours, offset_minutes: i32) -> QuietHours {
+    QuietHours { start_minute: qh.start_minute, end_minute: qh.end_minute, utc_offset_minutes: offset_minutes }
+}
+
+/// Formats `qh` as `"HH:MM-HH:MM"`.
+pub fn QuietHours.to_range_str(qh: QuietHours) -> str {
+    let s = format_hh_mm(qh.start_minute)
+    let e = format_hh_mm(qh.end_minute)
+    "${s}-${e}"
+}
+
+priv fn local_minute_of_day(epoch_ms: i64, offset_minutes: i32) -> u16 {
+    let local_sec = (epoch_ms / 1000) + offset_minutes.to_i64() * 60
+    let rem = local_sec % 86400
+    let pos = if rem < 0 { rem + 86400 } else { rem }
+    (pos / 60).to_u16()
+}
+
+/// Returns true when `epoch_ms` falls inside `[start, end)` in local time (supports midnight wrap).
+pub fn QuietHours.contains_ms(qh: QuietHours, epoch_ms: i64) -> bool {
+    if qh.start_minute == qh.end_minute {
+        return false
+    }
+    let m = local_minute_of_day(epoch_ms, qh.utc_offset_minutes)
+    if qh.start_minute < qh.end_minute {
+        m >= qh.start_minute && m < qh.end_minute
+    } else {
+        m >= qh.start_minute || m < qh.end_minute
+    }
+}
+
+/// Earliest UTC millisecond timestamp at or after `epoch_ms` outside the quiet window.
+pub fn QuietHours.release_at_ms(qh: QuietHours, epoch_ms: i64) -> i64 {
+    if !qh.contains_ms(epoch_ms) {
+        return epoch_ms
+    }
+    let local_ms = epoch_ms + qh.utc_offset_minutes.to_i64() * 60000
+    let day_ms: i64 = 86400000
+    let rem = local_ms % day_ms
+    let pos_rem = if rem < 0 { rem + day_ms } else { rem }
+    let local_midnight = local_ms - pos_rem
+    let end_offset_ms = qh.end_minute.to_i64() * 60000
+    let candidate_local = if pos_rem < end_offset_ms {
+        local_midnight + end_offset_ms
+    } else {
+        local_midnight + day_ms + end_offset_ms
+    }
+    candidate_local - qh.utc_offset_minutes.to_i64() * 60000
+}
+
+// ── Quotas & Cost-Aware Admission (spec 3.2 §7.9) ────────────
+
+/// Per-partition or kernel-wide resource limits (`None` = unlimited).
+@derive(Copy, Eq, Hash)
+pub struct Quotas {
+    pub max_running: Option<u32>
+    pub max_queued: Option<u32>
+    pub daily_spend_micro_usd: Option<u64>
+}
+
+/// Returns unlimited default `Quotas`.
+pub fn Quotas.unlimited() -> Quotas {
+    Quotas { max_running: .None, max_queued: .None, daily_spend_micro_usd: .None }
+}
+
+/// Returns true when no limit is configured.
+pub fn Quotas.is_unlimited(q: Quotas) -> bool {
+    q.max_running.is_none() && q.max_queued.is_none() && q.daily_spend_micro_usd.is_none()
+}
+
+/// Sets `max_running`.
+pub fn Quotas.with_max_running(q: Quotas, n: u32) -> Quotas {
+    Quotas { max_running: .Some(n), max_queued: q.max_queued, daily_spend_micro_usd: q.daily_spend_micro_usd }
+}
+
+/// Sets `max_queued`.
+pub fn Quotas.with_max_queued(q: Quotas, n: u32) -> Quotas {
+    Quotas { max_running: q.max_running, max_queued: .Some(n), daily_spend_micro_usd: q.daily_spend_micro_usd }
+}
+
+/// Sets `daily_spend_micro_usd`.
+pub fn Quotas.with_daily_spend(q: Quotas, micro_usd: u64) -> Quotas {
+    Quotas { max_running: q.max_running, max_queued: q.max_queued, daily_spend_micro_usd: .Some(micro_usd) }
+}
+
+priv fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match a {
+        .Some(va) => match b { .Some(vb) => .Some(if va < vb { va } else { vb }), .None => .Some(va) }
+        .None => b
+    }
+}
+
+priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .Some(va) => match b { .Some(vb) => .Some(if va < vb { va } else { vb }), .None => .Some(va) }
+        .None => b
+    }
+}
+
+/// Intersects two quota sets, taking the stricter (lower) limit for each dimension.
+pub fn Quotas.intersect(a: Quotas, b: Quotas) -> Quotas {
+    Quotas {
+        max_running: min_opt_u32(a.max_running, b.max_running)
+        max_queued: min_opt_u32(a.max_queued, b.max_queued)
+        daily_spend_micro_usd: min_opt_u64(a.daily_spend_micro_usd, b.daily_spend_micro_usd)
+    }
+}
+
+/// Outcome of cost- and quota-aware process admission.
+@derive(Eq)
+pub enum AdmissionDecision {
+    Admit
+    Defer { not_before_ms: i64, reason: str }
+    Preempt { victim_pid: str }
+    Reject { reason: str }
+}
+
+/// Snapshot of partition occupancy used by `evaluate_admission`.
+@derive(Eq)
+pub struct PartitionLoad {
+    pub running_count: u32
+    pub queued_count: u32
+    pub spend_today_micro_usd: u64
+    pub youngest_background_pid: Option<str>
+}
+
+/// Evaluates whether a process may enter a partition under `quotas` and `quiet_hours`.
+/// Interactive turns bypass quiet hours and can preempt the youngest background process when at `max_running`.
+pub fn evaluate_admission(
+    queue: KernelQueueClass,
+    is_approval_woken: bool,
+    estimated_cost_micro_usd: u64,
+    load: PartitionLoad,
+    quotas: Quotas,
+    quiet_hours: Option<QuietHours>,
+    now_ms: i64,
+) -> AdmissionDecision {
+    let is_interactive = queue == .Interactive
+    if !is_interactive && !is_approval_woken {
+        if quiet_hours is .Some(qh) {
+            if qh.contains_ms(now_ms) {
+                return .Defer { not_before_ms: qh.release_at_ms(now_ms), reason: "quiet_hours" }
+            }
+        }
+    }
+    if quotas.daily_spend_micro_usd is .Some(cap) {
+        if load.spend_today_micro_usd + estimated_cost_micro_usd > cap {
+            return .Reject { reason: "daily spend cap exceeded (${load.spend_today_micro_usd} + ${estimated_cost_micro_usd} > ${cap})" }
+        }
+    }
+    if quotas.max_running is .Some(max_run) {
+        if load.running_count >= max_run {
+            if is_interactive {
+                if load.youngest_background_pid is .Some(victim) {
+                    return .Preempt { victim_pid: victim.clone() }
+                }
+            }
+            if quotas.max_queued is .Some(max_q) {
+                if load.queued_count >= max_q {
+                    return .Reject { reason: "max_queued quota reached (${load.queued_count}/${max_q})" }
+                }
+            }
+            return .Defer { not_before_ms: now_ms + queue.poll_interval_ms().to_i64(), reason: "max_running" }
+        }
+    }
+    .Admit
+}
+
+// ── Zero-allocation hot scheduler tick (`@budget(max_heap_allocs: 0)`) ──
+
+/// Fixed-size stack-resident scheduler tick counters for zero-allocation hot ticks.
+@derive(Copy, Eq)
+pub struct SchedulerTickSlot {
+    pub next_due_ms: i64
+    pub interval_ms: i64
+    pub active: bool
+    pub fired_count: u64
+}
+
+/// Fixed-capacity hot scheduler tick state (4 slots, zero heap allocations).
+@derive(Eq)
+pub struct SchedulerTickState {
+    pub epoch: u64
+    pub last_tick_ms: i64
+    pub frozen: bool
+    pub slot0: SchedulerTickSlot
+    pub slot1: SchedulerTickSlot
+    pub slot2: SchedulerTickSlot
+    pub slot3: SchedulerTickSlot
+}
+
+/// Creates a clean `SchedulerTickState` with default interactive/background/maintenance/review intervals.
+pub fn SchedulerTickState.default() -> SchedulerTickState {
+    SchedulerTickState {
+        epoch: 0
+        last_tick_ms: 0
+        frozen: false
+        slot0: SchedulerTickSlot { next_due_ms: 500, interval_ms: 500, active: true, fired_count: 0 }
+        slot1: SchedulerTickSlot { next_due_ms: 2000, interval_ms: 2000, active: true, fired_count: 0 }
+        slot2: SchedulerTickSlot { next_due_ms: 5000, interval_ms: 5000, active: true, fired_count: 0 }
+        slot3: SchedulerTickSlot { next_due_ms: 60000, interval_ms: 60000, active: true, fired_count: 0 }
+    }
+}
+
+priv fn advance_slot(mut slot: SchedulerTickSlot, now_ms: i64) -> u8 {
+    if slot.active && now_ms >= slot.next_due_ms {
+        slot.fired_count += 1
+        let step = if slot.interval_ms > 0 { slot.interval_ms } else { 1 }
+        slot.next_due_ms = now_ms + step
+        return 1u8
+    }
+    0u8
+}
+
+/// Zero-allocation hot scheduler tick returning a bitmask of due slots (`bit 0..3`).
+pub fn scheduler_hot_tick(mut state: SchedulerTickState, now_ms: i64) -> u8 {
+    state.last_tick_ms = now_ms
+    if state.frozen {
+        return 0u8
+    }
+    state.epoch += 1
+    let mask: u8 = 0u8
+    if advance_slot(mut state.slot0, now_ms) == 1u8 { mask = mask | 1u8 }
+    if advance_slot(mut state.slot1, now_ms) == 1u8 { mask = mask | 2u8 }
+    if advance_slot(mut state.slot2, now_ms) == 1u8 { mask = mask | 4u8 }
+    if advance_slot(mut state.slot3, now_ms) == 1u8 { mask = mask | 8u8 }
+    mask
+}

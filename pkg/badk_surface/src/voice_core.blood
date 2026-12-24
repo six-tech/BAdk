@@ -1,0 +1,509 @@
+/// Voice surface core: spoken decision parser (rule 4), visual input frame policy & gate,
+/// binary/JSON wire protocol codecs, single-use ticket store, and PCM16 VAD/waveform metering
+/// (`adk-surface/src/voice/{mod,spoken,visual,wire,web}.rs`).
+namespace badk_surface
+
+/// Binary WebSocket frame tag for PCM16 mono audio.
+pub const SURF_VOICE_FRAME_AUDIO: u8 = 1
+/// Binary WebSocket frame tag for a camera JPEG frame.
+pub const SURF_VOICE_FRAME_CAMERA: u8 = 2
+/// Binary WebSocket frame tag for a screen JPEG frame.
+pub const SURF_VOICE_FRAME_SCREEN: u8 = 3
+
+/// Maximum words allowed in an utterance that answers a decision (`voice/spoken.rs`).
+pub const SURF_VOICE_MAX_WORDS: u64 = 4
+/// Voice ticket TTL in milliseconds (30 seconds).
+pub const SURF_VOICE_TICKET_TTL_MS: i64 = 30000
+/// Default cancel window for a spoken "allow once" in milliseconds (5 seconds).
+pub const SURF_VOICE_CANCEL_WINDOW_MS: i64 = 5000
+/// Minimum time a decision card must be on screen before speech starts (1 second).
+pub const SURF_VOICE_MIN_CARD_AGE_MS: i64 = 1000
+
+/// Voice socket route path constants.
+pub const SURF_VOICE_PATH_MODELS: str = "/surface/voice"
+pub const SURF_VOICE_PATH_SESSIONS: str = "/surface/voice/sessions"
+pub const SURF_VOICE_PATH_SOCKET: str = "/voice/socket"
+
+/// What a completed spoken utterance asks for (spec 3.3 §5.6, §7.4 rule 4).
+@derive(Copy, Eq, Hash)
+pub enum SurfVoiceSpoken {
+    AllowOnce
+    Deny
+    Cancel
+    StopAll
+}
+
+/// Parses a completed user speech transcript into a governed `SurfVoiceSpoken` action.
+/// - `"stop all"` (with optional `"please"`) ALWAYS matches first.
+/// - Rejects `> 4` words, rejects any utterance containing `"always"`, rejects conversational
+///   `"yes"`, `"ok"`, `"sure"`, `"go ahead"`, `"no"`, `"stop"`, `"allow"`.
+/// - Accepts `"cancel"` ONLY when `pending == true`.
+pub fn surf_voice_parse_spoken(transcript: view str, pending: bool) -> Option<SurfVoiceSpoken> {
+    let words: Vec<str> = []
+    let cur: str = ""
+    for c in transcript.chars() {
+        let lo: u32 = if c >= 65 && c <= 90 { c + 32 } else { c }
+        let is_word = (lo >= 48 && lo <= 57) || (lo >= 97 && lo <= 122) || lo == 39
+        if is_word {
+            std.text.push_scalar(mut cur, lo)
+        } else if !cur.is_empty() {
+            words.push(cur)
+            cur = ""
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur)
+    }
+    let phrase: Vec<str> = []
+    for w in words.clone() {
+        if w != "please" {
+            phrase.push(w.clone())
+        }
+    }
+    if phrase.len() == 2 && phrase[0] == "stop" && phrase[1] == "all" {
+        return .Some(.StopAll)
+    }
+    if words.is_empty() || words.len() > SURF_VOICE_MAX_WORDS {
+        return .None
+    }
+    for w in words {
+        if w == "always" {
+            return .None
+        }
+    }
+    if phrase.len() == 2 && phrase[0] == "allow" && phrase[1] == "once" {
+        return .Some(.AllowOnce)
+    }
+    if phrase.len() == 1 && phrase[0] == "deny" {
+        return .Some(.Deny)
+    }
+    if phrase.len() == 2 && phrase[0] == "deny" && phrase[1] == "it" {
+        return .Some(.Deny)
+    }
+    if pending && phrase.len() == 1 && phrase[0] == "cancel" {
+        return .Some(.Cancel)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Visual Input Gate (`voice/visual.rs`)
+// ---------------------------------------------------------------------------
+
+/// Visual source controlled on the voice screen.
+@derive(Copy, Eq, Hash)
+pub enum SurfVoiceVisualSource {
+    Camera
+    Screen
+}
+
+/// All three switches of "What it can see" on the voice screen.
+@derive(Copy, Eq, Hash)
+pub enum SurfVoiceInputSource {
+    Mic
+    Camera
+    Screen
+}
+
+/// Rate/change forwarding policy for camera and screen frames sent to a realtime model.
+@derive(Copy, Eq)
+pub enum SurfVoiceFramePolicy {
+    Steady { interval_ms: i64 }
+    OnChange { interval_ms: i64 }
+}
+
+/// Gemini Live default visual policy (1 frame / second steady).
+pub fn SurfVoiceFramePolicy.gemini() -> SurfVoiceFramePolicy {
+    .Steady { interval_ms: 1000 }
+}
+
+/// OpenAI Realtime default visual policy (on-change, at most 1 frame / 5 seconds).
+pub fn SurfVoiceFramePolicy.openai() -> SurfVoiceFramePolicy {
+    .OnChange { interval_ms: 5000 }
+}
+
+/// Returns the minimum interval in ms for `me`.
+pub fn SurfVoiceFramePolicy.interval_ms(me: SurfVoiceFramePolicy) -> i64 {
+    match me {
+        .Steady { interval_ms } => interval_ms
+        .OnChange { interval_ms } => interval_ms
+    }
+}
+
+@derive(Eq)
+priv struct SurfVoiceSwitchState {
+    priv on: bool
+    priv last_at_ms: Option<i64>
+    priv last_digest: Option<str>
+}
+
+/// Server-side gate enforcing that camera & screen frames reach the provider ONLY while their
+/// switch is on and no faster than `policy` allows; switching off forgets the last frame digest.
+@derive(Eq)
+pub struct SurfVoiceVisualInputs {
+    pub policy: SurfVoiceFramePolicy
+    priv camera: SurfVoiceSwitchState
+    priv screen: SurfVoiceSwitchState
+}
+
+/// Creates a `SurfVoiceVisualInputs` gate with both camera and screen initially off.
+pub fn SurfVoiceVisualInputs.new(policy: SurfVoiceFramePolicy) -> SurfVoiceVisualInputs {
+    SurfVoiceVisualInputs {
+        policy
+        camera: SurfVoiceSwitchState { on: false, last_at_ms: .None, last_digest: .None }
+        screen: SurfVoiceSwitchState { on: false, last_at_ms: .None, last_digest: .None }
+    }
+}
+
+/// Switches `source` on or off; switching off forgets the previous frame fingerprint.
+pub fn SurfVoiceVisualInputs.switch(
+    mut me: SurfVoiceVisualInputs,
+    source: SurfVoiceVisualSource,
+    on: bool,
+) {
+    match source {
+        .Camera => {
+            me.camera.on = on
+            if !on { me.camera.last_digest = .None }
+        }
+        .Screen => {
+            me.screen.on = on
+            if !on { me.screen.last_digest = .None }
+        }
+    }
+}
+
+/// Returns whether `source` is currently switched on.
+pub fn SurfVoiceVisualInputs.is_on(me: SurfVoiceVisualInputs, source: SurfVoiceVisualSource) -> bool {
+    match source {
+        .Camera => me.camera.on
+        .Screen => me.screen.on
+    }
+}
+
+priv fn offer_on_switch(
+    mut sw: SurfVoiceSwitchState,
+    policy: SurfVoiceFramePolicy,
+    frame: [u8],
+    at_ms: i64,
+) -> bool {
+    if !sw.on {
+        return false
+    }
+    if sw.last_at_ms is .Some(last) {
+        if at_ms >= last && (at_ms - last) < policy.interval_ms() {
+            return false
+        }
+    }
+    let digest = badk_core.sha256_digest(frame)
+    if policy is .OnChange { .. } {
+        if sw.last_digest == .Some(digest.clone()) {
+            return false
+        }
+    }
+    sw.last_at_ms = .Some(at_ms)
+    sw.last_digest = .Some(digest)
+    true
+}
+
+/// Returns true if `frame` from `source` at `at_ms` should be forwarded to the provider.
+pub fn SurfVoiceVisualInputs.offer(
+    mut me: SurfVoiceVisualInputs,
+    source: SurfVoiceVisualSource,
+    frame: [u8],
+    at_ms: i64,
+) -> bool {
+    match source {
+        .Camera => offer_on_switch(mut me.camera, me.policy, frame, at_ms)
+        .Screen => offer_on_switch(mut me.screen, me.policy, frame, at_ms)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Types & Ticket Store (`voice/wire.rs`, `voice/web.rs`)
+// ---------------------------------------------------------------------------
+
+/// Realtime voice model descriptor offered on `GET /surface/voice`.
+@derive(Eq)
+pub struct SurfVoiceModel {
+    pub id: str
+    pub name: str
+    pub input_rate_hz: u32
+    pub output_rate_hz: u32
+}
+
+/// Single-use socket ticket issued by `POST /surface/voice/sessions`.
+@derive(Eq)
+pub struct SurfVoiceTicket {
+    pub ticket: str
+    pub socket_path: str
+    pub session_id: str
+    pub model_id: str
+    pub owner_user_id: str
+    pub input_rate_hz: u32
+    pub output_rate_hz: u32
+    pub expires_at_ms: i64
+}
+
+/// Client-to-server text frame on the voice WebSocket.
+@derive(Eq)
+pub enum SurfVoiceClientMessage {
+    Hello { ticket: str }
+    Switch { source: SurfVoiceInputSource, on: bool }
+    PlaybackEnded
+    End
+    CancelAction { action_id: str }
+}
+
+/// Server-to-client transient state frame on the voice WebSocket.
+@derive(Eq)
+pub enum SurfVoiceUpdate {
+    Ready { session_id: str, input_rate_hz: u32, output_rate_hz: u32 }
+    Listening
+    Speaking
+    Heard { text: str }
+    Prompted { decision_id: Option<str>, version: Option<u64> }
+    Pending { decision_id: str, cancel_until_ms: i64, text: str }
+    Outcome { decision_id: str, decided: bool, text: Option<str> }
+    DecideOnScreen { decision_id: str, text: str }
+    Stopped { reason: str }
+}
+
+/// Parses a camelCase JSON `SurfVoiceClientMessage` text frame.
+pub fn surf_voice_parse_client_message(json_text: view str) -> SurfVoiceClientMessage fails { badk_core.AdkError } {
+    let doc = try { badk_core.JsonValue.parse(json_text)? } catch {
+        std.json.Bad { .. } => fail badk_core.AdkError.invalid_input(.Server, "surface.voice.json", "invalid voice client JSON")
+    }
+    let kind = match doc.get_cloned("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    match kind {
+        "hello" => {
+            let t = match doc.get_cloned("ticket") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if t.is_empty() {
+                fail badk_core.AdkError.invalid_input(.Server, "surface.voice.ticket", "missing hello ticket")
+            }
+            .Hello { ticket: t }
+        }
+        "switch" => {
+            let src_s = match doc.get_cloned("source") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let src = match src_s {
+                "mic" => SurfVoiceInputSource.Mic
+                "camera" => SurfVoiceInputSource.Camera
+                "screen" => SurfVoiceInputSource.Screen
+                _ => fail badk_core.AdkError.invalid_input(.Server, "surface.voice.source", "unknown input source '${src_s}'")
+            }
+            let on = match doc.get_cloned("on") { .Some(v) => v.as_bool() ?? false, .None => false }
+            .Switch { source: src, on }
+        }
+        "playbackEnded" => .PlaybackEnded
+        "end" => .End
+        "cancelAction" => {
+            let aid = match doc.get_cloned("actionId") { .Some(v) => v.as_str() ?? "", .None => "" }
+            .CancelAction { action_id: aid }
+        }
+        _ => fail badk_core.AdkError.invalid_input(.Server, "surface.voice.type", "unknown voice message type '${kind}'")
+    }
+}
+
+/// Encodes a `SurfVoiceUpdate` into camelCase JSON.
+pub fn surf_voice_encode_update(upd: SurfVoiceUpdate) -> badk_core.JsonValue {
+    match upd {
+        .Ready { session_id, input_rate_hz, output_rate_hz } => badk_core.JsonValue.from_entries(
+            ["type", "sessionId", "inputRate", "outputRate"],
+            [
+                badk_core.JsonValue.from_str("ready"),
+                badk_core.JsonValue.from_str(session_id),
+                badk_core.JsonValue.from_u64(input_rate_hz.to_u64()),
+                badk_core.JsonValue.from_u64(output_rate_hz.to_u64()),
+            ],
+        )
+        .Listening => badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("listening")])
+        .Speaking => badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("speaking")])
+        .Heard { text } => badk_core.JsonValue.from_entries(
+            ["type", "text"],
+            [badk_core.JsonValue.from_str("heard"), badk_core.JsonValue.from_str(text)],
+        )
+        .Prompted { decision_id, version } => {
+            let ks: Vec<str> = ["type"]
+            let vs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str("prompted")]
+            if decision_id is .Some(d) { ks.push("decisionId"); vs.push(badk_core.JsonValue.from_str(d)) }
+            if version is .Some(v) { ks.push("version"); vs.push(badk_core.JsonValue.from_u64(v)) }
+            badk_core.JsonValue.from_entries(move ks, move vs)
+        }
+        .Pending { decision_id, cancel_until_ms, text } => badk_core.JsonValue.from_entries(
+            ["type", "decisionId", "cancelUntilMs", "text"],
+            [
+                badk_core.JsonValue.from_str("pending"),
+                badk_core.JsonValue.from_str(decision_id),
+                badk_core.JsonValue.from_i64(cancel_until_ms),
+                badk_core.JsonValue.from_str(text),
+            ],
+        )
+        .Outcome { decision_id, decided, text } => {
+            let ks: Vec<str> = ["type", "decisionId", "decided"]
+            let vs: Vec<badk_core.JsonValue> = [
+                badk_core.JsonValue.from_str("outcome"),
+                badk_core.JsonValue.from_str(decision_id),
+                badk_core.JsonValue.from_bool(decided),
+            ]
+            if text is .Some(t) { ks.push("text"); vs.push(badk_core.JsonValue.from_str(t)) }
+            badk_core.JsonValue.from_entries(move ks, move vs)
+        }
+        .DecideOnScreen { decision_id, text } => badk_core.JsonValue.from_entries(
+            ["type", "decisionId", "text"],
+            [
+                badk_core.JsonValue.from_str("decideOnScreen"),
+                badk_core.JsonValue.from_str(decision_id),
+                badk_core.JsonValue.from_str(text),
+            ],
+        )
+        .Stopped { reason } => badk_core.JsonValue.from_entries(
+            ["type", "reason"],
+            [badk_core.JsonValue.from_str("stopped"), badk_core.JsonValue.from_str(reason)],
+        )
+    }
+}
+
+/// Single-use, caller-bound, 30s-TTL voice socket ticket store (`surface.voice.ticket`).
+pub struct SurfVoiceTicketStore {
+    priv tickets: std.SecureMap<str, SurfVoiceTicket>
+    priv seq: u64
+}
+
+/// Creates an empty `SurfVoiceTicketStore`.
+pub fn SurfVoiceTicketStore.new() -> SurfVoiceTicketStore {
+    let sip = std.crypto.SipKey.from_bytes([101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116])
+    SurfVoiceTicketStore { tickets: std.SecureMap.with_key(sip), seq: 0 }
+}
+
+/// Issues a single-use ticket valid for `SURF_VOICE_TICKET_TTL_MS` (30 s).
+pub fn SurfVoiceTicketStore.issue(
+    mut me: SurfVoiceTicketStore,
+    model: SurfVoiceModel,
+    owner_user_id: view str,
+    session_id: view str,
+    now_ms: i64,
+) -> SurfVoiceTicket {
+    me.seq += 1
+    let seed = "vt:${me.seq}:${owner_user_id}:${session_id}:${now_ms}"
+    let tok = badk_core.sha256_digest(std.bytes.of_str(seed).view_of())
+    let t = SurfVoiceTicket {
+        ticket: tok.clone()
+        socket_path: SURF_VOICE_PATH_SOCKET.clone()
+        session_id: session_id.to_owned()
+        model_id: model.id.clone()
+        owner_user_id: owner_user_id.to_owned()
+        input_rate_hz: model.input_rate_hz
+        output_rate_hz: model.output_rate_hz
+        expires_at_ms: now_ms + SURF_VOICE_TICKET_TTL_MS
+    }
+    me.tickets.insert(move tok, t.clone())
+    t
+}
+
+/// Consumes a ticket once for `caller_user_id` at `now_ms`, failing on unknown, expired, or wrong caller.
+pub fn SurfVoiceTicketStore.redeem(
+    mut me: SurfVoiceTicketStore,
+    ticket: view str,
+    caller_user_id: view str,
+    now_ms: i64,
+) -> SurfVoiceTicket fails { badk_core.AdkError } {
+    let found = match me.tickets.remove(ticket.to_owned()) {
+        .Some(t) => t
+        .None => fail badk_core.AdkError.unauthorized(.Server, "surface.voice.ticket", "the voice ticket is not valid")
+    }
+    if found.owner_user_id != caller_user_id || now_ms > found.expires_at_ms {
+        fail badk_core.AdkError.unauthorized(.Server, "surface.voice.ticket", "the voice ticket is expired or belongs to another caller")
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// PCM16 VAD & Waveform Metering
+// ---------------------------------------------------------------------------
+
+/// Configuration for client/server voice activity energy detection & waveform visualization.
+@derive(Copy, Eq)
+pub struct SurfVoiceVadConfig {
+    pub rms_threshold: f32
+    pub hangover_frames: u32
+    pub bar_count: u64
+}
+
+/// Default VAD configuration (`rms_threshold = 0.04`, `hangover_frames = 3`, `bar_count = 8`).
+pub fn SurfVoiceVadConfig.default() -> SurfVoiceVadConfig {
+    SurfVoiceVadConfig { rms_threshold: 0.04, hangover_frames: 3, bar_count: 8 }
+}
+
+/// Result of analyzing one PCM16 little-endian audio frame.
+@derive(Eq)
+pub struct SurfVoiceWaveformFrame {
+    pub rms: f32
+    pub speech_active: bool
+    pub bars: Vec<f32>
+}
+
+/// Stateful VAD energy & hangover tracker.
+@derive(Copy, Eq)
+pub struct SurfVoiceVadState {
+    pub config: SurfVoiceVadConfig
+    pub speech_active: bool
+    priv hangover_left: u32
+}
+
+/// Creates a `SurfVoiceVadState` with `config`.
+pub fn SurfVoiceVadState.new(config: SurfVoiceVadConfig) -> SurfVoiceVadState {
+    SurfVoiceVadState { config, speech_active: false, hangover_left: 0 }
+}
+
+/// Analyzes PCM16 little-endian mono bytes, updating VAD hangover state and emitting
+/// normalized `[0.0, 1.0]` waveform bars for the voice UI visualizer.
+pub fn SurfVoiceVadState.process_pcm16(
+    mut me: SurfVoiceVadState,
+    pcm16_le: [u8],
+) -> SurfVoiceWaveformFrame {
+    let sample_count = pcm16_le.len / 2
+    let bar_count = if me.config.bar_count == 0 { 1 } else { me.config.bar_count }
+    if sample_count == 0 {
+        me.speech_active = false
+        me.hangover_left = 0
+        let zeros: Vec<f32> = []
+        let b: u64 = 0
+        while b < bar_count { zeros.push(0.0); b += 1 }
+        return SurfVoiceWaveformFrame { rms: 0.0, speech_active: false, bars: zeros }
+    }
+    let sum_sq: f64 = 0.0
+    let bars: Vec<f32> = []
+    let bi: u64 = 0
+    while bi < bar_count { bars.push(0.0); bi += 1 }
+    let per_bar = if sample_count >= bar_count { sample_count / bar_count } else { 1 }
+    let i: u64 = 0
+    while i < sample_count {
+        let lo = pcm16_le[i * 2].to_u32()
+        let hi = pcm16_le[i * 2 + 1].to_u32()
+        let u16_val = lo + (hi * 256)
+        let signed_i32: i32 = if u16_val >= 32768 {
+            u16_val.to_i32() - 65536
+        } else {
+            u16_val.to_i32()
+        }
+        let norm = signed_i32.to_f64() / 32768.0
+        sum_sq += norm * norm
+        let mag = if norm < 0.0 { 0.0 - norm } else { norm }
+        let slot = std.num.min(i / per_bar, bar_count - 1)
+        if mag.to_f32() > bars[slot] {
+            bars[slot] = std.f32.min(mag.to_f32(), 1.0)
+        }
+        i += 1
+    }
+    let rms = std.f64.sqrt(sum_sq / sample_count.to_f64()).to_f32()
+    if rms >= me.config.rms_threshold {
+        me.speech_active = true
+        me.hangover_left = me.config.hangover_frames
+    } else if me.hangover_left > 0 {
+        me.hangover_left -= 1
+        me.speech_active = true
+    } else {
+        me.speech_active = false
+    }
+    SurfVoiceWaveformFrame { rms, speech_active: me.speech_active, bars }
+}

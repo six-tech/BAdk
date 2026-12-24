@@ -1,0 +1,722 @@
+/// Kernel lifecycle engine, health, inventory, daily review, subagents, vision wakes, and lease fencing.
+namespace badk_kernel
+
+/// Label marking background subagent runs.
+pub const SUBAGENT_LABEL: str = "kernel.subagent"
+/// Label storing a subagent's parent-visible name.
+pub const SUBAGENT_NAME_LABEL: str = "kernel.subagent.name"
+/// Wake notice source for subagent status changes.
+pub const SUBAGENT_NOTICE_SOURCE: str = "subagent"
+/// Payload kind tag for visual watch wakes (spec 3.7 §7.10).
+pub const VISION_PAYLOAD_KIND: str = "adk.vision.watch"
+/// Label attached to admission decisions.
+pub const ADMISSION_LABEL: str = "kernel.admission"
+
+/// Built-in inventory warning codes (spec 3.2 §7.1, §7.4).
+pub const WARN_TRIGGER_UNSERVED: str = "kernel.trigger.unserved"
+pub const WARN_SIGNAL_UNFILED: str = "kernel.trigger.signal_unfiled"
+pub const WARN_STORE_IN_MEMORY: str = "kernel.store.in_memory"
+pub const WARN_KERNEL_IDLE: str = "kernel.idle"
+pub const WARN_APPROVALS_UNROUTED: str = "kernel.approvals.unrouted"
+pub const WARN_APPROVALS_UNHEARD: str = "kernel.approvals.unheard"
+
+/// Kernel supervisor lifecycle state (spec 3.2 §7.2).
+@derive(Copy, Eq, Hash)
+pub enum KernelState {
+    Created
+    Running
+    Paused
+    Draining
+    Stopped
+}
+
+/// Returns lowercase state name.
+pub fn KernelState.as_str_view(st: KernelState) -> view str {
+    match st {
+        .Created => "created"
+        .Running => "running"
+        .Paused => "paused"
+        .Draining => "draining"
+        .Stopped => "stopped"
+    }
+}
+
+/// Health snapshot of one queue worker.
+@derive(Eq)
+pub struct WorkerHealth {
+    pub queue: str
+    pub running: bool
+    pub claimed_total: u64
+    pub last_poll_ms: i64
+}
+
+/// Aggregate health snapshot returned by `GET /api/kernel/health`.
+@derive(Eq)
+pub struct KernelHealth {
+    pub state: KernelState
+    pub frozen: bool
+    pub freeze_reason: Option<str>
+    pub epoch: u64
+    pub active_processes: u64
+    pub waiting_processes: u64
+    pub workers: Vec<WorkerHealth>
+}
+
+/// Kernel configuration (spec 3.2 §7.2).
+@derive(Eq)
+pub struct KernelConfig {
+    pub app_name: str
+    pub home: str
+    pub queues: Vec<KernelQueueClass>
+    pub scheduler_tick_ms: u64
+    pub fail_if_sandbox_unavailable: bool
+    pub proactivity: ProactivityPolicy
+    pub quiet_hours: Option<QuietHours>
+    pub quotas: Quotas
+    pub cron_jitter: Option<CronJitter>
+}
+
+/// Default `KernelConfig` (`app_name = "adk-rust"`, 3 default queues, 1000ms tick).
+pub fn KernelConfig.default() -> KernelConfig {
+    KernelConfig {
+        app_name: "adk-rust"
+        home: ".adk-rust"
+        queues: KernelQueueClass.defaults()
+        scheduler_tick_ms: 1000
+        fail_if_sandbox_unavailable: false
+        proactivity: ProactivityPolicy.default()
+        quiet_hours: .None
+        quotas: Quotas.unlimited()
+        cron_jitter: .None
+    }
+}
+
+/// How a goal process ended.
+@derive(Copy, Eq, Hash)
+pub enum GoalOutcome {
+    Met
+    Exhausted
+    Cancelled
+}
+
+/// Goal execution progress reported by a harness.
+@derive(Eq)
+pub struct GoalProgress {
+    pub iteration: u32
+    pub max_iterations: u32
+    pub spend_micro_usd: u64
+    pub max_cost_micro_usd: Option<u64>
+    pub duration_ms: u64
+    pub last_check_exit: Option<i32>
+    pub last_check_tail: Option<str>
+    pub outcome: Option<GoalOutcome>
+}
+
+/// Rich live aggregate view of a process (`ps`/`top`, spec 3.2 §7.10).
+@derive(Eq)
+pub struct ProcessLiveView {
+    pub age_ms: u64
+    pub spend_today_micro_usd: u64
+    pub spend_7d_micro_usd: u64
+    pub burn_rate_per_min_micro_usd: Option<u64>
+    pub projection_micro_usd: Option<u64>
+    pub model_calls: u64
+    pub tool_calls: u64
+    pub loop_guard: Option<str>
+    pub goal: Option<GoalProgress>
+}
+
+/// Why a process is suspended while parked.
+@derive(Copy, Eq, Hash)
+pub enum Suspension {
+    User
+    Freeze
+    Drain
+    Quota
+}
+
+// ── Daily Permission-Drift Review (spec 3.2 §7.4, §9.1) ──────
+
+/// Standing rule grant age checked during the daily review.
+@derive(Eq)
+pub struct RuleAge {
+    pub id: str
+    pub user: str
+    pub created_at_ms: i64
+    pub expires_at_ms: Option<i64>
+}
+
+/// Stale standing rule without an expiry exceeding the review period.
+@derive(Eq)
+pub struct StaleRule {
+    pub id: str
+    pub user: str
+    pub age_ms: u64
+}
+
+/// Sleeping or frozen process exceeding the review period.
+@derive(Eq)
+pub struct AgedProcess {
+    pub pid: str
+    pub age_ms: u64
+}
+
+/// One partition's daily permission-drift review report (never mutates/revokes).
+@derive(Eq)
+pub struct ReviewReport {
+    pub partition: PartitionId
+    pub review_period_ms: u64
+    pub at_ms: i64
+    pub rules: Vec<StaleRule>
+    pub sleepers: Vec<AgedProcess>
+    pub frozen: Vec<AgedProcess>
+    pub crossings: Vec<RecurringCrossing>
+}
+
+/// True when nothing in the report exceeded the review period.
+pub fn ReviewReport.is_empty(r: ReviewReport) -> bool {
+    r.rules.is_empty() && r.sleepers.is_empty() && r.frozen.is_empty() && r.crossings.is_empty()
+}
+
+/// Builds the renewal prompt for stale standing rules, or `.None` if none exist.
+pub fn ReviewReport.renewal_ask(r: ReviewReport) -> Option<str> {
+    if r.rules.is_empty() {
+        return .None
+    }
+    let ids: Vec<str> = []
+    for sr in r.rules {
+        ids.push(sr.id.clone())
+    }
+    let joined = std.text.join(ids, ", ")
+    let days = r.review_period_ms / 86400000
+    .Some("${r.rules.len()} standing rule(s) have no expiry and were granted more than ${days} day(s) ago: ${joined}. Renew each with an expiry, or revoke it.")
+}
+
+/// Returns partition-membership remedies for recurring crossings.
+pub fn ReviewReport.crossing_remedies(r: ReviewReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for rc in r.crossings {
+        out.push(rc.remedy())
+    }
+    out
+}
+
+/// Computes a `ReviewReport` for `partition` at `now_ms`.
+pub fn build_review_report(
+    partition: view str,
+    review_period_ms: u64,
+    rules: Vec<RuleAge>,
+    sleepers_since: Vec<(str, i64)>,
+    frozen_since: Vec<(str, i64)>,
+    crossings: Vec<RecurringCrossing>,
+    now_ms: i64,
+) -> ReviewReport {
+    let stale_rules: Vec<StaleRule> = []
+    for r in rules {
+        if r.expires_at_ms.is_none() && now_ms > r.created_at_ms {
+            let age = (now_ms - r.created_at_ms).to_u64()
+            if age > review_period_ms {
+                stale_rules.push(StaleRule { id: r.id.clone(), user: r.user.clone(), age_ms: age })
+            }
+        }
+    }
+    let aged_sleepers: Vec<AgedProcess> = []
+    for pair in sleepers_since {
+        let (pid, since) = pair
+        if now_ms > since {
+            let age = (now_ms - since).to_u64()
+            if age > review_period_ms {
+                aged_sleepers.push(AgedProcess { pid: pid.clone(), age_ms: age })
+            }
+        }
+    }
+    let aged_frozen: Vec<AgedProcess> = []
+    for pair in frozen_since {
+        let (pid, since) = pair
+        if now_ms > since {
+            let age = (now_ms - since).to_u64()
+            if age > review_period_ms {
+                aged_frozen.push(AgedProcess { pid: pid.clone(), age_ms: age })
+            }
+        }
+    }
+    ReviewReport {
+        partition: PartitionId.new(partition)
+        review_period_ms
+        at_ms: now_ms
+        rules: stale_rules
+        sleepers: aged_sleepers
+        frozen: aged_frozen
+        crossings: crossings.clone()
+    }
+}
+
+// ── Kernel Inventory (spec 3.2 §7.1, §7.4) ───────────────────
+
+/// Warning about something a kernel would silently fail to do.
+@derive(Eq)
+pub struct InventoryWarning {
+    pub code: str
+    pub subject: Option<str>
+    pub message: str
+}
+
+/// One standing trigger in `KernelInventory`.
+@derive(Eq)
+pub struct InventoryTrigger {
+    pub name: str
+    pub target: str
+    pub queue: str
+    pub partition: PartitionId
+    pub overlap: WakeOverlap
+    pub served: bool
+}
+
+/// Complete inventory of what a kernel runs plus warnings for unserved/idle/in-memory hazards.
+@derive(Eq)
+pub struct KernelInventory {
+    pub app_name: str
+    pub targets: Vec<str>
+    pub triggers: Vec<InventoryTrigger>
+    pub wake_sources: Vec<str>
+    pub schedules_enabled: bool
+    pub signal_partitions: Vec<PartitionId>
+    pub warnings: Vec<InventoryWarning>
+}
+
+// ── Subagents & Vision Wakes ─────────────────────────────────
+
+/// Status of a kernel-tracked background subagent.
+@derive(Copy, Eq, Hash)
+pub enum KernelSubagentStatus {
+    Starting
+    Running
+    WaitingDecision
+    Completed
+    Failed
+    Cancelled
+}
+
+/// Handle to a background subagent managed as a kernel process.
+@derive(Eq)
+pub struct SubagentHandle {
+    pub id: str
+    pub pid: str
+    pub name: str
+    pub parent_pid: Option<str>
+    pub status: KernelSubagentStatus
+}
+
+/// Registry tracking active and completed subagents.
+@derive(Eq)
+pub struct SubagentRegistry {
+    priv handles: Map<str, SubagentHandle>
+}
+
+/// Creates an empty `SubagentRegistry`.
+pub fn SubagentRegistry.new() -> SubagentRegistry { SubagentRegistry { handles: Map.new() } }
+
+/// Registers a background subagent.
+pub fn SubagentRegistry.register(mut reg: SubagentRegistry, move handle: SubagentHandle) {
+    let k = handle.id.clone()
+    reg.handles.insert(k, handle)
+}
+
+/// Updates a subagent's lifecycle status.
+pub fn SubagentRegistry.update_status(mut reg: SubagentRegistry, id: view str, status: KernelSubagentStatus) -> SubagentHandle fails { KernelError } {
+    let key = id.to_owned()
+    let h = reg.handles.get_cloned(key.clone()) ?? fail .NotFound { pid: "subagent:${id}" }
+    h.status = status
+    reg.handles.insert(key, h.clone())
+    h
+}
+
+/// Lists all subagents spawned by `parent_pid`.
+pub fn SubagentRegistry.children_of(reg: SubagentRegistry, parent_pid: view str) -> Vec<SubagentHandle> {
+    let out: Vec<SubagentHandle> = []
+    for k in reg.handles.keys_view() {
+        if reg.handles.get_cloned(k.clone()) is .Some(h) {
+            if h.parent_pid is .Some(pp) {
+                if pp == parent_pid { out.push(h) }
+            }
+        }
+    }
+    out
+}
+
+/// Visual bounding box region inside a `VisualFrame` (normalized 0..1000).
+@derive(Copy, Eq)
+pub struct VisualRegion {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Reference to a visual frame attached to a `VisualWake`.
+@derive(Eq)
+pub struct VisualFrame {
+    pub frame_id: str
+    pub timestamp_ms: i64
+    pub digest_sha256: str
+    pub regions: Vec<VisualRegion>
+}
+
+/// Visual watch condition event bridged from `badk_vision` into the kernel wake router.
+@derive(Eq)
+pub struct VisualWake {
+    pub source: str
+    pub session_id: str
+    pub track_id: str
+    pub condition: str
+    pub event_id: str
+    pub partition: PartitionId
+    pub summary: str
+    pub frame: Option<VisualFrame>
+    pub occurred_at_ms: i64
+}
+
+/// Converts a `VisualWake` into a structured `WakeEvent` with deterministic vision key.
+pub fn vision_wake_to_event(vw: VisualWake) -> WakeEvent {
+    let key = wake_key_vision(VisionKeyParts {
+        source: vw.source.clone()
+        session: vw.session_id.clone()
+        track: vw.track_id.clone()
+        condition: vw.condition.clone()
+        event_id: vw.event_id.clone()
+    })
+    let frame_tag = match vw.frame {
+        .Some(f) => " frame=${f.frame_id} digest=${f.digest_sha256}"
+        .None => ""
+    }
+    WakeEvent {
+        source: vw.source.clone()
+        key
+        condition_tag: "queue:${vw.source}"
+        partition: vw.partition.clone()
+        payload: "${VISION_PAYLOAD_KIND}: ${vw.condition} track=${vw.track_id} ${vw.summary}${frame_tag}"
+        occurred_at_ms: vw.occurred_at_ms
+        not_before_ms: .None
+        authenticated: false
+    }
+}
+
+// ── KernelEngine (Lifecycle, Freeze/Unfreeze K-I21, Steering, Lease Fencing) ──
+
+/// Outcome of `KernelEngine.steer` for a running session turn.
+@derive(Eq)
+pub enum SteeringOutcome {
+    Accepted { pid: str }
+    ReturnedForNextTurn { reason: str }
+}
+
+/// Target of an operator `run-now` command.
+@derive(Eq)
+pub enum RunNowTarget {
+    Process { pid: str }
+    Trigger { name: str }
+}
+
+/// Core stateful kernel runtime coordinating lifecycle, freeze/unfreeze (K-I21), epochs, leases, steering, and inventory.
+@derive(Eq)
+pub struct KernelEngine {
+    pub config: KernelConfig
+    pub state: KernelState
+    pub frozen: bool
+    pub freeze_reason: Option<str>
+    pub epoch: u64
+    pub targets: Set<str>
+    pub wake_sources: Vec<str>
+    pub signal_partitions: Set<str>
+    pub schedules_enabled: bool
+    pub tick_state: SchedulerTickState
+    priv freeze_parked_pids: Set<str>
+    priv active_sessions: Map<str, str>
+    priv steered_messages: Map<str, Vec<str>>
+    priv lease_epochs: Map<str, u64>
+    priv custom_warnings: Vec<InventoryWarning>
+}
+
+/// Creates a `KernelEngine` in `Created` state.
+pub fn KernelEngine.new(move config: KernelConfig) -> KernelEngine {
+    KernelEngine {
+        config
+        state: .Created
+        frozen: false
+        freeze_reason: .None
+        epoch: 0
+        targets: Set.new()
+        wake_sources: []
+        signal_partitions: Set.new()
+        schedules_enabled: false
+        tick_state: SchedulerTickState.default()
+        freeze_parked_pids: Set.new()
+        active_sessions: Map.new()
+        steered_messages: Map.new()
+        lease_epochs: Map.new()
+        custom_warnings: []
+    }
+}
+
+/// Registers an agent or workflow target served by this kernel.
+pub fn KernelEngine.register_target(mut eng: KernelEngine, target: view str) {
+    let _ = eng.targets.insert(target.to_owned())
+}
+
+/// Registers a named wake source.
+pub fn KernelEngine.register_wake_source(mut eng: KernelEngine, source: view str) {
+    eng.wake_sources.push(source.to_owned())
+}
+
+/// Registers a partition that receives typed signals.
+pub fn KernelEngine.register_signal_partition(mut eng: KernelEngine, partition: view str) {
+    let _ = eng.signal_partitions.insert(partition.to_owned())
+}
+
+/// Adds a host or kit inventory warning.
+pub fn KernelEngine.add_warning(mut eng: KernelEngine, move warning: InventoryWarning) {
+    eng.custom_warnings.push(warning)
+}
+
+/// Starts the kernel (`Created` or `Paused` -> `Running`), incrementing the supervisor epoch.
+pub fn KernelEngine.start(mut eng: KernelEngine) -> () fails { KernelError } {
+    if eng.state != .Created && eng.state != .Paused {
+        fail .Lifecycle { state: eng.state.as_str_view().to_owned(), action: "start" }
+    }
+    eng.state = .Running
+    eng.epoch += 1
+}
+
+/// Pauses claiming new work (`Running` -> `Paused`).
+pub fn KernelEngine.pause(mut eng: KernelEngine) -> () fails { KernelError } {
+    if eng.state != .Running {
+        fail .Lifecycle { state: eng.state.as_str_view().to_owned(), action: "pause" }
+    }
+    eng.state = .Paused
+}
+
+/// Resumes claiming work (`Paused` -> `Running`).
+pub fn KernelEngine.resume_kernel(mut eng: KernelEngine) -> () fails { KernelError } {
+    if eng.state != .Paused {
+        fail .Lifecycle { state: eng.state.as_str_view().to_owned(), action: "resume" }
+    }
+    eng.state = .Running
+}
+
+/// Drains running processes by suspending all `Running` processes in `table` (`Running`/`Paused` -> `Draining`).
+pub fn KernelEngine.drain(mut eng: KernelEngine, mut table: ProcessTable, now_ms: i64) -> Vec<str> fails { KernelError } {
+    if eng.state != .Running && eng.state != .Paused {
+        fail .Lifecycle { state: eng.state.as_str_view().to_owned(), action: "drain" }
+    }
+    eng.state = .Draining
+    let suspended: Vec<str> = []
+    for proc in table.ps(.None) {
+        if proc.state == .Running {
+            let ok = try { let _ = table.suspend(proc.meta.pid, now_ms)?; true } catch { badk_core.AdkError { .. } => false }
+            if ok {
+                suspended.push(proc.meta.pid.clone())
+            }
+        }
+    }
+    suspended
+}
+
+/// Stops the kernel cleanly (`Stopped`).
+pub fn KernelEngine.stop(mut eng: KernelEngine) {
+    eng.state = .Stopped
+}
+
+/// Freezes execution and parks every `Running` process in `table`, remembering freeze-parked PIDs for K-I21 unfreeze.
+pub fn KernelEngine.freeze(mut eng: KernelEngine, mut table: ProcessTable, reason: view str, now_ms: i64) -> Vec<str> {
+    eng.frozen = true
+    eng.freeze_reason = .Some(reason.to_owned())
+    eng.tick_state.frozen = true
+    eng.epoch += 1
+    let parked: Vec<str> = []
+    for proc in table.ps(.None) {
+        if proc.state == .Running {
+            let ok = try { let _ = table.suspend(proc.meta.pid, now_ms)?; true } catch { badk_core.AdkError { .. } => false }
+            if ok {
+                let _ = eng.freeze_parked_pids.insert(proc.meta.pid.clone())
+                parked.push(proc.meta.pid.clone())
+            }
+        }
+    }
+    parked
+}
+
+/// Lifts the freeze and wakes ONLY the processes parked by `freeze` (K-I21); user-suspended processes remain `Waiting`.
+pub fn KernelEngine.unfreeze(mut eng: KernelEngine, mut table: ProcessTable, now_ms: i64) -> Vec<str> {
+    eng.frozen = false
+    eng.freeze_reason = .None
+    eng.tick_state.frozen = false
+    eng.epoch += 1
+    let woken: Vec<str> = []
+    let pids: Vec<str> = []
+    for pid in eng.freeze_parked_pids.items_view() {
+        pids.push(pid.clone())
+    }
+    eng.freeze_parked_pids = Set.new()
+    for pid in pids {
+        let ok = try { let _ = table.resume(pid, now_ms)?; true } catch { badk_core.AdkError { .. } => false }
+        if ok {
+            woken.push(pid.clone())
+        }
+    }
+    woken
+}
+
+/// Records a fenced lease epoch for `pid`; returns the monotonically increasing epoch token.
+pub fn KernelEngine.acquire_lease_epoch(mut eng: KernelEngine, pid: view str) -> u64 {
+    let key = pid.to_owned()
+    let next = (eng.lease_epochs.get_cloned(key.clone()) ?? 0) + 1
+    eng.lease_epochs.insert(key, next)
+    next
+}
+
+/// Verifies a worker's lease fencing token matches the authoritative epoch for `pid`.
+pub fn KernelEngine.verify_lease_epoch(eng: KernelEngine, pid: view str, token: u64) -> bool {
+    match eng.lease_epochs.get_cloned(pid.to_owned()) {
+        .Some(cur) => cur == token
+        .None => false
+    }
+}
+
+/// Binds a running turn PID to `session_id` so live steering can deliver messages.
+pub fn KernelEngine.bind_session_turn(mut eng: KernelEngine, session_id: view str, pid: Option<str>) {
+    let key = session_id.to_owned()
+    match pid {
+        .Some(p) => eng.active_sessions.insert(key, p.clone())
+        .None => { let _ = eng.active_sessions.remove(key) }
+    }
+}
+
+/// Steers a message into the currently running turn of `session_id`, or returns it for next turn if idle.
+pub fn KernelEngine.steer(mut eng: KernelEngine, session_id: view str, message: view str) -> SteeringOutcome fails { KernelError } {
+    if eng.frozen {
+        fail .Frozen { reason: eng.freeze_reason.clone() ?? "frozen" }
+    }
+    let key = session_id.to_owned()
+    match eng.active_sessions.get_cloned(key.clone()) {
+        .Some(pid) => {
+            let msgs = eng.steered_messages.get_cloned(pid.clone()) ?? []
+            msgs.push(message.to_owned())
+            eng.steered_messages.insert(pid.clone(), msgs)
+            .Accepted { pid }
+        }
+        .None => .ReturnedForNextTurn { reason: "no active turn running for session `${session_id}` on this replica" }
+    }
+}
+
+/// Drains any messages steered into `pid`.
+pub fn KernelEngine.take_steered(mut eng: KernelEngine, pid: view str) -> Vec<str> {
+    eng.steered_messages.remove(pid.to_owned()) ?? []
+}
+
+/// Issues a `run-now` wake event for a cron sleeper or standing trigger (refused while frozen).
+pub fn KernelEngine.run_now(eng: KernelEngine, target: RunNowTarget, request_id: view str, partition: view str, now_ms: i64) -> WakeEvent fails { KernelError } {
+    if eng.frozen {
+        fail .Frozen { reason: eng.freeze_reason.clone() ?? "frozen" }
+    }
+    let (key_target, cond_tag) = match target {
+        .Process { pid } => (pid.clone(), "manual")
+        .Trigger { name } => ("trigger:${name}", "cron:${name}")
+    }
+    WakeEvent {
+        source: RUN_NOW_SOURCE
+        key: wake_key_run_now(key_target, request_id)
+        condition_tag: cond_tag
+        partition: PartitionId.new(partition)
+        payload: "run-now:${key_target}"
+        occurred_at_ms: now_ms
+        not_before_ms: .None
+        authenticated: true
+    }
+}
+
+/// Computes `KernelHealth` from the engine and `table`.
+pub fn KernelEngine.health(eng: KernelEngine, table: ProcessTable) -> KernelHealth {
+    let active: u64 = 0
+    let waiting: u64 = 0
+    for p in table.ps(.None) {
+        if p.state == .Running { active += 1 }
+        if p.state == .Waiting { waiting += 1 }
+    }
+    let workers: Vec<WorkerHealth> = []
+    for q in eng.config.queues {
+        workers.push(WorkerHealth {
+            queue: q.as_str_view().to_owned()
+            running: eng.state == .Running && !eng.frozen
+            claimed_total: eng.tick_state.epoch
+            last_poll_ms: eng.tick_state.last_tick_ms
+        })
+    }
+    KernelHealth {
+        state: eng.state
+        frozen: eng.frozen
+        freeze_reason: eng.freeze_reason.clone()
+        epoch: eng.epoch
+        active_processes: active
+        waiting_processes: waiting
+        workers
+    }
+}
+
+/// Computes `KernelInventory` including unserved-trigger, unfiled-signal, and idle warnings.
+pub fn KernelEngine.inventory(eng: KernelEngine, router: WakeRouter) -> KernelInventory {
+    let targets: Vec<str> = []
+    for t in eng.targets.items_view() {
+        targets.push(t.clone())
+    }
+    targets.sort()
+    let warnings: Vec<InventoryWarning> = eng.custom_warnings.clone()
+    let inv_triggers: Vec<InventoryTrigger> = []
+    for rule in router.triggers_list() {
+        let served = eng.targets.contains(rule.target.clone())
+        if !served {
+            warnings.push(InventoryWarning {
+                code: WARN_TRIGGER_UNSERVED
+                subject: .Some(rule.name.clone())
+                message: "trigger `${rule.name}` targets `${rule.target}` which no registered agent serves"
+            })
+        }
+        if rule.wake is .Signal { kind: _, partition } {
+            let p_name = match partition { .Some(p) => p.value, .None => rule.partition.value.clone() }
+            if !eng.signal_partitions.contains(p_name.clone()) {
+                warnings.push(InventoryWarning {
+                    code: WARN_SIGNAL_UNFILED
+                    subject: .Some(rule.name.clone())
+                    message: "trigger `${rule.name}` wakes on signal in `${p_name}`, where no signal sink is configured"
+                })
+            }
+        }
+        inv_triggers.push(InventoryTrigger {
+            name: rule.name.clone()
+            target: rule.target.clone()
+            queue: rule.queue.as_str_view().to_owned()
+            partition: rule.partition.clone()
+            overlap: rule.overlap
+            served
+        })
+    }
+    if targets.is_empty() && inv_triggers.is_empty() && !eng.schedules_enabled {
+        warnings.push(InventoryWarning {
+            code: WARN_KERNEL_IDLE
+            subject: .None
+            message: "kernel has no registered targets, triggers, or schedules"
+        })
+    }
+    let sig_parts: Vec<PartitionId> = []
+    for sp in eng.signal_partitions.items_view() {
+        sig_parts.push(PartitionId.new(sp))
+    }
+    KernelInventory {
+        app_name: eng.config.app_name.clone()
+        targets
+        triggers: inv_triggers
+        wake_sources: eng.wake_sources.clone()
+        schedules_enabled: eng.schedules_enabled
+        signal_partitions: sig_parts
+        warnings
+    }
+}

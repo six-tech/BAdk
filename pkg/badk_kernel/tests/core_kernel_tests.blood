@@ -1,0 +1,359 @@
+/// Comprehensive tests for core kernel error, scheduler (@budget 0-alloc), partitions, wake routing, agenda/consolidation, runtime, bus, agents, drivers, and managed pool.
+namespace badk_kernel
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_tick_budget(mut state: SchedulerTickState, now_ms: i64) -> u8 {
+    scheduler_hot_tick(mut state, now_ms)
+}
+
+test "error taxonomy covers all 27 codes and converts to AdkError cleanly" {
+    let codes = kernel_error_codes()
+    assert codes.len() == 27
+    let frozen = KernelError.Frozen { reason: "incident 12" }
+    assert frozen.code() == KERNEL_FROZEN_CODE
+    assert frozen.category() == .Unavailable
+    assert frozen.to_str().contains("adk-rust unfreeze")
+    let adk = frozen.to_adk_error()
+    assert adk.code == KERNEL_FROZEN_CODE && adk.category == .Unavailable
+
+    let nf = KernelError.NotFound { pid: "run-7" }
+    assert nf.to_str().contains("adk-rust ps")
+    assert nf.category() == .NotFound
+
+    let tag_a = kernel_path_tag("/Srv/Kernel", true)
+    let tag_b = kernel_path_tag("/srv/kernel", true)
+    assert tag_a.len() == 16 && tag_a == tag_b
+    assert kernel_path_tag("/Srv/Kernel", false) != tag_b
+}
+
+test "queue classes, quiet hours midnight wrap, quotas, and cost-aware preemption" {
+    assert KernelQueueClass.Interactive.poll_interval_ms() == 500
+    assert KernelQueueClass.Background.poll_interval_ms() == 2000
+    assert KernelQueueClass.Maintenance.poll_interval_ms() == 5000
+    let custom = KernelQueueClass.from_name("payments")?
+    assert custom.as_str_view() == "payments"
+
+    let qh = QuietHours.parse("22:00-07:00")?
+    assert qh.to_range_str() == "22:00-07:00"
+    // 23:30 UTC (day 0 + 23.5h)
+    let night_ms: i64 = (23 * 3600 + 30 * 60) * 1000
+    let noon_ms: i64 = 12 * 3600 * 1000
+    let next_7am_ms: i64 = (24 + 7) * 3600 * 1000
+    assert qh.contains_ms(night_ms)
+    assert qh.release_at_ms(night_ms) == next_7am_ms
+    assert !qh.contains_ms(noon_ms)
+    assert qh.release_at_ms(noon_ms) == noon_ms
+
+    let q1 = Quotas.unlimited().with_max_running(4u32).with_daily_spend(10000)
+    let q2 = Quotas.unlimited().with_max_running(2u32).with_max_queued(5u32)
+    let eff = Quotas.intersect(q1, q2)
+    assert eff.max_running == .Some(2u32) && eff.max_queued == .Some(5u32) && eff.daily_spend_micro_usd == .Some(10000)
+
+    let load = PartitionLoad { running_count: 2u32, queued_count: 1u32, spend_today_micro_usd: 4000, youngest_background_pid: .Some("bg-9") }
+    // Background deferred during quiet hours
+    assert evaluate_admission(.Background, false, 100, load, eff, .Some(qh), night_ms) is .Defer { .. }
+    // Interactive bypasses quiet hours and preempts youngest background when at max_running
+    assert evaluate_admission(.Interactive, false, 100, load, eff, .Some(qh), night_ms) == .Preempt { victim_pid: "bg-9" }
+    // Spend cap rejects when exceeded
+    assert evaluate_admission(.Interactive, false, 7000, load, eff, .None, noon_ms) is .Reject { .. }
+}
+
+test "hot scheduler tick executes with zero heap allocations" {
+    let st = SchedulerTickState.default()
+    let m0 = run_hot_tick_budget(mut st, 400)
+    assert m0 == 0u8 && st.epoch == 1
+    let m1 = run_hot_tick_budget(mut st, 500)
+    assert m1 == 1u8 && st.slot0.fired_count == 1
+    let m2 = run_hot_tick_budget(mut st, 60000)
+    assert m2 == 15u8 && st.slot3.fired_count == 1
+    st.frozen = true
+    assert run_hot_tick_budget(mut st, 120000) == 0u8
+}
+
+test "partitions enforce K-I15 coordinator-only crossings, run-grant read reuse, and memory scope confinement" {
+    let reg = PartitionRegistry.new()
+    let home = Partition.new("home", "home")
+    home.cross_partition = .CoordinatorWithApproval
+    let work = Partition.new("work", "work")
+    work.cross_partition = .CoordinatorWithApproval
+    let isolated = Partition.new("vault", "vault")
+    reg.upsert(move home)?
+    reg.upsert(move work)?
+    reg.upsert(move isolated)?
+    reg.set_coordinator("home")?
+
+    // Memory confinement checks
+    let p_work = reg.get("work") ?? fail KernelError.NotFound { pid: "work" }
+    p_work.check_memory_scope("work", false)?
+    let cross_mem_err = try { p_work.check_memory_scope("home", false)?; false } catch { e => e.code() == KERNEL_MEMORY_CROSSING_CODE }
+    assert cross_mem_err
+    let del_mem_err = try { p_work.check_memory_scope("work", true)?; false } catch { e => e.code() == KERNEL_MEMORY_DELETE_CODE }
+    assert del_mem_err
+
+    // Non-coordinator denied
+    let bad_c = Crossing.new("work", "home", .Driver, "calendar", .Read)
+    assert reg.evaluate_crossing("run-1", bad_c, "req-fp", false, "agent", 100) == .Denied
+
+    // Isolated partition denied even from coordinator
+    let iso_c = Crossing.new("home", "vault", .Memory, "memory", .Read)
+    assert reg.evaluate_crossing("run-1", iso_c, "req-fp", false, "coord", 101) == .Denied
+
+    // Coordinator crossing into work -> Held -> Approved -> identical Read gets RunGrant in same run
+    let cal_read = Crossing.new("home", "work", .Driver, "calendar", .Read)
+    assert cal_read.fingerprint("fp1").contains("work")
+    assert cal_read.answers().len() == 3
+    assert reg.evaluate_crossing("run-1", cal_read, "fp-search", false, "coord", 102) == .Held
+    reg.approve_crossing("run-1", cal_read, "fp-search", false, "alice", 103)
+    assert reg.evaluate_crossing("run-1", cal_read, "fp-search", false, "coord", 104) == .RunGrant
+    // Financial / PublishPublic stays one-shot (Held even after approval)
+    assert reg.evaluate_crossing("run-1", cal_read, "fp-pay", true, "coord", 105) == .Held
+    // New run does not inherit prior run grant
+    assert reg.evaluate_crossing("run-2", cal_read, "fp-search", false, "coord", 106) == .Held
+
+    // Recurring crossings threshold check
+    let recurring = reg.recurring_crossings("home", 100, 3)
+    assert recurring.len() == 1 && recurring[0].count >= 3 && recurring[0].remedy().contains("calendar")
+}
+
+test "wake router deduplicates, wakes sleepers, expires, handles overlap, watermarks, jitter, and dead-letters" {
+    let router = WakeRouter.new(4)
+    let spec = WakeSpec.any_of([.Webhook { hook: "github" }, .Manual]).with_expiry(1000, .Cancel)
+    router.park_sleeper("p-wait", PartitionId.new("work"), move spec)
+    router.add_trigger(WakeTriggerRule {
+        name: "nightly"
+        wake: .Cron { expr: "0 3 * * *", missed: .CatchUpOne }
+        target: "digest-agent"
+        queue: .Background
+        partition: PartitionId.new("work")
+        overlap: .Coalesce
+        prompt: "run nightly"
+    })
+
+    // Dead-letter empty key
+    let dl = router.route(WakeEvent {
+        source: "hook", key: "", condition_tag: "webhook:github", partition: PartitionId.new("work"),
+        payload: "x", occurred_at_ms: 100, not_before_ms: .None, authenticated: false
+    }, 100)
+    assert dl.len() == 1 && dl[0] is .DeadLettered { .. } && router.dead_letters_list().len() == 1
+
+    // Wakes sleeper once; duplicate key deduplicated
+    let ev = WakeEvent {
+        source: "github", key: wake_key_webhook("github", "evt-1"), condition_tag: "webhook:github",
+        partition: PartitionId.new("work"), payload: "pr opened", occurred_at_ms: 200, not_before_ms: .None, authenticated: true
+    }
+    assert router.route(ev, 200) == [.Woke { pid: "p-wait" }]
+    assert router.route(ev, 201) == [.Deduplicated { key: "hook:github:evt-1" }]
+
+    // Trigger spawn then coalesce when active
+    let cron_ev1 = WakeEvent {
+        source: "cron:0 3 * * *", key: wake_key_cron("nightly", 300), condition_tag: "cron:0 3 * * *",
+        partition: PartitionId.new("work"), payload: "", occurred_at_ms: 300, not_before_ms: .None, authenticated: false
+    }
+    let r1 = router.route(cron_ev1, 300)
+    assert r1.len() == 1 && r1[0] is .Spawned { .. }
+    router.set_active_trigger_pid("nightly", .Some("pid-55"))
+    let cron_ev2 = WakeEvent {
+        source: "cron:0 3 * * *", key: wake_key_cron("nightly", 400), condition_tag: "cron:0 3 * * *",
+        partition: PartitionId.new("work"), payload: "", occurred_at_ms: 400, not_before_ms: .None, authenticated: false
+    }
+    assert router.route(cron_ev2, 400) == [.Coalesced { trigger: "nightly", active_pid: "pid-55" }]
+
+    // Watermark monotonicity & CronJitter bound
+    assert router.advance_watermark("nightly", 300, 305)
+    assert !router.advance_watermark("nightly", 300, 310)
+    let j = CronJitter { percent: 25u8, max_delay_ms: 540000, salt: "app-a" }
+    let off = j.offset_ms("nightly", 60000)
+    assert off < 30000 && off == j.offset_ms("nightly", 60000)
+
+    // Sleeper expiry
+    router.park_sleeper("p-exp", PartitionId.new("work"), WakeSpec.any_of([.Manual]).with_expiry(500, .Run))
+    assert router.poll_expiries(499).is_empty()
+    assert router.poll_expiries(500) == [.Expired { pid: "p-exp", action: .Run }]
+}
+
+test "agenda K-I10/K-I23 governance and consolidation tick admission gates" {
+    let agenda = AgendaEngine.new()
+    let pol = ProactivityPolicy.default()
+    pol.approval = .AutoAboveConfidence { min_confidence_bps: 8000u32 }
+
+    // Agent proposal auto-approves in Auto mode when confidence >= 0.80
+    let p1 = agenda.propose("work", .Auto, pol, "alice", "Run tests", "deps bumped", .Agent { pid: "r1", confidence_bps: 9000u32 }, .Some(100), .None, .None, 1000)
+    assert p1 is .AutoApproved { .. }
+
+    // Consolidation origin ALWAYS requires a person even in Auto mode (K-I23)
+    let p2 = agenda.propose("work", .Auto, pol, "kernel", "Consolidate", "3 sessions", .Consolidation, .None, .None, .None, 1001)
+    let cons_id = match p2 { .Proposed { item } => item.id, _ => "" }
+    assert !cons_id.is_empty()
+    let bot_refused = try { let _ = agenda.approve(cons_id, false)?; false } catch { e => e.code() == KERNEL_UNAUTHORIZED_CODE }
+    assert bot_refused
+    let approved = agenda.approve(cons_id, true)?
+    assert approved.state == .Approved
+    let sched = agenda.schedule(cons_id, "pid-cons-1")?
+    assert sched.state == .Scheduled && sched.scheduled_pid == .Some("pid-cons-1")
+
+    // Observation question is answered, never scheduled
+    let p3 = agenda.propose("work", .Auto, pol, "kernel", "Routine changed?", "2 dims", .Observation { id: "obs-1" }, .None, .None, .None, 1002)
+    let obs_id = match p3 { .Proposed { item } => item.id, _ => "" }
+    let ans = agenda.answer_question(obs_id, .Confirm)?
+    assert ans.state == .Done && ans.answer == .Some(.Confirm)
+
+    // ConsolidationTick admission gates & loss guard
+    let ct = ConsolidationTick.default()
+    let qh = QuietHours.parse("22:00-07:00")?
+    let noon: i64 = 12 * 3600 * 1000
+    let ok_in = ConsolidationTickInputs {
+        new_sessions: 3, new_facts: 5, last_tick_ms: .Some(noon - 7 * 3600 * 1000),
+        last_activity_ms: noon - 45 * 60 * 1000, now_ms: noon,
+        daily_proactive_budget_micro_usd: 100000, tick_spend_today_micro_usd: 0, estimated_tick_cost_micro_usd: 5000
+    }
+    assert admit_consolidation_tick(ct, ok_in, .Some(qh)) == .Admit
+    let active_in = ok_in.clone()
+    active_in.last_activity_ms = noon - 5 * 60 * 1000
+    assert admit_consolidation_tick(ct, active_in, .Some(qh)) == .Skip { reason: "partition_not_idle" }
+    assert consolidation_check_loss(ct, 100, 25) && !consolidation_check_loss(ct, 100, 26)
+}
+
+test "kernel lifecycle, K-I21 freeze/unfreeze selectivity, lease fencing, steering, inventory, bus, and webhooks" {
+    let eng = KernelEngine.new(KernelConfig.default())
+    let table = ProcessTable.new()
+    eng.start()?
+    let p1 = ProcessMeta { pid: "p1", parent_pid: .None, partition: PartitionId.new("default"), queue: .Interactive, kind: .Turn, nice: 0, lease_owner: .None, lease_expires_at_ms: 0 }
+    let p2 = ProcessMeta { pid: "p2", parent_pid: .None, partition: PartitionId.new("default"), queue: .Background, kind: .Goal, nice: 0, lease_owner: .None, lease_expires_at_ms: 0 }
+    let _ = table.spawn(move p1, 10)?
+    let _ = table.spawn(move p2, 11)?
+    let _ = table.claim_next("default", "w1", 5000, 12)
+    let _ = table.claim_next("default", "w1", 5000, 13)
+    // User suspends p2 manually BEFORE freeze
+    let _ = table.suspend("p2", 14)?
+    // Freeze parks ONLY running p1
+    let parked = eng.freeze(mut table, "incident", 20)
+    assert parked == ["p1"] && eng.frozen
+    // Unfreeze wakes ONLY p1, leaving user-suspended p2 Waiting (K-I21)
+    let woken = eng.unfreeze(mut table, 30)
+    assert woken == ["p1"] && !eng.frozen
+
+    // Lease fencing epoch
+    let tok1 = eng.acquire_lease_epoch("p1")
+    assert eng.verify_lease_epoch("p1", tok1)
+    let tok2 = eng.acquire_lease_epoch("p1")
+    assert !eng.verify_lease_epoch("p1", tok1) && eng.verify_lease_epoch("p1", tok2)
+
+    // Live steering & vision wake
+    eng.bind_session_turn("sess-1", .Some("p1"))
+    assert eng.steer("sess-1", "focus on tests")? == .Accepted { pid: "p1" }
+    assert eng.take_steered("p1") == ["focus on tests"]
+    let vw = VisualWake {
+        source: "cam-front", session_id: "s1", track_id: "t4", condition: "person_entered",
+        event_id: "e9", partition: PartitionId.new("home"), summary: "door", frame: .None, occurred_at_ms: 500
+    }
+    let wev = vision_wake_to_event(vw)
+    assert wev.key == "queue:cam-front:s1:t4:person_entered:e9"
+
+    // Inventory detects unserved triggers & idle state
+    let router = WakeRouter.new(8)
+    let inv_idle = eng.inventory(router)
+    assert inv_idle.warnings.len() == 1 && inv_idle.warnings[0].code == WARN_KERNEL_IDLE
+
+    // DeterministicEventBus + AuditSink + WebhookSignerService
+    let bus = DeterministicEventBus.new(2)
+    let _ = bus.publish(.None, .Health { state: .Running, frozen: false, active_processes: 1 }, 1)
+    let _ = bus.publish(.Some(PartitionId.new("work")), .RuleHit { pid: "p1", rule_id: "r1" }, 2)
+    let c3 = bus.publish(.Some(PartitionId.new("work")), .Governance { frozen: true, reason: .Some("drill") }, 3)
+    assert c3 == 3 && bus.dropped() == (1, 0)
+    let recs = bus.query(EventFilter.all())
+    assert recs.len() == 2 && format_sse_frame(recs[1]).contains("event: governance")
+
+    let audit = KernelAuditSink.new()
+    let _ = audit.record_bus_event(recs[0].clone())
+    let _ = audit.record_bus_event(recs[1].clone())
+    let (ok_chain, broken) = audit.verify_chain()
+    assert ok_chain && broken.is_none()
+
+    let wh_cfg = WebhookSinkConfig { url: "https://example.invalid/hook", secret: "whsec_test", filter: EventFilter.all(), max_retries: 3u32 }
+    provide { WebhookSignerService = WebhookSignerService.HmacSha256 } {
+        let del = build_webhook_delivery(wh_cfg, recs[1]) ?? fail KernelError.Config { reason: "expected delivery" }
+        assert WebhookSignerService.verify("whsec_test", del.webhook_id, del.timestamp_sec, del.body, del.signature)
+        assert !WebhookSignerService.verify("wrong", del.webhook_id, del.timestamp_sec, del.body, del.signature)
+    }
+}
+
+test "agent table S-I11/S-I12 gates, driver K-I14/K-I9 supervision, and managed tenant pool validation" {
+    let at = AgentTable.new()
+    let spec = AgentSpec {
+        display_name: "Finance Helper"
+        description: "Reconciles invoices"
+        instructions: "Be careful"
+        partition: PartitionId.new("work")
+        model: ModelChoice { provider: "anthropic", model: "claude-sonnet-5-5" }
+        workspace_access: .ReadOnly
+        drivers: ["ledger"]
+        color: .None
+        can_publish_public: false
+        can_move_money: true
+    }
+    let prev = at.preview(.None, spec)?
+    assert prev.id == "finance-helper" && prev.risk == .High && prev.requires_presence
+
+    // Refused for agent caller (S-I11) and person without presence (S-I12)
+    let no_pres = try {
+        let _ = at.create(.Person { subject: "alice", presence: .None }, prev.id, spec.clone(), prev.digest, 100)?
+        false
+    } catch { e => e.code() == KERNEL_AGENT_REFUSED_CODE }
+    assert no_pres
+    let created = at.create(.Person { subject: "alice", presence: .Terminal }, prev.id, spec.clone(), prev.digest, 100)?
+    assert created.version == 1
+    // CAS mismatch fails with out_of_date
+    let stale_cas = try {
+        let _ = at.update(.Person { subject: "alice", presence: .Terminal }, created.id, 99, spec.clone(), prev.digest, 101)?
+        false
+    } catch { e => e.code() == KERNEL_AGENT_OUT_OF_DATE_CODE }
+    assert stale_cas
+    assert AgentSupervisionPolicy.default().next_delay_ms(1u32) == .Some(500)
+    assert AgentSupervisionPolicy.default().next_delay_ms(6u32).is_none()
+
+    // DriverManifest secret:// check, workspace restriction, K-I14 drift, K-I9 one-shot
+    let dm = DriverManifest.new("email", "mcp-email", [PartitionId.new("work"), PartitionId.new("home")])
+    dm.env.insert("EMAIL_TOKEN", "plain-leak")
+    let plain_rejected = try { dm.validate()?; false } catch { e => e.code() == KERNEL_CONFIG_CODE }
+    assert plain_rejected
+    dm.env.insert("EMAIL_TOKEN", "secret://email/token")
+    dm.tools.insert("send_wire", .Financial)
+    dm.tools.insert("list_inbox", .Read)
+
+    let ws_override = DriverManifest.new("email", "mcp-email", [PartitionId.new("work")])
+    ws_override.sandbox = .Unsandboxed
+    let narrowed = dm.restrict_with(ws_override)?
+    assert narrowed.sandbox == .Os && narrowed.partitions.len() == 1
+
+    let sup = DriverSupervisor.new(DriverSandboxOptions { fail_if_unavailable: true, sandbox_available: true })
+    let mp = DriverSupervisor.preview_mount(narrowed)?
+    let _ = sup.mount(move narrowed, mp.confirm_digest)?
+    let d1: Map<str, str> = Map.new()
+    d1.insert("send_wire", "sha256:aaa")
+    assert sup.verify_declarations("email", d1)? == .Running
+    assert sup.check_invocation("email", "work", "send_wire") is .RequireOneShotApproval { .. }
+    assert sup.check_invocation("email", "home", "list_inbox") is .Deny { .. }
+    // Drift triggers NeedsReapproval (K-I14)
+    let d2: Map<str, str> = Map.new()
+    d2.insert("send_wire", "sha256:bbb")
+    assert sup.verify_declarations("email", d2)? == .NeedsReapproval
+    assert sup.check_invocation("email", "work", "list_inbox") is .Deny { .. }
+    let _ = sup.reapprove("email", d2)?
+    assert sup.check_invocation("email", "work", "list_inbox") == .Allow { effect: .Read }
+
+    // ManagedKernelPool & KernelDef validation
+    let kdef = KernelDef.new()
+    kdef.partitions.push(PartitionDef {
+        id: PartitionId.new("work"), class_name: "work", default_mode: .Ask, drivers: [],
+        cross_partition: .Deny, quotas: Quotas.unlimited(), quiet_hours: .None
+    })
+    kdef.coordinator = .Some(PartitionId.new("work"))
+    kdef.wake_sets.push(WakeSetDef {
+        name: "morning", wakes: [.Cron { expr: "0 9 * * *", missed: .Skip }], prompt: "digest",
+        queue: .Background, partition: PartitionId.new("work"), user: DEFAULT_WAKE_USER, overlap: .Skip
+    })
+    let pool = ManagedKernelPool.new(4, 1000)
+    let t_ent = pool.provision("tenant-1", "assistant", kdef, 100)?
+    assert t_ent.engine.state == .Running && pool.len() == 1
+    assert pool.evict_idle(1200) == ["tenant-1"] && pool.len() == 0
+}

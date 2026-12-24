@@ -1,0 +1,398 @@
+/// Wake routing, deterministic idempotency keys, overlap policies, cron watermarks, jitter, and dead-lettering.
+namespace badk_kernel
+
+/// Target of a maintenance wake-routing run.
+pub const KERNEL_WAKE_TARGET: str = "kernel.wake"
+/// Source identifier of `run-now` wake events.
+pub const RUN_NOW_SOURCE: str = "run-now"
+/// Maximum bytes kept from a wake payload in a turn's wake notice.
+pub const WAKE_PAYLOAD_LIMIT: u64 = 4096
+/// Label recording coalesced wake events on a process.
+pub const COALESCED_LABEL: str = "kernel.wake.coalesced"
+/// Label recording skipped wake events on a process.
+pub const SKIPPED_LABEL: str = "kernel.wake.skipped"
+
+/// Missed-fire policy for cron wakes after kernel downtime.
+@derive(Copy, Eq, Hash)
+pub enum WakeMissedPolicy {
+    Skip
+    CatchUpOne
+    CatchUpAll
+}
+
+/// What happens when a `WakeSpec` expires before any wake fires (spec 3.2 §7.4).
+@derive(Copy, Eq, Hash)
+pub enum ExpiryAction {
+    Cancel
+    Run
+}
+
+/// Overlap behavior when a standing trigger fires while its previous process is unfinished.
+@derive(Copy, Eq, Hash)
+pub enum WakeOverlap {
+    Coalesce
+    Skip
+    Queue
+    Parallel
+}
+
+/// Rich wake condition matching upstream `adk_kernel::Wake` (spec 3.2 §7.4).
+@derive(Eq)
+pub enum WakeCondition {
+    At { fire_at_ms: i64 }
+    Cron { expr: str, missed: WakeMissedPolicy }
+    FileChange { root: str, glob: str, debounce_ms: u64 }
+    Webhook { hook: str }
+    Queue { source: str }
+    Approval { fingerprint: str }
+    RunFinished { pid: str }
+    BudgetReplenished { partition: PartitionId }
+    Manual
+    Signal { kind: str, partition: Option<PartitionId> }
+}
+
+/// Multi-condition wake specification with optional expiry policy.
+@derive(Eq)
+pub struct WakeSpec {
+    pub any_of: Vec<WakeCondition>
+    pub expires_at_ms: Option<i64>
+    pub on_expiry: ExpiryAction
+}
+
+/// Creates a `WakeSpec` that never expires.
+pub fn WakeSpec.any_of(move conditions: Vec<WakeCondition>) -> WakeSpec {
+    WakeSpec { any_of: conditions, expires_at_ms: .None, on_expiry: .Cancel }
+}
+
+/// Attaches an expiry timestamp and action.
+pub fn WakeSpec.with_expiry(move spec: WakeSpec, expires_at_ms: i64, on_expiry: ExpiryAction) -> WakeSpec {
+    WakeSpec { any_of: spec.any_of, expires_at_ms: .Some(expires_at_ms), on_expiry }
+}
+
+// ── Deterministic Wake Idempotency Keys (§13 Q7) ──────────────
+
+/// Key for a cron firing: `cron:<source>:<scheduled_ms>`.
+pub fn wake_key_cron(source: view str, scheduled_ms: i64) -> str { "cron:${source}:${scheduled_ms}" }
+/// Key for a file-change wake: `file:<root>:<path>:<mtime_ms>`.
+pub fn wake_key_file(root: view str, path: view str, mtime_ms: i64) -> str { "file:${root}:${path}:${mtime_ms}" }
+/// Key for a webhook delivery: `hook:<name>:<webhook_id>`.
+pub fn wake_key_webhook(name: view str, webhook_id: view str) -> str { "hook:${name}:${webhook_id}" }
+/// Key for a queue message: `queue:<source>:<message_id>`.
+pub fn wake_key_queue(source: view str, message_id: view str) -> str { "queue:${source}:${message_id}" }
+/// Structured parts for `wake_key_vision` preventing positional argument swaps.
+@derive(Eq)
+pub struct VisionKeyParts {
+    pub source: str
+    pub session: str
+    pub track: str
+    pub condition: str
+    pub event_id: str
+}
+
+/// Key for a visual watch wake: `queue:<source>:<session>:<track>:<condition>:<event>`.
+pub fn wake_key_vision(parts: VisionKeyParts) -> str {
+    "queue:${parts.source}:${parts.session}:${parts.track}:${parts.condition}:${parts.event_id}"
+}
+/// Key for a durable schedule firing: `schedule:<id>:<time_ms>`.
+pub fn wake_key_schedule(id: view str, time_ms: i64) -> str { "schedule:${id}:${time_ms}" }
+/// Key for an approval decision: the approval request id.
+pub fn wake_key_approval(request_id: view str) -> str { request_id.to_owned() }
+/// Key for a run-finished wake: `run:<pid>:<final_state>`.
+pub fn wake_key_run_finished(pid: view str, final_state: view str) -> str { "run:${pid}:${final_state}" }
+/// Key for an operator `run-now`: `now:<target>:<request_id>`.
+pub fn wake_key_run_now(target: view str, request_id: view str) -> str { "now:${target}:${request_id}" }
+/// Per-trigger run key: `<event_key>#<trigger_name>`.
+pub fn wake_key_trigger(event_key: view str, trigger_name: view str) -> str { "${event_key}#${trigger_name}" }
+
+/// Inbound wake event routed by `WakeRouter`.
+@derive(Eq)
+pub struct WakeEvent {
+    pub source: str
+    pub key: str
+    pub condition_tag: str
+    pub partition: PartitionId
+    pub payload: str
+    pub occurred_at_ms: i64
+    pub not_before_ms: Option<i64>
+    pub authenticated: bool
+}
+
+/// Wake reason recorded on a woken or triggered process.
+@derive(Eq)
+pub struct WakeReason {
+    pub source: str
+    pub key: str
+    pub occurred_at_ms: i64
+    pub payload_excerpt: str
+    pub truncated: bool
+}
+
+/// Constructs a `WakeReason` from `ev`, safely clamping payload to `WAKE_PAYLOAD_LIMIT`.
+pub fn WakeReason.from_event(ev: WakeEvent) -> WakeReason {
+    let raw = ev.payload.clone()
+    if raw.len() <= WAKE_PAYLOAD_LIMIT {
+        WakeReason { source: ev.source.clone(), key: ev.key.clone(), occurred_at_ms: ev.occurred_at_ms, payload_excerpt: raw, truncated: false }
+    } else {
+        let cut = raw.floor_char_boundary(WAKE_PAYLOAD_LIMIT)
+        WakeReason { source: ev.source.clone(), key: ev.key.clone(), occurred_at_ms: ev.occurred_at_ms, payload_excerpt: raw[0..cut].clone(), truncated: true }
+    }
+}
+
+/// Formats `reason` as untrusted data notice text for a woken turn.
+pub fn WakeReason.notice(r: WakeReason) -> str {
+    let suffix = if r.truncated { " [truncated]" } else { "" }
+    "[wake source=${r.source} key=${r.key} at=${r.occurred_at_ms}] ${r.payload_excerpt}${suffix}"
+}
+
+/// Outcome of routing a single `WakeEvent`.
+@derive(Eq)
+pub enum WakeOutcome {
+    Woke { pid: str }
+    Spawned { trigger: str, run_key: str, target: str }
+    Deduplicated { key: str }
+    Expired { pid: str, action: ExpiryAction }
+    Coalesced { trigger: str, active_pid: str }
+    Skipped { trigger: str, active_pid: str }
+    DeadLettered { reason: str }
+    Unmatched
+}
+
+/// Standing trigger definition registered on the kernel.
+@derive(Eq)
+pub struct WakeTriggerRule {
+    pub name: str
+    pub wake: WakeCondition
+    pub target: str
+    pub queue: KernelQueueClass
+    pub partition: PartitionId
+    pub overlap: WakeOverlap
+    pub prompt: str
+}
+
+/// Parked sleeper waiting on a `WakeSpec`.
+@derive(Eq)
+pub struct ParkedSleeper {
+    pub pid: str
+    pub partition: PartitionId
+    pub spec: WakeSpec
+}
+
+/// Cron watermark tracking the last processed tick per source (spec 3.2 §7.4, §7.13).
+@derive(Eq)
+pub struct SourceWatermark {
+    pub source: str
+    pub last_tick_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Deterministic salted jitter configuration (always strictly `< gap / 2`).
+@derive(Eq)
+pub struct CronJitter {
+    pub percent: u8
+    pub max_delay_ms: u64
+    pub salt: str
+}
+
+/// Computes deterministic jitter offset in milliseconds for `source_name` given `gap_ms`.
+pub fn CronJitter.offset_ms(j: CronJitter, source_name: view str, gap_ms: u64) -> u64 {
+    if gap_ms <= 2 || j.percent == 0u8 || j.max_delay_ms == 0 {
+        return 0
+    }
+    let half_gap = (gap_ms - 1) / 2
+    let pct_cap = (gap_ms * j.percent.to_u64()) / 100
+    let ceiling = if pct_cap < j.max_delay_ms { pct_cap } else { j.max_delay_ms }
+    let bound = if ceiling < half_gap { ceiling } else { half_gap }
+    if bound == 0 {
+        return 0
+    }
+    let material = "${j.salt}:${source_name}"
+    let raw = std.bytes.of_str(material)
+    let digest = std.crypto.sha256(raw.view_of())
+    let acc: u64 = (digest[0].to_u64() * 16777216) + (digest[1].to_u64() * 65536) + (digest[2].to_u64() * 256) + digest[3].to_u64()
+    acc % (bound + 1)
+}
+
+/// Dead-letter entry recorded when a wake cannot be delivered due to backpressure or rejection.
+@derive(Eq)
+pub struct WakeDeadLetter {
+    pub event: WakeEvent
+    pub reason: str
+    pub recorded_at_ms: i64
+}
+
+priv fn wake_condition_matches(cond: WakeCondition, ev: WakeEvent) -> bool {
+    match cond {
+        .At { fire_at_ms } => ev.condition_tag == "at" && ev.occurred_at_ms >= fire_at_ms
+        .Cron { expr, .. } => ev.condition_tag == "cron:${expr}" || ev.source == "cron:${expr}"
+        .FileChange { root, glob, .. } => ev.condition_tag == "file:${root}:${glob}" || ev.source == "file"
+        .Webhook { hook } => ev.condition_tag == "webhook:${hook}" || ev.source == hook
+        .Queue { source } => ev.condition_tag == "queue:${source}" || ev.source == source
+        .Approval { fingerprint } => ev.condition_tag == "approval:${fingerprint}"
+        .RunFinished { pid } => ev.condition_tag == "run_finished:${pid}"
+        .BudgetReplenished { partition } => ev.condition_tag == "budget" && ev.partition == partition
+        .Manual => ev.condition_tag == "manual"
+        .Signal { kind, partition } => {
+            if ev.condition_tag != "signal:${kind}" {
+                return false
+            }
+            match partition {
+                .Some(p) => p == ev.partition
+                .None => true
+            }
+        }
+    }
+}
+
+/// Deterministic wake router with idempotency dedup, sleeper expiry, trigger overlap, watermarks, and dead-letter queue.
+@derive(Eq)
+pub struct WakeRouter {
+    priv seen_keys: Set<str>
+    priv sleepers: Map<str, ParkedSleeper>
+    priv triggers: Vec<WakeTriggerRule>
+    priv active_trigger_pids: Map<str, str>
+    priv watermarks: Map<str, SourceWatermark>
+    priv dead_letters: Vec<WakeDeadLetter>
+    priv max_dead_letters: u64
+}
+
+/// Creates a `WakeRouter` with dead-letter capacity `max_dead_letters`.
+pub fn WakeRouter.new(max_dead_letters: u64) -> WakeRouter {
+    WakeRouter {
+        seen_keys: Set.new()
+        sleepers: Map.new()
+        triggers: []
+        active_trigger_pids: Map.new()
+        watermarks: Map.new()
+        dead_letters: []
+        max_dead_letters: if max_dead_letters == 0 { 16 } else { max_dead_letters }
+    }
+}
+
+/// Registers a parked sleeper process.
+pub fn WakeRouter.park_sleeper(mut router: WakeRouter, pid: view str, partition: PartitionId, move spec: WakeSpec) {
+    let key = pid.to_owned()
+    router.sleepers.insert(key.clone(), ParkedSleeper { pid: key, partition: partition.clone(), spec })
+}
+
+/// Adds a standing trigger rule.
+pub fn WakeRouter.add_trigger(mut router: WakeRouter, move rule: WakeTriggerRule) {
+    router.triggers.push(rule)
+}
+
+/// Marks a trigger as currently having an active process `pid` (for overlap evaluation).
+pub fn WakeRouter.set_active_trigger_pid(mut router: WakeRouter, trigger_name: view str, pid: Option<str>) {
+    let key = trigger_name.to_owned()
+    match pid {
+        .Some(p) => router.active_trigger_pids.insert(key, p.clone())
+        .None => { let _ = router.active_trigger_pids.remove(key) }
+    }
+}
+
+/// Records or advances a cron watermark for `source`.
+pub fn WakeRouter.advance_watermark(mut router: WakeRouter, source: view str, tick_ms: i64, now_ms: i64) -> bool {
+    let key = source.to_owned()
+    if router.watermarks.get_view(key.clone()) is .Some(existing) {
+        if tick_ms <= existing.last_tick_ms {
+            return false
+        }
+    }
+    router.watermarks.insert(key.clone(), SourceWatermark { source: key, last_tick_ms: tick_ms, updated_at_ms: now_ms })
+    true
+}
+
+/// Returns the watermark for `source` if recorded.
+pub fn WakeRouter.watermark(router: WakeRouter, source: view str) -> Option<SourceWatermark> {
+    router.watermarks.get_cloned(source.to_owned())
+}
+
+/// Evaluates expired sleepers at `now_ms`, removing them and returning `.Expired` outcomes.
+pub fn WakeRouter.poll_expiries(mut router: WakeRouter, now_ms: i64) -> Vec<WakeOutcome> {
+    let expired_pids: Vec<str> = []
+    let outcomes: Vec<WakeOutcome> = []
+    for k in router.sleepers.keys_view() {
+        if router.sleepers.get_view(k.clone()) is .Some(s) {
+            if s.spec.expires_at_ms is .Some(exp) {
+                if now_ms >= exp {
+                    expired_pids.push(k.clone())
+                    outcomes.push(.Expired { pid: k.clone(), action: s.spec.on_expiry })
+                }
+            }
+        }
+    }
+    for pid in expired_pids {
+        let _ = router.sleepers.remove(pid)
+    }
+    outcomes
+}
+
+/// Routes `ev`: deduplicates by `ev.key`, wakes matching sleepers first, else evaluates standing triggers.
+pub fn WakeRouter.route(mut router: WakeRouter, ev: WakeEvent, now_ms: i64) -> Vec<WakeOutcome> {
+    if ev.key.trim().is_empty() {
+        if router.dead_letters.len() >= router.max_dead_letters {
+            let _ = try { let _ = router.dead_letters.remove(0)?; true } catch { std.NotFound { .. } => false }
+        }
+        router.dead_letters.push(WakeDeadLetter { event: ev.clone(), reason: "empty idempotency key", recorded_at_ms: now_ms })
+        return [.DeadLettered { reason: "empty idempotency key" }]
+    }
+    if !router.seen_keys.insert(ev.key.clone()) {
+        return [.Deduplicated { key: ev.key.clone() }]
+    }
+    let matched_sleepers: Vec<str> = []
+    for k in router.sleepers.keys_view() {
+        if router.sleepers.get_view(k.clone()) is .Some(s) {
+            let hit = false
+            for cond in s.spec.any_of {
+                if wake_condition_matches(cond, ev) {
+                    hit = true
+                }
+            }
+            if hit {
+                matched_sleepers.push(k.clone())
+            }
+        }
+    }
+    if !matched_sleepers.is_empty() {
+        let out: Vec<WakeOutcome> = []
+        for pid in matched_sleepers {
+            let _ = router.sleepers.remove(pid.clone())
+            out.push(.Woke { pid: pid.clone() })
+        }
+        return out
+    }
+    let out: Vec<WakeOutcome> = []
+    for rule in router.triggers {
+        if wake_condition_matches(rule.wake, ev) {
+            let active = router.active_trigger_pids.get_cloned(rule.name.clone())
+            match active {
+                .Some(active_pid) => match rule.overlap {
+                    .Coalesce => out.push(.Coalesced { trigger: rule.name.clone(), active_pid })
+                    .Skip => out.push(.Skipped { trigger: rule.name.clone(), active_pid })
+                    .Queue => out.push(.Spawned { trigger: rule.name.clone(), run_key: wake_key_trigger(ev.key, rule.name), target: rule.target.clone() })
+                    .Parallel => out.push(.Spawned { trigger: rule.name.clone(), run_key: wake_key_trigger(ev.key, rule.name), target: rule.target.clone() })
+                }
+                .None => out.push(.Spawned { trigger: rule.name.clone(), run_key: wake_key_trigger(ev.key, rule.name), target: rule.target.clone() })
+            }
+        }
+    }
+    if out.is_empty() {
+        return [.Unmatched]
+    }
+    out
+}
+
+/// Returns all registered triggers.
+pub fn WakeRouter.triggers_list(router: WakeRouter) -> Vec<WakeTriggerRule> {
+    router.triggers.clone()
+}
+
+/// Returns all dead-lettered wake events.
+pub fn WakeRouter.dead_letters_list(router: WakeRouter) -> Vec<WakeDeadLetter> {
+    router.dead_letters.clone()
+}
+
+/// Clears dedup key history (pruning dedup window).
+pub fn WakeRouter.prune_keys(mut router: WakeRouter) -> u64 {
+    let n = router.seen_keys.len()
+    router.seen_keys = Set.new()
+    n
+}

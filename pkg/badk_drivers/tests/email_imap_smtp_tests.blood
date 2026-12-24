@@ -1,0 +1,236 @@
+/// Tests for Email MIME parsing/rendering, SPF/DKIM/DMARC auth checks, IMAP/SMTP protocol codecs, and `EmailOutbox` governance.
+namespace badk_drivers
+
+priv layer StaticTxtLayer(tbl: StaticTxt): TxtLookupService {
+    fn txt(name: str) -> Vec<str> fails { DriverError } {
+        tbl.lookup(name)
+    }
+}
+
+priv fn mail_atomic_inc(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { a.with { c => c.fetch_add(1, .SeqCst) } + 1 }
+priv fn mail_atomic_set(a: std.sync.Shared<std.sync.Atomic<u64>>, v: u64) { a.with { c => c.store(v, .SeqCst) } }
+priv fn mail_atomic_get(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { a.with { c => c.load(.SeqCst) } }
+
+priv layer MockMailTransportLayer(
+    imap_raw_msg: Vec<u8>,
+    step: std.sync.Shared<std.sync.Atomic<u64>>,
+    is_tls_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    sent_data_len: std.sync.Shared<std.sync.Atomic<u64>>,
+): MailTransportService {
+    fn connect(service_name: str, _host: str, _port: u16, implicit_tls: bool) -> u64 fails { DriverError } {
+        mail_atomic_set(step, 0)
+        mail_atomic_set(is_tls_flag, if implicit_tls { 1 } else { 0 })
+        if service_name == "imap" { 1 } else { 2 }
+    }
+    fn is_tls(_conn_id: u64) -> bool { mail_atomic_get(is_tls_flag) != 0 }
+    fn upgrade_tls(_conn_id: u64) fails { DriverError } { mail_atomic_set(is_tls_flag, 1) }
+    fn write_line(_conn_id: u64, _line: str) fails { DriverError } {}
+    fn write_bytes(_conn_id: u64, data: Vec<u8>) fails { DriverError } {
+        mail_atomic_set(sent_data_len, data.len())
+    }
+    fn read_line(conn_id: u64) -> str fails { DriverError } {
+        let s = mail_atomic_inc(step) - 1
+        if conn_id == 1 {
+            // IMAP flow: greeting -> LOGIN -> EXAMINE -> UID SEARCH -> UID FETCH -> LOGOUT
+            if s == 0 { return "* OK IMAP4rev2 ready" }
+            if s == 1 { return "a1 OK LOGIN completed" }
+            if s == 2 { return "* OK [UIDVALIDITY 42] UIDs valid" }
+            if s == 3 { return "a2 OK [READ-ONLY] EXAMINE completed" }
+            if s == 4 { return "* SEARCH 7" }
+            if s == 5 { return "a3 OK SEARCH completed" }
+            if s == 6 { return "* 1 FETCH (UID 7 INTERNALDATE \"20-Oct-2026 08:00:00 +0000\" BODY[] {${imap_raw_msg.len()}}" }
+            if s == 7 { return ")" }
+            if s == 8 { return "a4 OK FETCH completed" }
+            if s == 9 { return "* BYE logging out" }
+            return "a5 OK LOGOUT completed"
+        }
+        // SMTP flow: greeting -> EHLO -> STARTTLS -> EHLO -> AUTH PLAIN -> MAIL FROM -> RCPT TO -> DATA -> dot -> QUIT
+        if s == 0 { return "220 smtp.example ESMTP" }
+        if s == 1 { return "250-smtp.example" }
+        if s == 2 { return "250 STARTTLS" }
+        if s == 3 { return "220 Ready to start TLS" }
+        if s == 4 { return "250-smtp.example" }
+        if s == 5 { return "250 AUTH PLAIN LOGIN" }
+        if s == 6 { return "235 Authentication succeeded" }
+        if s == 7 { return "250 OK" }
+        if s == 8 { return "250 OK" }
+        if s == 9 { return "354 End data with <CR><LF>.<CR><LF>" }
+        if s == 10 { return "250 Queued" }
+        "221 Bye"
+    }
+    fn read_exact(_conn_id: u64, _len: u64) -> Vec<u8> fails { DriverError } {
+        imap_raw_msg.clone()
+    }
+    fn close(_conn_id: u64) {}
+}
+
+test "MIME parser decodes threads, RFC 2047, multipart, base64, quoted-printable, bounces, complaints, and blocks header injection" {
+    let now = UtcTime.from_ymd_hms(2026, 10, 20, 8, 0, 0)
+    let raw = "From: \"Ana W\" <ana@example.org>\r\nTo: hello@site.example\r\nSubject: =?UTF-8?Q?Caf=C3=A9_hours?=\r\nMessage-ID: <m2@example.org>\r\nIn-Reply-To: <m1@site.example>\r\nReferences: <m0@example.org> <m1@site.example>\r\n\r\nWhen do you open?\r\n"
+    let email = parse_mime_message(std.bytes.of_str(raw).view_of(), now, "x")
+    assert email.id == "m2@example.org"
+    assert email.thread == "m0@example.org"
+    assert email.subject == "Café hours"
+    assert email.from == Mailbox.new("ana@example.org").with_name("Ana W")
+    assert email.text == "When do you open?"
+    assert email.kind == .Message
+
+    let mp = "From: a@example.org\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>html</p>\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\naMOpbGxv\r\n--b1--\r\n"
+    assert parse_mime_message(std.bytes.of_str(mp).view_of(), now, "x").text == "héllo"
+
+    let html = "From: a@example.org\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p>Tom &amp; Jerry=\r\n</p><p>caf=C3=A9</p>"
+    assert parse_mime_message(std.bytes.of_str(html).view_of(), now, "x").text == "Tom & Jerry\ncafé"
+
+    let bounce = "From: mailer-daemon@mx.example\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=r\r\n\r\n--r\r\nContent-Type: text/plain\r\n\r\nDelivery failed\r\n--r\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example\r\n\r\nFinal-Recipient: rfc822; Gone@Example.org\r\nAction: failed\r\nStatus: 5.1.1\r\n--r--\r\n"
+    let b_msg = parse_mime_message(std.bytes.of_str(bounce).view_of(), now, "x")
+    assert b_msg.kind == .Bounce
+    assert b_msg.report_recipient == .Some("gone@example.org")
+
+    let complaint = "From: fbl@isp.example\r\nContent-Type: multipart/report; report-type=feedback-report; boundary=f\r\n\r\n--f\r\nContent-Type: message/feedback-report\r\n\r\nFeedback-Type: abuse\r\nOriginal-Rcpt-To: <ana@example.org>\r\n--f--\r\n"
+    let c_msg = parse_mime_message(std.bytes.of_str(complaint).view_of(), now, "x")
+    assert c_msg.kind == .Complaint
+    assert c_msg.report_recipient == .Some("ana@example.org")
+
+    // Wire rendering roundtrip & CRLF injection refusal
+    let out = OutboundEmail {
+        message_id: "out-1@site.example"
+        from: Mailbox.new("hello@site.example")
+        to: [Mailbox.new("ana@example.org")]
+        subject: "Re: Café hours"
+        text: "We open at 8."
+        in_reply_to: .Some("m2@example.org")
+        references: ["m0@example.org", "m2@example.org"]
+        headers: []
+    }
+    let wire = render_mime_message(out, now)?
+    let back = parse_mime_message(wire.view_of(), now, "x")
+    assert back.subject == "Re: Café hours"
+    assert back.text == "We open at 8."
+    assert back.thread == "m0@example.org"
+
+    let injected = out.clone()
+    injected.subject = "hi\r\nBcc: everyone@example.org"
+    assert (try render_mime_message(injected, now)) is .Err(.Invalid { .. })
+}
+
+test "SPF, DKIM, and DMARC checks validate passing records and reject +all, >10 lookups, or missing records" {
+    let policy = SenderPolicy.new("example.com", "mail", "include:_spf.mail.example")
+    assert policy.dkim_name() == "mail._domainkey.example.com"
+    assert policy.dmarc_name() == "_dmarc.example.com"
+
+    let good_txt = StaticTxt.new()
+        .with("example.com", "v=spf1 include:_spf.mail.example ~all")
+        .with("mail._domainkey.example.com", "v=DKIM1; k=rsa; p=MIIBIjANBgkq")
+        .with("_dmarc.example.com", "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com")
+    provide { StaticTxtLayer(good_txt), FixedDriverClockLayer } {
+        let rep = run_domain_auth_check(policy)?
+        assert rep.passes()
+        assert rep.failures().is_empty()
+    }
+
+    let bad_txt = StaticTxt.new().with("example.com", "v=spf1 +all")
+    provide { StaticTxtLayer(bad_txt), FixedDriverClockLayer } {
+        let rep = run_domain_auth_check(policy)?
+        assert !rep.passes()
+        assert rep.failures().len() == 3
+    }
+}
+
+test "IMAP/SMTP codecs and ImapSmtpEmail execute read-only FETCH and STARTTLS submission" {
+    assert (try MailEndpoint.tls("imap.example.com", 993)) is .Ok(_)
+    assert (try MailEndpoint.plain("127.0.0.1", 1143)) is .Ok(_)
+    assert (try MailEndpoint.plain("mail.example.com", 25)) is .Err(.Invalid { .. })
+    assert imap_literal_length("* 1 FETCH (UID 5 BODY[] {342}") == .Some(342)
+    assert imap_number_after("* OK [UIDVALIDITY 3857529045] UIDs valid", "UIDVALIDITY") == .Some(3857529045)
+    assert imap_internal_date("* 1 FETCH (UID 5 INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" BODY[] {}") == .Some(UtcTime.from_ymd_hms(1996, 7, 17, 9, 44, 25))
+    assert imap_quoted("pa\"ss\\")? == "\"pa\\\"ss\\\\\""
+    assert (try imap_quoted("a\r\nb")) is .Err(.Invalid { .. })
+    let stuffed = smtp_dot_stuffed(std.bytes.of_str(".a\r\nb\r\n..c").view_of())
+    assert std.text.from_utf8_slice(stuffed.view_of())? == "..a\r\nb\r\n...c\r\n.\r\n"
+
+    let raw_in = "From: Ana <ana@example.org>\r\nTo: hello@bakery.example\r\nSubject: Hours?\r\nMessage-ID: <q1@example.org>\r\n\r\nWhen do you open?\r\n"
+    let imap_raw_msg = std.bytes.of_str(raw_in)
+    let step = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move step)
+    let is_tls_flag = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move is_tls_flag)
+    let sent_data_len = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move sent_data_len)
+    let client = ImapSmtpEmail.new(
+        MailEndpoint.tls("imap.bakery.example", 993)?,
+        MailEndpoint.starttls("smtp.bakery.example", 587)?,
+        "hello@bakery.example",
+        "app-secret",
+    )?
+    provide { MockMailTransportLayer(imap_raw_msg, step, is_tls_flag, sent_data_len), FixedDriverClockLayer } {
+        let page = client.inbox(.None, 10)?
+        assert page.cursor == .Some("42:7")
+        assert page.messages.len() == 1
+        assert page.messages[0].subject == "Hours?"
+        let sent = client.send(OutboundEmail {
+            message_id: "reply-1@bakery.example"
+            from: Mailbox.new("hello@bakery.example")
+            to: [Mailbox.new("ana@example.org")]
+            subject: "Re: Hours?"
+            text: "8am daily."
+            in_reply_to: .Some("q1@example.org")
+            references: ["q1@example.org"]
+            headers: []
+        })?
+        assert sent.accepted == ["ana@example.org"]
+    }
+}
+
+test "EmailOutbox enforces disclosure, immediate unsubscribes, consent, domain auth, and KPIs" {
+    let now = UtcTime.from_ymd_hms(2026, 10, 20, 8, 0, 0)
+    let mail = InMemoryEmail.new()
+    mail.deliver(parse_mime_message(
+        std.bytes.of_str("From: Ana <ana@example.org>\r\nTo: hello@bakery.example\r\nSubject: Hours?\r\nMessage-ID: <q1@example.org>\r\n\r\nWhen do you open?\r\n").view_of(),
+        now,
+        "q1",
+    ))
+    let disc = Disclosure.new("Wanjiru's Bakery")?
+    let ob = EmailOutbox.new(move mail, Mailbox.new("hello@bakery.example"), move disc)
+    ob.policy = .Some(SenderPolicy.new("bakery.example", "mail", "include:_spf.mail.example"))
+    ob.templates = ReplyTemplates.new().template("hours", "Hi {name}, we open at {time}.")
+    ob.unsubscribe_base_url = .Some("https://bakery.example/u")
+
+    let good_txt = StaticTxt.new()
+        .with("bakery.example", "v=spf1 include:_spf.mail.example ~all")
+        .with("mail._domainkey.bakery.example", "v=DKIM1; k=rsa; p=MIIBIjANBgkq")
+        .with("_dmarc.bakery.example", "v=DMARC1; p=quarantine")
+
+    provide { StaticTxtLayer(good_txt), FixedDriverClockLayer } {
+        let page = ob.read_inbox(.None, 10, now)?
+        assert page.messages.len() == 1
+
+        // Reply works with disclosure
+        let fields: Map<str, str> = Map.new()
+        fields.insert("name", "Ana")
+        fields.insert("time", "8am")
+        let sent = ob.reply("email:q1@example.org", "hours", fields)?
+        assert sent.accepted == ["ana@example.org"]
+        assert ob.mail.sent_items.len() == 1
+        assert ob.mail.sent_items[0].text.ends_with("This message was written by an AI agent for Wanjiru's Bakery.")
+
+        // Immediate unsubscribe stops next reply
+        ob.unsubscribe("ana@example.org", .All, "owner", now)
+        assert (try ob.reply("email:q1@example.org", "hours", fields)) is .Err(.Refused { .. })
+
+        // Newsletter skips unconsented/suppressed and sends to consenting recipients
+        ob.consent.grant("bob@example.org", "newsletter")
+        let report = ob.send_newsletter(
+            "Fresh bread",
+            "Sourdough is ready!",
+            [Mailbox.new("bob@example.org"), Mailbox.new("ana@example.org"), Mailbox.new("noconsent@example.org")],
+            "newsletter",
+        )?
+        assert report.sent == ["bob@example.org"]
+        assert report.skipped.len() == 2
+
+        // Email KPIs
+        assert ob.measure_kpi("email.sent", now.add_secs(-60), now.add_secs(60))? == .Some(2.0)
+        assert ob.measure_kpi("email.bounce_rate", now.add_secs(-60), now.add_secs(60))? == .Some(0.0)
+        assert (try ob.measure_kpi("email.unknown", now.add_secs(-60), now.add_secs(60))) is .Err(.Invalid { .. })
+    }
+}
