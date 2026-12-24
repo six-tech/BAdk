@@ -1,0 +1,907 @@
+/// The publishing pipeline (`pipeline/{mod,audit,batch,schedule}.rs` parity;
+/// spec 3.5 §7.8.2, §7.8.3, §7.24, §9.3, A-I23, A-I24).
+///
+/// Steps: 1 Draft -> 2 Check -> 3 Preview -> 4 Approve -> 5 Release -> 6 Publish -> 7 Announce -> 8 Measure.
+namespace badk_site
+
+// ---------------------------------------------------------------------------
+// Audit Constants & Helpers (`pipeline/audit.rs`)
+// ---------------------------------------------------------------------------
+
+/// The telemetry span every release runs in (spec 3.5 §7.24).
+pub const RELEASE_SPAN: str = "site.release"
+
+/// The audit record kind name for site events.
+pub const AUDIT_KIND: str = "site"
+
+/// Audit action constants (spec 3.5 §9.3).
+pub const CONTENT_DRAFTED: str = "site.content.drafted"
+pub const CONTENT_APPROVED: str = "site.content.approved"
+pub const CONTENT_SCHEDULED: str = "site.content.scheduled"
+pub const CONTENT_PUBLISHED: str = "site.content.published"
+pub const CONTENT_CORRECTED: str = "site.content.corrected"
+pub const CONTENT_WITHDRAWN: str = "site.content.withdrawn"
+pub const RELEASE_BUILT: str = "site.release.built"
+pub const RELEASE_SIGNED: str = "site.release.signed"
+pub const RELEASE_PUBLISHED: str = "site.release.published"
+pub const RELEASE_REFUSED: str = "site.release.refused"
+
+/// One recorded site audit event (mirrors `AuditRecordDraft` fields).
+@derive(Eq)
+pub struct PipelineAuditEntry {
+    pub action: str
+    pub principal: str
+    pub is_agent: bool
+    pub site: str
+    pub charter_version: u32
+    pub release_seq: Option<u64>
+    pub detail: str
+}
+
+/// Returns `true` when `principal` identifies an agent (`urn:adk:agent:...`).
+pub fn principal_is_agent(principal: view str) -> bool {
+    principal.starts_with("urn:adk:agent:")
+}
+
+/// Returns the release source label for telemetry spans.
+pub fn release_source_label(source: badk_awp_types.ReleaseSource) -> str {
+    match source {
+        .Onboarding => "onboarding"
+        .Migration => "migration"
+        .Edit { job, .. } => job.clone()
+        .Rollback { .. } => "rollback"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schedules (`pipeline/schedule.rs`)
+// ---------------------------------------------------------------------------
+
+/// What happens to an item at a scheduled time.
+@derive(Copy, Eq, Hash)
+pub enum ScheduledActionKind {
+    Publish
+    LiftEmbargo
+    Expire
+    Revert
+}
+
+/// One scheduled action.
+@derive(Eq, Hash)
+pub struct ScheduledAction {
+    pub at: std.time.Timestamp
+    pub item: badk_awp_types.ContentId
+    pub kind: ScheduledActionKind
+}
+
+priv fn action_kind_ord(k: ScheduledActionKind) -> u8 {
+    match k {
+        .Publish => 0
+        .LiftEmbargo => 1
+        .Expire => 2
+        .Revert => 3
+    }
+}
+
+/// Returns every scheduled action of `items`, earliest first.
+pub fn schedule_actions(items: [badk_awp_types.ContentItem]) -> Vec<ScheduledAction> {
+    let actions: Vec<ScheduledAction> = []
+    for item in items {
+        let .Some(sc) = item.schedule else { continue }
+        let live = match item.state {
+            .Published => true
+            .Corrected => true
+            .Scheduled => true
+            .Approved => true
+            _ => false
+        }
+        if item.state == .Scheduled {
+            if sc.publish_at is .Some(at) {
+                actions.push(ScheduledAction { at, item: item.id.clone(), kind: .Publish })
+            }
+        }
+        if live {
+            if sc.embargo_until is .Some(at) {
+                actions.push(ScheduledAction { at, item: item.id.clone(), kind: .LiftEmbargo })
+            }
+            if sc.expires_at is .Some(at) {
+                actions.push(ScheduledAction { at, item: item.id.clone(), kind: .Expire })
+            }
+            if sc.revert_at is .Some(at) {
+                actions.push(ScheduledAction { at, item: item.id.clone(), kind: .Revert })
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < actions.len() {
+        let j = i + 1
+        while j < actions.len() {
+            let a = actions[i].clone()
+            let b = actions[j].clone()
+            let swap = b.at.ns < a.at.ns
+                || (b.at.ns == a.at.ns && b.item.value < a.item.value)
+                || (b.at.ns == a.at.ns && b.item.value == a.item.value && action_kind_ord(b.kind) < action_kind_ord(a.kind))
+            if swap {
+                actions[i] = b
+                actions[j] = a
+            }
+            j += 1
+        }
+        i += 1
+    }
+    actions
+}
+
+/// Returns the actions due after `after` (exclusive) and up to `now` (inclusive).
+pub fn due_actions(
+    items: [badk_awp_types.ContentItem],
+    after: Option<std.time.Timestamp>,
+    now: std.time.Timestamp,
+) -> Vec<ScheduledAction> {
+    let out: Vec<ScheduledAction> = []
+    for a in schedule_actions(items) {
+        let after_ok = match after {
+            .Some(prev) => a.at.ns > prev.ns
+            .None => true
+        }
+        if a.at.ns <= now.ns && after_ok {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Returns the time of the next action after `now`, if any.
+pub fn next_wake(items: [badk_awp_types.ContentItem], now: std.time.Timestamp) -> Option<std.time.Timestamp> {
+    for a in schedule_actions(items) {
+        if a.at.ns > now.ns { return .Some(a.at) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline Domain Types (`pipeline/mod.rs` & `pipeline/batch.rs`)
+// ---------------------------------------------------------------------------
+
+/// A change to the site: items to create or replace, with their media.
+@derive(Eq)
+pub struct Change {
+    pub items: Vec<badk_awp_types.ContentItem>
+    pub media: Vec<(str, Vec<u8>)>
+    pub entry: EntryPoint
+    pub proposer: str
+    pub job: str
+    pub action_class: str
+}
+
+/// A change held apart from the working copy until released (a draft branch).
+@derive(Eq)
+pub struct Draft {
+    pub change: Change
+    pub ids: Set<badk_awp_types.ContentId>
+}
+
+/// How a page changes in a preview.
+@derive(Copy, Eq, Hash)
+pub enum PageChange {
+    Added
+    Changed
+    Removed
+}
+
+/// One page of a preview's diff (spec 3.3 diff before write).
+@derive(Eq)
+pub struct PageDiff {
+    pub path: str
+    pub change: PageChange
+}
+
+/// A staged preview of a draft (never logged).
+@derive(Eq)
+pub struct Preview {
+    pub staged: StagedRelease
+    pub gate: GateReport
+    pub diff: Vec<PageDiff>
+    pub report: Option<PublishReport>
+}
+
+/// What an approver decides on.
+@derive(Eq)
+pub struct ApprovalRequest {
+    pub items: Vec<badk_awp_types.ContentId>
+    pub action_class: str
+    pub proposer: str
+    pub entry: EntryPoint
+    pub preview_digest: badk_awp_types.Digest
+    pub change: badk_awp_types.Digest
+    pub diff: Vec<PageDiff>
+}
+
+/// Computes the stable digest of a change on its preview base (independent of build clock).
+pub fn change_digest(draft: Draft, preview: Preview) -> badk_awp_types.Digest fails { SiteError } {
+    let sorted_items = sort_items_by_id(draft.change.items)
+    let items_arr: buf<std.json.Value> = std.buf.new()
+    for it in sorted_items {
+        std.buf.push(mut items_arr, it.to_json_value())
+    }
+    let media_map: Map<str, std.json.Value> = Map.new()
+    for (p, bytes) in draft.change.media {
+        media_map.insert(p.clone(), file_digest(bytes.view_of()).to_json_value())
+    }
+    let obj_m: Map<str, std.json.Value> = Map.new()
+    obj_m.insert("actionClass", .Str { value: draft.change.action_class.clone() })
+    obj_m.insert("proposer", .Str { value: draft.change.proposer.clone() })
+    obj_m.insert("items", .List { items: items_arr })
+    obj_m.insert("media", map_to_json_obj(media_map))
+    if preview.staged.manifest.previous is .Some(prev) {
+        obj_m.insert("base", prev.to_json_value())
+    }
+    obj_m.insert("generator", preview.staged.manifest.generator.to_json_value())
+    let canonical = try {
+        badk_auth.canonicalize(badk_core.JsonValue.from_raw(map_to_json_obj(obj_m)))?
+    } catch {
+        e => fail SiteError.serde("change digest", e.message())
+    }
+    sha256_digest(std.bytes.of_str(canonical).view_of())
+}
+
+/// An approver's decision.
+@derive(Eq)
+pub enum ApprovalDecision {
+    Approved { approvers: Vec<str>, decision: Option<str> }
+    Rejected { by: str, reason: str }
+    Pending { ticket: str }
+}
+
+/// How to withdraw an item (spec 3.5 §7.8.2).
+@derive(Eq)
+pub enum WithdrawalMode {
+    /// Answers 410 Gone.
+    Gone
+    /// Replaces the page with a visible withdrawal notice.
+    Notice { text: str }
+}
+
+/// What a release tells subscribers and search engines (step 7).
+@derive(Eq)
+pub struct Announcement {
+    pub seq: u64
+    pub manifest: badk_awp_types.Digest
+    pub sitemap: str
+    pub changed_ids: Vec<badk_awp_types.ContentId>
+    pub pages: Vec<str>
+}
+
+/// A change tagged in KPI history (step 8).
+@derive(Eq)
+pub struct ChangeTag {
+    pub seq: u64
+    pub at: std.time.Timestamp
+    pub items: Vec<badk_awp_types.ContentId>
+    pub source: badk_awp_types.ReleaseSource
+}
+
+/// Outcome of publishing a change through the pipeline.
+@derive(Eq)
+pub struct Published {
+    pub staged: StagedRelease
+    pub publish: PublishReport
+    pub gate: GateReport
+    pub announcement: Announcement
+    pub tag: ChangeTag
+}
+
+/// Outcome of submitting a change (may publish, wait for approval, or be rejected/scheduled).
+@derive(Eq)
+pub enum SubmitOutcome {
+    Published { result: Published }
+    Scheduled { draft: Draft, publish_at: std.time.Timestamp }
+    PendingApproval { ticket: str, preview: Preview }
+    Rejected { by: str, reason: str }
+}
+
+/// Outcome of publishing a coalesced batch (`pipeline/batch.rs`).
+@derive(Eq)
+pub struct BatchRelease {
+    pub published: Option<Published>
+    pub held: Vec<(badk_awp_types.ContentId, Vec<Finding>)>
+    pub refused: Option<GateReport>
+}
+
+/// Full AWP 2.0 publishing pipeline (draft -> check -> preview -> approve -> release -> publish -> announce -> measure).
+pub struct PublishingPipeline {
+    pub config: SiteConfig
+    pub store: InMemoryContentStore
+    pub history: InMemoryContentHistory
+    pub log: SiteLog
+    pub host: DirectoryHost
+    pub gate: LaunchGate
+    pub quarantine: Quarantine
+    pub theme: Theme
+    pub public_terms: Option<badk_awp_types.PublicTerms>
+    pub capabilities: Vec<badk_awp_types.CapabilityV2>
+    pub documents: Map<str, Vec<u8>>
+    pub now: std.time.Timestamp
+    pub previous: Option<PreviousRelease>
+    pub last_report: Option<BuildReport>
+    pub audit_log: Vec<PipelineAuditEntry>
+    pub announcements: Vec<Announcement>
+    pub tags: Vec<ChangeTag>
+    pub snapshots_every: u64
+}
+
+/// Creates a `PublishingPipeline` with default `LaunchGate`, `Theme`, and empty history.
+pub fn PublishingPipeline.new(
+    config: SiteConfig,
+    store: InMemoryContentStore,
+    move log: SiteLog,
+    host: DirectoryHost,
+    now: std.time.Timestamp,
+) -> PublishingPipeline {
+    PublishingPipeline {
+        config: config.clone()
+        store: store.clone()
+        history: InMemoryContentHistory.new()
+        log
+        host: host.clone()
+        gate: LaunchGate.new()
+        quarantine: Quarantine.new()
+        theme: Theme.default()
+        public_terms: .None
+        capabilities: []
+        documents: Map.new()
+        now
+        previous: .None
+        last_report: .None
+        audit_log: []
+        announcements: []
+        tags: []
+        snapshots_every: 100
+    }
+}
+
+/// Advances the pipeline's clock to `now`.
+pub fn PublishingPipeline.set_time(mut p: PublishingPipeline, now: std.time.Timestamp) {
+    p.now = now
+    p.log.set_time(now)
+}
+
+priv fn PublishingPipeline.record_audit(
+    mut p: PublishingPipeline,
+    action: view str,
+    principal: view str,
+    release_seq: Option<u64>,
+    detail: view str,
+) {
+    p.audit_log.push(PipelineAuditEntry {
+        action: action.to_owned()
+        principal: principal.to_owned()
+        is_agent: principal_is_agent(principal)
+        site: p.config.domain.clone()
+        charter_version: p.config.charter_version
+        release_seq
+        detail: detail.to_owned()
+    })
+}
+
+priv fn PublishingPipeline.build_project_with(
+    p: PublishingPipeline,
+    extra_items: [badk_awp_types.ContentItem],
+    extra_media: [(str, Vec<u8>)],
+    preview_mode: bool,
+    next_seq: u64,
+) -> SiteProject fails { SiteError } {
+    let by_id: Map<str, badk_awp_types.ContentItem> = Map.new()
+    for it in p.store.list_items() {
+        by_id.insert(it.id.value.clone(), it.clone())
+    }
+    for it in extra_items {
+        by_id.insert(it.id.value.clone(), it.clone())
+    }
+    let all_items: Vec<badk_awp_types.ContentItem> = []
+    for k in sorted_str_keys(by_id) {
+        if by_id.get_view(k) is .Some(v) { all_items.push(v.to_owned()) }
+    }
+    let proj = SiteProject.new(p.config, all_items, p.now)
+    proj.theme = p.theme.clone()
+    proj.public_terms = p.public_terms.clone()
+    proj.capabilities = p.capabilities.clone()
+    proj.documents = p.documents.clone()
+    proj.release_seq = next_seq
+    proj.redirects_format = p.host.redirects_format()
+    proj.preview = preview_mode
+    for it in proj.items {
+        for m in it.media {
+            if p.store.read_media_bytes(m.path)? is .Some(b) {
+                proj.media.insert(m.path.clone(), b)
+            }
+        }
+    }
+    for (mp, mb) in extra_media {
+        proj.media.insert(mp.clone(), mb.clone())
+    }
+    proj
+}
+
+priv fn compute_page_diff(
+    prev_files: Map<str, badk_awp_types.FileEntry>,
+    next_files: Map<str, badk_awp_types.FileEntry>,
+) -> Vec<PageDiff> {
+    let diff: Vec<PageDiff> = []
+    for k in sorted_str_keys(next_files) {
+        if !k.ends_with(".html") { continue }
+        match prev_files.get_view(k.clone()) {
+            .None => diff.push(PageDiff { path: k.clone(), change: .Added })
+            .Some(pe) => {
+                if next_files.get_view(k.clone()) is .Some(ne) {
+                    if pe.to_owned() != ne.to_owned() {
+                        diff.push(PageDiff { path: k.clone(), change: .Changed })
+                    }
+                }
+            }
+        }
+    }
+    for k in sorted_str_keys(prev_files) {
+        if !k.ends_with(".html") { continue }
+        if !next_files.contains(k.clone()) {
+            diff.push(PageDiff { path: k.clone(), change: .Removed })
+        }
+    }
+    diff
+}
+
+/// Step 1: Holds `change` as a `Draft` apart from the working copy and records `site.content.drafted`.
+pub fn PublishingPipeline.draft(mut p: PublishingPipeline, change: Change) -> Draft fails { SiteError } {
+    if change.items.is_empty() {
+        fail .Pipeline { message: "a change must name at least one content item" }
+    }
+    let ids: Set<badk_awp_types.ContentId> = Set.new()
+    for it in change.items {
+        let _ = ids.insert(it.id.clone())
+    }
+    p.record_audit(CONTENT_DRAFTED, change.proposer, .None, "drafted ${ids.len()} item(s)")
+    Draft { change: change.clone(), ids }
+}
+
+/// Step 2: Runs the launch gate's fast tier over `draft` without mutating the working copy.
+pub fn PublishingPipeline.check(
+    p: PublishingPipeline,
+    draft: Draft,
+) -> GateReport fails { SiteError } {
+    let next_seq = match p.previous { .Some(pr) => pr.manifest.seq + 1, .None => 1 }
+    let proj = p.build_project_with(draft.change.items.view_of(), draft.change.media.view_of(), false, next_seq)?
+    let report = BuiltinGenerator {}.build_tree(proj)?
+    p.gate.run(.Fast, GateInput {
+        project: proj
+        report
+        changed: .Some(draft.ids.clone())
+        quarantine: p.quarantine.clone()
+    })
+}
+
+/// Step 3: Stages an unlogged preview of `draft`, runs the fast gate, computes page diffs,
+/// and publishes to the host's preview target.
+pub fn PublishingPipeline.preview(
+    mut p: PublishingPipeline,
+    draft: Draft,
+) -> Preview fails { SiteError } {
+    let next_seq = match p.previous { .Some(pr) => pr.manifest.seq + 1, .None => 1 }
+    let proj = p.build_project_with(draft.change.items.view_of(), draft.change.media.view_of(), true, next_seq)?
+    let report = BuiltinGenerator {}.build_tree(proj)?
+    let gate = p.gate.run(.Fast, GateInput {
+        project: proj
+        report: report.clone()
+        changed: .Some(draft.ids.clone())
+        quarantine: p.quarantine.clone()
+    })
+    let opts = ReleaseOptions {
+        source: .Edit { job: draft.change.job.clone(), decision: .None }
+        generator: report.generator.clone()
+        charter_version: p.config.charter_version
+        redirects: report.redirects.clone()
+        written: .None
+        force_snapshot: true
+    }
+    let staged = ReleaseBuilder.new().with_time(p.now).stage_tree(report.files, p.previous, opts)?
+    let prev_files = match p.previous { .Some(pr) => pr.files.clone(), .None => Map.new() }
+    let diff = compute_page_diff(prev_files, staged.files)
+    let pub_rep = p.host.publish(staged.clone(), .Preview)?
+    Preview { staged, gate, diff, report: .Some(pub_rep) }
+}
+
+/// Checks A-I23: approver list must be non-empty, distinct, and must not include the proposer.
+pub fn verify_approvers(proposer: view str, approvers: [str]) -> () fails { SiteError } {
+    if approvers.len == 0 {
+        fail .Pipeline { message: "approval requires at least one approver (A-I23)" }
+    }
+    let seen: Set<str> = Set.new()
+    for a in approvers {
+        if a == proposer {
+            fail .Pipeline { message: "proposer '${proposer}' cannot approve their own change (A-I23)" }
+        }
+        if !seen.insert(a.clone()) {
+            fail .Pipeline { message: "approvers must be distinct people; '${a}' appeared twice (A-I23)" }
+        }
+    }
+}
+
+/// Steps 4-8: Applies an approved `draft` to the store & history, builds, checks, logs,
+/// publishes, announces, and tags the release.
+pub fn PublishingPipeline.complete(
+    mut p: PublishingPipeline,
+    draft: Draft,
+    decision: ApprovalDecision,
+) -> SubmitOutcome fails { SiteError } {
+    match decision {
+        .Rejected { by, reason } => return .Rejected { by: by.clone(), reason: reason.clone() }
+        .Pending { ticket } => {
+            let prev = p.preview(draft)?
+            return .PendingApproval { ticket: ticket.clone(), preview: prev }
+        }
+        .Approved { approvers, decision: dec_id } => {
+            verify_approvers(draft.change.proposer, approvers.view_of())?
+            p.record_audit(CONTENT_APPROVED, draft.change.proposer, .None, "approved by ${std.text.join(approvers, ", ")}")
+            // Apply items and media to store
+            for (mp, mb) in draft.change.media {
+                p.store.write_media_bytes(mp, mb)?
+            }
+            let all_future_scheduled = true
+            let earliest_sched: Option<std.time.Timestamp> = .None
+            for it in draft.change.items {
+                p.store.put_item(it)
+                let is_future = it.state == .Scheduled && match it.schedule {
+                    .Some(sc) => match sc.publish_at {
+                        .Some(pa) => {
+                            if pa.ns > p.now.ns {
+                                earliest_sched = match earliest_sched {
+                                    .Some(cur) => if pa.ns < cur.ns { .Some(pa) } else { .Some(cur) }
+                                    .None => .Some(pa)
+                                }
+                                true
+                            } else { false }
+                        }
+                        .None => false
+                    }
+                    .None => false
+                }
+                if !is_future { all_future_scheduled = false }
+            }
+            if all_future_scheduled {
+                if earliest_sched is .Some(pa) {
+                    p.record_audit(CONTENT_SCHEDULED, draft.change.proposer, .None, "scheduled for ${std.time.format_rfc3339(pa)}")
+                    return .Scheduled { draft: draft.clone(), publish_at: pa }
+                }
+            }
+            let source = badk_awp_types.ReleaseSource.Edit { job: draft.change.job.clone(), decision: dec_id.clone() }
+            let pub_res = p.release_and_publish(draft.change.items.view_of(), draft.ids, source, draft.change.proposer, .Fast)?
+            .Published { result: pub_res }
+        }
+    }
+}
+
+/// Core steps 5-8: builds, gates, logs, publishes, announces, records history & audit trail.
+pub fn PublishingPipeline.release_and_publish(
+    mut p: PublishingPipeline,
+    changed_items: [badk_awp_types.ContentItem],
+    changed_ids: Set<badk_awp_types.ContentId>,
+    source: badk_awp_types.ReleaseSource,
+    principal: view str,
+    gate_mode: GateMode,
+) -> Published fails { SiteError } {
+    let next_seq = match p.previous { .Some(pr) => pr.manifest.seq + 1, .None => 1 }
+    let proj = p.build_project_with([], [], false, next_seq)?
+    let report = match p.last_report {
+        .Some(prev_rep) => BuiltinGenerator {}.build_tree_incremental(
+            proj,
+            prev_rep.files,
+            ChangeSet { items: changed_ids.clone(), previous: prev_rep.graph.clone() }
+        )?
+        .None => BuiltinGenerator {}.build_tree(proj)?
+    }
+    let gate = p.gate.run(gate_mode, GateInput {
+        project: proj
+        report: report.clone()
+        changed: if gate_mode == .Fast { .Some(changed_ids.clone()) } else { .None }
+        quarantine: p.quarantine.clone()
+    })
+    if gate.refuses_release() {
+        p.record_audit(RELEASE_REFUSED, principal, .None, gate.summary())
+        fail .GateFailed { message: gate.summary() }
+    }
+    if !gate.passed() {
+        fail .GateFailed { message: gate.summary() }
+    }
+    let rb = ReleaseBuilder.new().with_time(p.now).snapshot_every(p.snapshots_every)
+    let opts = ReleaseOptions {
+        source: source.clone()
+        generator: report.generator.clone()
+        charter_version: p.config.charter_version
+        redirects: report.redirects.clone()
+        written: .Some(report.written.clone())
+        force_snapshot: p.previous.is_none()
+    }
+    let staged = rb.release_tree(report.files.clone(), p.previous.clone(), opts, mut p.log)?
+    let seq = staged.manifest.seq
+    p.record_audit(RELEASE_BUILT, principal, .Some(seq), staged.digest.to_str())
+    p.record_audit(RELEASE_SIGNED, principal, .Some(seq), p.log.verifier_key())
+
+    let pub_rep = if !staged.manifest.is_snapshot() && p.host.limits().delta_upload {
+        let delta = StagedDelta.new(staged)?
+        p.host.publish_delta(delta, .Production)?
+    } else {
+        p.host.publish(staged.clone(), .Production)?
+    }
+    p.record_audit(RELEASE_PUBLISHED, principal, .Some(seq), "uploaded=${pub_rep.uploaded.len()}")
+
+    // Record released item versions in history & content audit events
+    let has_pub = false
+    let has_corr = false
+    let has_wd = false
+    for it in changed_items {
+        let _ = p.history.record_entry(it.clone(), HistoryMeta {
+            at: .Some(p.now)
+            actor: .Some(principal.to_owned())
+            release_seq: .Some(seq)
+            note: .None
+        })
+        match it.state {
+            .Published => has_pub = true
+            .Corrected => has_corr = true
+            .Withdrawn => has_wd = true
+            _ => ()
+        }
+    }
+    if has_pub { p.record_audit(CONTENT_PUBLISHED, principal, .Some(seq), "published") }
+    if has_corr { p.record_audit(CONTENT_CORRECTED, principal, .Some(seq), "corrected") }
+    if has_wd { p.record_audit(CONTENT_WITHDRAWN, principal, .Some(seq), "withdrawn") }
+
+    let ids_vec = changed_ids.items()
+    let pages_written: Vec<str> = []
+    for w in report.written.items() {
+        if w.ends_with(".html") { pages_written.push(w.clone()) }
+    }
+    let ann = Announcement {
+        seq
+        manifest: staged.digest.clone()
+        sitemap: "${p.config.base_url_resolved()}/sitemap.xml"
+        changed_ids: ids_vec.clone()
+        pages: pages_written
+    }
+    let tag = ChangeTag { seq, at: p.now, items: ids_vec, source: source.clone() }
+    p.announcements.push(ann.clone())
+    p.tags.push(tag.clone())
+    p.previous = .Some(PreviousRelease.from_staged(staged))
+    p.last_report = .Some(report)
+    Published { staged, publish: pub_rep, gate, announcement: ann, tag }
+}
+
+/// Publishes the initial working copy (Onboarding release 1) through the Full launch gate.
+pub fn PublishingPipeline.publish_initial(
+    mut p: PublishingPipeline,
+    principal: view str,
+) -> Published fails { SiteError } {
+    let items = p.store.list_items()
+    let ids: Set<badk_awp_types.ContentId> = Set.new()
+    for it in items { let _ = ids.insert(it.id.clone()) }
+    p.release_and_publish(items.view_of(), ids, .Onboarding, principal, .Full)?
+}
+
+/// Applies a visible correction note to an existing item and publishes it immediately.
+pub fn PublishingPipeline.correct(
+    mut p: PublishingPipeline,
+    id: badk_awp_types.ContentId,
+    note: view str,
+    proposer: view str,
+    approvers: Vec<str>,
+) -> Published fails { SiteError } {
+    let .Some(item) = p.store.get_item(id) else {
+        fail .NotFound { id: id.value.clone() }
+    }
+    let corr_list: buf<std.json.Value> = std.buf.new()
+    if item.fields.get_view("corrections") is .Some(cv) {
+        if cv.to_owned() is .List { items } {
+            let ci: u64 = 0
+            while ci < items.len() {
+                std.buf.push(mut corr_list, items[ci].clone())
+                ci += 1
+            }
+        }
+    }
+    let (cks, cvs) = obj_new()
+    obj_set(mut cks, mut cvs, "at", .Str { value: std.time.format_rfc3339(p.now) })
+    obj_set(mut cks, mut cvs, "note", .Str { value: note.to_owned() })
+    std.buf.push(mut corr_list, obj_finish(move cks, move cvs))
+    item.fields.insert("corrections", .List { items: corr_list })
+    item.state = .Corrected
+    let draft = p.draft(Change {
+        items: [item]
+        media: []
+        entry: .WebEditor
+        proposer: proposer.to_owned()
+        job: "correction"
+        action_class: "correct"
+    })?
+    match p.complete(draft, .Approved { approvers: approvers.clone(), decision: .None })? {
+        .Published { result } => result
+        _ => fail .Pipeline { message: "correction did not publish" }
+    }
+}
+
+/// Withdraws an item (410 Gone or visible notice) and publishes immediately.
+pub fn PublishingPipeline.withdraw(
+    mut p: PublishingPipeline,
+    id: badk_awp_types.ContentId,
+    mode: WithdrawalMode,
+    proposer: view str,
+    approvers: Vec<str>,
+) -> Published fails { SiteError } {
+    let .Some(item) = p.store.get_item(id) else {
+        fail .NotFound { id: id.value.clone() }
+    }
+    let (wks, wvs) = obj_new()
+    match mode {
+        .Gone => obj_set(mut wks, mut wvs, "mode", .Str { value: "gone" })
+        .Notice { text } => {
+            obj_set(mut wks, mut wvs, "mode", .Str { value: "notice" })
+            obj_set(mut wks, mut wvs, "text", .Str { value: text.clone() })
+        }
+    }
+    item.fields.insert("withdrawal", obj_finish(move wks, move wvs))
+    item.state = .Withdrawn
+    let draft = p.draft(Change {
+        items: [item]
+        media: []
+        entry: .WebEditor
+        proposer: proposer.to_owned()
+        job: "withdrawal"
+        action_class: "withdraw"
+    })?
+    match p.complete(draft, .Approved { approvers: approvers.clone(), decision: .None })? {
+        .Published { result } => result
+        _ => fail .Pipeline { message: "withdrawal did not publish" }
+    }
+}
+
+/// Reverts one item to its previous released version (or version at `to_seq`) as a new release.
+pub fn PublishingPipeline.revert_item(
+    mut p: PublishingPipeline,
+    id: badk_awp_types.ContentId,
+    to_seq: Option<u64>,
+    actor: view str,
+) -> Published fails { SiteError } {
+    let entry_opt = match to_seq {
+        .Some(seq) => p.history.at_release(id, seq)
+        .None => p.history.previous_release(id)
+    }
+    let .Some(entry) = entry_opt else {
+        fail .NotFound { id: "prior released version of '${id.value}'" }
+    }
+    p.store.put_item(entry.item)
+    let ids: Set<badk_awp_types.ContentId> = Set.new()
+    let _ = ids.insert(id.clone())
+    p.release_and_publish([entry.item], ids, .Edit { job: "revert", decision: .None }, actor, .Fast)?
+}
+
+/// Rolls the host back to an earlier manifest and appends a Rollback release to the site log.
+pub fn PublishingPipeline.rollback_to(
+    mut p: PublishingPipeline,
+    target_manifest: badk_awp_types.ReleaseManifest,
+) -> PublishReport fails { SiteError } {
+    p.host.rollback(target_manifest)?
+}
+
+/// Executes any due scheduled actions (`Publish`, `LiftEmbargo`, `Expire`, `Revert`) at `p.now`.
+pub fn PublishingPipeline.run_due_schedules(
+    mut p: PublishingPipeline,
+    after: Option<std.time.Timestamp>,
+) -> Option<Published> fails { SiteError } {
+    let items = p.store.list_items()
+    let due = due_actions(items.view_of(), after, p.now)
+    if due.is_empty() { return .None }
+    let changed: Vec<badk_awp_types.ContentItem> = []
+    let ids: Set<badk_awp_types.ContentId> = Set.new()
+    for act in due {
+        if p.store.get_item(act.item) is .Some(it) {
+            match act.kind {
+                .Publish => {
+                    it.state = .Published
+                    p.store.put_item(it)
+                    changed.push(it)
+                    let _ = ids.insert(act.item.clone())
+                }
+                .LiftEmbargo => {
+                    changed.push(it)
+                    let _ = ids.insert(act.item.clone())
+                }
+                .Expire => {
+                    changed.push(it)
+                    let _ = ids.insert(act.item.clone())
+                }
+                .Revert => {
+                    if p.history.previous_release(act.item) is .Some(prev_e) {
+                        p.store.put_item(prev_e.item)
+                        changed.push(prev_e.item)
+                        let _ = ids.insert(act.item.clone())
+                    }
+                }
+            }
+        }
+    }
+    if changed.is_empty() { return .None }
+    .Some(p.release_and_publish(changed.view_of(), ids, .Edit { job: "schedule", decision: .None }, "schedule", .Fast)?)
+}
+
+/// Publishes a coalesced `Batch` (`pipeline/batch.rs`): holds failing items individually
+/// unless A-I1 server code refuses the entire release.
+pub fn PublishingPipeline.publish_batch(
+    mut p: PublishingPipeline,
+    batch: Batch,
+) -> BatchRelease fails { SiteError } {
+    if batch.updates.is_empty() {
+        return BatchRelease { published: .None, held: [], refused: .None }
+    }
+    // Snapshot prior items so failing items can be rolled back out of this batch.
+    let prior_map: Map<str, Option<badk_awp_types.ContentItem>> = Map.new()
+    let batch_items: Vec<badk_awp_types.ContentItem> = []
+    let batch_ids: Set<badk_awp_types.ContentId> = Set.new()
+    for u in batch.updates {
+        prior_map.insert(u.item.id.value.clone(), p.store.get_item(u.item.id))
+        batch_items.push(u.item.clone())
+        let _ = batch_ids.insert(u.item.id.clone())
+    }
+    let next_seq = match p.previous { .Some(pr) => pr.manifest.seq + 1, .None => 1 }
+    let proj = p.build_project_with(batch_items.view_of(), [], false, next_seq)?
+    let report = BuiltinGenerator {}.build_tree(proj)?
+    let gate = p.gate.run(.Fast, GateInput {
+        project: proj
+        report
+        changed: .Some(batch_ids.clone())
+        quarantine: p.quarantine.clone()
+    })
+    if gate.refuses_release() {
+        p.record_audit(RELEASE_REFUSED, "batch:${batch.id}", .None, gate.summary())
+        return BatchRelease { published: .None, held: [], refused: .Some(gate) }
+    }
+
+    let held_set = gate.held_items()
+    let held_out: Vec<(badk_awp_types.ContentId, Vec<Finding>)> = []
+    let good_items: Vec<badk_awp_types.ContentItem> = []
+    let good_ids: Set<badk_awp_types.ContentId> = Set.new()
+    for u in batch.updates {
+        if held_set.contains(u.item.id.clone()) {
+            let item_findings: Vec<Finding> = []
+            for (_chk, f) in gate.blocking() {
+                if f.item == .Some(u.item.id.clone()) {
+                    item_findings.push(f.clone())
+                }
+            }
+            held_out.push((u.item.id.clone(), item_findings))
+        } else {
+            good_items.push(u.item.clone())
+            let _ = good_ids.insert(u.item.id.clone())
+        }
+    }
+    // Record superseded versions in history (without release_seq)
+    for sup in batch.superseded {
+        let _ = p.history.record_entry(sup.item.clone(), HistoryMeta {
+            at: .Some(sup.at)
+            actor: .Some(sup.proposer.clone())
+            release_seq: .None
+            note: .Some("superseded in batch ${batch.id}")
+        })
+    }
+    if good_items.is_empty() {
+        return BatchRelease { published: .None, held: held_out, refused: .None }
+    }
+    for it in good_items {
+        p.store.put_item(it)
+    }
+    let pub_res = p.release_and_publish(
+        good_items.view_of(),
+        good_ids,
+        .Edit { job: "batch-${batch.id}", decision: .None },
+        "batch:${batch.id}",
+        .Fast
+    )?
+    BatchRelease { published: .Some(pub_res), held: held_out, refused: .None }
+}

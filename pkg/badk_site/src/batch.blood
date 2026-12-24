@@ -1,0 +1,467 @@
+/// Batching for constantly updated sites (`batch.rs` parity; spec 3.5 §7.8.3, Q15, Q16).
+///
+/// Changes arriving within a window coalesce into one release. Each content kind has its own
+/// window — 30 s by default, 10 s for news (`Article`), 60 s for shops (`Product`),
+/// owner-adjustable within 5 s to 300 s.
+namespace badk_site
+
+/// The shortest batch window a host without atomic publication may serve (60 s).
+pub const NON_ATOMIC_MIN_WINDOW_SECS: u64 = 60
+
+/// Where a change came from. Only these author content; nothing from the public partition
+/// does (spec 3.5 A-I24).
+@derive(Eq, Hash)
+pub enum EntryPoint {
+    /// An owner or staff member on a paired device: chat, WhatsApp, voice, email.
+    PairedDevice { device: str }
+    /// A person holding a role in the web editor.
+    WebEditor
+    /// An authorised committer to the content repository.
+    Repository { committer: str }
+    /// A feed the owner configured.
+    Feed { feed: str }
+    /// One of the site's own agents.
+    SiteAgent { agent: str }
+    /// A schedule set earlier through one of the above.
+    Schedule
+}
+
+/// Returns the snake_case kind label of `e`.
+pub fn EntryPoint.kind_name(e: EntryPoint) -> view str {
+    match e {
+        .PairedDevice { .. } => "paired_device"
+        .WebEditor => "web_editor"
+        .Repository { .. } => "repository"
+        .Feed { .. } => "feed"
+        .SiteAgent { .. } => "site_agent"
+        .Schedule => "schedule"
+    }
+}
+
+/// One change to one item, on its way to a batch (spec 3.5 §7.8.3).
+@derive(Eq)
+pub struct Update {
+    /// The item in its new version.
+    pub item: badk_awp_types.ContentItem
+    /// When the change arrived.
+    pub at: std.time.Timestamp
+    /// Where it came from; only these author content (A-I24).
+    pub entry: EntryPoint
+    /// The principal proposing it.
+    pub proposer: str
+    /// Why it publishes at once, when it does.
+    pub trigger: Option<badk_awp_types.Trigger>
+    /// Model calls spent writing it: zero for a feed mapping, which never calls a model.
+    pub model_calls: u32
+}
+
+/// Returns the item's id.
+pub fn Update.id(u: Update) -> badk_awp_types.ContentId {
+    u.item.id.clone()
+}
+
+/// Returns the bytes the item adds to a release, estimated by its JSON size.
+pub fn Update.bytes(u: Update) -> u64 {
+    u.item.to_json_str().len()
+}
+
+/// Why a batch closed.
+@derive(Copy, Eq, Hash)
+pub enum FlushReason {
+    /// A kind's window elapsed.
+    Window
+    /// A `flush_now` change arrived.
+    Trigger { trigger: badk_awp_types.Trigger }
+    /// The next change would pass `max_items`.
+    MaxItems
+    /// The next change would pass `max_bytes`.
+    MaxBytes
+    /// The caller flushed everything pending, as at shutdown.
+    Drain
+}
+
+/// Changes that publish in one release (spec 3.5 §7.8.3).
+@derive(Eq)
+pub struct Batch {
+    /// The batch number, from 1.
+    pub id: u64
+    /// When its earliest change arrived.
+    pub opened_at: std.time.Timestamp
+    /// When it closed.
+    pub closed_at: std.time.Timestamp
+    /// Why it closed.
+    pub reason: FlushReason
+    /// The latest version of each changed item, one per item, in arrival order.
+    pub updates: Vec<Update>
+    /// Earlier versions replaced within the window: content history only, never released.
+    pub superseded: Vec<Update>
+}
+
+/// Returns the ids of the items the batch changes.
+pub fn Batch.ids(b: Batch) -> Vec<badk_awp_types.ContentId> {
+    let out: Vec<badk_awp_types.ContentId> = Vec.with_capacity(b.updates.len())
+    for u in b.updates {
+        out.push(u.item.id.clone())
+    }
+    out
+}
+
+/// Returns total model calls spent on the batch's updates, superseded ones included.
+pub fn Batch.model_calls(b: Batch) -> u64 {
+    let total: u64 = 0
+    for u in b.updates { total += u.model_calls.to_u64() }
+    for u in b.superseded { total += u.model_calls.to_u64() }
+    total
+}
+
+/// The batch policy of each content kind (spec 3.5 §7.8.3, Q15).
+@derive(Eq)
+pub struct BatchPolicies {
+    /// The policy of kinds without their own.
+    pub default_policy: badk_awp_types.BatchPolicy
+    /// Policies per kind.
+    pub kinds: Map<badk_awp_types.ContentKind, badk_awp_types.BatchPolicy>
+}
+
+/// Default `BatchPolicies`: 30 s default; news (`Article`) 10 s, shops (`Product`) 60 s.
+pub fn BatchPolicies.default() -> BatchPolicies {
+    let base = badk_awp_types.BatchPolicy.default()
+    let article_p = badk_awp_types.BatchPolicy {
+        window: std.time.seconds(10)
+        max_items: base.max_items
+        max_bytes: base.max_bytes
+        flush_now: base.flush_now.clone()
+    }
+    let product_p = badk_awp_types.BatchPolicy {
+        window: std.time.seconds(60)
+        max_items: base.max_items
+        max_bytes: base.max_bytes
+        flush_now: base.flush_now.clone()
+    }
+    let kinds: Map<badk_awp_types.ContentKind, badk_awp_types.BatchPolicy> = Map.new()
+    kinds.insert(.Article, move article_p)
+    kinds.insert(.Product, move product_p)
+    BatchPolicies { default_policy: base, kinds }
+}
+
+priv fn check_batch_policy(policy: badk_awp_types.BatchPolicy) -> () fails { SiteError } {
+    if !badk_awp_types.BatchPolicy.window_in_range(policy.window) {
+        let secs = policy.window.ns / 1_000_000_000
+        fail .InvalidConfig {
+            message: "a batch window of ${secs} s is outside 5 s to 300 s; choose a window in that range"
+        }
+    }
+    if policy.max_items == 0 {
+        fail .InvalidConfig { message: "a batch policy needs max_items of at least 1" }
+    }
+}
+
+/// Returns the policy of `kind`.
+pub fn BatchPolicies.policy(
+    p: BatchPolicies,
+    kind: badk_awp_types.ContentKind,
+) -> badk_awp_types.BatchPolicy {
+    match p.kinds.get_view(kind) {
+        .Some(v) => v.to_owned()
+        .None => p.default_policy.clone()
+    }
+}
+
+/// Sets `kind`'s policy after validating range and `max_items`.
+pub fn BatchPolicies.set(
+    mut p: BatchPolicies,
+    kind: badk_awp_types.ContentKind,
+    policy: badk_awp_types.BatchPolicy,
+) -> () fails { SiteError } {
+    check_batch_policy(policy)?
+    p.kinds.insert(kind, policy.clone())
+}
+
+/// Checks every policy in `p`.
+pub fn BatchPolicies.validate(p: BatchPolicies) -> () fails { SiteError } {
+    check_batch_policy(p.default_policy)?
+    p.kinds.for_each { _kind, pol =>
+        check_batch_policy(pol)?
+    }
+}
+
+/// Returns the shortest window of any kind in `p`.
+pub fn BatchPolicies.shortest_window(p: BatchPolicies) -> std.time.Duration {
+    let best = p.default_policy.window.ns
+    p.kinds.for_each { _kind, pol =>
+        if pol.window.ns < best {
+            best = pol.window.ns
+        }
+    }
+    std.time.Duration { ns: best }
+}
+
+priv struct BatchQueue {
+    priv kind: badk_awp_types.ContentKind
+    priv opened_at: std.time.Timestamp
+    priv bytes: u64
+    priv index: Map<badk_awp_types.ContentId, u64>
+    priv updates: Vec<Update>
+    priv superseded: Vec<Update>
+}
+
+priv fn BatchQueue.new(kind: badk_awp_types.ContentKind, at: std.time.Timestamp) -> BatchQueue {
+    BatchQueue {
+        kind
+        opened_at: at
+        bytes: 0
+        index: Map.new()
+        updates: []
+        superseded: []
+    }
+}
+
+/// Coalesces updates into batches by window, trigger and size (spec 3.5 §7.8.3).
+pub struct Batcher {
+    priv policies_val: BatchPolicies
+    priv queues: Map<badk_awp_types.ContentKind, BatchQueue>
+    priv next_id: u64
+}
+
+/// Creates a `Batcher` with `policies`.
+pub fn Batcher.new(policies: BatchPolicies) -> Batcher {
+    Batcher { policies_val: policies.clone(), queues: Map.new(), next_id: 1 }
+}
+
+/// Continues numbering batches after `last`.
+pub fn Batcher.starting_after(move b: Batcher, last: u64) -> Batcher {
+    b.next_id = last + 1
+    b
+}
+
+/// Returns the batch policies.
+pub fn Batcher.policies(b: Batcher) -> BatchPolicies {
+    b.policies_val.clone()
+}
+
+/// Returns total updates waiting for their window.
+pub fn Batcher.pending(b: Batcher) -> u64 {
+    let count: u64 = 0
+    b.queues.for_each { _k, q =>
+        count += q.updates.len()
+    }
+    count
+}
+
+priv fn Batcher.deadline(b: Batcher, kind: badk_awp_types.ContentKind, opened_at: std.time.Timestamp) -> std.time.Timestamp {
+    let w = b.policies_val.policy(kind).window
+    std.time.Timestamp { ns: opened_at.ns + w.ns }
+}
+
+/// Returns the earliest time a window closes, if anything is pending.
+pub fn Batcher.next_due(b: Batcher) -> Option<std.time.Timestamp> {
+    let best: Option<std.time.Timestamp> = .None
+    b.queues.for_each { kind, q =>
+        let dl = b.deadline(kind, q.opened_at)
+        match best {
+            .None => best = .Some(dl)
+            .Some(cur) => {
+                if dl.ns < cur.ns {
+                    best = .Some(dl)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn Batcher.close_queues(
+    mut b: Batcher,
+    move queues: Vec<BatchQueue>,
+    now: std.time.Timestamp,
+    reason: FlushReason,
+) -> Batch {
+    let id = b.next_id
+    b.next_id += 1
+    let opened_at = now
+    let has_open = false
+    for q in queues {
+        if !has_open || q.opened_at.ns < opened_at.ns {
+            opened_at = q.opened_at
+            has_open = true
+        }
+    }
+    let updates: Vec<Update> = []
+    let superseded: Vec<Update> = []
+    for q in queues {
+        for u in q.updates { updates.push(u.clone()) }
+        for s in q.superseded { superseded.push(s.clone()) }
+    }
+    Batch { id, opened_at, closed_at: now, reason, updates, superseded }
+}
+
+priv fn triggers_contain(ts: [badk_awp_types.Trigger], needle: badk_awp_types.Trigger) -> bool {
+    for t in ts {
+        if t == needle { return true }
+    }
+    false
+}
+
+/// Adds an update and returns the batches it closes.
+pub fn Batcher.push(mut b: Batcher, update: Update) -> Vec<Batch> {
+    let kind = update.item.kind
+    let policy = b.policies_val.policy(kind)
+    let at = update.at
+    let bytes = update.bytes()
+    let closed: Vec<Batch> = []
+
+    // 1. Close elapsed window for this kind before accepting the new update.
+    let elapsed = match b.queues.get_view(kind) {
+        .Some(q) => b.deadline(kind, q.opened_at).ns <= at.ns
+        .None => false
+    }
+    if elapsed {
+        if b.queues.remove(kind) is .Some(q) {
+            closed.push(b.close_queues([q], at, .Window))
+        }
+    }
+
+    // 2. Check max_items / max_bytes against existing queue for this kind.
+    let split_reason: Option<FlushReason> = match b.queues.get_view(kind) {
+        .Some(q) => {
+            let new_item = !q.index.contains(update.item.id)
+            if new_item && q.updates.len() >= policy.max_items {
+                .Some(.MaxItems)
+            } else if !q.updates.is_empty() && q.bytes + bytes > policy.max_bytes {
+                .Some(.MaxBytes)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    if split_reason is .Some(reason) {
+        if b.queues.remove(kind) is .Some(q) {
+            closed.push(b.close_queues([q], at, reason))
+        }
+    }
+
+    // 3. Insert or supersede into this kind's queue.
+    let q = match b.queues.remove(kind) {
+        .Some(existing) => existing
+        .None => BatchQueue.new(kind, at)
+    }
+    q.bytes += bytes
+    let uid = update.item.id.clone()
+    match q.index.lookup(uid) {
+        .Some(pos) => {
+            if (try q.updates.replace(pos, update.clone())) is .Ok(earlier) {
+                q.superseded.push(earlier)
+            }
+        }
+        .None => {
+            let pos = q.updates.len()
+            q.index.insert(uid, pos)
+            q.updates.push(update.clone())
+        }
+    }
+
+    // 4. Check flush_now triggers across this queue.
+    let found_trigger: Option<badk_awp_types.Trigger> = .None
+    for u in q.updates {
+        if u.trigger is .Some(tr) {
+            if triggers_contain(policy.flush_now.view_of(), tr) {
+                found_trigger = .Some(tr)
+                break
+            }
+        }
+    }
+    b.queues.insert(kind, move q)
+
+    if found_trigger is .Some(tr) {
+        let all_qs = b.take_all_queues()
+        closed.push(b.close_queues(move all_qs, at, .Trigger { trigger: tr }))
+    }
+    closed
+}
+
+priv fn Batcher.take_all_queues(mut b: Batcher) -> Vec<BatchQueue> {
+    let ks: Vec<badk_awp_types.ContentKind> = []
+    for k in b.queues.keys_view() {
+        ks.push(k)
+    }
+    let out: Vec<BatchQueue> = Vec.with_capacity(ks.len())
+    for k in ks {
+        if b.queues.remove(k) is .Some(q) {
+            out.push(move q)
+        }
+    }
+    out
+}
+
+/// Closes the windows that have elapsed at `now`, one batch per kind.
+pub fn Batcher.poll(mut b: Batcher, now: std.time.Timestamp) -> Vec<Batch> {
+    let due: Vec<badk_awp_types.ContentKind> = []
+    b.queues.for_each { kind, q =>
+        if b.deadline(kind, q.opened_at).ns <= now.ns {
+            due.push(kind)
+        }
+    }
+    let closed: Vec<Batch> = []
+    for kind in due {
+        if b.queues.remove(kind) is .Some(q) {
+            closed.push(b.close_queues([q], now, .Window))
+        }
+    }
+    closed
+}
+
+/// Closes everything pending into one batch, if anything is.
+pub fn Batcher.drain(mut b: Batcher, now: std.time.Timestamp) -> Option<Batch> {
+    if b.queues.is_empty() {
+        return .None
+    }
+    let all_qs = b.take_all_queues()
+    .Some(b.close_queues(move all_qs, now, .Drain))
+}
+
+/// Whether a host suits a site's batch windows (spec 3.5 §7.8.3, Q16).
+@derive(Eq)
+pub struct HostFit {
+    /// Whether the host can serve the windows.
+    pub fits: bool
+    /// What does not fit.
+    pub problems: Vec<str>
+    /// What onboarding proposes instead.
+    pub proposal: Option<str>
+}
+
+/// Returns `Ok(())` when the host fits, or fails with `SiteError.InvalidConfig`.
+pub fn HostFit.require(fit: HostFit) -> () fails { SiteError } {
+    if fit.fits {
+        return
+    }
+    let prop = fit.proposal ?? ""
+    fail .InvalidConfig {
+        message: "the host cannot serve these batch windows: ${std.text.join(fit.problems, "; ")}. ${prop}"
+    }
+}
+
+/// Compares the site's batch windows with a host's limits (spec 3.5 §7.8.3).
+pub fn check_host(limits: badk_awp_types.HostLimits, policies: BatchPolicies) -> HostFit {
+    let shortest = policies.shortest_window()
+    let shortest_secs = (shortest.ns / 1_000_000_000).to_u64()
+    let problems: Vec<str> = []
+    if limits.atomic == .None && shortest_secs < NON_ATOMIC_MIN_WINDOW_SECS {
+        problems.push("the host does not publish atomically, so batch windows must be a minute or more, and the shortest is ${shortest_secs} s")
+    }
+    if limits.max_publishes_per_hour is .Some(max_p) {
+        let denom = std.num.max(shortest_secs, 1)
+        let needed = 3600 / denom
+        if needed > max_p.to_u64() {
+            problems.push("a ${shortest_secs} s window needs up to ${needed} publishes an hour and the host accepts ${max_p}")
+        }
+    }
+    let fits = problems.is_empty()
+    let proposal: Option<str> = if fits {
+        .None
+    } else {
+        .Some("Use object storage behind a CDN that publishes each release under its own prefix and switches a pointer last (Atomicity::PrefixPointer), or lengthen the windows.")
+    }
+    HostFit { fits, problems, proposal }
+}

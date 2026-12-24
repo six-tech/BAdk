@@ -1,0 +1,474 @@
+/// Static hosts, credential seam, `DirectoryHost`, and host conformance suite
+/// (`host/{mod,credential,directory,conformance}.rs` parity; spec 3.5 §7.8, §7.8.3; AWP 2.0 §14.6).
+namespace badk_site
+
+/// Which deployment a publish targets.
+@derive(Copy, Eq, Hash)
+pub enum HostTarget {
+    Preview
+    Production
+}
+
+/// What a publish or rollback did.
+@derive(Eq)
+pub struct PublishReport {
+    pub host: str
+    pub target: HostTarget
+    pub seq: u64
+    /// Paths written, in publication order: files, manifest, tiles, checkpoint.
+    pub uploaded: Vec<str>
+    /// Paths removed after the checkpoint.
+    pub removed: Vec<str>
+    pub elapsed_ms: u64
+}
+
+/// Pure swappable service seam for fetching served site bytes (for verification, parity, drift checks).
+pub shareable service SiteFetcher {
+    fn fetch(path: str) -> Option<Vec<u8>> fails { SiteError }
+}
+
+/// Pure swappable HTTP client seam for cloud host adapters (S3, GCS, Azure, Cloudflare, Netlify).
+pub shareable service HostHttpClient {
+    fn request(
+        method: str,
+        url: str,
+        headers: Map<str, str>,
+        body: Vec<u8>,
+    ) -> HostHttpResponse fails { SiteError }
+}
+
+/// Response returned by `HostHttpClient`.
+@derive(Eq)
+pub struct HostHttpResponse {
+    pub status: u16
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+/// Pure swappable command runner seam for process-based host adapters (`git`, `rsync`/`ssh`).
+pub shareable service HostCommandRunner {
+    fn run(program: str, args: Vec<str>, env: Map<str, str>) -> HostCommandOutput fails { SiteError }
+}
+
+/// Output returned by `HostCommandRunner`.
+@derive(Eq)
+pub struct HostCommandOutput {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Credential metadata bound to a provider audience (spec 3.5 A-I19).
+/// `Show` never reveals any secret token.
+@derive(Eq)
+pub struct HostCredential {
+    pub agent_id: str
+    pub resource_origin: str
+    pub scopes: Vec<str>
+    priv secret_val: str
+}
+
+impl std.Show for HostCredential {
+    fn show(c: HostCredential, mut out: str) {
+        out.push("HostCredential { agent: \"${c.agent_id}\", resource: \"${c.resource_origin}\" }")
+    }
+}
+
+/// Creates a scoped `HostCredential` bound to `resource_origin`.
+pub fn HostCredential.new(
+    agent_id: view str,
+    resource_origin: view str,
+    secret: view str,
+    scopes: Vec<str>,
+) -> HostCredential {
+    HostCredential {
+        agent_id: agent_id.to_owned()
+        resource_origin: trim_end_byte(resource_origin, '/')
+        scopes: scopes.clone()
+        secret_val: secret.to_owned()
+    }
+}
+
+/// Authorises and exposes the secret only when `request_url` starts with `resource_origin` (A-I19).
+pub fn HostCredential.secret_for(
+    c: HostCredential,
+    host_name: view str,
+    request_url: view str,
+) -> str fails { SiteError } {
+    if !request_url.starts_with(c.resource_origin) {
+        fail SiteError.host(host_name, "credential not usable here: audience mismatch for '${request_url}'")
+    }
+    c.secret_val.clone()
+}
+
+/// Serves a site's releases (spec 3.5 §7.8, §7.8.3; AWP 2.0 §14.6).
+pub trait SiteHost {
+    fn host_name(me: Self) -> str
+    fn publish(mut me: Self, release: StagedRelease, target: HostTarget) -> PublishReport fails { SiteError }
+    fn publish_delta(mut me: Self, delta: StagedDelta, target: HostTarget) -> PublishReport fails { SiteError }
+    fn rollback(mut me: Self, to: badk_awp_types.ReleaseManifest) -> PublishReport fails { SiteError }
+    fn fetch(me: Self, path: view str) -> Option<Vec<u8>> fails { SiteError }
+    fn redirects_format(me: Self) -> RedirectsFormat
+    fn limits(me: Self) -> badk_awp_types.HostLimits
+}
+
+// ---------------------------------------------------------------------------
+// DirectoryHost (`host/directory.rs`) — atomic release directories + active pointer
+// ---------------------------------------------------------------------------
+
+/// Serves releases from versioned slots with atomic pointer switching (`DirectoryHost` parity).
+///
+/// Works completely purely in memory (`caps: []`) and can optionally mirror to disk via
+/// `publish_to_fs` (`needs { std.sys.Fs }`).
+@derive(Eq)
+pub struct DirectoryHost {
+    priv root_label: str
+    /// Production files served at `path` (normalized with leading `/`).
+    priv prod_files: Map<str, Vec<u8>>
+    /// Preview files served at `path`.
+    priv preview_files: Map<str, Vec<u8>>
+    /// Historical releases stored by `seq` for exact-digest rollback.
+    priv releases: Map<u64, Map<str, Vec<u8>>>
+    /// Persistent log & manifest files (`/.well-known/awp/log/*` & `/.well-known/awp/releases/*`).
+    priv log_files: Map<str, Vec<u8>>
+    priv active_seq: Option<u64>
+    priv preview_seq: Option<u64>
+}
+
+/// Creates a new `DirectoryHost` identified by `root_label`.
+pub fn DirectoryHost.new(root_label: view str) -> DirectoryHost {
+    DirectoryHost {
+        root_label: root_label.to_owned()
+        prod_files: Map.new()
+        preview_files: Map.new()
+        releases: Map.new()
+        log_files: Map.new()
+        active_seq: .None
+        preview_seq: .None
+    }
+}
+
+/// Returns the currently active production release sequence number, if any.
+pub fn DirectoryHost.current_seq(h: DirectoryHost) -> Option<u64> {
+    h.active_seq
+}
+
+/// Fetches a file from the preview target.
+pub fn DirectoryHost.fetch_preview(h: DirectoryHost, path: view str) -> Option<Vec<u8>> {
+    let norm = normalize_host_fetch_path(path)
+    match h.preview_files.get_view(norm) {
+        .Some(b) => .Some(b.to_owned())
+        .None => .None
+    }
+}
+
+priv fn normalize_host_fetch_path(path: view str) -> str {
+    let p = if path.starts_with("/") { path.to_owned() } else { "/${path}" }
+    if p.ends_with("/") { "${p}index.html" } else { p }
+}
+
+/// Returns a `MapTileFetch` view of the log tiles published on `h`.
+pub fn DirectoryHost.tile_fetch(h: DirectoryHost) -> MapTileFetch {
+    MapTileFetch { files: h.log_files.clone() }
+}
+
+priv fn DirectoryHost.publish_impl(
+    mut h: DirectoryHost,
+    release: StagedRelease,
+    target: HostTarget,
+    delta_only: bool,
+) -> PublishReport fails { SiteError } {
+    let seq = release.manifest.seq
+    let uploaded: Vec<str> = []
+    let removed_out: Vec<str> = []
+
+    // Start from previous production snapshot for delta, or empty for full snapshot.
+    let next_tree: Map<str, Vec<u8>> = if delta_only && target == .Production {
+        h.prod_files.clone()
+    } else {
+        Map.new()
+    }
+
+    // 1. Upload files (changed files for delta, all files for full)
+    let upload_paths: Vec<str> = if delta_only {
+        let ch = release.changed.items()
+        ch.sort()
+        ch
+    } else {
+        sorted_str_keys(release.files)
+    }
+    for p in upload_paths {
+        let bytes = release.read_bytes(p)?
+        next_tree.insert(p.clone(), bytes)
+        uploaded.push(p.clone())
+    }
+
+    // 2. Upload release manifest
+    let mpath = "/${manifest_path(seq)}"
+    if target == .Production {
+        h.log_files.insert(mpath.clone(), release.manifest_bytes.clone())
+    } else {
+        next_tree.insert(mpath.clone(), release.manifest_bytes.clone())
+    }
+    uploaded.push(mpath)
+
+    // 3. Upload log tiles, then checkpoint LAST (AWP 2.0 §14.6)
+    if target == .Production {
+        if release.log is .Some(pub_log) {
+            for (tp, tb) in pub_log.tiles {
+                let norm_tp = "/${trim_start_byte(tp, '/')}"
+                h.log_files.insert(norm_tp.clone(), tb.clone())
+                uploaded.push(norm_tp)
+            }
+            if pub_log.checkpoint is .Some((cp, cb)) {
+                let norm_cp = "/${trim_start_byte(cp, '/')}"
+                h.log_files.insert(norm_cp.clone(), cb.clone())
+                uploaded.push(norm_cp)
+            }
+        }
+    }
+
+    // 4. Remove deleted files AFTER checkpoint
+    for rp in release.removed.items() {
+        let _ = next_tree.remove(rp.clone())
+        removed_out.push(rp.clone())
+    }
+    removed_out.sort()
+
+    // 5. Atomic switch of active release slot
+    match target {
+        .Production => {
+            h.releases.insert(seq, next_tree.clone())
+            h.prod_files = next_tree
+            h.active_seq = .Some(seq)
+        }
+        .Preview => {
+            h.preview_files = next_tree
+            h.preview_seq = .Some(seq)
+        }
+    }
+    PublishReport {
+        host: "directory"
+        target
+        seq
+        uploaded
+        removed: removed_out
+        elapsed_ms: 0
+    }
+}
+
+/// Mirrors the active production release and log files of `h` to disk at `dir`.
+pub fn DirectoryHost.sync_to_fs(h: DirectoryHost, dir: view str) -> () needs { std.sys.Fs } fails { SiteError } {
+    write_dir_tree(dir, h.prod_files)?
+    write_dir_tree(dir, h.log_files)?
+}
+
+impl SiteHost for DirectoryHost {
+    fn host_name(me: DirectoryHost) -> str { let _ = me; "directory" }
+
+    fn publish(mut me: DirectoryHost, release: StagedRelease, target: HostTarget) -> PublishReport fails { SiteError } {
+        me.publish_impl(release, target, false)?
+    }
+
+    fn publish_delta(mut me: DirectoryHost, delta: StagedDelta, target: HostTarget) -> PublishReport fails { SiteError } {
+        me.publish_impl(delta.release(), target, true)?
+    }
+
+    fn rollback(mut me: DirectoryHost, to: badk_awp_types.ReleaseManifest) -> PublishReport fails { SiteError } {
+        let seq = to.seq
+        let .Some(saved_v) = me.releases.get_view(seq) else {
+            fail .ReleaseNotFound { seq, message: "directory host '${me.root_label}' does not hold release ${seq}" }
+        }
+        let saved = saved_v.to_owned()
+        // Verify every file listed in `to.files` matches its exact digest before switching
+        for p in sorted_str_keys(to.files) {
+            if to.files.get_view(p.clone()) is .Some(expected_e) {
+                let .Some(actual_b) = saved.get_view(p.clone()) else {
+                    fail .ReleaseNotFound { seq, message: "release ${seq} is missing '${p}'" }
+                }
+                let actual = file_digest(actual_b.to_owned().view_of())
+                if actual != expected_e.sha256 {
+                    fail .DigestMismatch {
+                        path: p.clone()
+                        expected: expected_e.sha256.to_str()
+                        actual: actual.to_str()
+                    }
+                }
+            }
+        }
+        me.prod_files = saved
+        me.active_seq = .Some(seq)
+        PublishReport {
+            host: "directory"
+            target: .Production
+            seq
+            uploaded: []
+            removed: []
+            elapsed_ms: 0
+        }
+    }
+
+    fn fetch(me: DirectoryHost, path: view str) -> Option<Vec<u8>> fails { SiteError } {
+        let norm = normalize_host_fetch_path(path)
+        if me.log_files.get_view(norm.clone()) is .Some(b) {
+            return .Some(b.to_owned())
+        }
+        if me.prod_files.get_view(norm) is .Some(b) {
+            return .Some(b.to_owned())
+        }
+        .None
+    }
+
+    fn redirects_format(me: DirectoryHost) -> RedirectsFormat { let _ = me; .Json }
+
+    fn limits(me: DirectoryHost) -> badk_awp_types.HostLimits {
+        let _ = me
+        badk_awp_types.HostLimits {
+            max_publishes_per_hour: .None
+            delta_upload: true
+            atomic: .Deploy
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host Conformance Suite (`host/conformance.rs`)
+// ---------------------------------------------------------------------------
+
+/// Runs the full host conformance checks against any `SiteHost`:
+/// 1. Checkpoint-last ordering & log verification from host alone.
+/// 2. Delta publication uploads only changed files while serving the full set.
+/// 3. Exact-digest rollback preserves the site log.
+/// 4. Redirect round-trip in the host's native format.
+pub fn run_host_conformance<H: SiteHost>(mut host: H) -> () fails { SiteError } {
+    let domain = "conformance.example"
+    let signer = Ed25519ReleaseSigner.from_seed(domain, [42; 32])?
+    let verifier = try {
+        badk_auth.NoteVerifier.parse(signer.verifier_key())?
+    } catch {
+        e => fail .Log { message: e.message() }
+    }
+    let log = SiteLog.open(badk_core.InMemoryAuditLogStore.new(), domain, move signer)?
+    let rb = ReleaseBuilder.new().snapshot_every(1000)
+
+    // Release 1 (snapshot) with redirects
+    let redirs: Vec<badk_awp_types.Redirect> = [
+        badk_awp_types.Redirect { from: "/old/", to: "/new/", status: 301 }
+        badk_awp_types.Redirect { from: "/gone/", to: GONE_PAGE, status: 410 }
+    ]
+    let tree1: Map<str, Vec<u8>> = Map.new()
+    tree1.insert("p0/index.html", std.bytes.of_str("<p>a-0</p>"))
+    tree1.insert("p1/index.html", std.bytes.of_str("<p>a-1</p>"))
+    tree1.insert("only-a.html", std.bytes.of_str("<p>only-a</p>"))
+    for (rp, rb_bytes) in host.redirects_format().render(redirs.view_of()) {
+        tree1.insert(rp.clone(), rb_bytes.clone())
+    }
+    let opts1 = ReleaseOptions {
+        source: .Edit { job: "conformance", decision: .None }
+        generator: badk_awp_types.GeneratorRef { name: "conformance", version: "1" }
+        charter_version: 1
+        redirects: redirs.clone()
+        written: .None
+        force_snapshot: true
+    }
+    let r1 = rb.release_tree(tree1, .None, opts1, mut log)?
+    let rep1 = host.publish(r1.clone(), .Production)?
+
+    // Check upload ordering: files < manifest < tiles < checkpoint (last)
+    let m1_path = "/${manifest_path(1)}"
+    let cp_path = "/${CHECKPOINT_PATH}"
+    let pos_m1: Option<u64> = .None
+    let pos_cp: Option<u64> = .None
+    let pos_p0: Option<u64> = .None
+    let idx: u64 = 0
+    while idx < rep1.uploaded.len() {
+        let p = rep1.uploaded[idx].clone()
+        if p == m1_path { pos_m1 = .Some(idx) }
+        if p == cp_path { pos_cp = .Some(idx) }
+        if p == "/p0/index.html" { pos_p0 = .Some(idx) }
+        idx += 1
+    }
+    let .Some(im1) = pos_m1 else { fail SiteError.host(host.host_name(), "manifest not uploaded") }
+    let .Some(icp) = pos_cp else { fail SiteError.host(host.host_name(), "checkpoint not uploaded") }
+    let .Some(ip0) = pos_p0 else { fail SiteError.host(host.host_name(), "file not uploaded") }
+    if !(ip0 < im1 && im1 < icp && icp + 1 == rep1.uploaded.len()) {
+        fail SiteError.host(host.host_name(), "upload order violated: files < manifest < tiles < checkpoint")
+    }
+
+    // Verify served checkpoint and manifest digest
+    let .Some(note_b) = SiteHost.fetch(host, CHECKPOINT_PATH)? else {
+        fail SiteError.host(host.host_name(), "checkpoint not served")
+    }
+    let verified = verify_checkpoint(std.text.from_utf8(note_b) ?? "", domain, [verifier.clone()])?
+    if verified.size != 1 {
+        fail SiteError.host(host.host_name(), "checkpoint size mismatch")
+    }
+    let .Some(served_m1) = SiteHost.fetch(host, manifest_path(1))? else {
+        fail SiteError.host(host.host_name(), "manifest 1 not served")
+    }
+    if file_digest(served_m1.view_of()) != r1.digest {
+        fail SiteError.host(host.host_name(), "served manifest digest mismatch")
+    }
+
+    // Verify redirects round-trip
+    let fetched_redir_files: Vec<(str, Vec<u8>)> = []
+    for (rp, _) in host.redirects_format().render(redirs.view_of()) {
+        if SiteHost.fetch(host, rp)? is .Some(b) {
+            fetched_redir_files.push((rp.clone(), b))
+        }
+    }
+    let parsed_redirs = host.redirects_format().parse(fetched_redir_files.view_of())?
+    if parsed_redirs.len() != redirs.len() {
+        fail SiteError.host(host.host_name(), "redirect round-trip count mismatch")
+    }
+
+    // Release 2 (delta): change p0, keep p1, remove only-a.html, add only-b.html
+    let prev1 = PreviousRelease.from_staged(r1)
+    let tree2: Map<str, Vec<u8>> = Map.new()
+    tree2.insert("p0/index.html", std.bytes.of_str("<p>b-0</p>"))
+    tree2.insert("p1/index.html", std.bytes.of_str("<p>a-1</p>"))
+    tree2.insert("only-b.html", std.bytes.of_str("<p>only-b</p>"))
+    let opts2 = ReleaseOptions {
+        source: .Edit { job: "conformance-delta", decision: .None }
+        generator: badk_awp_types.GeneratorRef { name: "conformance", version: "1" }
+        charter_version: 1
+        redirects: []
+        written: .None
+        force_snapshot: false
+    }
+    let r2 = rb.release_tree(tree2, .Some(prev1), opts2, mut log)?
+    let delta2 = StagedDelta.new(r2)?
+    let rep2 = host.publish_delta(delta2, .Production)?
+    // Delta must NOT re-upload unchanged /p1/index.html
+    for up in rep2.uploaded {
+        if up == "/p1/index.html" {
+            fail SiteError.host(host.host_name(), "delta re-uploaded unchanged file /p1/index.html")
+        }
+    }
+    if SiteHost.fetch(host, "/only-a.html")?.is_some() {
+        fail SiteError.host(host.host_name(), "removed file /only-a.html still served")
+    }
+    let .Some(b0) = SiteHost.fetch(host, "/p0/index.html")? else {
+        fail SiteError.host(host.host_name(), "delta file /p0/index.html missing")
+    }
+    if (std.text.from_utf8(b0) ?? "") != "<p>b-0</p>" {
+        fail SiteError.host(host.host_name(), "delta file /p0/index.html has wrong body")
+    }
+
+    // Exact rollback to release 1
+    let _ = host.rollback(r1.manifest.clone())?
+    let .Some(rb_p0) = SiteHost.fetch(host, "/p0/index.html")? else {
+        fail SiteError.host(host.host_name(), "rollback missing /p0/index.html")
+    }
+    if (std.text.from_utf8(rb_p0) ?? "") != "<p>a-0</p>" {
+        fail SiteError.host(host.host_name(), "rollback did not restore release 1 /p0/index.html")
+    }
+    // Site log checkpoint stays at size 2 after rollback
+    let .Some(cp_after) = SiteHost.fetch(host, CHECKPOINT_PATH)? else {
+        fail SiteError.host(host.host_name(), "checkpoint vanished after rollback")
+    }
+    let v_after = verify_checkpoint(std.text.from_utf8(cp_after) ?? "", domain, [verifier])?
+    if v_after.size != 2 {
+        fail SiteError.host(host.host_name(), "rollback mutated site log checkpoint")
+    }
+}
