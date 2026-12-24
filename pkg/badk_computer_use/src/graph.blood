@@ -1,0 +1,677 @@
+/// Governed 12-node computer-use reference graph built on `badk_graph.CompiledGraph` (`caps: []`).
+namespace badk_computer_use
+
+/// Canonical state keys used by the computer-use reference graph.
+pub const KEY_CAPABILITIES: str = "capabilities"
+pub const KEY_VISUAL_OBSERVATION: str = "visual_observation"
+pub const KEY_SEMANTIC_OBSERVATION: str = "semantic_observation"
+pub const KEY_OBSERVATIONS: str = "observations"
+pub const KEY_PROPOSED_ACTION: str = "proposed_action"
+pub const KEY_PREVIEW: str = "preview"
+pub const KEY_PREVIEW_HISTORY: str = "preview_history"
+pub const KEY_APPROVAL: str = "approval"
+pub const KEY_APPROVAL_GRANT_ID: str = "approval_grant_id"
+pub const KEY_RESERVATION: str = "reservation"
+pub const KEY_LEASE: str = "lease"
+pub const KEY_RECEIPT: str = "receipt"
+pub const KEY_VERIFICATION: str = "verification"
+pub const KEY_RESULT: str = "result"
+pub const KEY_ROUTE: str = "preview_route"
+
+/// Approval interrupt message emitted when `preview.policy_decision == .RequireApproval`.
+pub const APPROVAL_INTERRUPT_MESSAGE: str = "computer-use action requires explicit approval bound to preview digests"
+
+/// Builds the canonical 12-node computer-use `badk_graph.CompiledGraph`:
+/// `discover` -> (`observe_visual` || `observe_semantic`) -> `join_observations` (deferred fan-in)
+/// -> `plan` -> `preview` -> conditional (`reserve_target` | `request_approval` | `blocked`)
+/// -> `acquire_lease` -> `execute` -> `verify` -> `END`.
+pub fn build_reference_graph() -> badk_graph.CompiledGraph fails { badk_graph.GraphError } {
+    let schema = badk_graph.StateSchema.builder()
+        .channel(KEY_CAPABILITIES)
+        .channel(KEY_VISUAL_OBSERVATION)
+        .channel(KEY_SEMANTIC_OBSERVATION)
+        .channel(KEY_OBSERVATIONS)
+        .channel(KEY_PROPOSED_ACTION)
+        .channel(KEY_PREVIEW)
+        .list_channel(KEY_PREVIEW_HISTORY)
+        .channel(KEY_APPROVAL)
+        .channel(KEY_APPROVAL_GRANT_ID)
+        .channel(KEY_RESERVATION)
+        .channel(KEY_LEASE)
+        .channel(KEY_RECEIPT)
+        .channel(KEY_VERIFICATION)
+        .channel(KEY_RESULT)
+        .channel(KEY_ROUTE)
+        .build()
+
+    let routes: Map<str, badk_graph.EdgeTarget> = Map.new()
+    routes.insert("allowed", .Node { name: "reserve_target" })
+    routes.insert("approval", .Node { name: "request_approval" })
+    routes.insert("blocked", .Node { name: "blocked" })
+
+    let compiled = badk_graph.GraphBuilder.new("computer_use_reference", move schema)
+        .add_node_fn("discover")
+        .add_node_fn("observe_visual")
+        .add_node_fn("observe_semantic")
+        .add_deferred_node_fn("join_observations", badk_graph.DeferredNodeConfig.default())
+        .add_node_fn("plan")
+        .add_node_fn("preview")
+        .add_node_fn("request_approval")
+        .add_node_fn("blocked")
+        .add_node_fn("reserve_target")
+        .add_node_fn("acquire_lease")
+        .add_node_fn("execute")
+        .add_node_fn("verify")
+        .add_edge(badk_graph.START, "discover")
+        .add_edge("discover", "observe_visual")
+        .add_edge("discover", "observe_semantic")
+        .add_edge("observe_visual", "join_observations")
+        .add_edge("observe_semantic", "join_observations")
+        .add_edge("join_observations", "plan")
+        .add_edge("plan", "preview")
+        .add_conditional_edges("preview", badk_graph.router_by_field(KEY_ROUTE), move routes)
+        .add_edge("request_approval", "reserve_target")
+        .add_edge("blocked", badk_graph.END)
+        .add_edge("reserve_target", "acquire_lease")
+        .add_edge("acquire_lease", "execute")
+        .add_edge("execute", "verify")
+        .add_edge("verify", badk_graph.END)
+        .compile()?
+
+    compiled.with_checkpointer().with_strict_channels()
+}
+
+/// Configuration for running the governed computer-use reference graph.
+@derive(Eq)
+pub struct ReferenceGraphConfig {
+    pub authorizer: ScopeAuthorizer
+    pub auth_context: ComputerUseAuthContext
+    pub proposed_action: badk_core.JsonValue
+    pub postcondition: Option<ActionPostcondition>
+}
+
+/// Constructs a `ReferenceGraphConfig`.
+pub fn ReferenceGraphConfig.new(
+    move authorizer: ScopeAuthorizer,
+    move auth_context: ComputerUseAuthContext,
+    move proposed_action: badk_core.JsonValue,
+    move postcondition: Option<ActionPostcondition>,
+) -> ReferenceGraphConfig {
+    ReferenceGraphConfig { authorizer, auth_context, proposed_action, postcondition }
+}
+
+/// Snapshot persisted per thread across interrupts and crash-recovery retries.
+@derive(Eq)
+pub struct ReferenceGraphSnapshot {
+    pub thread_id: str
+    pub state: Map<str, badk_core.JsonValue>
+    pub preview_history_len: u64
+    pub committed_action_ids: Set<str>
+    pub paused_for_approval: bool
+    pub interrupt_data: Option<badk_core.JsonValue>
+}
+
+/// Result of invoking or resuming the governed computer-use reference graph.
+@derive(Eq)
+pub enum ReferenceGraphOutcome {
+    /// Graph reached `END` (either `completed`, `committed_unverified`, `verification_failed`, or `blocked`).
+    Completed { state: Map<str, badk_core.JsonValue> }
+    /// Graph paused at `request_approval` before reserving a target, acquiring a lease, or executing.
+    Interrupted {
+        thread_id: str
+        checkpoint_id: str
+        message: str
+        data: badk_core.JsonValue
+        state: Map<str, badk_core.JsonValue>
+    }
+}
+
+priv fn ref_graph_error(node: view str, detail: view str) -> badk_graph.GraphError {
+    badk_graph.GraphError.NodeExecutionFailed {
+        node: node.to_owned()
+        message: detail.to_owned()
+    }
+}
+
+priv fn validate_preview_history_append_only(
+    state: Map<str, badk_core.JsonValue>,
+    expected_preview: ActionPreview,
+) -> () fails { badk_graph.GraphError } {
+    let .Some(hv) = state.get_cloned(KEY_PREVIEW_HISTORY) else {
+        fail ref_graph_error("preview_history", "preview_history is missing; append-only history integrity violated")
+    }
+    if !hv.is_array() || hv.len() == 0 {
+        fail ref_graph_error("preview_history", "preview_history is empty; tampering detected")
+    }
+    let last_idx = hv.len() - 1
+    let .Some(last_val) = hv.at_cloned(last_idx) else {
+        fail ref_graph_error("preview_history", "preview_history tail missing")
+    }
+    let decoded = try {
+        ActionPreview.from_json_value(last_val)?
+    } catch {
+        err => fail ref_graph_error("preview_history", "preview_history entry corrupted: ${err.message()}")
+    }
+    if decoded.envelope.action_id != expected_preview.envelope.action_id
+        || decoded.envelope.args_digest != expected_preview.envelope.args_digest
+        || decoded.policy.policy_digest != expected_preview.policy.policy_digest
+    {
+        fail ref_graph_error(
+            "preview_history",
+            "preview_history does not match active preview digests (tampering detected)",
+        )
+    }
+}
+
+priv fn validate_approval_resume_payload(
+    payload: badk_core.JsonValue,
+    preview: ActionPreview,
+) -> Option<str> fails { badk_graph.GraphError } {
+    if !payload.is_object() {
+        fail ref_graph_error("request_approval", "approval resume payload must be a JSON object")
+    }
+    let has_grant_id = match payload.get_cloned("grantId") {
+        .Some(v) => !v.is_null()
+        .None => false
+    }
+    let runtime_approved = match payload.get_cloned("runtimeApproved") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+    if has_grant_id && runtime_approved {
+        fail ref_graph_error(
+            "request_approval",
+            "ambiguous approval resume: specify either grantId or runtimeApproved: true, not both",
+        )
+    }
+    if !has_grant_id && !runtime_approved {
+        fail ref_graph_error(
+            "request_approval",
+            "approval resume must supply either grantId or runtimeApproved: true",
+        )
+    }
+    if payload.get_cloned("actionDigest") is .Some(adv) {
+        if !adv.is_null() {
+            let ad = adv.as_str() ?? ""
+            if ad != preview.envelope.args_digest {
+                fail ref_graph_error(
+                    "request_approval",
+                    "approval actionDigest '${ad}' does not match preview actionDigest '${preview.envelope.args_digest}'",
+                )
+            }
+        }
+    }
+    if payload.get_cloned("policyDigest") is .Some(pdv) {
+        if !pdv.is_null() {
+            let pd = pdv.as_str() ?? ""
+            if pd != preview.policy.policy_digest {
+                fail ref_graph_error(
+                    "request_approval",
+                    "approval policyDigest '${pd}' does not match preview policyDigest '${preview.policy.policy_digest}'",
+                )
+            }
+        }
+    }
+    if has_grant_id {
+        let gv = payload.get_cloned("grantId") ?? badk_core.JsonValue.null()
+        let gid = gv.as_str() ?? ""
+        if gid.is_empty() {
+            fail ref_graph_error("request_approval", "approval grantId cannot be empty")
+        }
+        // If a full grant object is also supplied, verify exact digest & session binding.
+        if payload.get_cloned("grant") is .Some(full_grant_v) {
+            let grant = try {
+                ApprovalGrant.from_json_value(full_grant_v)?
+            } catch {
+                err => fail ref_graph_error("request_approval", "invalid approval grant: ${err.message()}")
+            }
+            if grant.grant_id() != gid {
+                fail ref_graph_error("request_approval", "grant.grantId does not match grantId")
+            }
+            if grant.session_id() != preview.envelope.session_id {
+                fail ref_graph_error("request_approval", "approval grant sessionId mismatch")
+            }
+            if grant.action_digest() != preview.envelope.args_digest {
+                fail ref_graph_error("request_approval", "approval grant actionDigest mismatch")
+            }
+            if grant.policy_digest() != preview.policy.policy_digest {
+                fail ref_graph_error("request_approval", "approval grant policyDigest mismatch")
+            }
+        }
+        .Some(gid)
+    } else {
+        .None
+    }
+}
+
+priv fn release_reservation_with_error(
+    reservation: Option<TargetReservation>,
+    move primary_err: badk_graph.GraphError,
+) -> badk_graph.GraphError needs { ComputerUseRuntime } {
+    let .Some(resv) = reservation else { return primary_err }
+    let rel = try { ComputerUseRuntime.release_target(resv)? }
+    match rel {
+        .Ok(_) => primary_err
+        .Err(cleanup_err) => badk_graph.GraphError.NodeExecutionFailed {
+            node: "release_target"
+            message: "${primary_err.to_str()}; additionally failed to release reservation ${resv.reservation_id}: ${cleanup_err.message()}"
+        }
+    }
+}
+
+priv fn finish_post_approval_phase(
+    mut state: Map<str, badk_core.JsonValue>,
+    cfg: ReferenceGraphConfig,
+    preview: ActionPreview,
+    grant_id: Option<str>,
+    thread_id: view str,
+    version: u64,
+) -> ReferenceGraphOutcome needs {
+    ComputerUseRuntime,
+    badk_graph.GraphCheckpointer,
+    badk_core.ClockService,
+} fails { badk_graph.GraphError } {
+    // 1. Validate append-only preview_history integrity before mutation.
+    validate_preview_history_append_only(state, preview)?
+
+    // 2. Check scope authorization for execution.
+    let auth_res = try { cfg.authorizer.authorize(cfg.auth_context)? }
+    if auth_res is .Err(aerr) {
+        fail ref_graph_error("acquire_lease", "scope authorization denied: ${aerr.message()}")
+    }
+
+    // 3. Re-check envelope freshness before target reservation.
+    let now0 = badk_core.ClockService.now()
+    let fresh0 = try { validate_envelope_freshness_at(preview.envelope, now0)? }
+    if fresh0 is .Err(ferr) {
+        fail ref_graph_error("reserve_target", ferr.message())
+    }
+
+    // 4. Reserve target (if runtime uses reservations) and validate binding.
+    let reservation_opt: Option<TargetReservation> = try {
+        ComputerUseRuntime.reserve_target(preview.envelope)?
+    } catch {
+        err => fail ref_graph_error("reserve_target", err.message())
+    }
+    if reservation_opt is .Some(resv) {
+        let now_r = badk_core.ClockService.now()
+        let rcheck = try { validate_reservation_at(resv, preview.envelope, now_r)? }
+        if rcheck is .Err(err) {
+            let primary = ref_graph_error("reserve_target", err.message())
+            fail release_reservation_with_error(reservation_opt, move primary)
+        }
+        state.insert(KEY_RESERVATION.clone(), resv.to_json_value())
+    }
+
+    // 5. Acquire control lease and validate binding.
+    let lease_res = try { ComputerUseRuntime.acquire_lease(preview.envelope)? }
+    let lease = match lease_res {
+        .Ok(l) => l
+        .Err(err) => {
+            let primary = ref_graph_error("acquire_lease", err.message())
+            fail release_reservation_with_error(reservation_opt, move primary)
+        }
+    }
+    let now_l = badk_core.ClockService.now()
+    let lcheck = try { validate_lease_at(lease, preview.envelope, now_l)? }
+    if lcheck is .Err(err) {
+        let primary = ref_graph_error("acquire_lease", err.message())
+        fail release_reservation_with_error(reservation_opt, move primary)
+    }
+    state.insert(KEY_LEASE.clone(), lease.to_json_value())
+
+    // 6. Re-check envelope freshness immediately before mutation!
+    let now_exec = badk_core.ClockService.now()
+    let fresh_exec = try { validate_envelope_freshness_at(preview.envelope, now_exec)? }
+    if fresh_exec is .Err(err) {
+        let primary = ref_graph_error("execute", err.message())
+        fail release_reservation_with_error(reservation_opt, move primary)
+    }
+
+    // 7. Execute action (with crash-recovery idempotency if receipt already stored for this action_id).
+    let receipt: ExecutionReceipt = match state.get_cloned(KEY_RECEIPT) {
+        .Some(existing_rv) => {
+            match (try { ExecutionReceipt.from_json_value(existing_rv)? }) {
+                .Ok(prev_r) => {
+                    if prev_r.action_id == preview.envelope.action_id {
+                        prev_r
+                    } else {
+                        let ex = try { ComputerUseRuntime.execute_action(preview.envelope, lease, grant_id)? }
+                        match ex {
+                            .Ok(r) => r
+                            .Err(err) => {
+                                let primary = ref_graph_error("execute", err.message())
+                                fail release_reservation_with_error(reservation_opt, move primary)
+                            }
+                        }
+                    }
+                }
+                .Err(_) => {
+                    let ex = try { ComputerUseRuntime.execute_action(preview.envelope, lease, grant_id)? }
+                    match ex {
+                        .Ok(r) => r
+                        .Err(err) => {
+                            let primary = ref_graph_error("execute", err.message())
+                            fail release_reservation_with_error(reservation_opt, move primary)
+                        }
+                    }
+                }
+            }
+        }
+        .None => {
+            let ex = try { ComputerUseRuntime.execute_action(preview.envelope, lease, grant_id)? }
+            match ex {
+                .Ok(r) => r
+                .Err(err) => {
+                    let primary = ref_graph_error("execute", err.message())
+                    fail release_reservation_with_error(reservation_opt, move primary)
+                }
+            }
+        }
+    }
+
+    // 8. Validate receipt binding against envelope & lease.
+    let rc_check = try { validate_receipt(receipt, preview.envelope, preview.envelope.args_digest)? }
+    if rc_check is .Err(err) {
+        let primary = ref_graph_error("execute", err.message())
+        fail release_reservation_with_error(reservation_opt, move primary)
+    }
+    state.insert(KEY_RECEIPT.clone(), receipt.to_json_value())
+
+    // Save post-commit checkpoint so a crash in verify/release never re-executes the mutation.
+    let now_us1 = badk_core.ClockService.now().millis * 1000
+    let cp_commit = badk_graph.Checkpoint.new(
+        thread_id,
+        "${thread_id}:commit:v${version}",
+        state.clone(),
+        10,
+        ["verify"],
+        now_us1,
+    ).with_version(version)
+    let _ = badk_graph.GraphCheckpointer.save(cp_commit)?
+
+    // 9. Verify postcondition (keeping committed vs verified strictly distinct).
+    let ver_res = try { ComputerUseRuntime.verify(receipt, cfg.postcondition)? }
+    let outcome = match ver_res {
+        .Ok(o) => o
+        .Err(err) => {
+            let primary = ref_graph_error("verify", err.message())
+            fail release_reservation_with_error(reservation_opt, move primary)
+        }
+    }
+
+    // 10. Release reservation on terminal path too (and propagate release failure).
+    if reservation_opt is .Some(resv) {
+        let rel_res = try { ComputerUseRuntime.release_target(resv)? }
+        if rel_res is .Err(err) {
+            fail ref_graph_error("release_target", err.message())
+        }
+    }
+
+    let ver_reason: Option<str> = match outcome {
+        .Verified => .None
+        .CommittedUnverified { reason } => .Some(reason.clone())
+        .Failed { reason } => .Some(reason.clone())
+    }
+    let rk: Vec<str> = ["status", "verified", "committed", "actionId", "receiptId"]
+    let rv: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(outcome.status_view()),
+        badk_core.JsonValue.from_bool(outcome.is_verified()),
+        badk_core.JsonValue.from_bool(outcome.is_committed()),
+        badk_core.JsonValue.from_str(receipt.action_id),
+        badk_core.JsonValue.from_str(receipt.receipt_id),
+    ]
+    if ver_reason is .Some(rsn) {
+        rk.push("reason")
+        rv.push(badk_core.JsonValue.from_str(rsn))
+    }
+    let result_json = badk_core.JsonValue.from_entries(move rk, move rv)
+    state.insert(KEY_VERIFICATION.clone(), result_json.clone())
+    state.insert(KEY_RESULT.clone(), move result_json)
+
+    let now_us2 = badk_core.ClockService.now().millis * 1000
+    let cp_done = badk_graph.Checkpoint.new(
+        thread_id,
+        "${thread_id}:done:v${version + 1}",
+        state.clone(),
+        12,
+        [],
+        now_us2,
+    ).with_version(version + 1)
+    let _ = badk_graph.GraphCheckpointer.save(cp_done)?
+
+    .Completed { state: state.clone() }
+}
+
+/// Runs the governed 12-node computer-use reference graph for `thread_id`.
+///
+/// Executes:
+/// 1. `discover`
+/// 2. parallel-semantic fan-out `observe_visual` + `observe_semantic` -> `join_observations`
+/// 3. `plan`
+/// 4. `preview` (appending to `preview_history` and validating envelope freshness)
+/// 5. Conditional routing:
+///    - `Deny` -> `blocked` -> `END` (zero reservation/lease/execute calls)
+///    - `RequireApproval` -> checkpoint & return `ReferenceGraphOutcome.Interrupted` (zero reservation/lease/execute calls)
+///    - `Allow` -> `reserve_target` -> `acquire_lease` -> `execute` -> `verify` -> `END`.
+pub fn run_reference_graph(
+    thread_id: view str,
+    config: ReferenceGraphConfig,
+) -> ReferenceGraphOutcome needs {
+    ComputerUseRuntime,
+    badk_graph.GraphCheckpointer,
+    badk_core.ClockService,
+} fails { badk_graph.GraphError } {
+    // Check if an existing checkpoint exists for crash-recovery retry.
+    if badk_graph.GraphCheckpointer.load(thread_id.to_owned())? is .Some(existing) {
+        if existing.pending_nodes.is_empty() {
+            return .Completed { state: existing.state }
+        }
+        if existing.pending_nodes.contains("verify") {
+            // Post-commit crash recovery: re-run verify ONLY without re-executing the mutation!
+            let state = existing.state.clone()
+            let receipt_v = state.get_cloned(KEY_RECEIPT)
+                ?? fail ref_graph_error("verify", "missing receipt in post-commit checkpoint")
+            let receipt = try {
+                ExecutionReceipt.from_json_value(receipt_v)?
+            } catch {
+                err => fail ref_graph_error("verify", err.message())
+            }
+            let outcome = try {
+                ComputerUseRuntime.verify(receipt, config.postcondition)?
+            } catch {
+                err => fail ref_graph_error("verify", err.message())
+            }
+            let rk: Vec<str> = ["status", "verified", "committed", "actionId", "receiptId"]
+            let rv: Vec<badk_core.JsonValue> = [
+                badk_core.JsonValue.from_str(outcome.status_view()),
+                badk_core.JsonValue.from_bool(outcome.is_verified()),
+                badk_core.JsonValue.from_bool(outcome.is_committed()),
+                badk_core.JsonValue.from_str(receipt.action_id),
+                badk_core.JsonValue.from_str(receipt.receipt_id),
+            ]
+            let result_json = badk_core.JsonValue.from_entries(move rk, move rv)
+            state.insert(KEY_VERIFICATION.clone(), result_json.clone())
+            state.insert(KEY_RESULT.clone(), move result_json)
+            let now_us = badk_core.ClockService.now().millis * 1000
+            let next_v = existing.version + 1
+            let cp = badk_graph.Checkpoint.new(thread_id, "${thread_id}:done:v${next_v}", state.clone(), 12, [], now_us)
+                .with_version(next_v)
+            let _ = badk_graph.GraphCheckpointer.save(cp)?
+            return .Completed { state }
+        }
+        if existing.pending_nodes.contains("execute") {
+            // Pre-effect crash recovery: resume cleanly from stored preview.
+            let state = existing.state.clone()
+            let prev_v = state.get_cloned(KEY_PREVIEW)
+                ?? fail ref_graph_error("execute", "missing preview in pre-effect checkpoint")
+            let preview = try {
+                ActionPreview.from_json_value(prev_v)?
+            } catch {
+                err => fail ref_graph_error("execute", err.message())
+            }
+            let gid: Option<str> = match state.get_cloned(KEY_APPROVAL_GRANT_ID) {
+                .Some(v) => v.as_str()
+                .None => .None
+            }
+            return finish_post_approval_phase(mut state, config, preview, gid, thread_id, existing.version + 1)?
+        }
+    }
+
+    let state: Map<str, badk_core.JsonValue> = Map.new()
+
+    // Node 1: discover
+    let caps = try {
+        ComputerUseRuntime.discover_capabilities()?
+    } catch {
+        err => fail ref_graph_error("discover", err.message())
+    }
+    state.insert(KEY_CAPABILITIES.clone(), move caps)
+
+    // Nodes 2 & 3: observe_visual & observe_semantic (fan-out)
+    let visual = try {
+        ComputerUseRuntime.observe_visual()?
+    } catch {
+        err => fail ref_graph_error("observe_visual", err.message())
+    }
+    state.insert(KEY_VISUAL_OBSERVATION.clone(), visual.clone())
+
+    let semantic = try {
+        ComputerUseRuntime.observe_semantic()?
+    } catch {
+        err => fail ref_graph_error("observe_semantic", err.message())
+    }
+    state.insert(KEY_SEMANTIC_OBSERVATION.clone(), semantic.clone())
+
+    // Node 4: join_observations (deferred fan-in)
+    let tracker = badk_graph.FanInTracker.new(["observe_visual", "observe_semantic"])
+    tracker.record("observe_visual", move visual)
+    tracker.record("observe_semantic", move semantic)
+    let joined = tracker.merge(.Collect)
+    state.insert(KEY_OBSERVATIONS.clone(), move joined)
+
+    // Node 5: plan
+    state.insert(KEY_PROPOSED_ACTION.clone(), config.proposed_action.clone())
+
+    // Node 6: preview
+    let preview = try {
+        ComputerUseRuntime.preview_action(config.proposed_action)?
+    } catch {
+        err => fail ref_graph_error("preview", err.message())
+    }
+    let now_prev = badk_core.ClockService.now()
+    let fresh_prev = try { validate_envelope_freshness_at(preview.envelope, now_prev)? }
+    if fresh_prev is .Err(err) {
+        fail ref_graph_error("preview", err.message())
+    }
+
+    let preview_json = try {
+        preview.to_json_value()?
+    } catch {
+        err => fail ref_graph_error("preview", err.message())
+    }
+    state.insert(KEY_PREVIEW.clone(), preview_json.clone())
+    state.insert(KEY_PREVIEW_HISTORY.clone(), badk_core.JsonValue.from_list([move preview_json]))
+
+    let decision = preview.policy.decision
+    let summary_text = match preview.blocker {
+        .Some(b) => b.clone()
+        .None => if preview.policy.reasons.is_empty() { decision.clone() } else { std.text.join(preview.policy.reasons, "; ") }
+    }
+    if !preview.executable || decision == "deny" || decision == "block" {
+        state.insert(KEY_ROUTE.clone(), badk_core.JsonValue.from_str("blocked"))
+        let result_json = badk_core.JsonValue.from_entries(
+            ["status", "reason", "actionId"],
+            [
+                badk_core.JsonValue.from_str("blocked"),
+                badk_core.JsonValue.from_str(summary_text),
+                badk_core.JsonValue.from_str(preview.envelope.action_id),
+            ],
+        )
+        state.insert(KEY_RESULT.clone(), move result_json)
+        let now_us = badk_core.ClockService.now().millis * 1000
+        let cp = badk_graph.Checkpoint.new(thread_id, "${thread_id}:blocked:v1", state.clone(), 7, [], now_us)
+            .with_version(1)
+        let _ = badk_graph.GraphCheckpointer.save(cp)?
+        return .Completed { state }
+    }
+    if decision == "require_approval" || decision == "approval_required" {
+        state.insert(KEY_ROUTE.clone(), badk_core.JsonValue.from_str("approval"))
+        let intr_data = badk_core.JsonValue.from_entries(
+            ["actionId", "actionDigest", "policyDigest", "summary"],
+            [
+                badk_core.JsonValue.from_str(preview.envelope.action_id),
+                badk_core.JsonValue.from_str(preview.envelope.args_digest),
+                badk_core.JsonValue.from_str(preview.policy.policy_digest),
+                badk_core.JsonValue.from_str(summary_text),
+            ],
+        )
+        let now_us = badk_core.ClockService.now().millis * 1000
+        let cp_id = "${thread_id}:approval:v1"
+        let cp = badk_graph.Checkpoint.new(
+            thread_id,
+            cp_id,
+            state.clone(),
+            7,
+            ["request_approval"],
+            now_us,
+        ).with_version(1)
+        let _ = badk_graph.GraphCheckpointer.save(cp)?
+        return .Interrupted {
+            thread_id: thread_id.to_owned()
+            checkpoint_id: cp_id
+            message: APPROVAL_INTERRUPT_MESSAGE.clone()
+            data: intr_data
+            state
+        }
+    }
+    state.insert(KEY_ROUTE.clone(), badk_core.JsonValue.from_str("allowed"))
+    // Persist pre-effect checkpoint so a pre-effect crash resumes without duplicating observation.
+    let now_us = badk_core.ClockService.now().millis * 1000
+    let cp_pre = badk_graph.Checkpoint.new(
+        thread_id,
+        "${thread_id}:pre_effect:v1",
+        state.clone(),
+        7,
+        ["execute"],
+        now_us,
+    ).with_version(1)
+    let _ = badk_graph.GraphCheckpointer.save(cp_pre)?
+    finish_post_approval_phase(mut state, config, preview, .None, thread_id, 2)?
+}
+
+/// Resumes a paused computer-use reference graph from its `request_approval` checkpoint,
+/// validating the digest-bound approval payload and append-only `preview_history` before proceeding.
+pub fn resume_reference_graph(
+    thread_id: view str,
+    config: ReferenceGraphConfig,
+    approval_payload: badk_core.JsonValue,
+) -> ReferenceGraphOutcome needs {
+    ComputerUseRuntime,
+    badk_graph.GraphCheckpointer,
+    badk_core.ClockService,
+} fails { badk_graph.GraphError } {
+    let .Some(cp) = badk_graph.GraphCheckpointer.load(thread_id.to_owned())? else {
+        fail badk_graph.GraphError.CheckpointError {
+            message: "no checkpoint found for thread '${thread_id}'"
+        }
+    }
+    if !cp.pending_nodes.contains("request_approval") {
+        fail ref_graph_error("request_approval", "thread '${thread_id}' is not paused at request_approval")
+    }
+    let state = cp.state.clone()
+    let prev_v = state.get_cloned(KEY_PREVIEW)
+        ?? fail ref_graph_error("request_approval", "checkpoint missing preview")
+    let preview = try {
+        ActionPreview.from_json_value(prev_v)?
+    } catch {
+        err => fail ref_graph_error("request_approval", "corrupted preview in checkpoint: ${err.message()}")
+    }
+    validate_preview_history_append_only(state, preview)?
+    let grant_id = validate_approval_resume_payload(approval_payload, preview)?
+    state.insert(KEY_APPROVAL.clone(), approval_payload.clone())
+    if grant_id is .Some(gid) {
+        state.insert(KEY_APPROVAL_GRANT_ID.clone(), badk_core.JsonValue.from_str(gid))
+    }
+    finish_post_approval_phase(mut state, config, preview, grant_id, thread_id, cp.version + 1)?
+}

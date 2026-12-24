@@ -1,0 +1,838 @@
+/// Pure-Blood ONNX vision pre/post-processing pipelines (`onnx/` parity) with ZERO `ort` C FFI
+/// and ZERO Meta SAM-licensed code: letterbox & NCHW normalization, RF-DETR, YOLO, YuNet face
+/// detection, SigLIP2/CLIP text+image tokenization & L2 embeddings, OCR CTC decoding, Florence
+/// `<loc_NNN>` box decoding, depth normalization, clean-room BRLE mask head decoding, LRU
+/// embedding cache, and swappable `OnnxSessionService` seam (`caps: []`).
+namespace badk_vision
+
+/// Execution provider selection for ONNX inference backends.
+@derive(Copy, Eq)
+pub enum OnnxExecutionProvider {
+    Cpu
+    CoreMl
+    Cuda
+}
+
+/// Returns the canonical display label for `OnnxExecutionProvider`.
+pub fn OnnxExecutionProvider.label(me: OnnxExecutionProvider) -> str {
+    match me {
+        .Cpu => "CPU"
+        .CoreMl => "CoreML"
+        .Cuda => "CUDA"
+    }
+}
+
+/// Session options for ONNX model execution.
+@derive(Copy, Eq)
+pub struct OnnxOptions {
+    pub execution_provider: OnnxExecutionProvider
+    pub intra_threads: Option<u32>
+}
+
+/// Returns default CPU ONNX options.
+pub fn OnnxOptions.default() -> OnnxOptions {
+    OnnxOptions { execution_provider: .Cpu, intra_threads: .None }
+}
+
+/// Letterbox fitting strategy for image-to-tensor preprocessing.
+@derive(Copy, Eq)
+pub enum OnnxLetterbox {
+    /// Stretch directly to `(target_w, target_h)`.
+    Stretch
+    /// Preserve aspect ratio and center with zero padding.
+    Center
+    /// Preserve aspect ratio and align to top-left `(0, 0)` (YuNet).
+    TopLeft
+}
+
+/// Computed letterbox geometry for mapping between source pixels and model-input pixels.
+@derive(Copy, Eq)
+pub struct OnnxLetterboxGeom {
+    pub resized_w: u32
+    pub resized_h: u32
+    pub pad_left: u32
+    pub pad_top: u32
+    pub scale_x: f64
+    pub scale_y: f64
+}
+
+/// Computes letterbox geometry from `(src_w, src_h)` into `(dst_w, dst_h)`.
+pub fn onnx_letterbox_geometry(
+    mode: OnnxLetterbox,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> OnnxLetterboxGeom {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return OnnxLetterboxGeom {
+            resized_w: dst_w
+            resized_h: dst_h
+            pad_left: 0
+            pad_top: 0
+            scale_x: 1.0
+            scale_y: 1.0
+        }
+    }
+    match mode {
+        .Stretch => OnnxLetterboxGeom {
+            resized_w: dst_w
+            resized_h: dst_h
+            pad_left: 0
+            pad_top: 0
+            scale_x: dst_w.to_f64() / src_w.to_f64()
+            scale_y: dst_h.to_f64() / src_h.to_f64()
+        }
+        .Center => {
+            let s = std.f64.min(dst_w.to_f64() / src_w.to_f64(), dst_h.to_f64() / src_h.to_f64())
+            let rw = std.num.max(1u32, std.f64.round(src_w.to_f64() * s).to_u32())
+            let rh = std.num.max(1u32, std.f64.round(src_h.to_f64() * s).to_u32())
+            let rw_c = std.num.min(rw, dst_w)
+            let rh_c = std.num.min(rh, dst_h)
+            OnnxLetterboxGeom {
+                resized_w: rw_c
+                resized_h: rh_c
+                pad_left: (dst_w - rw_c) / 2
+                pad_top: (dst_h - rh_c) / 2
+                scale_x: rw_c.to_f64() / src_w.to_f64()
+                scale_y: rh_c.to_f64() / src_h.to_f64()
+            }
+        }
+        .TopLeft => {
+            let s = std.f64.min(dst_w.to_f64() / src_w.to_f64(), dst_h.to_f64() / src_h.to_f64())
+            let rw = std.num.max(1u32, std.f64.round(src_w.to_f64() * s).to_u32())
+            let rh = std.num.max(1u32, std.f64.round(src_h.to_f64() * s).to_u32())
+            let rw_c = std.num.min(rw, dst_w)
+            let rh_c = std.num.min(rh, dst_h)
+            OnnxLetterboxGeom {
+                resized_w: rw_c
+                resized_h: rh_c
+                pad_left: 0
+                pad_top: 0
+                scale_x: rw_c.to_f64() / src_w.to_f64()
+                scale_y: rh_c.to_f64() / src_h.to_f64()
+            }
+        }
+    }
+}
+
+/// Unprojects a model-input `CloudBox` back into source image pixel coordinates.
+pub fn onnx_unproject_box(geom: OnnxLetterboxGeom, b: CloudBox, src_w: u32, src_h: u32) -> CloudBox {
+    let pl = geom.pad_left.to_f64()
+    let pt = geom.pad_top.to_f64()
+    let sx = if geom.scale_x > 0.0 { geom.scale_x } else { 1.0 }
+    let sy = if geom.scale_y > 0.0 { geom.scale_y } else { 1.0 }
+    CloudBox.new((b.x0 - pl) / sx, (b.y0 - pt) / sy, (b.x1 - pl) / sx, (b.y1 - pt) / sy).clamp(src_w, src_h)
+}
+
+/// Image normalization configuration (`[3, H, W]` planar RGB).
+@derive(Copy, Eq)
+pub struct OnnxNormalizeSpec {
+    pub width: u32
+    pub height: u32
+    pub letterbox: OnnxLetterbox
+    pub mean: [f32; 3]
+    pub std: [f32; 3]
+    pub bgr_255: bool
+}
+
+/// Resizes RGBA8 pixels with bilinear interpolation and emits a planar `[3, H, W]` `f32` tensor.
+pub fn onnx_preprocess_rgba(
+    rgba: [u8],
+    src_w: u32,
+    src_h: u32,
+    spec: OnnxNormalizeSpec,
+) -> Vec<f32> fails { badk_core.AdkError } {
+    if rgba.len != src_w.to_u64() * src_h.to_u64() * 4 {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.onnx.bad_rgba", "RGBA buffer length mismatch")
+    }
+    let dw = spec.width.to_u64()
+    let dh = spec.height.to_u64()
+    let plane = dw * dh
+    let out: Vec<f32> = Vec.with_capacity(3 * plane)
+    let k: u64 = 0
+    while k < 3 * plane {
+        out.push(0.0f32)
+        k += 1
+    }
+    if src_w == 0 || src_h == 0 || dw == 0 || dh == 0 {
+        return out
+    }
+    let geom = onnx_letterbox_geometry(spec.letterbox, src_w, src_h, spec.width, spec.height)
+    let rw = geom.resized_w.to_u64()
+    let rh = geom.resized_h.to_u64()
+    let pl = geom.pad_left.to_u64()
+    let pt = geom.pad_top.to_u64()
+    let y: u64 = 0
+    while y < rh {
+        let sy_f = ((y.to_f64() + 0.5) * (src_h.to_f64() / rh.to_f64()) - 0.5)
+        let sy_c = std.f64.clamp(sy_f, 0.0, (src_h - 1).to_f64())
+        let y0 = std.f64.floor(sy_c).to_u64()
+        let y1 = std.num.min(y0 + 1, src_h.to_u64() - 1)
+        let fy = sy_c - y0.to_f64()
+        let x: u64 = 0
+        while x < rw {
+            let sx_f = ((x.to_f64() + 0.5) * (src_w.to_f64() / rw.to_f64()) - 0.5)
+            let sx_c = std.f64.clamp(sx_f, 0.0, (src_w - 1).to_f64())
+            let x0 = std.f64.floor(sx_c).to_u64()
+            let x1 = std.num.min(x0 + 1, src_w.to_u64() - 1)
+            let fx = sx_c - x0.to_f64()
+            let tx = x + pl
+            let ty = y + pt
+            if tx < dw && ty < dh {
+                let i00 = (y0 * src_w.to_u64() + x0) * 4
+                let i10 = (y0 * src_w.to_u64() + x1) * 4
+                let i01 = (y1 * src_w.to_u64() + x0) * 4
+                let i11 = (y1 * src_w.to_u64() + x1) * 4
+                let c: u64 = 0
+                while c < 3 {
+                    let src_c = if spec.bgr_255 { 2 - c } else { c }
+                    let p00 = rgba[i00 + src_c].to_f64()
+                    let p10 = rgba[i10 + src_c].to_f64()
+                    let p01 = rgba[i01 + src_c].to_f64()
+                    let p11 = rgba[i11 + src_c].to_f64()
+                    let top = p00 + (p10 - p00) * fx
+                    let bot = p01 + (p11 - p01) * fx
+                    let val = top + (bot - top) * fy
+                    let norm_v: f64 = if spec.bgr_255 {
+                        val
+                    } else {
+                        (val / 255.0 - spec.mean[c].to_f64()) / spec.std[c].to_f64()
+                    }
+                    out[c * plane + ty * dw + tx] = norm_v.to_f32()
+                    c += 1
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+/// Logistic sigmoid `1 / (1 + exp(-x))`.
+pub fn onnx_sigmoid(x: f32) -> f32 {
+    (1.0 / (1.0 + std.f64.exp(-x.to_f64()))).to_f32()
+}
+
+/// Scales `v` in place to unit L2 norm; a zero vector stays zero.
+pub fn onnx_l2_normalize(mut v: Vec<f32>) {
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < v.len() {
+        let x = v[i].to_f64()
+        sum += x * x
+        i += 1
+    }
+    let norm = std.f64.sqrt(sum)
+    if norm > 0.0 {
+        let j: u64 = 0
+        while j < v.len() {
+            v[j] = (v[j].to_f64() / norm).to_f32()
+            j += 1
+        }
+    }
+}
+
+/// Bilinear upsampling of a row-major `f32` raster matching PyTorch `align_corners=False`.
+pub fn onnx_upsample_bilinear(
+    src: [f32],
+    src_w: u64,
+    src_h: u64,
+    dst_w: u64,
+    dst_h: u64,
+) -> Vec<f32> {
+    if src_w == dst_w && src_h == dst_h {
+        let cp: Vec<f32> = Vec.with_capacity(src.len)
+        let i: u64 = 0
+        while i < src.len { cp.push(src[i]); i += 1 }
+        return cp
+    }
+    let out: Vec<f32> = Vec.with_capacity(dst_w * dst_h)
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return out
+    }
+    let sx_scale = src_w.to_f64() / dst_w.to_f64()
+    let sy_scale = src_h.to_f64() / dst_h.to_f64()
+    let y: u64 = 0
+    while y < dst_h {
+        let sy = std.f64.clamp((y.to_f64() + 0.5) * sy_scale - 0.5, 0.0, (src_h - 1).to_f64())
+        let y0 = std.f64.floor(sy).to_u64()
+        let y1 = std.num.min(y0 + 1, src_h - 1)
+        let fy = sy - y0.to_f64()
+        let x: u64 = 0
+        while x < dst_w {
+            let sx = std.f64.clamp((x.to_f64() + 0.5) * sx_scale - 0.5, 0.0, (src_w - 1).to_f64())
+            let x0 = std.f64.floor(sx).to_u64()
+            let x1 = std.num.min(x0 + 1, src_w - 1)
+            let fx = sx - x0.to_f64()
+            let v00 = src[y0 * src_w + x0].to_f64()
+            let v10 = src[y0 * src_w + x1].to_f64()
+            let v01 = src[y1 * src_w + x0].to_f64()
+            let v11 = src[y1 * src_w + x1].to_f64()
+            let top = v00 + (v10 - v00) * fx
+            let bot = v01 + (v11 - v01) * fx
+            out.push((top + (bot - top) * fy).to_f32())
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+/// Clean-room Apache-2.0 mask-head post-processor: bilinearly upsamples logits and encodes `BRLE`.
+pub fn onnx_logits_to_rle_mask(
+    logits: [f32],
+    raster_w: u64,
+    raster_h: u64,
+    out_w: u32,
+    out_h: u32,
+    threshold: f32,
+) -> RleMask {
+    let up = onnx_upsample_bilinear(logits, raster_w, raster_h, out_w.to_u64(), out_h.to_u64())
+    let mask = BinaryMask.zeros(out_w, out_h)
+    let i: u64 = 0
+    while i < up.len() && i < mask.pixels.len() {
+        mask.pixels[i] = if up[i] > threshold { 1 } else { 0 }
+        i += 1
+    }
+    encode_rle(mask)
+}
+
+/// Decoded detection from an ONNX detection pipeline.
+@derive(Eq)
+pub struct OnnxDetection {
+    pub query: u64
+    pub class_id: u64
+    pub label: str
+    pub score: f32
+    pub bbox: CloudBox
+    pub mask: Option<RleMask>
+}
+
+/// RF-DETR post-processor: sigmoid scores over `(query, class)` pairs with normalized `(cx, cy, w, h)` boxes.
+pub fn onnx_rf_detr_decode(
+    logits: [f32],
+    boxes: [f32],
+    labels: [str],
+    allowed_cols: [bool],
+    input_w: u32,
+    input_h: u32,
+    threshold: f32,
+    max_detections: u64,
+) -> Vec<OnnxDetection> {
+    let classes = labels.len
+    if classes == 0 { return [] }
+    let queries = std.num.min(boxes.len / 4, logits.len / classes)
+    let fw = input_w.to_f64()
+    let fh = input_h.to_f64()
+    let found: Vec<OnnxDetection> = []
+    let q: u64 = 0
+    while q < queries {
+        let c: u64 = 0
+        while c < classes {
+            let ok = c < allowed_cols.len && allowed_cols[c] && !labels[c].is_empty()
+            if ok {
+                let score = onnx_sigmoid(logits[q * classes + c])
+                if score >= threshold {
+                    let cx = boxes[q * 4].to_f64() * fw
+                    let cy = boxes[q * 4 + 1].to_f64() * fh
+                    let bw = boxes[q * 4 + 2].to_f64() * fw
+                    let bh = boxes[q * 4 + 3].to_f64() * fh
+                    found.push(OnnxDetection {
+                        query: q
+                        class_id: c
+                        label: labels[c].clone()
+                        score
+                        bbox: CloudBox.new(cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5)
+                        mask: .None
+                    })
+                }
+            }
+            c += 1
+        }
+        q += 1
+    }
+    found.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    }
+    if found.len() > max_detections {
+        let trimmed: Vec<OnnxDetection> = Vec.with_capacity(max_detections)
+        let i: u64 = 0
+        while i < max_detections { trimmed.push(found[i].clone()); i += 1 }
+        return trimmed
+    }
+    found
+}
+
+/// Greedy non-maximum suppression keeping highest-scoring non-overlapping detections.
+pub fn onnx_nms(
+    move detections: Vec<OnnxDetection>,
+    iou_threshold: f64,
+    max_detections: u64,
+    class_aware: bool,
+) -> Vec<OnnxDetection> {
+    detections.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    }
+    let kept: Vec<OnnxDetection> = []
+    let i: u64 = 0
+    while i < detections.len() {
+        if kept.len() >= max_detections { break }
+        let cand = detections[i].clone()
+        let suppressed = false
+        let j: u64 = 0
+        while j < kept.len() {
+            let same_group = !class_aware || kept[j].class_id == cand.class_id
+            if same_group && cloud_box_iou(kept[j].bbox, cand.bbox) >= iou_threshold {
+                suppressed = true
+                break
+            }
+            j += 1
+        }
+        if !suppressed {
+            kept.push(cand)
+        }
+        i += 1
+    }
+    kept
+}
+
+/// YOLO anchor-free `[N, 4 + C]` (`cx, cy, w, h, class_scores...`) decoder with class-aware NMS.
+pub fn onnx_yolo_decode(
+    output: [f32],
+    num_anchors: u64,
+    labels: [str],
+    conf_threshold: f32,
+    nms_iou: f64,
+    max_detections: u64,
+) -> Vec<OnnxDetection> {
+    let classes = labels.len
+    let stride = 4 + classes
+    if classes == 0 || output.len < num_anchors * stride { return [] }
+    let raw: Vec<OnnxDetection> = []
+    let a: u64 = 0
+    while a < num_anchors {
+        let base = a * stride
+        let best_c: u64 = 0
+        let best_s: f32 = -1.0f32
+        let c: u64 = 0
+        while c < classes {
+            let s = output[base + 4 + c]
+            if s > best_s {
+                best_s = s
+                best_c = c
+            }
+            c += 1
+        }
+        if best_s >= conf_threshold && !labels[best_c].is_empty() {
+            let cx = output[base].to_f64()
+            let cy = output[base + 1].to_f64()
+            let bw = output[base + 2].to_f64()
+            let bh = output[base + 3].to_f64()
+            raw.push(OnnxDetection {
+                query: a
+                class_id: best_c
+                label: labels[best_c].clone()
+                score: best_s
+                bbox: CloudBox.new(cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5)
+                mask: .None
+            })
+        }
+        a += 1
+    }
+    onnx_nms(move raw, nms_iou, max_detections, true)
+}
+
+/// YuNet anchor-free face head decoder (`sqrt(clamp(cls)*clamp(obj))`, strides 8/16/32).
+pub fn onnx_yunet_decode_head(
+    cls: [f32],
+    obj: [f32],
+    bbox: [f32],
+    stride: u32,
+    input_w: u32,
+    input_h: u32,
+    threshold: f32,
+    label: view str,
+) -> Vec<OnnxDetection> {
+    if stride == 0 { return [] }
+    let cols = (input_w / stride).to_u64()
+    let rows = (input_h / stride).to_u64()
+    if cols == 0 || rows == 0 { return [] }
+    let anchors = std.num.min(cols * rows, std.num.min(cls.len, std.num.min(obj.len, bbox.len / 4)))
+    let s = stride.to_f64()
+    let out: Vec<OnnxDetection> = []
+    let i: u64 = 0
+    while i < anchors {
+        let c_clamped = std.f64.clamp(cls[i].to_f64(), 0.0, 1.0)
+        let o_clamped = std.f64.clamp(obj[i].to_f64(), 0.0, 1.0)
+        let score = std.f64.sqrt(c_clamped * o_clamped).to_f32()
+        if score >= threshold {
+            let r = (i / cols).to_f64()
+            let col = (i % cols).to_f64()
+            let dx = bbox[i * 4].to_f64()
+            let dy = bbox[i * 4 + 1].to_f64()
+            let dw = bbox[i * 4 + 2].to_f64()
+            let dh = bbox[i * 4 + 3].to_f64()
+            let cx = (col + dx) * s
+            let cy = (r + dy) * s
+            let bw = std.f64.exp(dw) * s
+            let bh = std.f64.exp(dh) * s
+            out.push(OnnxDetection {
+                query: i
+                class_id: 0
+                label: label.to_owned()
+                score
+                bbox: CloudBox.new(cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5)
+                mask: .None
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// SigLIP2 / CLIP fixed-length lowercase word-level tokenizer (64-token fixed pad).
+@derive(Eq)
+pub struct OnnxVocabTokenizer {
+    pub vocab: Map<str, i64>
+    pub pad_id: i64
+    pub unk_id: i64
+    pub max_length: u64
+}
+
+/// Tokenizes and pads/truncates `texts` into a flat `[N, max_length]` `i64` tensor.
+pub fn OnnxVocabTokenizer.encode_batch(me: OnnxVocabTokenizer, texts: [str]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(texts.len * me.max_length)
+    let ti: u64 = 0
+    while ti < texts.len {
+        let lower = std.bytes.Bytes.with_capacity(texts[ti].len())
+        let bi: u64 = 0
+        while bi < texts[ti].len() {
+            let b = texts[ti].byte(bi)
+            if b >= 65 && b <= 90 { lower.push_byte(b + 32) } else { lower.push_byte(b) }
+            bi += 1
+        }
+        let s = try { lower.to_str()? } catch { std.Malformed { .. } => texts[ti].clone() }
+        let words = s.split(" ")
+        let written: u64 = 0
+        let wi: u64 = 0
+        while wi < words.len() && written < me.max_length {
+            let w = words[wi].trim()
+            if !w.is_empty() {
+                let tok_id = me.vocab.lookup(w) ?? me.unk_id
+                out.push(tok_id)
+                written += 1
+            }
+            wi += 1
+        }
+        while written < me.max_length {
+            out.push(me.pad_id)
+            written += 1
+        }
+        ti += 1
+    }
+    out
+}
+
+/// Splits a flat `[N, dims]` pooler output into L2-normalized embedding rows.
+pub fn onnx_split_l2_rows(data: [f32], n: u64, dims: u64) -> Vec<Vec<f32>> fails { badk_core.AdkError } {
+    if dims == 0 || data.len != n * dims {
+        fail badk_core.AdkError.invalid_input(.Model, "vision.onnx.bad_embed_shape", "embedding tensor size mismatch")
+    }
+    let rows: Vec<Vec<f32>> = Vec.with_capacity(n)
+    let r: u64 = 0
+    while r < n {
+        let row: Vec<f32> = Vec.with_capacity(dims)
+        let d: u64 = 0
+        while d < dims {
+            row.push(data[r * dims + d])
+            d += 1
+        }
+        onnx_l2_normalize(mut row)
+        rows.push(row)
+        r += 1
+    }
+    rows
+}
+
+/// CTC greedy decoder for OCR recognition heads (`[T, V]` logits, collapsing repeats & skipping blank 0).
+pub fn onnx_ctc_greedy_decode(
+    logits: [f32],
+    timesteps: u64,
+    vocab: [str],
+) -> (str, f32) {
+    let vlen = vocab.len
+    if timesteps == 0 || vlen == 0 || logits.len < timesteps * vlen {
+        return ("", 0.0f32)
+    }
+    let out: str = ""
+    let prev: u64 = 0
+    let conf_sum: f64 = 0.0
+    let conf_n: u64 = 0
+    let t: u64 = 0
+    while t < timesteps {
+        let base = t * vlen
+        let best_i: u64 = 0
+        let best_v = logits[base]
+        let j: u64 = 1
+        while j < vlen {
+            if logits[base + j] > best_v {
+                best_v = logits[base + j]
+                best_i = j
+            }
+            j += 1
+        }
+        if best_i != 0 && best_i != prev {
+            out.push(vocab[best_i])
+            conf_sum += onnx_sigmoid(best_v).to_f64()
+            conf_n += 1
+        }
+        prev = best_i
+        t += 1
+    }
+    let avg_conf: f32 = if conf_n == 0 { 0.0f32 } else { (conf_sum / conf_n.to_f64()).to_f32() }
+    (out, avg_conf)
+}
+
+/// Parses Florence-2 `<loc_NNN>` quantized 0..1000 coordinate tokens (e.g. `cat<loc_100><loc_200><loc_400><loc_500>`).
+pub fn onnx_florence_parse_loc_tokens(text: view str, img_w: u32, img_h: u32) -> Vec<OnnxDetection> {
+    let out: Vec<OnnxDetection> = []
+    let pos: u64 = 0
+    let cur_label: str = ""
+    let coords: Vec<f64> = []
+    while pos < text.len() {
+        let rest = text[pos..text.len()]
+        if rest.starts_with("<loc_") {
+            let close_opt: Option<u64> = try { .Some(rest.find(">")?) } catch { NotFound => .None }
+            if close_opt is .Some(end_gt) {
+                let num_str = rest[5..end_gt]
+                let n_opt: Option<u64> = try { .Some(std.num.parse_u64(num_str)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                if n_opt is .Some(v) {
+                    coords.push(v.to_f64())
+                    if coords.len() == 4 {
+                        let x0 = coords[0] * img_w.to_f64() / 1000.0
+                        let y0 = coords[1] * img_h.to_f64() / 1000.0
+                        let x1 = coords[2] * img_w.to_f64() / 1000.0
+                        let y1 = coords[3] * img_h.to_f64() / 1000.0
+                        out.push(OnnxDetection {
+                            query: out.len()
+                            class_id: 0
+                            label: cur_label.trim()
+                            score: 1.0f32
+                            bbox: CloudBox.new(x0, y0, x1, y1)
+                            mask: .None
+                        })
+                        coords = []
+                    }
+                }
+                pos += end_gt + 1
+                continue
+            }
+        }
+        // Accumulate label text before next `<loc_`.
+        let next_loc: Option<u64> = try { .Some(rest.find("<loc_")?) } catch { NotFound => .None }
+        match next_loc {
+            .Some(offset) if offset > 0 => {
+                cur_label = rest[0..offset].trim()
+                coords = []
+                pos += offset
+            }
+            _ => break
+        }
+    }
+    out
+}
+
+/// Depth map post-processing: min-max normalizes raw depth logits to `[0.0, 1.0]` with summary stats.
+@derive(Eq)
+pub struct OnnxDepthMap {
+    pub width: u32
+    pub height: u32
+    pub min_depth: f32
+    pub max_depth: f32
+    pub normalized: Vec<f32>
+}
+
+/// Normalizes a raw `[H, W]` depth tensor into `[0.0, 1.0]`.
+pub fn onnx_depth_postprocess(raw: [f32], width: u32, height: u32) -> OnnxDepthMap {
+    if raw.len == 0 {
+        return OnnxDepthMap { width, height, min_depth: 0.0f32, max_depth: 0.0f32, normalized: [] }
+    }
+    let lo = raw[0]
+    let hi = raw[0]
+    let i: u64 = 1
+    while i < raw.len {
+        if raw[i] < lo { lo = raw[i] }
+        if raw[i] > hi { hi = raw[i] }
+        i += 1
+    }
+    let span = hi - lo
+    let out: Vec<f32> = Vec.with_capacity(raw.len)
+    let j: u64 = 0
+    while j < raw.len {
+        let v: f32 = if span > 0.0f32 { (raw[j] - lo) / span } else { 0.0f32 }
+        out.push(v)
+        j += 1
+    }
+    OnnxDepthMap { width, height, min_depth: lo, max_depth: hi, normalized: out }
+}
+
+/// LRU embedding cache keyed by `(source_digest, transform_key)` with bounded capacity.
+@derive(Eq)
+pub struct OnnxEmbeddingCache {
+    pub capacity: u64
+    priv keys: Vec<str>
+    priv values: Vec<Vec<f32>>
+}
+
+/// Creates a new `OnnxEmbeddingCache` holding at most `capacity` entries.
+pub fn OnnxEmbeddingCache.new(capacity: u64) -> OnnxEmbeddingCache {
+    OnnxEmbeddingCache { capacity, keys: [], values: [] }
+}
+
+priv fn onnx_cache_key(digest: view str, transform_sig: view str) -> str {
+    "${digest}|${transform_sig}"
+}
+
+/// Looks up `(digest, transform_sig)` and promotes a hit to most-recently-used.
+pub fn OnnxEmbeddingCache.get(mut me: OnnxEmbeddingCache, digest: view str, transform_sig: view str) -> Option<Vec<f32>> {
+    let k = onnx_cache_key(digest, transform_sig)
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < me.keys.len() {
+        if me.keys[i] == k {
+            idx = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(hit) = idx else { return .None }
+    let val = me.values[hit].clone()
+    // Move to back (most recent).
+    let next_k: Vec<str> = Vec.with_capacity(me.keys.len())
+    let next_v: Vec<Vec<f32>> = Vec.with_capacity(me.values.len())
+    let j: u64 = 0
+    while j < me.keys.len() {
+        if j != hit {
+            next_k.push(me.keys[j].clone())
+            next_v.push(me.values[j].clone())
+        }
+        j += 1
+    }
+    next_k.push(k)
+    next_v.push(val.clone())
+    me.keys = next_k
+    me.values = next_v
+    .Some(val)
+}
+
+/// Inserts or updates `(digest, transform_sig)`, evicting the oldest entry when full.
+pub fn OnnxEmbeddingCache.put(mut me: OnnxEmbeddingCache, digest: view str, transform_sig: view str, move embedding: Vec<f32>) {
+    if me.capacity == 0 { return }
+    let k = onnx_cache_key(digest, transform_sig)
+    let next_k: Vec<str> = Vec.with_capacity(me.capacity)
+    let next_v: Vec<Vec<f32>> = Vec.with_capacity(me.capacity)
+    let i: u64 = 0
+    while i < me.keys.len() {
+        if me.keys[i] != k {
+            next_k.push(me.keys[i].clone())
+            next_v.push(me.values[i].clone())
+        }
+        i += 1
+    }
+    if next_k.len() >= me.capacity {
+        let trimmed_k: Vec<str> = Vec.with_capacity(me.capacity)
+        let trimmed_v: Vec<Vec<f32>> = Vec.with_capacity(me.capacity)
+        let start = next_k.len() - me.capacity + 1
+        let j = start
+        while j < next_k.len() {
+            trimmed_k.push(next_k[j].clone())
+            trimmed_v.push(next_v[j].clone())
+            j += 1
+        }
+        next_k = trimmed_k
+        next_v = trimmed_v
+    }
+    next_k.push(k)
+    next_v.push(move embedding)
+    me.keys = next_k
+    me.values = next_v
+}
+
+/// Owned ONNX float32 tensor with explicit shape.
+@derive(Eq)
+pub struct OnnxTensorF32 {
+    pub shape: Vec<i64>
+    pub data: Vec<f32>
+}
+
+/// Owned ONNX int64 tensor with explicit shape.
+@derive(Eq)
+pub struct OnnxTensorI64 {
+    pub shape: Vec<i64>
+    pub data: Vec<i64>
+}
+
+/// Swappable pure-Blood ONNX inference service seam (ZERO `ort` C FFI).
+pub shareable service OnnxSessionService {
+    fn run_f32(model_id: str, input_name: str, input: OnnxTensorF32, wanted: Vec<str>) -> Map<str, OnnxTensorF32> fails { badk_core.AdkError }
+    fn run_i64(model_id: str, input_name: str, input: OnnxTensorI64, wanted: Vec<str>) -> Map<str, OnnxTensorF32> fails { badk_core.AdkError }
+}
+
+/// Runs an end-to-end RF-DETR inference pass over `OnnxSessionService` and unprojects detections to source pixels.
+pub fn onnx_run_rf_detr(
+    model_id: view str,
+    rgba: [u8],
+    src_w: u32,
+    src_h: u32,
+    spec: OnnxNormalizeSpec,
+    labels: [str],
+    threshold: f32,
+    max_detections: u64,
+) -> Vec<OnnxDetection> needs { OnnxSessionService } fails { badk_core.AdkError } {
+    let tensor_data = onnx_preprocess_rgba(rgba, src_w, src_h, spec)?
+    let input = OnnxTensorF32 {
+        shape: [1, 3, spec.height.to_i64(), spec.width.to_i64()]
+        data: tensor_data
+    }
+    let outputs = OnnxSessionService.run_f32(model_id.to_owned(), "pixel_values", input, ["pred_boxes", "logits"])?
+    let .Some(boxes_t) = outputs.lookup("pred_boxes") else {
+        fail badk_core.AdkError.invalid_input(.Model, "vision.onnx.missing_boxes", "missing pred_boxes output")
+    }
+    let .Some(logits_t) = outputs.lookup("logits") else {
+        fail badk_core.AdkError.invalid_input(.Model, "vision.onnx.missing_logits", "missing logits output")
+    }
+    let allowed: Vec<bool> = Vec.with_capacity(labels.len)
+    let i: u64 = 0
+    while i < labels.len {
+        allowed.push(!labels[i].is_empty())
+        i += 1
+    }
+    let dets = onnx_rf_detr_decode(
+        logits_t.data.view_of(),
+        boxes_t.data.view_of(),
+        labels,
+        allowed.view_of(),
+        spec.width,
+        spec.height,
+        threshold,
+        max_detections,
+    )
+    let geom = onnx_letterbox_geometry(spec.letterbox, src_w, src_h, spec.width, spec.height)
+    let mapped: Vec<OnnxDetection> = Vec.with_capacity(dets.len())
+    let j: u64 = 0
+    while j < dets.len() {
+        let d = dets[j].clone()
+        mapped.push(OnnxDetection {
+            query: d.query
+            class_id: d.class_id
+            label: d.label
+            score: d.score
+            bbox: onnx_unproject_box(geom, d.bbox, src_w, src_h)
+            mask: d.mask
+        })
+        j += 1
+    }
+    mapped
+}

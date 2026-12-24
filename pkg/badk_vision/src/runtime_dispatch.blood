@@ -1,0 +1,1503 @@
+/// Governed `VisionRuntime` dispatcher: routing, local vs remote preparation through `EgressGate`,
+/// preflight metering against `ModelCallScope`, source-pixel normalization, and cropped escalation.
+namespace badk_vision
+
+/// Defunctionalized detector backend behavior registered on `VisionRuntime`.
+@derive(Eq)
+pub enum DetectorBehavior {
+    /// Returns the whole sent image as a single labelled box with `score`.
+    WholeImage { label: str, score: f32 }
+    /// Returns fixed raw regions in the backend's `CoordFrame`.
+    FixedRegions { raw: Vec<RawRegion> }
+    /// Always fails with the given `VisionError` (rate-limit, timeout, unavailable, etc.).
+    FailWith { err: VisionError }
+}
+
+/// Registered detector backend entry (local or remote).
+@derive(Eq)
+pub struct RegisteredDetector {
+    pub descriptor: BackendDescriptor
+    pub is_remote_slot: bool
+    pub behavior: DetectorBehavior
+}
+
+/// Defunctionalized segmenter backend behavior registered on `VisionRuntime`.
+@derive(Eq)
+pub enum SegmenterBehavior {
+    /// Emits masks/boxes corresponding to prompts or fixed regions.
+    FromPrompts { default_score: f32 }
+    /// Returns fixed raw regions in the backend's `CoordFrame`.
+    FixedRegions { raw: Vec<RawRegion> }
+    /// Fails with `err`.
+    FailWith { err: VisionError }
+}
+
+/// Registered segmenter backend entry.
+@derive(Eq)
+pub struct RegisteredSegmenter {
+    pub descriptor: BackendDescriptor
+    pub is_remote_slot: bool
+    pub behavior: SegmenterBehavior
+}
+
+/// Defunctionalized document reader backend behavior.
+@derive(Eq)
+pub enum ReaderBehavior {
+    /// Returns a fixed `RawDocumentPage`.
+    FixedPage { page: RawDocumentPage }
+    /// Fails with `err`.
+    FailWith { err: VisionError }
+}
+
+/// Registered document reader backend entry.
+@derive(Eq)
+pub struct RegisteredReader {
+    pub descriptor: BackendDescriptor
+    pub is_remote_slot: bool
+    pub behavior: ReaderBehavior
+}
+
+/// Defunctionalized embedder backend behavior.
+@derive(Eq)
+pub enum EmbedderBehavior {
+    /// Deterministic normalized hash-based embedding vector of `space.dimensions`.
+    DeterministicHash
+    /// Fails with `err`.
+    FailWith { err: VisionError }
+}
+
+/// Registered embedder backend entry.
+@derive(Eq)
+pub struct RegisteredEmbedder {
+    pub descriptor: BackendDescriptor
+    pub space: EmbeddingSpace
+    pub is_remote_slot: bool
+    pub behavior: EmbedderBehavior
+}
+
+/// Defunctionalized describer backend behavior.
+@derive(Eq)
+pub enum DescriberBehavior {
+    /// Returns fixed `RawDescription` (rejecting `want_regions` if `supports_regions` is false).
+    FixedDescription { response: RawDescription, supports_regions: bool }
+    /// Fails with `err`.
+    FailWith { err: VisionError }
+}
+
+/// Registered describer backend entry.
+@derive(Eq)
+pub struct RegisteredDescriber {
+    pub descriptor: BackendDescriptor
+    pub is_remote_slot: bool
+    pub behavior: DescriberBehavior
+}
+
+/// Defunctionalized editor backend behavior.
+@derive(Eq)
+pub enum EditorBehavior {
+    /// Built-in deterministic pixel editor (`apply_edit`).
+    Deterministic
+    /// Fails with `err`.
+    FailWith { err: VisionError }
+}
+
+/// Registered editor backend entry.
+@derive(Eq)
+pub struct RegisteredEditor {
+    pub descriptor: BackendDescriptor
+    pub is_remote_slot: bool
+    pub behavior: EditorBehavior
+}
+
+priv enum PreparedImage {
+    Local { sent: SentImage }
+    Remote { released: ReleasedImage }
+}
+
+priv fn prepared_sent(p: PreparedImage) -> SentImage {
+    match p {
+        .Local { sent } => sent.clone()
+        .Remote { released } => released.image()
+    }
+}
+
+priv fn prepared_egress(p: PreparedImage) -> Option<Digest> {
+    match p {
+        .Local { .. } => .None
+        .Remote { released } => .Some(released.receipt().egress)
+    }
+}
+
+/// Governed vision runtime routing calls across registered local and remote backends.
+@derive(Eq)
+pub struct VisionRuntime {
+    priv detectors: Vec<RegisteredDetector>
+    priv segmenters: Vec<RegisteredSegmenter>
+    priv readers: Vec<RegisteredReader>
+    priv embedders: Vec<RegisteredEmbedder>
+    priv describers: Vec<RegisteredDescriber>
+    priv editors: Vec<RegisteredEditor>
+    priv routes: Map<VisionTask, Route>
+    priv gate_val: Option<EgressGate>
+    priv store_val: Option<MediaStore>
+}
+
+/// Fluent builder for `VisionRuntime`.
+@derive(Eq)
+pub struct VisionRuntimeBuilder {
+    priv runtime: VisionRuntime
+    priv err: Option<VisionError>
+}
+
+/// Starts a new empty `VisionRuntimeBuilder`.
+pub fn VisionRuntime.builder() -> VisionRuntimeBuilder {
+    VisionRuntimeBuilder {
+        runtime: VisionRuntime {
+            detectors: []
+            segmenters: []
+            readers: []
+            embedders: []
+            describers: []
+            editors: []
+            routes: Map.new()
+            gate_val: .None
+            store_val: .None
+        }
+        err: .None
+    }
+}
+
+priv fn validate_registration(
+    task: VisionTask,
+    desc: BackendDescriptor,
+    is_remote_slot: bool,
+    existing_ids: [BackendId],
+) -> () fails { VisionError } {
+    if desc.locality.is_remote() != is_remote_slot {
+        let declared = if desc.locality.is_remote() { "remote" } else { "on-device" }
+        let slot = if is_remote_slot { "remote" } else { "on-device" }
+        fail .InvalidInput {
+            message: "backend `${desc.id.as_str_view()}` declares ${declared} locality but was registered as ${slot}"
+        }
+    }
+    let i: u64 = 0
+    while i < existing_ids.len {
+        if existing_ids[i] == desc.id {
+            fail .InvalidInput {
+                message: "a ${task.as_str_view()} backend `${desc.id.as_str_view()}` is already registered"
+            }
+        }
+        i += 1
+    }
+}
+
+/// Registers an on-device detector.
+pub fn VisionRuntimeBuilder.detector(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: DetectorBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for d in me.runtime.detectors { ids.push(d.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Detect, descriptor, false, ids.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => me.runtime.detectors.push(RegisteredDetector { descriptor, is_remote_slot: false, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers a remote detector (handed only `ReleasedImage` from `EgressGate`).
+pub fn VisionRuntimeBuilder.remote_detector(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: DetectorBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for d in me.runtime.detectors { ids.push(d.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Detect, descriptor, true, ids.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => me.runtime.detectors.push(RegisteredDetector { descriptor, is_remote_slot: true, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers an on-device segmenter.
+pub fn VisionRuntimeBuilder.segmenter(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: SegmenterBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for s in me.runtime.segmenters { ids.push(s.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Segment, descriptor, false, ids.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => me.runtime.segmenters.push(RegisteredSegmenter { descriptor, is_remote_slot: false, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers a remote segmenter.
+pub fn VisionRuntimeBuilder.remote_segmenter(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: SegmenterBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for s in me.runtime.segmenters { ids.push(s.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Segment, descriptor, true, ids.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => me.runtime.segmenters.push(RegisteredSegmenter { descriptor, is_remote_slot: true, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers an on-device document reader.
+pub fn VisionRuntimeBuilder.reader(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: ReaderBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for r in me.runtime.readers { ids.push(r.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Read, descriptor, false, ids.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => me.runtime.readers.push(RegisteredReader { descriptor, is_remote_slot: false, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers a remote document reader.
+pub fn VisionRuntimeBuilder.remote_reader(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: ReaderBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for r in me.runtime.readers { ids.push(r.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Read, descriptor, true, ids.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => me.runtime.readers.push(RegisteredReader { descriptor, is_remote_slot: true, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers an on-device embedder.
+pub fn VisionRuntimeBuilder.embedder(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move space: EmbeddingSpace,
+    move behavior: EmbedderBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for e in me.runtime.embedders { ids.push(e.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Embed, descriptor, false, ids.view_of())?; Result.Ok(()) } catch { err => Result.Err(err) }
+        match res {
+            .Ok(_) => me.runtime.embedders.push(RegisteredEmbedder { descriptor, space, is_remote_slot: false, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers a remote embedder.
+pub fn VisionRuntimeBuilder.remote_embedder(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move space: EmbeddingSpace,
+    move behavior: EmbedderBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for e in me.runtime.embedders { ids.push(e.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Embed, descriptor, true, ids.view_of())?; Result.Ok(()) } catch { err => Result.Err(err) }
+        match res {
+            .Ok(_) => me.runtime.embedders.push(RegisteredEmbedder { descriptor, space, is_remote_slot: true, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers an on-device describer.
+pub fn VisionRuntimeBuilder.describer(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: DescriberBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for d in me.runtime.describers { ids.push(d.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Describe, descriptor, false, ids.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => me.runtime.describers.push(RegisteredDescriber { descriptor, is_remote_slot: false, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers a remote describer.
+pub fn VisionRuntimeBuilder.remote_describer(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: DescriberBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for d in me.runtime.describers { ids.push(d.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Describe, descriptor, true, ids.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => me.runtime.describers.push(RegisteredDescriber { descriptor, is_remote_slot: true, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers the built-in `DeterministicEditor`.
+pub fn VisionRuntimeBuilder.deterministic_editor(move me: VisionRuntimeBuilder) -> VisionRuntimeBuilder {
+    let ed = DeterministicEditor.new()
+    me.editor(ed.descriptor(), .Deterministic)
+}
+
+/// Registers an on-device editor.
+pub fn VisionRuntimeBuilder.editor(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: EditorBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for e in me.runtime.editors { ids.push(e.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Edit, descriptor, false, ids.view_of())?; Result.Ok(()) } catch { err => Result.Err(err) }
+        match res {
+            .Ok(_) => me.runtime.editors.push(RegisteredEditor { descriptor, is_remote_slot: false, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Registers a remote editor.
+pub fn VisionRuntimeBuilder.remote_editor(
+    move me: VisionRuntimeBuilder,
+    move descriptor: BackendDescriptor,
+    move behavior: EditorBehavior,
+) -> VisionRuntimeBuilder {
+    if me.err.is_none() {
+        let ids: Vec<BackendId> = []
+        for e in me.runtime.editors { ids.push(e.descriptor.id.clone()) }
+        let res: Result<(), VisionError> = try { validate_registration(.Edit, descriptor, true, ids.view_of())?; Result.Ok(()) } catch { err => Result.Err(err) }
+        match res {
+            .Ok(_) => me.runtime.editors.push(RegisteredEditor { descriptor, is_remote_slot: true, behavior })
+            .Err(e) => me.err = .Some(e)
+        }
+    }
+    me
+}
+
+/// Configures the route for `task`.
+pub fn VisionRuntimeBuilder.route(move me: VisionRuntimeBuilder, task: VisionTask, move route: Route) -> VisionRuntimeBuilder {
+    me.runtime.routes.insert(task, route)
+    me
+}
+
+/// Installs the `EgressGate` required for all remote backend calls.
+pub fn VisionRuntimeBuilder.egress_gate(move me: VisionRuntimeBuilder, move gate: EgressGate) -> VisionRuntimeBuilder {
+    me.runtime.gate_val = .Some(gate)
+    me
+}
+
+/// Installs the `MediaStore` used for persisting edited and staged images.
+pub fn VisionRuntimeBuilder.media_store(move me: VisionRuntimeBuilder, move store: MediaStore) -> VisionRuntimeBuilder {
+    me.runtime.store_val = .Some(store)
+    me
+}
+
+/// Validates all configured routes and returns the built `VisionRuntime`.
+pub fn VisionRuntimeBuilder.build(move me: VisionRuntimeBuilder) -> VisionRuntime fails { VisionError } {
+    if me.err is .Some(e) {
+        fail e
+    }
+    let keys = me.runtime.routes.keys_view()
+    for task in keys {
+        if me.runtime.routes.lookup(task) is .Some(r) {
+            check_route(me.runtime, task, r)?
+        }
+    }
+    me.runtime
+}
+
+/// Lists every registered backend ID across all vision tasks.
+pub fn VisionRuntime.backends(me: VisionRuntime) -> Vec<BackendId> {
+    let out: Vec<BackendId> = []
+    for d in me.detectors { out.push(d.descriptor.id.clone()) }
+    for s in me.segmenters { out.push(s.descriptor.id.clone()) }
+    for r in me.readers { out.push(r.descriptor.id.clone()) }
+    for e in me.embedders { out.push(e.descriptor.id.clone()) }
+    for d in me.describers { out.push(d.descriptor.id.clone()) }
+    for e in me.editors { out.push(e.descriptor.id.clone()) }
+    out
+}
+
+/// Looks up the descriptor of backend `id` for `task`.
+pub fn VisionRuntime.descriptor(me: VisionRuntime, task: VisionTask, id: BackendId) -> Option<BackendDescriptor> {
+    match task {
+        .Detect => {
+            for d in me.detectors { if d.descriptor.id == id { return .Some(d.descriptor.clone()) } }
+            .None
+        }
+        .Segment => {
+            for s in me.segmenters { if s.descriptor.id == id { return .Some(s.descriptor.clone()) } }
+            .None
+        }
+        .Read => {
+            for r in me.readers { if r.descriptor.id == id { return .Some(r.descriptor.clone()) } }
+            .None
+        }
+        .Embed => {
+            for e in me.embedders { if e.descriptor.id == id { return .Some(e.descriptor.clone()) } }
+            .None
+        }
+        .Describe => {
+            for d in me.describers { if d.descriptor.id == id { return .Some(d.descriptor.clone()) } }
+            .None
+        }
+        .Edit => {
+            for e in me.editors { if e.descriptor.id == id { return .Some(e.descriptor.clone()) } }
+            .None
+        }
+        .AnalyzeVideo => .None
+    }
+}
+
+priv fn default_backend_id(me: VisionRuntime, task: VisionTask) -> Option<BackendId> {
+    match task {
+        .Detect => {
+            for d in me.detectors { if !d.descriptor.locality.is_remote() { return .Some(d.descriptor.id.clone()) } }
+            if !me.detectors.is_empty() { .Some(me.detectors[0].descriptor.id.clone()) } else { .None }
+        }
+        .Segment => {
+            for s in me.segmenters { if !s.descriptor.locality.is_remote() { return .Some(s.descriptor.id.clone()) } }
+            if !me.segmenters.is_empty() { .Some(me.segmenters[0].descriptor.id.clone()) } else { .None }
+        }
+        .Read => {
+            for r in me.readers { if !r.descriptor.locality.is_remote() { return .Some(r.descriptor.id.clone()) } }
+            if !me.readers.is_empty() { .Some(me.readers[0].descriptor.id.clone()) } else { .None }
+        }
+        .Embed => {
+            for e in me.embedders { if !e.descriptor.locality.is_remote() { return .Some(e.descriptor.id.clone()) } }
+            if !me.embedders.is_empty() { .Some(me.embedders[0].descriptor.id.clone()) } else { .None }
+        }
+        .Describe => {
+            for d in me.describers { if !d.descriptor.locality.is_remote() { return .Some(d.descriptor.id.clone()) } }
+            if !me.describers.is_empty() { .Some(me.describers[0].descriptor.id.clone()) } else { .None }
+        }
+        .Edit => {
+            for e in me.editors { if !e.descriptor.locality.is_remote() { return .Some(e.descriptor.id.clone()) } }
+            if !me.editors.is_empty() { .Some(me.editors[0].descriptor.id.clone()) } else { .None }
+        }
+        .AnalyzeVideo => .None
+    }
+}
+
+priv fn check_route(me: VisionRuntime, task: VisionTask, route: Route) -> () fails { VisionError } {
+    if me.descriptor(task, route.primary).is_none() {
+        fail .InvalidInput {
+            message: "the ${task.as_str_view()} route names `${route.primary.as_str_view()}`, which is not registered"
+        }
+    }
+    let .Some(esc) = route.escalation else { return }
+    if task == .Embed || task == .Edit || task == .AnalyzeVideo {
+        fail .InvalidInput { message: "${task.as_str_view()} routes do not escalate" }
+    }
+    if me.descriptor(task, esc.backend).is_none() {
+        fail .InvalidInput {
+            message: "the ${task.as_str_view()} route escalates to `${esc.backend.as_str_view()}`, which is not registered"
+        }
+    }
+    for trig in esc.triggers {
+        if trig is .Disagreement { with_backend, .. } {
+            if task != .Detect && task != .Segment {
+                fail .InvalidInput {
+                    message: "a disagreement trigger applies to detection and segmentation only"
+                }
+            }
+            let local_ok = match me.descriptor(task, with_backend) {
+                .Some(d) => !d.locality.is_remote()
+                .None => false
+            }
+            if !local_ok {
+                fail .InvalidInput {
+                    message: "the disagreement trigger's second backend `${with_backend.as_str_view()}` must be an on-device backend"
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the effective `Route` for `task` given per-call `options`.
+pub fn VisionRuntime.route(me: VisionRuntime, task: VisionTask, options: CallOptions) -> Route fails { VisionError } {
+    if options.route is .Some(r) {
+        check_route(me, task, r)?
+        return r.clone()
+    }
+    if me.routes.lookup(task) is .Some(r) {
+        return r
+    }
+    let .Some(def_id) = default_backend_id(me, task) else {
+        fail .BackendNotFound { backend: "any ${task.as_str_view()} backend" }
+    }
+    Route.to(def_id.as_str_view())
+}
+
+/// Returns the `EgressGate` if installed.
+pub fn VisionRuntime.egress_gate(me: VisionRuntime) -> Option<EgressGate> { me.gate_val.clone() }
+/// Returns the `MediaStore` if installed.
+pub fn VisionRuntime.media_store(me: VisionRuntime) -> Option<MediaStore> { me.store_val.clone() }
+
+/// Returns the `EmbeddingSpace` of the active embedder route.
+pub fn VisionRuntime.embedding_space(me: VisionRuntime, options: CallOptions) -> EmbeddingSpace fails { VisionError } {
+    let r = me.route(.Embed, options)?
+    for e in me.embedders {
+        if e.descriptor.id == r.primary {
+            return e.space.clone()
+        }
+    }
+    fail .BackendNotFound { backend: r.primary.as_str() }
+}
+
+priv fn planned_sent_size(w: u32, h: u32, crop: Option<BBox>, limits: InputLimits) -> (u32, u32) {
+    let (bw, bh) = match crop {
+        .Some(c) => {
+            let (_, _, cw, ch) = c.pixel_bounds(w, h)
+            (cw, ch)
+        }
+        .None => (w, h)
+    }
+    limits.fit(bw, bh) ?? (bw, bh)
+}
+
+priv fn preflight_meter(
+    mut cx: VisionCx,
+    task: VisionTask,
+    desc: BackendDescriptor,
+    sizes: [(u32, u32)],
+    prompt_chars: u64,
+    max_output_tokens: Option<u32>,
+    unit: badk_core.UsageUnit,
+) -> (badk_core.UsageVector, Option<u64>, Option<badk_core.UsageHold>) fails { VisionError } {
+    cx.check()?
+    let img_count = sizes.len
+    let units = badk_core.UsageVector.new().with(unit, img_count)
+    if task == .Read {
+        units = units.with(.Pages, img_count)
+    }
+    let (vendor, model, cost, bound): (str, str, Option<u64>, u64) = match desc.price {
+        .None => {
+            let v: str = match desc.locality {
+                .Remote { hosts } => if !hosts.is_empty() { hosts[0].clone() } else { "local" }
+                _ => "local"
+            }
+            (v, desc.id.as_str(), .Some(0u64), 0u64)
+        }
+        .Some(pr) => match pr.unit() {
+            .Some(pu) => {
+                let amount = if pu == .Requests { 1 } else { img_count }
+                let c = pr.request_cost(amount)
+                (pr.vendor_view().to_owned(), pr.model_view().to_owned(), c, c ?? 0)
+            }
+            .None => {
+                let est = match desc.token_estimate {
+                    .Some(te) => te.estimate_micro_usd(sizes, prompt_chars, max_output_tokens)
+                    .None => 0
+                }
+                (pr.vendor_view().to_owned(), pr.model_view().to_owned(), .None, est)
+            }
+        }
+    }
+    let scope = cx.scope()
+    if scope.is_unmetered() {
+        return (units, cost, .None)
+    }
+    let call = badk_core.UsageCall {
+        vendor
+        model
+        max_cost_micro_usd: .Some(bound)
+        units: units.clone()
+    }
+    let hold = try { scope.begin_usage(call)? } catch { e => fail .Core { err: e } }
+    cx.set_scope(move scope)
+    (units, cost, .Some(hold))
+}
+
+priv fn commit_meter(
+    mut cx: VisionCx,
+    move hold: Option<badk_core.UsageHold>,
+    move units: badk_core.UsageVector,
+    cost: Option<u64>,
+) {
+    if hold is .Some(h) {
+        let scope = cx.scope()
+        let metered = badk_core.MeteredUsage {
+            units
+            cost_micro_usd: .Some(cost ?? 0)
+            receipt: .None
+        }
+        h.commit(mut scope, move metered)
+        cx.set_scope(move scope)
+    }
+}
+
+priv fn release_meter(mut cx: VisionCx, move hold: Option<badk_core.UsageHold>) {
+    if hold is .Some(h) {
+        let scope = cx.scope()
+        h.release(mut scope)
+        cx.set_scope(move scope)
+    }
+}
+
+priv fn prepare_image(
+    mut me: VisionRuntime,
+    mut cx: VisionCx,
+    desc: BackendDescriptor,
+    is_remote: bool,
+    source: SourceImage,
+    crop: Option<BBox>,
+    options: CallOptions,
+) -> PreparedImage fails { VisionError } {
+    cx.check()?
+    if is_remote {
+        let .Some(gate_ref) = me.gate_val else {
+            fail .NotReleased { backend: desc.id.as_str() }
+        }
+        let gate = gate_ref.clone()
+        let req = ReleaseRequest.new(source.clone(), desc.clone(), options.effective_data_class())
+            .with_marked(options.marked.clone())
+        if crop is .Some(cb) {
+            req = req.with_crop(cb)
+        }
+        for dig in options.approved {
+            req = req.approving(dig)
+        }
+        let gate_res: Result<ReleasedImage, VisionError> = try { Result.Ok(gate.release(mut cx, req)?) } catch { e => Result.Err(e) }
+        me.gate_val = .Some(gate)
+        match gate_res {
+            .Ok(rel) => return .Remote { released: rel }
+            .Err(err) => fail err
+        }
+    }
+    let (w, h) = source.size()
+    let chain = TransformChain.new(w, h)
+    let pixels = source.pixels()
+    if crop is .Some(cb) {
+        let (x, y, cw, ch) = cb.pixel_bounds(w, h)
+        if cw == 0 || ch == 0 {
+            fail .InvalidInput { message: "crop leaves no pixels of the ${w}x${h} image" }
+        }
+        chain.push(.Crop { x, y, width: cw, height: ch })?
+        pixels = img_crop(pixels, x, y, cw, ch)
+    }
+    let (pw, ph) = pixels.size()
+    if desc.limits.fit(pw, ph) is .Some((fw, fh)) {
+        if desc.limits.oversize == .Refuse {
+            fail .InputTooLarge {
+                backend: desc.id.as_str()
+                limit: desc.limits.describe()
+                actual: "${pw}x${ph}"
+            }
+        }
+        chain.push(.Resize { width: fw, height: fh })?
+        pixels = img_resize(pixels, fw, fh)
+    }
+    .Local { sent: sent_image_from_parts(source.digest(), move pixels, move chain) }
+}
+
+priv fn find_detector(me: VisionRuntime, id: BackendId) -> RegisteredDetector fails { VisionError } {
+    for d in me.detectors {
+        if d.descriptor.id == id { return d.clone() }
+    }
+    fail .BackendNotFound { backend: id.as_str() }
+}
+
+priv fn invoke_detector(
+    mut me: VisionRuntime,
+    mut cx: VisionCx,
+    det: RegisteredDetector,
+    source: SourceImage,
+    crop: Option<BBox>,
+    options: CallOptions,
+    escalation: Option<EscalationReason>,
+) -> (Vec<Region>, CallRecord) fails { VisionError } {
+    let (sw, sh) = source.size()
+    let planned = [planned_sent_size(sw, sh, crop, det.descriptor.limits)]
+    let (units, cost, hold) = preflight_meter(
+        mut cx,
+        .Detect,
+        det.descriptor,
+        planned,
+        0,
+        .None,
+        options.image_unit(),
+    )?
+    let prep_res: Result<PreparedImage, VisionError> = try {
+        Result.Ok(prepare_image(mut me, mut cx, det.descriptor, det.is_remote_slot, source, crop, options)?)
+    } catch { e => Result.Err(e) }
+    let prep = match prep_res {
+        .Ok(p) => p
+        .Err(err) => {
+            release_meter(mut cx, move hold)
+            fail err
+        }
+    }
+    let sent = prepared_sent(prep.clone())
+    let raw_res: Result<Vec<RawRegion>, VisionError> = match det.behavior {
+        .WholeImage { label, score } => {
+            let (tw, th) = sent.size()
+            .Ok([RawRegion.boxed(BBox.new(0.0, 0.0, tw.to_f32(), th.to_f32()), label, score)])
+        }
+        .FixedRegions { raw } => .Ok(raw.clone())
+        .FailWith { err } => .Err(err.clone())
+    }
+    let raw = match raw_res {
+        .Ok(r) => r
+        .Err(err) => {
+            release_meter(mut cx, move hold)
+            fail err
+        }
+    }
+    let norm = RegionNormalizer.new(sent.source(), sent.chain(), det.descriptor.frame, det.descriptor.id.clone())
+        .with_manifest(det.descriptor.manifest.clone())
+    let norm_res: Result<Vec<Region>, VisionError> = try { Result.Ok(norm.normalize_regions(raw)?) } catch { e => Result.Err(e) }
+    let regions = match norm_res {
+        .Ok(regs) => regs
+        .Err(err) => {
+            release_meter(mut cx, move hold)
+            fail err
+        }
+    }
+    commit_meter(mut cx, move hold, units.clone(), cost)
+    let egress_list: Vec<Digest> = match prepared_egress(prep) {
+        .Some(eg) => [eg]
+        .None => []
+    }
+    let rec = CallRecord {
+        task: .Detect
+        backend: det.descriptor.id.clone()
+        locality: det.descriptor.locality.clone()
+        images: [sent.source()]
+        egress: egress_list
+        units
+        cost_micro_usd: cost
+        regions: regions.len()
+        duration_ms: 0
+        escalation: escalation.clone()
+    }
+    (regions, rec)
+}
+
+/// Runs object detection with full routing, metering, normalization, and cropped escalation.
+pub fn VisionRuntime.detect_with(
+    mut me: VisionRuntime,
+    mut cx: VisionCx,
+    source: SourceImage,
+    _query: DetectQuery,
+    options: CallOptions,
+) -> VisionOutput<Vec<Region>> fails { VisionError } {
+    let route = me.route(.Detect, options)?
+    let primary = find_detector(me, route.primary)?
+    let (regions, primary_rec) = invoke_detector(
+        mut me,
+        mut cx,
+        primary,
+        source,
+        options.crop_area,
+        options,
+        .None,
+    )?
+    let calls: Vec<CallRecord> = [primary_rec]
+    let .Some(esc) = route.escalation else {
+        return VisionOutput { value: regions, calls }
+    }
+    let esc_det = find_detector(me, esc.backend)?
+    let esc_opts = options.clone()
+    if esc.data_class is .Some(dc) {
+        esc_opts.data_class = .Some(dc)
+    }
+    for trig in esc.triggers {
+        match trig {
+            .NoResult => {
+                if regions.is_empty() {
+                    let res: Result<(Vec<Region>, CallRecord), VisionError> = try {
+                        Result.Ok(invoke_detector(mut me, mut cx, esc_det, source, options.crop_area, esc_opts, .Some(.NoResult))?)
+                    } catch { e => Result.Err(e) }
+                    match res {
+                        .Ok((esc_regs, esc_rec)) => {
+                            calls.push(esc_rec)
+                            for r in esc_regs {
+                                let owned = r.clone()
+                                owned.origin.escalated_from = .Some(EscalatedFrom {
+                                    backend: primary.descriptor.id.clone()
+                                    reason: .NoResult
+                                    label: .None
+                                    score: .None
+                                    text: .None
+                                })
+                                regions.push(owned)
+                            }
+                        }
+                        .Err(err) => {
+                            if err is .EgressHeld { .. } { fail err }
+                        }
+                    }
+                }
+            }
+            .LowConfidence { threshold } => {
+                let (sw, sh) = source.size()
+                let idx: u64 = 0
+                while idx < regions.len() {
+                    let cur = regions[idx].clone()
+                    let low = match cur.score {
+                        .Some(sc) => sc < threshold
+                        .None => false
+                    }
+                    if low {
+                        if cur.shape.bbox() is .Some(bb) {
+                            let crop = bb.expanded(esc.margin).clamped(sw, sh)
+                            let reason: EscalationReason = .LowConfidence { threshold }
+                            let res: Result<(Vec<Region>, CallRecord), VisionError> = try {
+                                Result.Ok(invoke_detector(mut me, mut cx, esc_det, source, .Some(crop), esc_opts, .Some(reason.clone()))?)
+                            } catch { e => Result.Err(e) }
+                            match res {
+                                .Ok((esc_regs, esc_rec)) => {
+                                    calls.push(esc_rec)
+                                    if !esc_regs.is_empty() {
+                                        let replacement = esc_regs[0].clone()
+                                        replacement.origin.escalated_from = .Some(EscalatedFrom {
+                                            backend: primary.descriptor.id.clone()
+                                            reason
+                                            label: cur.label
+                                            score: cur.score
+                                            text: .None
+                                        })
+                                        regions[idx] = replacement
+                                    }
+                                }
+                                .Err(err) => {
+                                    if err is .EgressHeld { .. } { fail err }
+                                }
+                            }
+                        }
+                    }
+                    idx += 1
+                }
+            }
+            .Disagreement { with_backend, min_iou } => {
+                let second = find_detector(me, with_backend)?
+                let (second_regs, second_rec) = invoke_detector(
+                    mut me,
+                    mut cx,
+                    second,
+                    source,
+                    options.crop_area,
+                    options,
+                    .None,
+                )?
+                calls.push(second_rec)
+                let (sw, sh) = source.size()
+                let reason: EscalationReason = .Disagreement { with_backend: with_backend.clone() }
+                let idx: u64 = 0
+                while idx < regions.len() {
+                    let cur = regions[idx].clone()
+                    let agreed = false
+                    if cur.shape.bbox() is .Some(cb) {
+                        for sr in second_regs {
+                            if sr.shape.bbox() is .Some(sb) {
+                                if cb.iou(sb) >= min_iou && cur.label == sr.label {
+                                    agreed = true
+                                    break
+                                }
+                            }
+                        }
+                        if !agreed {
+                            let crop = cb.expanded(esc.margin).clamped(sw, sh)
+                            let res: Result<(Vec<Region>, CallRecord), VisionError> = try {
+                                Result.Ok(invoke_detector(mut me, mut cx, esc_det, source, .Some(crop), esc_opts, .Some(reason.clone()))?)
+                            } catch { e => Result.Err(e) }
+                            match res {
+                                .Ok((esc_regs, esc_rec)) => {
+                                    calls.push(esc_rec)
+                                    if !esc_regs.is_empty() {
+                                        let replacement = esc_regs[0].clone()
+                                        replacement.origin.escalated_from = .Some(EscalatedFrom {
+                                            backend: primary.descriptor.id.clone()
+                                            reason: reason.clone()
+                                            label: cur.label
+                                            score: cur.score
+                                            text: .None
+                                        })
+                                        regions[idx] = replacement
+                                    }
+                                }
+                                .Err(err) => {
+                                    if err is .EgressHeld { .. } { fail err }
+                                }
+                            }
+                        }
+                    }
+                    idx += 1
+                }
+            }
+        }
+    }
+    VisionOutput { value: regions, calls }
+}
+
+/// Runs segmentation routed through `VisionRuntime`.
+pub fn VisionRuntime.segment_with(
+    mut me: VisionRuntime,
+    mut cx: VisionCx,
+    source: SourceImage,
+    prompts: [SegmentPrompt],
+    options: CallOptions,
+) -> VisionOutput<Vec<Region>> fails { VisionError } {
+    let route = me.route(.Segment, options)?
+    let found: Option<RegisteredSegmenter> = .None
+    for s in me.segmenters {
+        if s.descriptor.id == route.primary {
+            found = .Some(s.clone())
+            break
+        }
+    }
+    let .Some(seg) = found else {
+        fail .BackendNotFound { backend: route.primary.as_str() }
+    }
+    let (sw, sh) = source.size()
+    let planned = [planned_sent_size(sw, sh, options.crop_area, seg.descriptor.limits)]
+    let (units, cost, hold) = preflight_meter(mut cx, .Segment, seg.descriptor, planned, 0, .None, options.image_unit())?
+    let prep_res: Result<PreparedImage, VisionError> = try {
+        Result.Ok(prepare_image(mut me, mut cx, seg.descriptor, seg.is_remote_slot, source, options.crop_area, options)?)
+    } catch { e => Result.Err(e) }
+    let prep = match prep_res {
+        .Ok(p) => p
+        .Err(err) => {
+            release_meter(mut cx, move hold)
+            fail err
+        }
+    }
+    let sent = prepared_sent(prep.clone())
+    let (tw, th) = sent.size()
+    let raw_res: Result<Vec<RawRegion>, VisionError> = match seg.behavior {
+        .FromPrompts { default_score } => {
+            let out: Vec<RawRegion> = []
+            let i: u64 = 0
+            while i < prompts.len {
+                match prompts[i] {
+                    .Box { bbox } => {
+                        let m = Mask.from_box(tw, th, bbox)
+                        out.push(RawRegion { shape: .Mask { mask: m }, label: .Some("segment"), score: .Some(default_score), track: .None })
+                    }
+                    .Concept { text } => {
+                        let m = Mask.from_box(tw, th, BBox.new(0.0, 0.0, tw.to_f32(), th.to_f32()))
+                        out.push(RawRegion { shape: .Mask { mask: m }, label: .Some(text.clone()), score: .Some(default_score), track: .None })
+                    }
+                    .Point { at, .. } => {
+                        let bb = BBox.new(at[0] - 4.0, at[1] - 4.0, at[0] + 4.0, at[1] + 4.0).clamped(tw, th)
+                        let m = Mask.from_box(tw, th, bb)
+                        out.push(RawRegion { shape: .Mask { mask: m }, label: .Some("point"), score: .Some(default_score), track: .None })
+                    }
+                    .Mask { mask } => {
+                        out.push(RawRegion { shape: .Mask { mask: mask.clone() }, label: .Some("mask"), score: .Some(default_score), track: .None })
+                    }
+                }
+                i += 1
+            }
+            .Ok(out)
+        }
+        .FixedRegions { raw } => .Ok(raw.clone())
+        .FailWith { err } => .Err(err.clone())
+    }
+    let raw = match raw_res {
+        .Ok(r) => r
+        .Err(err) => {
+            release_meter(mut cx, move hold)
+            fail err
+        }
+    }
+    let norm = RegionNormalizer.new(sent.source(), sent.chain(), seg.descriptor.frame, seg.descriptor.id.clone())
+        .with_manifest(seg.descriptor.manifest.clone())
+    let regions = norm.normalize_regions(raw)?
+    commit_meter(mut cx, move hold, units.clone(), cost)
+    let egress_list: Vec<Digest> = match prepared_egress(prep) {
+        .Some(eg) => [eg]
+        .None => []
+    }
+    let rec = CallRecord {
+        task: .Segment
+        backend: seg.descriptor.id
+        locality: seg.descriptor.locality
+        images: [sent.source()]
+        egress: egress_list
+        units
+        cost_micro_usd: cost
+        regions: regions.len()
+        duration_ms: 0
+        escalation: .None
+    }
+    VisionOutput { value: regions, calls: [rec] }
+}
+
+/// Runs document OCR/layout reading routed through `VisionRuntime`, normalizing blocks to source pixels.
+pub fn VisionRuntime.read_with(
+    mut me: VisionRuntime,
+    mut cx: VisionCx,
+    source: SourceImage,
+    read_opts: ReadOptions,
+    options: CallOptions,
+) -> VisionOutput<DocumentPage> fails { VisionError } {
+    let route = me.route(.Read, options)?
+    let found: Option<RegisteredReader> = .None
+    for r in me.readers {
+        if r.descriptor.id == route.primary {
+            found = .Some(r.clone())
+            break
+        }
+    }
+    let .Some(reader) = found else {
+        fail .BackendNotFound { backend: route.primary.as_str() }
+    }
+    let (sw, sh) = source.size()
+    let planned = [planned_sent_size(sw, sh, options.crop_area, reader.descriptor.limits)]
+    let (units, cost, hold) = preflight_meter(mut cx, .Read, reader.descriptor, planned, 0, .None, options.image_unit())?
+    let prep_res: Result<PreparedImage, VisionError> = try {
+        Result.Ok(prepare_image(mut me, mut cx, reader.descriptor, reader.is_remote_slot, source, options.crop_area, options)?)
+    } catch { e => Result.Err(e) }
+    let prep = match prep_res {
+        .Ok(p) => p
+        .Err(err) => {
+            release_meter(mut cx, move hold)
+            fail err
+        }
+    }
+    let sent = prepared_sent(prep.clone())
+    let page_res: Result<RawDocumentPage, VisionError> = match reader.behavior {
+        .FixedPage { page } => .Ok(page.clone())
+        .FailWith { err } => .Err(err.clone())
+    }
+    let raw_page = match page_res {
+        .Ok(p) => p
+        .Err(err) => {
+            release_meter(mut cx, move hold)
+            fail err
+        }
+    }
+    let norm = RegionNormalizer.new(sent.source(), sent.chain(), reader.descriptor.frame, reader.descriptor.id.clone())
+        .with_manifest(reader.descriptor.manifest.clone())
+    let out_blocks: Vec<DocumentBlock> = Vec.with_capacity(raw_page.blocks.len())
+    for blk in raw_page.blocks {
+        if norm.normalize_region(blk.raw)? is .Some(located) {
+            let norm_words: Vec<NormalizedWord> = []
+            for w in blk.words {
+                if norm.normalize_region(w.raw)? is .Some(wl) {
+                    norm_words.push(NormalizedWord { located: wl, text: w.text.clone(), confidence: w.confidence })
+                }
+            }
+            let norm_cells: Vec<NormalizedTableCell> = []
+            for c in blk.cells {
+                if norm.normalize_region(c.raw)? is .Some(cl) {
+                    norm_cells.push(NormalizedTableCell {
+                        located: cl
+                        row: c.row
+                        col: c.col
+                        row_span: c.row_span
+                        col_span: c.col_span
+                        text: c.text.clone()
+                    })
+                }
+            }
+            out_blocks.push(DocumentBlock {
+                kind: blk.kind
+                located
+                text: blk.text.clone()
+                confidence: blk.confidence
+                words: norm_words
+                cells: norm_cells
+            })
+        }
+    }
+    let md: Option<str> = if read_opts.markdown {
+        let tmp = DocumentPage { blocks: out_blocks.clone(), reading_order: raw_page.reading_order.clone(), markdown: .None }
+        .Some(render_document_markdown(tmp))
+    } else {
+        raw_page.markdown
+    }
+    commit_meter(mut cx, move hold, units.clone(), cost)
+    let egress_list: Vec<Digest> = match prepared_egress(prep) {
+        .Some(eg) => [eg]
+        .None => []
+    }
+    let rec = CallRecord {
+        task: .Read
+        backend: reader.descriptor.id
+        locality: reader.descriptor.locality
+        images: [sent.source()]
+        egress: egress_list
+        units
+        cost_micro_usd: cost
+        regions: out_blocks.len()
+        duration_ms: 0
+        escalation: .None
+    }
+    VisionOutput {
+        value: DocumentPage { blocks: out_blocks, reading_order: raw_page.reading_order, markdown: md }
+        calls: [rec]
+    }
+}
+
+priv fn hash_embedding_vec(data: [u8], dims: u64) -> Vec<f32> {
+    let h = std.crypto.sha256(data)
+    let out: Vec<f32> = Vec.with_capacity(dims)
+    let norm_sq: f64 = 0.0
+    let i: u64 = 0
+    while i < dims {
+        let b = h[i % 32]
+        let v = (b.to_f64() / 127.5) - 1.0
+        out.push(v.to_f32())
+        norm_sq += v * v
+        i += 1
+    }
+    let norm = std.f64.sqrt(norm_sq)
+    if norm > 0.0 {
+        let k: u64 = 0
+        while k < dims {
+            out[k] = (out[k].to_f64() / norm).to_f32()
+            k += 1
+        }
+    }
+    out
+}
+
+/// Embeds images into the active embedder's `EmbeddingSpace`.
+pub fn VisionRuntime.embed_images(
+    mut me: VisionRuntime,
+    mut cx: VisionCx,
+    images: [SourceImage],
+    options: CallOptions,
+) -> VisionOutput<Vec<Vec<f32>>> fails { VisionError } {
+    let route = me.route(.Embed, options)?
+    let found: Option<RegisteredEmbedder> = .None
+    for e in me.embedders {
+        if e.descriptor.id == route.primary {
+            found = .Some(e.clone())
+            break
+        }
+    }
+    let .Some(emb) = found else {
+        fail .BackendNotFound { backend: route.primary.as_str() }
+    }
+    let planned: Vec<(u32, u32)> = Vec.with_capacity(images.len)
+    let i: u64 = 0
+    while i < images.len {
+        let (w, h) = images[i].size()
+        planned.push(planned_sent_size(w, h, options.crop_area, emb.descriptor.limits))
+        i += 1
+    }
+    let (units, cost, hold) = preflight_meter(mut cx, .Embed, emb.descriptor, planned.view_of(), 0, .None, options.image_unit())?
+    let sources: Vec<Digest> = []
+    let egress_list: Vec<Digest> = []
+    let vecs: Vec<Vec<f32>> = Vec.with_capacity(images.len)
+    let k: u64 = 0
+    while k < images.len {
+        let prep_res: Result<PreparedImage, VisionError> = try {
+            Result.Ok(prepare_image(mut me, mut cx, emb.descriptor, emb.is_remote_slot, images[k].clone(), options.crop_area, options)?)
+        } catch { e => Result.Err(e) }
+        let prep = match prep_res {
+            .Ok(p) => p
+            .Err(err) => {
+                release_meter(mut cx, move hold)
+                fail err
+            }
+        }
+        let sent = prepared_sent(prep.clone())
+        sources.push(sent.source())
+        if prepared_egress(prep) is .Some(eg) {
+            egress_list.push(eg)
+        }
+        match emb.behavior {
+            .DeterministicHash => {
+                let d = sent.source().as_bytes()
+                vecs.push(hash_embedding_vec(d, emb.space.dimensions))
+            }
+            .FailWith { err } => {
+                release_meter(mut cx, move hold)
+                fail err.clone()
+            }
+        }
+        k += 1
+    }
+    commit_meter(mut cx, move hold, units.clone(), cost)
+    let rec = CallRecord {
+        task: .Embed
+        backend: emb.descriptor.id
+        locality: emb.descriptor.locality
+        images: sources
+        egress: egress_list
+        units
+        cost_micro_usd: cost
+        regions: 0
+        duration_ms: 0
+        escalation: .None
+    }
+    VisionOutput { value: vecs, calls: [rec] }
+}
+
+/// Embeds texts into the active embedder's `EmbeddingSpace`.
+pub fn VisionRuntime.embed_texts(
+    mut me: VisionRuntime,
+    mut cx: VisionCx,
+    texts: [str],
+    options: CallOptions,
+) -> VisionOutput<Vec<Vec<f32>>> fails { VisionError } {
+    cx.check()?
+    let route = me.route(.Embed, options)?
+    let found: Option<RegisteredEmbedder> = .None
+    for e in me.embedders {
+        if e.descriptor.id == route.primary {
+            found = .Some(e.clone())
+            break
+        }
+    }
+    let .Some(emb) = found else {
+        fail .BackendNotFound { backend: route.primary.as_str() }
+    }
+    let vecs: Vec<Vec<f32>> = Vec.with_capacity(texts.len)
+    let i: u64 = 0
+    while i < texts.len {
+        match emb.behavior {
+            .DeterministicHash => vecs.push(hash_embedding_vec(std.bytes.of_str(texts[i]).view_of(), emb.space.dimensions))
+            .FailWith { err } => fail err.clone()
+        }
+        i += 1
+    }
+    let rec = CallRecord {
+        task: .Embed
+        backend: emb.descriptor.id
+        locality: emb.descriptor.locality
+        images: []
+        egress: []
+        units: badk_core.UsageVector.new()
+        cost_micro_usd: .Some(0)
+        regions: 0
+        duration_ms: 0
+        escalation: .None
+    }
+    VisionOutput { value: vecs, calls: [rec] }
+}
+
+/// Runs description/captioning/grounding over one or more images.
+pub fn VisionRuntime.describe_with(
+    mut me: VisionRuntime,
+    mut cx: VisionCx,
+    images: [SourceImage],
+    spec: DescribeSpec,
+    options: CallOptions,
+) -> VisionOutput<Description> fails { VisionError } {
+    let route = me.route(.Describe, options)?
+    let found: Option<RegisteredDescriber> = .None
+    for d in me.describers {
+        if d.descriptor.id == route.primary {
+            found = .Some(d.clone())
+            break
+        }
+    }
+    let .Some(desc_b) = found else {
+        fail .BackendNotFound { backend: route.primary.as_str() }
+    }
+    let planned: Vec<(u32, u32)> = Vec.with_capacity(images.len)
+    let i: u64 = 0
+    while i < images.len {
+        let (w, h) = images[i].size()
+        planned.push(planned_sent_size(w, h, options.crop_area, desc_b.descriptor.limits))
+        i += 1
+    }
+    let (units, cost, hold) = preflight_meter(
+        mut cx,
+        .Describe,
+        desc_b.descriptor,
+        planned.view_of(),
+        spec.prompt.len(),
+        spec.max_output_tokens,
+        options.image_unit(),
+    )?
+    let preps: Vec<PreparedImage> = Vec.with_capacity(images.len)
+    let sources: Vec<Digest> = []
+    let egress_list: Vec<Digest> = []
+    let k: u64 = 0
+    while k < images.len {
+        let prep_res: Result<PreparedImage, VisionError> = try {
+            Result.Ok(prepare_image(mut me, mut cx, desc_b.descriptor, desc_b.is_remote_slot, images[k].clone(), options.crop_area, options)?)
+        } catch { e => Result.Err(e) }
+        let prep = match prep_res {
+            .Ok(p) => p
+            .Err(err) => {
+                release_meter(mut cx, move hold)
+                fail err
+            }
+        }
+        let sent = prepared_sent(prep.clone())
+        sources.push(sent.source())
+        if prepared_egress(prep.clone()) is .Some(eg) {
+            egress_list.push(eg)
+        }
+        preps.push(prep)
+        k += 1
+    }
+    let raw_desc = match desc_b.behavior {
+        .FixedDescription { response, supports_regions } => {
+            if spec.want_regions && !supports_regions {
+                release_meter(mut cx, move hold)
+                fail .Unsupported { message: "describer `${desc_b.descriptor.id.as_str_view()}` does not support regions" }
+            }
+            response.clone()
+        }
+        .FailWith { err } => {
+            release_meter(mut cx, move hold)
+            fail err.clone()
+        }
+    }
+    let norm_regions: Vec<Region> = []
+    for ir in raw_desc.regions {
+        if ir.image_index < preps.len() {
+            let sent = prepared_sent(preps[ir.image_index].clone())
+            let norm = RegionNormalizer.new(sent.source(), sent.chain(), desc_b.descriptor.frame, desc_b.descriptor.id.clone())
+                .with_manifest(desc_b.descriptor.manifest.clone())
+            if norm.normalize_region(ir.raw)? is .Some(reg) {
+                norm_regions.push(reg)
+            }
+        }
+    }
+    commit_meter(mut cx, move hold, units.clone(), cost)
+    let rec = CallRecord {
+        task: .Describe
+        backend: desc_b.descriptor.id
+        locality: desc_b.descriptor.locality
+        images: sources
+        egress: egress_list
+        units
+        cost_micro_usd: cost
+        regions: norm_regions.len()
+        duration_ms: 0
+        escalation: .None
+    }
+    VisionOutput {
+        value: Description {
+            text: raw_desc.text
+            value: raw_desc.value
+            regions: norm_regions
+            confidence: raw_desc.confidence
+            escalated_from: .None
+        }
+        calls: [rec]
+    }
+}
+
+/// Applies an `EditOp` through the active editor backend and stores the derived image with `Provenance.Derived`.
+pub fn VisionRuntime.edit(
+    mut me: VisionRuntime,
+    mut cx: VisionCx,
+    source: SourceImage,
+    op: EditOp,
+    options: CallOptions,
+) -> VisionOutput<Edited> fails { VisionError } {
+    let route = me.route(.Edit, options)?
+    let found: Option<RegisteredEditor> = .None
+    for e in me.editors {
+        if e.descriptor.id == route.primary {
+            found = .Some(e.clone())
+            break
+        }
+    }
+    let .Some(ed) = found else {
+        fail .BackendNotFound { backend: route.primary.as_str() }
+    }
+    let (sw, sh) = source.size()
+    let planned = [planned_sent_size(sw, sh, .None, ed.descriptor.limits)]
+    let (units, cost, hold) = preflight_meter(mut cx, .Edit, ed.descriptor, planned, 0, .None, options.image_unit())?
+    let prep_res: Result<PreparedImage, VisionError> = try {
+        Result.Ok(prepare_image(mut me, mut cx, ed.descriptor, ed.is_remote_slot, source, .None, options)?)
+    } catch { e => Result.Err(e) }
+    let prep = match prep_res {
+        .Ok(p) => p
+        .Err(err) => {
+            release_meter(mut cx, move hold)
+            fail err
+        }
+    }
+    let sent = prepared_sent(prep.clone())
+    let out_res: Result<DecodedImage, VisionError> = match ed.behavior {
+        .Deterministic => try { Result.Ok(apply_edit(sent.pixels(), sent.chain(), op)?) } catch { e => Result.Err(e) }
+        .FailWith { err } => .Err(err.clone())
+    }
+    let out_pixels = match out_res {
+        .Ok(px) => px
+        .Err(err) => {
+            release_meter(mut cx, move hold)
+            fail err
+        }
+    }
+    let op_digest = op.digest()
+    let prov: Provenance = .Derived { from: source.digest(), operation: op_digest }
+    let (img_ref_opt, derived_source): (Option<ImageRef>, SourceImage) = match (me.store_val, cx.media_scope()) {
+        (.Some(store_ref), .Some(scope)) => {
+            let store = store_ref.clone()
+            let (ir, ds) = store.put_pixels(scope, move out_pixels, move prov)?
+            me.store_val = .Some(store)
+            (.Some(ir), ds)
+        }
+        _ => {
+            let ds = SourceImage.from_pixels(move out_pixels)?
+            (.None, ds)
+        }
+    }
+    commit_meter(mut cx, move hold, units.clone(), cost)
+    cx.record_audit(edit_audit_draft(source.digest(), op_digest, derived_source.digest()))
+    let egress_list: Vec<Digest> = match prepared_egress(prep) {
+        .Some(eg) => [eg]
+        .None => []
+    }
+    let rec = CallRecord {
+        task: .Edit
+        backend: ed.descriptor.id
+        locality: ed.descriptor.locality
+        images: [source.digest()]
+        egress: egress_list
+        units
+        cost_micro_usd: cost
+        regions: 0
+        duration_ms: 0
+        escalation: .None
+    }
+    VisionOutput {
+        value: Edited { image_ref: img_ref_opt, source: derived_source }
+        calls: [rec]
+    }
+}

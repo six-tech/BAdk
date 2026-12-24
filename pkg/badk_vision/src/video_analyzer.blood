@@ -1,0 +1,668 @@
+/// Video analysis (`video/` parity): MP4/QuickTime ISO BMFF container prober (without frame
+/// decoding), frame sampling & timestamp formatting/parsing, segment/chapter index, Gemini
+/// native video token/inline/File-API codecs, `VideoVisibilityPass`, and `VideoFramesAnalyzer`
+/// + `VideoGeminiAnalyzer` over swappable `VideoModelService` seam (`caps: []`).
+namespace badk_vision
+
+/// Maximum video clip size accepted (Gemini File API 2 GiB ceiling).
+pub const VIDEO_MAX_CLIP_BYTES: u64 = 2147483648
+/// Maximum inline Gemini video payload (20 MiB).
+pub const VIDEO_GEMINI_INLINE_LIMIT: u64 = 20971520
+
+/// Default caption instructions matching upstream `adk-vision`.
+pub const VIDEO_DEFAULT_CAPTION_INSTRUCTIONS: str = "Describe what happens in this part of the video, for a log that is searched later. Name each person, vehicle and object that moves, appears, disappears or changes, and say what it does and where; say so when the picture itself changes, such as the light. Leave out what stays the same in every image. When nothing happens, the caption is only \"Nothing happens.\" Describe only what the images show."
+
+/// Supported video codecs (`avc1`/`avc3`, `hvc1`/`hev1`, `mp4v`).
+@derive(Copy, Eq)
+pub enum VideoCodec {
+    H264
+    H265
+    Mpeg4
+}
+
+/// Video track metadata probed from an MP4 or QuickTime container header.
+@derive(Eq)
+pub struct VideoClipInfo {
+    pub mime_type: str
+    pub codec: VideoCodec
+    pub width: u32
+    pub height: u32
+    pub duration_ms: u64
+    pub frames: u64
+}
+
+/// Frames per second computed from `frames / (duration_ms / 1000)`.
+pub fn VideoClipInfo.frame_rate(me: VideoClipInfo) -> f64 {
+    if me.duration_ms == 0 { return 0.0 }
+    me.frames.to_f64() * 1000.0 / me.duration_ms.to_f64()
+}
+
+/// Number of frames analyzed when sampling at `fps` (clamped to `1..=max(frames, 1)`).
+pub fn VideoClipInfo.sampled_frames(me: VideoClipInfo, fps: f32) -> u64 {
+    let f64_fps = fps.to_f64()
+    if !std.f64.is_finite(f64_fps) || f64_fps <= 0.0 {
+        return me.frames
+    }
+    let raw = std.f64.ceil(me.duration_ms.to_f64() * f64_fps / 1000.0).to_u64()
+    let hi = std.num.max(1u64, me.frames)
+    std.num.clamp(raw, 1u64, hi)
+}
+
+// ─── ISO BMFF / MP4 / MOV Box Parser ─────────────────────────────────────────
+
+@derive(Copy, Eq)
+priv struct VideoAtomSpan {
+    priv kind: [u8; 4]
+    priv body_start: u64
+    priv body_end: u64
+}
+
+priv fn video_be16(data: [u8], at: u64) -> u16 fails { badk_core.AdkError } {
+    if at + 2 > data.len {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.short_box", "MP4 box truncated")
+    }
+    (data[at].to_u16() << 8) | data[at + 1].to_u16()
+}
+
+priv fn video_be32(data: [u8], at: u64) -> u32 fails { badk_core.AdkError } {
+    if at + 4 > data.len {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.short_box", "MP4 box truncated")
+    }
+    (data[at].to_u32() << 24)
+        | (data[at + 1].to_u32() << 16)
+        | (data[at + 2].to_u32() << 8)
+        | data[at + 3].to_u32()
+}
+
+priv fn video_be64(data: [u8], at: u64) -> u64 fails { badk_core.AdkError } {
+    let hi = video_be32(data, at)?.to_u64()
+    let lo = video_be32(data, at + 4)?.to_u64()
+    (hi << 32) | lo
+}
+
+priv fn video_parse_atoms(data: [u8], start: u64, end: u64) -> Vec<VideoAtomSpan> fails { badk_core.AdkError } {
+    let out: Vec<VideoAtomSpan> = []
+    let pos = start
+    while pos < end {
+        if end - pos < 8 {
+            fail badk_core.AdkError.invalid_input(.Tool, "vision.video.trailing_bytes", "trailing bytes are not a valid MP4 box")
+        }
+        let size32 = video_be32(data, pos)?
+        let kind: [u8; 4] = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]
+        let header: u64 = 8
+        let size: u64 = if size32 == 0 {
+            end - pos
+        } else if size32 == 1 {
+            header = 16
+            if end - pos < 16 {
+                fail badk_core.AdkError.invalid_input(.Tool, "vision.video.short_large_box", "64-bit box header truncated")
+            }
+            video_be64(data, pos + 8)?
+        } else {
+            size32.to_u64()
+        }
+        if size < header || pos + size > end {
+            fail badk_core.AdkError.invalid_input(.Tool, "vision.video.bad_box_size", "MP4 box size out of bounds")
+        }
+        out.push(VideoAtomSpan { kind, body_start: pos + header, body_end: pos + size })
+        pos += size
+    }
+    out
+}
+
+priv fn video_tag_eq(a: [u8; 4], b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    a[0] == b0 && a[1] == b1 && a[2] == b2 && a[3] == b3
+}
+
+priv fn video_find_atom(atoms: [VideoAtomSpan], b0: u8, b1: u8, b2: u8, b3: u8) -> Option<VideoAtomSpan> {
+    let i: u64 = 0
+    while i < atoms.len {
+        if video_tag_eq(atoms[i].kind, b0, b1, b2, b3) {
+            return .Some(atoms[i])
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn video_timing(data: [u8], span: VideoAtomSpan) -> (u32, u64) fails { badk_core.AdkError } {
+    if span.body_end <= span.body_start {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.empty_hdr", "empty timing box")
+    }
+    let ver = data[span.body_start]
+    if ver == 1 {
+        let scale = video_be32(data, span.body_start + 20)?
+        let dur = video_be64(data, span.body_start + 24)?
+        (scale, dur)
+    } else {
+        let scale = video_be32(data, span.body_start + 12)?
+        let dur = video_be32(data, span.body_start + 16)?.to_u64()
+        (scale, dur)
+    }
+}
+
+priv fn video_millis(scale: u32, duration: u64) -> u64 {
+    if scale == 0 { return 0 }
+    (duration * 1000) / scale.to_u64()
+}
+
+/// Probes an MP4 or QuickTime container header for codec, dimensions, duration, and frame count.
+pub fn video_probe_mp4(bytes: [u8]) -> VideoClipInfo fails { badk_core.AdkError } {
+    if bytes.len > VIDEO_MAX_CLIP_BYTES {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.too_large", "clip exceeds 2 GiB cap")
+    }
+    let top = video_parse_atoms(bytes, 0, bytes.len)?
+    let mime_type: str = match video_find_atom(top.view_of(), 'f', 't', 'y', 'p') {
+        .Some(ftyp) => {
+            if ftyp.body_end >= ftyp.body_start + 4
+                && bytes[ftyp.body_start] == 'q'
+                && bytes[ftyp.body_start + 1] == 't'
+                && bytes[ftyp.body_start + 2] == ' '
+                && bytes[ftyp.body_start + 3] == ' '
+            {
+                "video/quicktime"
+            } else {
+                "video/mp4"
+            }
+        }
+        .None => {
+            if video_find_atom(top.view_of(), 'm', 'o', 'o', 'v').is_some() {
+                "video/quicktime"
+            } else {
+                fail badk_core.AdkError.invalid_input(.Tool, "vision.video.not_mp4", "missing ftyp and moov box")
+            }
+        }
+    }
+    let .Some(moov_span) = video_find_atom(top.view_of(), 'm', 'o', 'o', 'v') else {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.no_moov", "file has no moov box")
+    }
+    let moov = video_parse_atoms(bytes, moov_span.body_start, moov_span.body_end)?
+    let movie_timing: Option<(u32, u64)> = match video_find_atom(moov.view_of(), 'm', 'v', 'h', 'd') {
+        .Some(mvhd) => .Some(video_timing(bytes, mvhd)?)
+        .None => .None
+    }
+    // Scan `trak` boxes for first `vide` track.
+    let found_video = false
+    let codec: VideoCodec = .H264
+    let width: u32 = 0
+    let height: u32 = 0
+    let media_ms: u64 = 0
+    let frames: u64 = 0
+    let ti: u64 = 0
+    while ti < moov.len() {
+        if video_tag_eq(moov[ti].kind, 't', 'r', 'a', 'k') {
+            let trak = video_parse_atoms(bytes, moov[ti].body_start, moov[ti].body_end)?
+            if video_find_atom(trak.view_of(), 'm', 'd', 'i', 'a') is .Some(mdia_span) {
+                let mdia = video_parse_atoms(bytes, mdia_span.body_start, mdia_span.body_end)?
+                let is_vide = match video_find_atom(mdia.view_of(), 'h', 'd', 'l', 'r') {
+                    .Some(hdlr) => hdlr.body_end >= hdlr.body_start + 12
+                        && bytes[hdlr.body_start + 8] == 'v'
+                        && bytes[hdlr.body_start + 9] == 'i'
+                        && bytes[hdlr.body_start + 10] == 'd'
+                        && bytes[hdlr.body_start + 11] == 'e'
+                    .None => false
+                }
+                if is_vide {
+                    if video_find_atom(mdia.view_of(), 'm', 'd', 'h', 'd') is .Some(mdhd) {
+                        let mt = video_timing(bytes, mdhd)?
+                        media_ms = video_millis(mt.0, mt.1)
+                    }
+                    let .Some(minf_s) = video_find_atom(mdia.view_of(), 'm', 'i', 'n', 'f') else {
+                        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.no_minf", "video track missing minf")
+                    }
+                    let minf = video_parse_atoms(bytes, minf_s.body_start, minf_s.body_end)?
+                    let .Some(stbl_s) = video_find_atom(minf.view_of(), 's', 't', 'b', 'l') else {
+                        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.no_stbl", "video track missing stbl")
+                    }
+                    let stbl = video_parse_atoms(bytes, stbl_s.body_start, stbl_s.body_end)?
+                    let .Some(stsd_s) = video_find_atom(stbl.view_of(), 's', 't', 's', 'd') else {
+                        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.no_stsd", "video track missing stsd")
+                    }
+                    if stsd_s.body_end < stsd_s.body_start + 16 {
+                        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.empty_stsd", "empty stsd box")
+                    }
+                    let entry = stsd_s.body_start + 8
+                    let fmt: [u8; 4] = [bytes[entry + 4], bytes[entry + 5], bytes[entry + 6], bytes[entry + 7]]
+                    if video_tag_eq(fmt, 'a', 'v', 'c', '1') || video_tag_eq(fmt, 'a', 'v', 'c', '3') {
+                        codec = .H264
+                    } else if video_tag_eq(fmt, 'h', 'v', 'c', '1') || video_tag_eq(fmt, 'h', 'e', 'v', '1') {
+                        codec = .H265
+                    } else if video_tag_eq(fmt, 'm', 'p', '4', 'v') {
+                        codec = .Mpeg4
+                    } else {
+                        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.bad_codec", "unsupported video codec; only H.264, H.265, and MPEG-4 are accepted")
+                    }
+                    if entry + 36 <= stsd_s.body_end {
+                        width = video_be16(bytes, entry + 32)?.to_u32()
+                        height = video_be16(bytes, entry + 34)?.to_u32()
+                    }
+                    if video_find_atom(stbl.view_of(), 's', 't', 's', 'z') is .Some(stsz) {
+                        frames = video_be32(bytes, stsz.body_start + 8)?.to_u64()
+                    }
+                    found_video = true
+                    break
+                }
+            }
+        }
+        ti += 1
+    }
+    if !found_video {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.no_track", "MP4 has no video track")
+    }
+    let duration_ms = if media_ms > 0 {
+        media_ms
+    } else {
+        match movie_timing {
+            .Some(mt) => video_millis(mt.0, mt.1)
+            .None => 0u64
+        }
+    }
+    if duration_ms == 0 || frames == 0 || width == 0 || height == 0 {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.missing_meta", "video track missing duration, frames, or dimensions (remux with faststart)")
+    }
+    VideoClipInfo { mime_type, codec, width, height, duration_ms, frames }
+}
+
+priv fn video_push_atom(mut out: std.bytes.Bytes, b0: u8, b1: u8, b2: u8, b3: u8, body: [u8]) {
+    out.push_u32_be((body.len + 8).to_u32())
+    out.push_byte(b0)
+    out.push_byte(b1)
+    out.push_byte(b2)
+    out.push_byte(b3)
+    out.push_bytes(body)
+}
+
+/// Builds a minimal valid synthetic MP4 byte sequence for deterministic testing.
+pub fn video_build_synthetic_mp4(
+    codec_tag: [u8; 4],
+    width: u16,
+    height: u16,
+    duration_ms: u32,
+    frames: u32,
+    payload_len: u64,
+) -> Vec<u8> {
+    let mdhd = std.bytes.Bytes.new()
+    let z: u64 = 0
+    while z < 12 { mdhd.push_byte(0); z += 1 }
+    mdhd.push_u32_be(1000)
+    mdhd.push_u32_be(duration_ms)
+    mdhd.push_u32_be(0)
+
+    let hdlr = std.bytes.Bytes.new()
+    let h0: u64 = 0
+    while h0 < 8 { hdlr.push_byte(0); h0 += 1 }
+    hdlr.push_bytes(['v', 'i', 'd', 'e'])
+    let h1: u64 = 0
+    while h1 < 12 { hdlr.push_byte(0); h1 += 1 }
+
+    let entry = std.bytes.Bytes.new()
+    let e0: u64 = 0
+    while e0 < 24 { entry.push_byte(0); e0 += 1 }
+    entry.push_u16_be(width)
+    entry.push_u16_be(height)
+    let e1: u64 = 0
+    while e1 < 50 { entry.push_byte(0); e1 += 1 }
+
+    let stsd = std.bytes.Bytes.new()
+    stsd.push_u32_be(0)
+    stsd.push_u32_be(1)
+    video_push_atom(mut stsd, codec_tag[0], codec_tag[1], codec_tag[2], codec_tag[3], entry.view_of())
+
+    let stsz = std.bytes.Bytes.new()
+    stsz.push_u32_be(0)
+    stsz.push_u32_be(0)
+    stsz.push_u32_be(frames)
+
+    let stbl = std.bytes.Bytes.new()
+    video_push_atom(mut stbl, 's', 't', 's', 'd', stsd.view_of())
+    video_push_atom(mut stbl, 's', 't', 's', 'z', stsz.view_of())
+
+    let minf = std.bytes.Bytes.new()
+    video_push_atom(mut minf, 's', 't', 'b', 'l', stbl.view_of())
+
+    let mdia = std.bytes.Bytes.new()
+    video_push_atom(mut mdia, 'm', 'd', 'h', 'd', mdhd.view_of())
+    video_push_atom(mut mdia, 'h', 'd', 'l', 'r', hdlr.view_of())
+    video_push_atom(mut mdia, 'm', 'i', 'n', 'f', minf.view_of())
+
+    let tkhd = std.bytes.Bytes.new()
+    let t0: u64 = 0
+    while t0 < 12 { tkhd.push_byte(0); t0 += 1 }
+    tkhd.push_u32_be(1)
+    let t1: u64 = 0
+    while t1 < 64 { tkhd.push_byte(0); t1 += 1 }
+
+    let trak = std.bytes.Bytes.new()
+    video_push_atom(mut trak, 't', 'k', 'h', 'd', tkhd.view_of())
+    video_push_atom(mut trak, 'm', 'd', 'i', 'a', mdia.view_of())
+
+    let moov = std.bytes.Bytes.new()
+    video_push_atom(mut moov, 't', 'r', 'a', 'k', trak.view_of())
+
+    let mdat = std.bytes.Bytes.with_capacity(payload_len)
+    let m: u64 = 0
+    while m < payload_len { mdat.push_byte(0); m += 1 }
+
+    let ftyp_body = std.bytes.of_str("isom0002isomiso2avc1mp41")
+    let file = std.bytes.Bytes.new()
+    video_push_atom(mut file, 'f', 't', 'y', 'p', ftyp_body.view_of())
+    video_push_atom(mut file, 'm', 'o', 'o', 'v', moov.view_of())
+    video_push_atom(mut file, 'm', 'd', 'a', 't', mdat.view_of())
+    std.bytes.Bytes.into_vec(move file)
+}
+
+// ─── Frame Sampling, Timestamp Codecs, Chapter Index & Gemini Video ─────────
+
+/// Selects at most `n` evenly spaced indices from `0..total`, always keeping first and last when `n >= 2`.
+pub fn video_evenly_spaced_indices(total: u64, n: u64) -> Vec<u64> {
+    if total == 0 || n == 0 { return [] }
+    if total <= n {
+        let all: Vec<u64> = Vec.with_capacity(total)
+        let i: u64 = 0
+        while i < total { all.push(i); i += 1 }
+        return all
+    }
+    if n == 1 {
+        return [total / 2]
+    }
+    let last = total - 1
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let idx = (i * last + (n - 1) / 2) / (n - 1)
+        out.push(idx)
+        i += 1
+    }
+    out
+}
+
+/// Formats milliseconds as `m:ss.s` (matching upstream `video::timestamp`).
+pub fn video_format_timestamp(ms: u64) -> str {
+    let tenths = ms / 100
+    let mins = tenths / 600
+    let secs = (tenths / 10) % 60
+    let frac = tenths % 10
+    let sec_str = if secs < 10 { "0${secs}" } else { "${secs}" }
+    "${mins}:${sec_str}.${frac}"
+}
+
+/// Parses `"m:ss"`, `"m:ss.s"`, `"h:mm:ss"`, `"12.5s"`, or bare seconds into milliseconds.
+pub fn video_parse_time_ms(text: view str) -> Option<u64> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let clean = if s.ends_with("s") { s[0..s.len() - 1].trim() } else { s }
+    let parts = clean.split(":")
+    if parts.is_empty() { return .None }
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i].trim()
+        let v_opt: Option<f64> = try { .Some(std.num.parse_f64(p)?) } catch { std.Malformed { .. } => .None }
+        match v_opt {
+            .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+                total = total * 60.0 + v
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(std.f64.round(total * 1000.0).to_u64())
+}
+
+/// Gemini native video media resolution tier.
+@derive(Copy, Eq)
+pub enum VideoMediaResolution {
+    Low
+    Medium
+    High
+}
+
+/// Computes Gemini video input tokens: 66/frame at `Low`, 258 otherwise, plus 32/sec audio.
+pub fn video_gemini_tokens(duration_ms: u64, fps: f32, resolution: Option<VideoMediaResolution>) -> u64 {
+    let per_frame: u64 = match resolution {
+        .Some(.Low) => 66
+        _ => 258
+    }
+    let fps64 = if std.f64.is_finite(fps.to_f64()) && fps.to_f64() > 0.0 { fps.to_f64() } else { 1.0 }
+    let frames = std.f64.ceil(duration_ms.to_f64() * fps64 / 1000.0).to_u64()
+    let audio_secs = (duration_ms + 999) / 1000
+    frames * per_frame + audio_secs * 32
+}
+
+/// One event or segment localized on a video timeline.
+@derive(Eq)
+pub struct VideoTimelineEvent {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub text: str
+    pub labels: Vec<str>
+}
+
+/// Token and frame accounting for a video analysis run.
+@derive(Copy, Eq)
+pub struct VideoRunUsage {
+    pub requests: u64
+    pub frames: u64
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+/// Result of analyzing a video clip or frame stream.
+@derive(Eq)
+pub struct VideoRunAnalysis {
+    pub answer: Option<str>
+    pub events: Vec<VideoTimelineEvent>
+    pub usage: VideoRunUsage
+}
+
+/// Visibility pass settings for coarse-to-fine temporal localization.
+@derive(Eq)
+pub struct VideoVisibilityPass {
+    pub target: Option<str>
+    pub stride: u64
+    pub frames_per_check: u64
+}
+
+/// Segment/chapter index over `VideoTimelineEvent`s supporting time-range and label queries.
+@derive(Eq)
+pub struct VideoChapterIndex {
+    pub clip_id: str
+    pub duration_ms: u64
+    pub chapters: Vec<VideoTimelineEvent>
+}
+
+/// Creates a sorted `VideoChapterIndex` from events.
+pub fn VideoChapterIndex.new(clip_id: view str, duration_ms: u64, move chapters: Vec<VideoTimelineEvent>) -> VideoChapterIndex {
+    chapters.sort_by { a, b =>
+        if a.start_ms < b.start_ms { .Less } else if a.start_ms > b.start_ms { .Greater } else { .Equal }
+    }
+    VideoChapterIndex { clip_id: clip_id.to_owned(), duration_ms, chapters }
+}
+
+/// Returns all chapters overlapping `[start_ms, end_ms]`.
+pub fn VideoChapterIndex.in_range(me: VideoChapterIndex, start_ms: u64, end_ms: u64) -> Vec<VideoTimelineEvent> {
+    let out: Vec<VideoTimelineEvent> = []
+    let i: u64 = 0
+    while i < me.chapters.len() {
+        let ch = me.chapters[i]
+        if ch.end_ms >= start_ms && ch.start_ms <= end_ms {
+            out.push(ch.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Swappable model service seam for video analyzers (FramesAnalyzer & GeminiVideoAnalyzer).
+pub shareable service VideoModelService {
+    fn ask_frames(prompt: str, frame_pts_ms: Vec<u64>) -> (str, u64, u64) fails { badk_core.AdkError }
+    fn ask_clip(prompt: str, clip_digest: str, use_file_api: bool) -> (str, u64, u64) fails { badk_core.AdkError }
+}
+
+/// Parses a Gemini-style JSON answer `{"answer": "...", "events": [{"start": "m:ss.s", "end": "m:ss.s", "text": "..."}]}`.
+pub fn video_parse_gemini_answer(raw_text: view str, duration_ms: u64) -> VideoRunAnalysis fails { badk_core.AdkError } {
+    let .Some(root) = cloud_extract_json(raw_text) else {
+        fail badk_core.AdkError.invalid_input(.Model, "vision.video.no_json", "video answer holds no JSON")
+    }
+    let answer: Option<str> = match root.get_cloned("answer") { .Some(v) => v.as_str(), .None => .None }
+    let events: Vec<VideoTimelineEvent> = []
+    if root.get_cloned("events") is .Some(ev_arr) && ev_arr.is_array() {
+        let i: u64 = 0
+        while i < ev_arr.len() {
+            if ev_arr.at_cloned(i) is .Some(ev) {
+                let start_opt: Option<u64> = match ev.get_cloned("start") {
+                    .Some(sv) => match sv.as_f64() {
+                        .Some(num) if num >= 0.0 => .Some(std.f64.round(num * 1000.0).to_u64())
+                        _ => match sv.as_str_view() {
+                            .Some(st) => video_parse_time_ms(st)
+                            .None => .None
+                        }
+                    }
+                    .None => .None
+                }
+                if start_opt is .Some(s_raw) {
+                    let s_ms = std.num.min(s_raw, duration_ms)
+                    let e_raw = match ev.get_cloned("end") {
+                        .Some(ev_v) => match ev_v.as_f64() {
+                            .Some(num) if num >= 0.0 => std.f64.round(num * 1000.0).to_u64()
+                            _ => match ev_v.as_str_view() {
+                                .Some(st) => video_parse_time_ms(st) ?? s_ms
+                                .None => s_ms
+                            }
+                        }
+                        .None => s_ms
+                    }
+                    let e_ms = std.num.clamp(e_raw, s_ms, duration_ms)
+                    let txt = match ev.get_cloned("text") { .Some(tv) => tv.as_str() ?? "", .None => "" }
+                    events.push(VideoTimelineEvent { start_ms: s_ms, end_ms: e_ms, text: txt, labels: [] })
+                }
+            }
+            i += 1
+        }
+    }
+    events.sort_by { a, b =>
+        if a.start_ms < b.start_ms { .Less } else if a.start_ms > b.start_ms { .Greater } else { .Equal }
+    }
+    VideoRunAnalysis {
+        answer
+        events
+        usage: VideoRunUsage { requests: 1, frames: 0, input_tokens: 0, output_tokens: 0 }
+    }
+}
+
+/// Runs a `VideoGeminiAnalyzer` Ask request with inline-vs-File-API routing and upload cache.
+pub fn video_gemini_ask(
+    clip_bytes: [u8],
+    question: view str,
+    fps: f32,
+    inline_limit: u64,
+    mut uploaded_digests: Set<str>,
+) -> VideoRunAnalysis needs { VideoModelService } fails { badk_core.AdkError } {
+    let info = video_probe_mp4(clip_bytes)?
+    let digest = stream_sha256_hex(clip_bytes)
+    let use_file_api = clip_bytes.len > inline_limit
+    if use_file_api {
+        let _ = uploaded_digests.insert(digest.clone())
+    }
+    let prompt = "Question about the video (${video_format_timestamp(info.duration_ms)} long): ${question}"
+    let res = VideoModelService.ask_clip(prompt, digest, use_file_api)?
+    let analysis = video_parse_gemini_answer(res.0, info.duration_ms)?
+    analysis.usage = VideoRunUsage {
+        requests: 1
+        frames: info.sampled_frames(fps)
+        input_tokens: res.1
+        output_tokens: res.2
+    }
+    analysis
+}
+
+/// Runs a batched `VideoFramesAnalyzer` Ask request (with optional `VideoVisibilityPass` coarse scan).
+pub fn video_frames_ask(
+    frame_pts_ms: [u64],
+    question: view str,
+    frames_per_call: u64,
+    visibility: Option<VideoVisibilityPass>,
+) -> VideoRunAnalysis needs { VideoModelService } fails { badk_core.AdkError } {
+    if frame_pts_ms.len == 0 {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.video.no_frames", "no frames to analyze")
+    }
+    let batch_cap = std.num.max(1u64, frames_per_call)
+    let selected: Vec<u64> = []
+    let usage = VideoRunUsage { requests: 0, frames: 0, input_tokens: 0, output_tokens: 0 }
+    if visibility is .Some(vp) {
+        let stride = std.num.max(1u64, vp.stride)
+        let target = vp.target ?? question.to_owned()
+        let first_hit: Option<u64> = .None
+        let idx: u64 = 0
+        while idx < frame_pts_ms.len {
+            let check_res = VideoModelService.ask_frames("Is ${target} visible?", [frame_pts_ms[idx]])?
+            usage.requests += 1
+            usage.frames += 1
+            usage.input_tokens += check_res.1
+            usage.output_tokens += check_res.2
+            let ans_low = check_res.0.trim()
+            if ans_low.contains("yes") || ans_low.contains("true") || ans_low.contains("YES") {
+                first_hit = .Some(idx)
+                break
+            }
+            idx += stride
+        }
+        match first_hit {
+            .Some(hit) => {
+                let lo = if hit > stride { hit - stride } else { 0u64 }
+                let hi = std.num.min(frame_pts_ms.len, hit + stride + 1)
+                let window_len = hi - lo
+                let picks = video_evenly_spaced_indices(window_len, batch_cap)
+                let p: u64 = 0
+                while p < picks.len() {
+                    selected.push(frame_pts_ms[lo + picks[p]])
+                    p += 1
+                }
+            }
+            .None => {
+                return VideoRunAnalysis {
+                    answer: .Some("Target not seen in sampled frames.")
+                    events: []
+                    usage
+                }
+            }
+        }
+    } else {
+        let picks = video_evenly_spaced_indices(frame_pts_ms.len, batch_cap)
+        let p: u64 = 0
+        while p < picks.len() {
+            selected.push(frame_pts_ms[picks[p]])
+            p += 1
+        }
+    }
+    let res = VideoModelService.ask_frames(question.to_owned(), selected)?
+    usage.requests += 1
+    usage.frames += selected.len()
+    usage.input_tokens += res.1
+    usage.output_tokens += res.2
+    let .Some(root) = cloud_extract_json(res.0) else {
+        return VideoRunAnalysis { answer: .Some(res.0), events: [], usage }
+    }
+    let answer: Option<str> = match root.get_cloned("answer") { .Some(v) => v.as_str(), .None => .None }
+    let events: Vec<VideoTimelineEvent> = []
+    if root.get_cloned("events") is .Some(arr) && arr.is_array() {
+        let ei: u64 = 0
+        while ei < arr.len() {
+            if arr.at_cloned(ei) is .Some(ev) {
+                let s_idx = match ev.get_cloned("start") { .Some(v) => v.as_u64() ?? 1, .None => 1 }
+                let e_idx = match ev.get_cloned("end") { .Some(v) => v.as_u64() ?? s_idx, .None => s_idx }
+                let s0 = if s_idx > 0 && s_idx <= selected.len() { s_idx - 1 } else { 0u64 }
+                let e0 = if e_idx > 0 && e_idx <= selected.len() { e_idx - 1 } else { s0 }
+                let txt = match ev.get_cloned("text") { .Some(v) => v.as_str() ?? "", .None => "" }
+                events.push(VideoTimelineEvent {
+                    start_ms: selected[s0]
+                    end_ms: selected[std.num.max(s0, e0)]
+                    text: txt
+                    labels: []
+                })
+            }
+            ei += 1
+        }
+    }
+    VideoRunAnalysis { answer, events, usage }
+}

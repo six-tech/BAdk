@@ -1,0 +1,486 @@
+/// Watch conditions and evaluator (`watch/` parity): polygon zones with even-odd ray casting,
+/// consecutive-frame streaks, idempotent event keys, per-condition cooldown arbitration,
+/// session reset, live-track garbage collection, and dynamic add/remove (`caps: []`).
+namespace badk_vision
+
+/// Audit action constants matching upstream `adk-vision/src/watch/mod.rs`.
+pub const VISION_WATCH_REGISTERED: str = "vision.watch.registered"
+pub const VISION_WATCH_FIRED: str = "vision.watch.fired"
+pub const VISION_WATCH_STOPPED: str = "vision.watch.stopped"
+
+priv const WATCH_MAX_NAME_CHARS: u64 = 64
+
+/// Anchor point tested against a `WatchZone` polygon.
+@derive(Copy, Eq)
+pub enum WatchZoneAnchor {
+    Center
+    BottomCenter
+}
+
+/// Polygon region of interest in source pixel coordinates.
+@derive(Eq)
+pub struct WatchZone {
+    pub points: Vec<(f64, f64)>
+    pub anchor: WatchZoneAnchor
+}
+
+/// Constructs and validates a `WatchZone` (`>= 3` finite vertices).
+pub fn WatchZone.new(move points: Vec<(f64, f64)>, anchor: WatchZoneAnchor) -> WatchZone fails { badk_core.AdkError } {
+    let z = WatchZone { points, anchor }
+    z.validate()?
+    z
+}
+
+/// Validates polygon vertex count and finiteness.
+pub fn WatchZone.validate(me: WatchZone) -> () fails { badk_core.AdkError } {
+    if me.points.len() < 3 {
+        fail badk_core.AdkError.invalid_input(.Guardrail, "vision.watch.short_zone", "zone requires at least 3 vertices")
+    }
+    let i: u64 = 0
+    while i < me.points.len() {
+        if !std.f64.is_finite(me.points[i].0) || !std.f64.is_finite(me.points[i].1) {
+            fail badk_core.AdkError.invalid_input(.Guardrail, "vision.watch.non_finite_zone", "zone coordinates must be finite")
+        }
+        i += 1
+    }
+}
+
+/// Even-odd ray-casting point-in-polygon containment test.
+pub fn WatchZone.contains(me: WatchZone, x: f64, y: f64) -> bool {
+    let n = me.points.len()
+    if n < 3 { return false }
+    let inside = false
+    let prev = me.points[n - 1]
+    let i: u64 = 0
+    while i < n {
+        let cur = me.points[i]
+        let xi = cur.0
+        let yi = cur.1
+        let xj = prev.0
+        let yj = prev.1
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside
+        }
+        prev = cur
+        i += 1
+    }
+    inside
+}
+
+/// Tests whether `bbox`'s anchor point falls inside this zone.
+pub fn WatchZone.contains_box(me: WatchZone, bbox: CloudBox) -> bool {
+    if bbox.area() <= 0.0 { return false }
+    let pt = match me.anchor {
+        .Center => bbox.center()
+        .BottomCenter => ((bbox.x0 + bbox.x1) * 0.5, bbox.y1)
+    }
+    me.contains(pt.0, pt.1)
+}
+
+/// Condition evaluated on-device over tracked stream observations.
+@derive(Eq)
+pub struct WatchCondition {
+    pub name: str
+    pub labels: Vec<str>
+    pub min_score: f32
+    pub min_frames: u32
+    pub zone: Option<WatchZone>
+    pub cooldown_ms: u64
+}
+
+/// Constructs a `WatchCondition` with defaults (`min_score: 0.5, min_frames: 3, cooldown_ms: 0`).
+pub fn WatchCondition.new(name: view str, move labels: Vec<str>) -> WatchCondition {
+    WatchCondition {
+        name: name.to_owned()
+        labels
+        min_score: 0.5f32
+        min_frames: 3
+        zone: .None
+        cooldown_ms: 0
+    }
+}
+
+priv fn watch_name_valid(name: view str) -> bool {
+    if name.is_empty() || name.len() > WATCH_MAX_NAME_CHARS { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+/// Validates name charset/length, score range `[0, 1]`, `min_frames >= 1`, and optional zone.
+pub fn WatchCondition.validate(me: WatchCondition) -> () fails { badk_core.AdkError } {
+    if !watch_name_valid(me.name) {
+        fail badk_core.AdkError.invalid_input(.Guardrail, "vision.watch.bad_name", "watch condition name must be 1..=64 chars of [A-Za-z0-9._-]")
+    }
+    if me.min_score < 0.0f32 || me.min_score > 1.0f32 || !std.f64.is_finite(me.min_score.to_f64()) {
+        fail badk_core.AdkError.invalid_input(.Guardrail, "vision.watch.bad_score", "min_score must be in [0, 1]")
+    }
+    if me.min_frames == 0 {
+        fail badk_core.AdkError.invalid_input(.Guardrail, "vision.watch.zero_frames", "min_frames must be >= 1")
+    }
+    if me.zone is .Some(z) {
+        z.validate()?
+    }
+}
+
+priv fn watch_eq_ignore_ascii_case(a: view str, b: view str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+        i += 1
+    }
+    true
+}
+
+/// Returns true if `reg` satisfies this condition's label, score, and zone predicates.
+pub fn WatchCondition.matches(me: WatchCondition, reg: StreamTrackedRegion) -> bool {
+    if reg.score < me.min_score { return false }
+    if !me.labels.is_empty() {
+        let lbl_ok = false
+        let i: u64 = 0
+        while i < me.labels.len() {
+            if watch_eq_ignore_ascii_case(me.labels[i], reg.label) {
+                lbl_ok = true
+                break
+            }
+            i += 1
+        }
+        if !lbl_ok { return false }
+    }
+    match me.zone {
+        .Some(z) => z.contains_box(reg.bbox)
+        .None => true
+    }
+}
+
+/// Ephemeral or stored frame reference carried on a `WatchEvent` (never raw pixels).
+@derive(Eq)
+pub struct WatchFrameRef {
+    pub index: u64
+    pub captured_ms: i64
+    pub digest: str
+    pub width: u32
+    pub height: u32
+    pub artifact: Option<str>
+}
+
+/// One frame's tracked detections submitted to `WatchEvaluator`.
+@derive(Eq)
+pub struct WatchTrackedObservation {
+    pub source_id: str
+    pub session: str
+    pub frame: WatchFrameRef
+    pub regions: Vec<StreamTrackedRegion>
+    pub tracks: Vec<u64>
+}
+
+/// Kind of watch event.
+@derive(Copy, Eq)
+pub enum WatchEventKind {
+    Detected
+}
+
+/// Event emitted when a track satisfies a `WatchCondition`.
+@derive(Eq)
+pub struct WatchEvent {
+    pub source_id: str
+    pub session: str
+    pub condition: str
+    pub kind: WatchEventKind
+    pub track_id: u64
+    pub label: str
+    pub score: f32
+    pub frames: u32
+    pub frame: WatchFrameRef
+    pub regions: Vec<StreamTrackedRegion>
+}
+
+/// Returns the idempotent wake key `<session>:<track>:<condition>:detected`.
+pub fn WatchEvent.key(me: WatchEvent) -> str {
+    "${me.session}:${me.track_id}:${me.condition}:detected"
+}
+
+@derive(Eq)
+priv struct WatchSourceState {
+    priv session: str
+    priv last_index: Option<u64>
+    priv streaks: Map<str, u32>
+    priv fired: Set<str>
+    priv last_fire_ms: Map<str, i64>
+}
+
+priv fn watch_pair_key(cond_name: view str, track_id: u64) -> str {
+    "${cond_name}:${track_id}"
+}
+
+/// Multi-source stateful evaluator holding `WatchCondition`s against tracked frames.
+@derive(Eq)
+pub struct WatchEvaluator {
+    pub conditions: Vec<WatchCondition>
+    priv sources: Map<str, WatchSourceState>
+}
+
+/// Creates a validated `WatchEvaluator`, rejecting duplicate condition names.
+pub fn WatchEvaluator.new(move conditions: Vec<WatchCondition>) -> WatchEvaluator fails { badk_core.AdkError } {
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < conditions.len() {
+        conditions[i].validate()?
+        if !seen.insert(conditions[i].name.clone()) {
+            fail badk_core.AdkError.invalid_input(.Guardrail, "vision.watch.dup_name", "duplicate watch condition name")
+        }
+        i += 1
+    }
+    WatchEvaluator { conditions, sources: Map.new() }
+}
+
+/// Dynamically adds a condition while preserving all existing conditions' streaks.
+pub fn WatchEvaluator.add(mut me: WatchEvaluator, move condition: WatchCondition) -> () fails { badk_core.AdkError } {
+    condition.validate()?
+    let i: u64 = 0
+    while i < me.conditions.len() {
+        if me.conditions[i].name == condition.name {
+            fail badk_core.AdkError.invalid_input(.Guardrail, "vision.watch.dup_name", "watch condition already registered")
+        }
+        i += 1
+    }
+    me.conditions.push(move condition)
+}
+
+/// Removes the named condition and cleans its state while keeping other conditions' streaks intact.
+pub fn WatchEvaluator.remove(mut me: WatchEvaluator, name: view str) -> Option<WatchCondition> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < me.conditions.len() {
+        if me.conditions[i].name == name {
+            found = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(idx) = found else { return .None }
+    let removed_opt: Option<WatchCondition> = try { .Some(me.conditions.remove(idx)?) } catch { NotFound => .None }
+    let .Some(removed) = removed_opt else { return .None }
+    let prefix = "${name}:"
+    let skeys_view = me.sources.keys_view()
+    let skeys: Vec<str> = Vec.with_capacity(skeys_view.len)
+    let ski: u64 = 0
+    while ski < skeys_view.len {
+        skeys.push(skeys_view[ski].clone())
+        ski += 1
+    }
+    let si: u64 = 0
+    while si < skeys.len() {
+        let sk = skeys[si].clone()
+        if me.sources.lookup(sk.clone()) is .Some(st) {
+            let next_streaks: Map<str, u32> = Map.new()
+            st.streaks.for_each { k, v =>
+                if !k.starts_with(prefix) { next_streaks.insert(k.clone(), v) }
+            }
+            let next_fired: Set<str> = Set.new()
+            for fk in st.fired.items_view() {
+                if !fk.starts_with(prefix) { let _ = next_fired.insert(fk.clone()) }
+            }
+            let _ = st.last_fire_ms.remove(name.to_owned())
+            st.streaks = next_streaks
+            st.fired = next_fired
+            me.sources.insert(sk, st)
+        }
+        si += 1
+    }
+    .Some(removed)
+}
+
+/// Resets all per-source state.
+pub fn WatchEvaluator.reset(mut me: WatchEvaluator) {
+    me.sources = Map.new()
+}
+
+/// Evaluates all registered conditions against one tracked observation.
+pub fn WatchEvaluator.observe(mut me: WatchEvaluator, obs: WatchTrackedObservation) -> Vec<WatchEvent> {
+    let state = match me.sources.lookup(obs.source_id.clone()) {
+        .Some(existing) if existing.session == obs.session => existing
+        _ => WatchSourceState {
+            session: obs.session.clone()
+            last_index: .None
+            streaks: Map.new()
+            fired: Set.new()
+            last_fire_ms: Map.new()
+        }
+    }
+    if state.last_index is .Some(last) {
+        if obs.frame.index <= last {
+            return []
+        }
+    }
+    state.last_index = .Some(obs.frame.index)
+
+    // Collect live held tracks (listed + seen in frame).
+    let held: Set<u64> = Set.new()
+    let ti: u64 = 0
+    while ti < obs.tracks.len() { let _ = held.insert(obs.tracks[ti]); ti += 1 }
+    let ri: u64 = 0
+    while ri < obs.regions.len() {
+        if obs.regions[ri].track_id is .Some(tid) { let _ = held.insert(tid) }
+        ri += 1
+    }
+    // Prune fired entries for forgotten tracks.
+    let next_fired: Set<str> = Set.new()
+    for fk in state.fired.items_view() {
+        let parts = fk.split(":")
+        if parts.len() == 2 {
+            let tid_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[1])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            if tid_opt is .Some(tid) {
+                if held.contains(tid) { let _ = next_fired.insert(fk.clone()) }
+            }
+        }
+    }
+    state.fired = next_fired
+
+    let events: Vec<WatchEvent> = []
+    let ci: u64 = 0
+    while ci < me.conditions.len() {
+        let cond = me.conditions[ci].clone()
+        let prefix = "${cond.name}:"
+        // Best matching region per track in this frame.
+        let best_track_ids: Vec<u64> = []
+        let best_regions: Vec<StreamTrackedRegion> = []
+        let all_matching: Vec<StreamTrackedRegion> = []
+        let rj: u64 = 0
+        while rj < obs.regions.len() {
+            let reg = obs.regions[rj].clone()
+            if cond.matches(reg) {
+                all_matching.push(reg.clone())
+                if reg.track_id is .Some(tid) {
+                    let pos_opt: Option<u64> = .None
+                    let pi: u64 = 0
+                    while pi < best_track_ids.len() {
+                        if best_track_ids[pi] == tid { pos_opt = .Some(pi); break }
+                        pi += 1
+                    }
+                    match pos_opt {
+                        .Some(p) => {
+                            if reg.score > best_regions[p].score {
+                                best_regions[p] = reg
+                            }
+                        }
+                        .None => {
+                            best_track_ids.push(tid)
+                            best_regions.push(reg)
+                        }
+                    }
+                }
+            }
+            rj += 1
+        }
+        // Reset streaks for tracks not matching cond in this frame.
+        let pruned_streaks: Map<str, u32> = Map.new()
+        state.streaks.for_each { k, v =>
+            if !k.starts_with(prefix) {
+                pruned_streaks.insert(k.clone(), v)
+            } else {
+                let parts = k.split(":")
+                if parts.len() == 2 {
+                    let tid_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[1])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                    if tid_opt is .Some(tid) {
+                        if best_track_ids.contains(tid) {
+                            pruned_streaks.insert(k.clone(), v)
+                        }
+                    }
+                }
+            }
+        }
+        state.streaks = pruned_streaks
+
+        let ready: Vec<(u64, StreamTrackedRegion, u32)> = []
+        let bi: u64 = 0
+        while bi < best_track_ids.len() {
+            let tid = best_track_ids[bi]
+            let pk = watch_pair_key(cond.name, tid)
+            let cur_s = (state.streaks.lookup(pk.clone()) ?? 0u32) + 1
+            state.streaks.insert(pk.clone(), cur_s)
+            if cur_s >= cond.min_frames && !state.fired.contains(pk) {
+                ready.push((tid, best_regions[bi].clone(), cur_s))
+            }
+            bi += 1
+        }
+        if !ready.is_empty() {
+            let cooling = match state.last_fire_ms.lookup(cond.name.clone()) {
+                .Some(last_ms) => cond.cooldown_ms > 0
+                    && obs.frame.captured_ms >= last_ms
+                    && (obs.frame.captured_ms - last_ms).to_u64() < cond.cooldown_ms
+                .None => false
+            }
+            if !cooling {
+                // Sort highest score first, then lowest track_id.
+                ready.sort_by { a, b =>
+                    if a.1.score > b.1.score { .Less }
+                    else if a.1.score < b.1.score { .Greater }
+                    else if a.0 < b.0 { .Less }
+                    else if a.0 > b.0 { .Greater }
+                    else { .Equal }
+                }
+                let fire_count: u64 = if cond.cooldown_ms > 0 { 1 } else { ready.len() }
+                let fi: u64 = 0
+                while fi < fire_count {
+                    let tid = ready[fi].0
+                    let firing_reg = ready[fi].1.clone()
+                    let streak_n = ready[fi].2
+                    let _ = state.fired.insert(watch_pair_key(cond.name, tid))
+                    state.last_fire_ms.insert(cond.name.clone(), obs.frame.captured_ms)
+                    // Build event regions: firing region first, then remaining sorted by score desc.
+                    let ev_regs: Vec<StreamTrackedRegion> = [firing_reg.clone()]
+                    let others: Vec<StreamTrackedRegion> = []
+                    let oi: u64 = 0
+                    while oi < all_matching.len() {
+                        if all_matching[oi] != firing_reg {
+                            others.push(all_matching[oi].clone())
+                        }
+                        oi += 1
+                    }
+                    others.sort_by { a, b =>
+                        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+                    }
+                    let ok_i: u64 = 0
+                    while ok_i < others.len() { ev_regs.push(others[ok_i].clone()); ok_i += 1 }
+                    events.push(WatchEvent {
+                        source_id: obs.source_id.clone()
+                        session: obs.session.clone()
+                        condition: cond.name.clone()
+                        kind: .Detected
+                        track_id: tid
+                        label: firing_reg.label.clone()
+                        score: firing_reg.score
+                        frames: streak_n
+                        frame: obs.frame.clone()
+                        regions: ev_regs
+                    })
+                    fi += 1
+                }
+            }
+        }
+        ci += 1
+    }
+    me.sources.insert(obs.source_id.clone(), state)
+    events
+}
+
+/// Swappable sink service seam receiving fired `WatchEvent`s.
+pub shareable service WatchSinkService {
+    fn deliver(event: WatchEvent) -> () fails { badk_core.AdkError }
+}

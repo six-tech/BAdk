@@ -1,0 +1,289 @@
+/// Unit and end-to-end replay tests for stream ring buffers, sampler, motion detector,
+/// FrameGovernor, GreedyIoU & Kalman/ByteTrack trackers, privacy redaction + temporal hold,
+/// retention keeper, spatial rules (zone/line/dwell/crowd/loiter), WatchEvaluator, and replay harness.
+namespace badk_vision
+
+priv fn make_solid_frame(source_id: view str, index: u64, pts_ms: u64, captured_ms: i64, shade: u8) -> StreamFrame {
+    let w: u32 = 16
+    let h: u32 = 16
+    let rgba: Vec<u8> = Vec.with_capacity(16 * 16 * 4)
+    let i: u64 = 0
+    while i < 16 * 16 {
+        rgba.push(shade); rgba.push(shade); rgba.push(shade); rgba.push(255)
+        i += 1
+    }
+    let dig = stream_sha256_hex(rgba.view_of())
+    StreamFrame {
+        meta: StreamFrameMeta {
+            source_id: source_id.to_owned()
+            index
+            pts_ms
+            captured_ms
+            width: w
+            height: h
+            digest: dig
+        }
+        rgba
+    }
+}
+
+priv fn make_watch_obs(idx: u64) -> WatchTrackedObservation {
+    WatchTrackedObservation {
+        source_id: "cam"
+        session: "s1"
+        frame: WatchFrameRef { index: idx, captured_ms: (idx * 1000).to_i64(), digest: "sha256:0", width: 640, height: 480, artifact: .None }
+        regions: [StreamTrackedRegion { bbox: CloudBox.new(10.0, 10.0, 40.0, 40.0), label: "seal", score: 0.9f32, track_id: .Some(4), reid: [] }]
+        tracks: [4]
+    }
+}
+
+priv layer ReplayMockDetectorLayer: StreamFrameDetector {
+    fn detect_frame(frame: StreamFrame) -> Vec<StreamTrackedRegion> fails { badk_core.AdkError } {
+        let x = 20.0 + frame.meta.index.to_f64() * 20.0
+        [
+            StreamTrackedRegion.new(CloudBox.new(x, 40.0, x + 40.0, 90.0), "torn seal", 0.9f32),
+            StreamTrackedRegion.new(CloudBox.new(2.0, 2.0, 6.0, 6.0), "face", 0.85f32),
+        ]
+    }
+}
+
+test "stream ring buffer drop policies and sampler jitter/stall/backwards PTS" {
+    let rb = StreamRingBuffer.new<u64>(2, .DropOldest)
+    assert rb.push(1) == .Queued
+    assert rb.push(2) == .Queued
+    assert rb.push(3) == .DroppedOldest
+    assert rb.total_dropped() == 1
+    assert rb.pop() == .Some(2)
+    assert rb.pop() == .Some(3)
+    assert rb.pop().is_none()
+
+    let rb_new = StreamRingBuffer.new<u64>(1, .DropNewest)
+    assert rb_new.push(10) == .Queued
+    assert rb_new.push(20) == .DroppedNewest
+    assert rb_new.pop() == .Some(10)
+
+    let rb_bp = StreamRingBuffer.new<u64>(1, .Backpressure)
+    assert rb_bp.push(7) == .Queued
+    assert rb_bp.push(8) == .BackpressureFull
+    rb_bp.close()
+    assert rb_bp.push(9) == .Closed
+
+    // 30 fps sampled at 5 fps -> keeps frames 0, 6, 12, 18, 24.
+    let sampler = StreamSampler.new(StreamSampling { fps: 5.0f32, max_long_edge: .Some(640) })?
+    let kept: Vec<u64> = []
+    let i: u64 = 0
+    while i < 30 {
+        if sampler.admit_us(i * 33333) { kept.push(i) }
+        i += 1
+    }
+    assert kept == [0, 6, 12, 18, 24]
+    assert sampler.fitted_size(1920, 1080) == (640, 360)
+    assert sampler.fitted_size(200, 100) == (200, 100)
+
+    // Backwards PTS resets sampling grid.
+    let s2 = StreamSampler.new(StreamSampling { fps: 1.0f32, max_long_edge: .None })?
+    assert s2.admit_ms(10000)
+    assert !s2.admit_ms(10500)
+    assert s2.admit_ms(2000)
+    assert !s2.admit_ms(2500)
+    assert s2.admit_ms(3000)
+}
+
+test "stream motion detector and FrameGovernor 3-step pressure ladder + period restore" {
+    let md = StreamMotionDetector.new(0.15f32, 5000)
+    let f0 = make_solid_frame("cam", 0, 0, 1000, 20)
+    let f1 = make_solid_frame("cam", 1, 1000, 2000, 22)
+    let f2 = make_solid_frame("cam", 2, 2000, 3000, 220)
+    assert md.evaluate(f0.rgba.view_of(), 16, 16, 0).0
+    assert !md.evaluate(f1.rgba.view_of(), 16, 16, 1000).0
+    assert md.evaluate(f2.rgba.view_of(), 16, 16, 2000).0
+
+    let budget = StreamFrameBudget {
+        local_fps: 1.0f32
+        min_local_fps: 0.5f32
+        local_frames_per_period: .Some(10)
+        escalations_per_minute: .Some(2)
+        escalated_frames_per_period: .Some(120)
+        min_frames_per_escalation: 50
+        period_secs: 3600
+    }
+    let gov = StreamFrameGovernor.new(budget)?
+    let t0: i64 = 3600000
+    let a0 = gov.offer(t0)
+    assert a0.verdict == .Process
+    assert !a0.steps.is_empty()
+    assert gov.state().fps == 0.5f32
+
+    let paused_seen = false
+    let step: i64 = 1
+    while step < 30 {
+        let adm = gov.offer(t0 + step * 2000)
+        if adm.verdict == .Paused { paused_seen = true }
+        step += 1
+    }
+    assert paused_seen
+    assert gov.state().local_frames == 10
+
+    // Next period restores rate, resumes source, and resets counters.
+    let next_p = gov.offer(t0 + 3600000)
+    assert next_p.verdict == .Process
+    assert gov.state().local_frames == 1
+    assert gov.state().paused.is_none()
+
+    // Escalation budget & per-minute limit (independent governor without local quota starvation).
+    let esc_budget = StreamFrameBudget {
+        local_fps: 5.0f32
+        min_local_fps: 1.0f32
+        local_frames_per_period: .None
+        escalations_per_minute: .Some(3)
+        escalated_frames_per_period: .Some(120)
+        min_frames_per_escalation: 50
+        period_secs: 3600
+    }
+    let gov_esc = StreamFrameGovernor.new(esc_budget)?
+    let e1 = gov_esc.request_escalation(t0 + 3600000, 30)
+    assert e1.verdict == .Granted { billed_frames: 50 }
+    let e2 = gov_esc.request_escalation(t0 + 3601000, 50)
+    assert e2.verdict == .Granted { billed_frames: 50 }
+    let e3 = gov_esc.request_escalation(t0 + 3602000, 50)
+    assert e3.verdict == .Refused { refusal: .Stopped { reason: .EscalationQuotaReached } }
+}
+
+test "stream ByteTracker two-pass recovery, per-label lanes, re-ID, privacy hold, and retention" {
+    let bt = StreamByteTracker.new(StreamByteTrackConfig.default())
+    let same = CloudBox.new(100.0, 100.0, 200.0, 200.0)
+    let r0 = bt.update([
+        StreamTrackedRegion.new(same, "person", 0.9f32).with_reid([1.0f32, 0.0f32]),
+        StreamTrackedRegion.new(same, "forklift", 0.9f32).with_reid([0.0f32, 1.0f32]),
+    ])
+    assert r0[0].track_id != r0[1].track_id
+    let r1 = bt.update([
+        StreamTrackedRegion.new(same, "forklift", 0.9f32).with_reid([0.0f32, 1.0f32]),
+        StreamTrackedRegion.new(same, "person", 0.9f32).with_reid([1.0f32, 0.0f32]),
+    ])
+    assert r1[0].track_id == r0[1].track_id
+    assert r1[1].track_id == r0[0].track_id
+
+    // Low score starts no track, but recovers existing track (ByteTrack pass 2).
+    let bt2 = StreamByteTracker.new(StreamByteTrackConfig.default())
+    let b = CloudBox.new(10.0, 10.0, 90.0, 90.0)
+    assert bt2.update([StreamTrackedRegion.new(b, "part", 0.3f32)])[0].track_id.is_none()
+    let started = bt2.update([StreamTrackedRegion.new(b, "part", 0.9f32)])[0].track_id
+    assert started.is_some()
+    assert bt2.update([StreamTrackedRegion.new(b, "part", 0.3f32)])[0].track_id == started
+
+    // Privacy fill + temporal hold.
+    let priv_red = StreamPrivacyRedactor.new("redactor:faces", .Fill, 2)
+    let fr0 = make_solid_frame("cam-1", 0, 0, 1000, 200)
+    let applied0 = priv_red.apply(mut fr0, [CloudBox.new(2.0, 2.0, 6.0, 6.0)])
+    assert applied0.len() == 1
+    assert fr0.rgba[(3 * 16 + 3) * 4] == 0
+    // Next frame detector misses face, hold keeps redacting it.
+    let fr1 = make_solid_frame("cam-1", 1, 100, 1100, 200)
+    let applied1 = priv_red.apply(mut fr1, [])
+    assert applied1.len() == 1
+    assert fr1.rgba[(3 * 16 + 3) * 4] == 0
+
+    // Frame retention dedup, expiry, and source erasure.
+    let keeper = StreamFrameKeeper.new(StreamRetentionPolicy.default())
+    let k1 = keeper.keep(fr0.meta, .WakePayload, 1000, "redactor:faces", 1)
+    let k2 = keeper.keep(fr0.meta, .CardEvidence, 1000, "redactor:faces", 1)
+    assert keeper.len() == 1
+    assert k2.reasons.len() == 2
+    assert keeper.purge_expired(k1.expires_at_ms - 1).is_empty()
+    assert keeper.purge_expired(k1.expires_at_ms + 1).len() == 1
+    assert keeper.len() == 0
+}
+
+test "stream spatial rules (line-cross, dwell, crowd hysteresis, loiter), WatchEvaluator, and full replay" {
+    let zone = WatchZone.new([(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)], .Center)?
+    assert zone.contains(100.0, 100.0)
+    assert !zone.contains(250.0, 100.0)
+
+    let gate = StreamLineGate { ax: 100.0, ay: 0.0, bx: 100.0, by: 200.0 }
+    assert stream_line_crossing(gate, (50.0, 100.0), (150.0, 100.0)) == -1
+    assert stream_line_crossing(gate, (150.0, 100.0), (50.0, 100.0)) == 1
+    assert stream_line_crossing(gate, (10.0, 100.0), (50.0, 100.0)) == 0
+
+    let engine = StreamRuleEngine.new([
+        StreamRule { name: "gate-x", labels: ["person"], min_score: 0.5f32, cooldown_ms: 0, kind: .LineCross { gate, direction: 0 } }
+        StreamRule { name: "dwell-z", labels: ["person"], min_score: 0.5f32, cooldown_ms: 0, kind: .Dwell { zone: zone.clone(), min_ms: 2000 } }
+        StreamRule { name: "crowd-z", labels: ["person"], min_score: 0.5f32, cooldown_ms: 0, kind: .Crowd { zone: zone.clone(), min_count: 2, exit_count: 0 } }
+        StreamRule { name: "loiter-z", labels: ["person"], min_score: 0.5f32, cooldown_ms: 0, kind: .Loiter { zone: zone.clone(), min_ms: 2000, max_displacement: 10.0 } }
+    ])
+    let p1 = StreamTrackedRegion { bbox: CloudBox.new(40.0, 80.0, 80.0, 120.0), label: "person", score: 0.9f32, track_id: .Some(1), reid: [] }
+    let p2 = StreamTrackedRegion { bbox: CloudBox.new(120.0, 80.0, 160.0, 120.0), label: "person", score: 0.9f32, track_id: .Some(2), reid: [] }
+    let e0 = engine.observe(0, 1000, [p1.clone(), p2.clone()])
+    assert e0.len() == 1 && e0[0].rule_name == "crowd-z"
+    // Advance 2500ms: p1 stays put (dwell + loiter), p2 crosses gate to x=50 (line-cross).
+    let p2_moved = StreamTrackedRegion { bbox: CloudBox.new(30.0, 80.0, 70.0, 120.0), label: "person", score: 0.9f32, track_id: .Some(2), reid: [] }
+    let e1 = engine.observe(1, 3500, [p1, p2_moved])
+    assert e1.len() >= 3
+
+    // WatchEvaluator streaks, dynamic add/remove preserving streaks, and idempotent keys.
+    let w1 = WatchCondition.new("first", ["seal"])
+    w1.min_frames = 1
+    let w2 = WatchCondition.new("second", ["seal"])
+    w2.min_frames = 3
+    let eval = WatchEvaluator.new([w1, w2])?
+    let f0_ev = eval.observe(make_watch_obs(0))
+    assert f0_ev.len() == 1 && f0_ev[0].condition == "first" && f0_ev[0].key() == "s1:4:first:detected"
+    assert eval.observe(make_watch_obs(1)).is_empty()
+    assert eval.remove("first").is_some()
+    let w3 = WatchCondition.new("third", ["seal"])
+    w3.min_frames = 2
+    eval.add(w3)?
+    let f2_ev = eval.observe(make_watch_obs(2))
+    assert f2_ev.len() == 1 && f2_ev[0].condition == "second"
+    let f3_ev = eval.observe(make_watch_obs(3))
+    assert f3_ev.len() == 1 && f3_ev[0].condition == "third"
+    assert eval.observe(make_watch_obs(4)).is_empty()
+
+    // Full end-to-end deterministic stream replay harness.
+    let frames: Vec<StreamFrame> = []
+    let k: u64 = 0
+    while k < 6 {
+        frames.push(make_solid_frame("conveyor-1", k, k * 200, (10000 + k * 200).to_i64(), (30 + k * 20).to_u8()))
+        k += 1
+    }
+    let watch_cond = WatchCondition.new("torn-seal", ["torn seal"])
+    watch_cond.min_frames = 3
+    let replay_watch = WatchEvaluator.new([watch_cond])?
+    let replay_rules = StreamRuleEngine.new([
+        StreamRule { name: "entry-line", labels: ["torn seal"], min_score: 0.5f32, cooldown_ms: 0, kind: .LineCross { gate, direction: 0 } }
+    ])
+    provide { ReplayMockDetectorLayer } {
+        let rep = stream_replay_pipeline(
+            "shift-1",
+            StreamSampling { fps: 5.0f32, max_long_edge: .None },
+            StreamFrameBudget.new(5.0f32),
+            0.05f32,
+            mut StreamPrivacyRedactor.new("redactor:faces", .Fill, 1),
+            mut StreamByteTracker.new(StreamByteTrackConfig.default()),
+            mut replay_rules,
+            mut replay_watch,
+            mut StreamFrameKeeper.new(StreamRetentionPolicy.default()),
+            move frames,
+        )?
+        assert rep.metrics.received == 6
+        assert rep.metrics.observations == 6
+        assert rep.watch_events.len() == 1
+        assert !rep.incidents.is_empty()
+        assert rep.retained_count >= 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_zero_alloc_step() -> i32 {
+    let kf = StreamKalmanBox.from_box(CloudBox.new(10.0, 20.0, 50.0, 60.0))
+    let p = kf.predict()
+    kf.update(CloudBox.new(12.0, 21.0, 52.0, 61.0))
+    let iou = cloud_box_iou(p, kf.to_box())
+    let gate = StreamLineGate { ax: 100.0, ay: 0.0, bx: 100.0, by: 200.0 }
+    let cross = stream_line_crossing(gate, (50.0, 100.0), (150.0, 100.0))
+    if iou > 0.5 { cross } else { 0 }
+}
+
+test "stream hot-path zero-alloc budget proof (Kalman predict/update, IoU, line-crossing)" {
+    assert hot_path_zero_alloc_step() == -1
+}
