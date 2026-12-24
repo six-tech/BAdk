@@ -1,0 +1,121 @@
+/// Track A egress & privacy tests: VisionConfig TOML parsing, 6-step EgressGate pipeline,
+/// FaceRedactor / PersonRedactor / PersonalTextRedactor, and ImagePrivacyGuardrail.
+namespace badk_vision
+
+test "egress: VisionConfig TOML parsing, rule priority, wildcard/provider match, and fail-closed unknown keys" {
+    let toml = "[egress]\ndefault = \"ask\"\nredact = [\"faces\", \"personal_text\"]\n\n[[egress.rule]]\nhost = \"generativelanguage.googleapis.com\"\nclasses = [\"document_crop\"]\naction = \"allow\"\n\n[[egress.rule]]\nprovider = \"openrouter\"\naction = \"deny\"\n\n[[egress.rule]]\nhost = \"*.internal.example\"\naction = \"allow\"\n"
+    let cfg = VisionConfig.from_toml_str(toml)?
+    assert cfg.egress.default_action == .Ask
+    assert cfg.egress.redact.len() == 2
+    assert cfg.egress.decide("generativelanguage.googleapis.com", [], DataClass.new("document_crop")) == (.Allow, .Some(0))
+    assert cfg.egress.decide("api.anthropic.com", [], DataClass.new("photo")) == (.Ask, .None)
+    assert cfg.egress.decide("openrouter.ai", ["openrouter"], DataClass.new("photo")) == (.Deny, .Some(1))
+    assert cfg.egress.decide("gpu.internal.example", [], DataClass.new("photo")) == (.Allow, .Some(2))
+
+    // Unknown key fails closed
+    let bad_key = try { let _ = VisionConfig.from_toml_str("[egress]\nallow_before_redaction = true")?; false } catch { VisionError.InvalidInput { .. } => true, e => fail e }
+    assert bad_key
+    // Rule naming both host and provider fails closed
+    let both = try { let _ = VisionConfig.from_toml_str("[[egress.rule]]\nhost = \"a.com\"\nprovider = \"p\"\naction = \"ask\"")?; false } catch { VisionError.InvalidInput { .. } => true, e => fail e }
+    assert both
+}
+
+test "egress: 6-step EgressGate allow, ask+approve, deny, on_device, missing redactor, and redaction" {
+    let src = SourceImage.from_pixels(DecodedImage.filled(40, 40, [200, 200, 200, 255]))?
+    let remote = BackendDescriptor.new("cloud-vlm", .Remote { hosts: ["api.example.com"] }, .SentPixels)
+        .with_limits(InputLimits.long_edge(20))
+
+    // 1. Missing required redactor fails with RedactionUnavailable
+    let cfg_missing = EgressConfig.default().redacting(RedactionClass.faces())
+    let gate_missing = EgressGate.new(badk_core.EgressPolicy.allow_private_networks(), move cfg_missing)
+    let cx = VisionCx.new()
+    let miss_err = try {
+        let _ = gate_missing.release(mut cx, ReleaseRequest.new(src.clone(), remote.clone(), DataClass.new("photo")))?
+        false
+    } catch { VisionError.RedactionUnavailable { .. } => true, e => fail e }
+    assert miss_err
+
+    // 2. Ask rule holds until exact redacted digest is approved
+    let cfg_ask = EgressConfig.default().with_default(.Ask).redacting(RedactionClass.faces())
+    let gate = EgressGate.new(badk_core.EgressPolicy.allow_private_networks(), move cfg_ask)
+        .with_media_store(MediaStore.new())
+        .with_redactor(.StaticBoxes {
+            class: RedactionClass.faces()
+            drawn_as: RedactionClass.faces()
+            boxes: [BBox.new(2.0, 2.0, 10.0, 10.0)]
+        })
+    let cx2 = VisionCx.new().with_media_scope(MediaScope.new("app", "u1", "s1"))
+    let staged = gate.stage(mut cx2, ReleaseRequest.new(src.clone(), remote.clone(), DataClass.new("photo")))?
+    assert staged.action() == .Ask
+    assert staged.caption().contains("1 face covered")
+    assert staged.image_evidence().is_some()
+    assert staged.preview().pixels().size() == (20, 20)
+    assert staged.preview().pixels().pixel(5, 5) == RGBA_BLACK.channels
+
+    let held_err = try {
+        let _ = gate.release(mut cx2, ReleaseRequest.new(src.clone(), remote.clone(), DataClass.new("photo")))?
+        false
+    } catch { VisionError.EgressHeld { .. } => true, e => fail e }
+    assert held_err
+
+    let released = gate.release(
+        mut cx2,
+        ReleaseRequest.new(src.clone(), remote.clone(), DataClass.new("photo")).approving(staged.digest()),
+    )?
+    assert released.receipt().egress == staged.digest()
+    assert gate.has_released(staged.digest())
+
+    // 3. on_device profile blocks at step 1
+    let gate_od = EgressGate.new(badk_core.EgressPolicy.allow_private_networks(), EgressConfig.default().with_on_device())
+    let od_err = try {
+        let _ = gate_od.release(mut cx2, ReleaseRequest.new(src, remote, DataClass.new("photo")))?
+        false
+    } catch { VisionError.EgressRefused { .. } => true, e => fail e }
+    assert od_err
+}
+
+test "privacy: FaceRedactor fallback, PersonalTextRedactor PII + labelled fields, and ImagePrivacyGuardrail" {
+    let sent = sent_image_from_parts(
+        Digest.of(std.bytes.of_str("frame").view_of()),
+        DecodedImage.filled(200, 200, [120, 120, 120, 255]),
+        TransformChain.new(200, 200),
+    )
+    let cx = VisionCx.new()
+    let person_box = BBox.new(20.0, 10.0, 120.0, 190.0)
+    let people_feed = LocalDetectionFeed.new(
+        BackendDescriptor.new("people", .InProcess, .SentPixels),
+        [RawRegion.boxed(person_box, "person", 0.9)],
+    )
+    // Offline face detector gracefully falls back to covering whole person
+    let face_red = FaceRedactor.new(LocalDetectionFeed.offline("yunet-2023mar"))
+        .with_person_fallback(move people_feed)
+    let found = face_red.find_classified(cx, sent)?
+    assert found.len() == 1
+    assert found[0].class == RedactionClass.people()
+
+    // PersonalTextRedactor redacts PII email and value block beside bare "Name:" label
+    let b_label = RawBlock.simple(.Text, RawRegion.boxed(BBox.new(10.0, 10.0, 60.0, 30.0), "text", 0.9), "Name:", .Some(0.9))
+    let b_val = RawBlock.simple(.Text, RawRegion.boxed(BBox.new(70.0, 10.0, 150.0, 30.0), "text", 0.9), "Ada Lovelace", .Some(0.9))
+    let b_email = RawBlock.simple(.Text, RawRegion.boxed(BBox.new(10.0, 50.0, 180.0, 70.0), "text", 0.9), "Contact ada@example.com now", .Some(0.9))
+    let page = RawDocumentPage { blocks: [b_label, b_val, b_email], reading_order: [0, 1, 2], markdown: .None }
+    let text_red = PersonalTextRedactor.new(BackendDescriptor.new("ocr", .InProcess, .SentPixels), move page)
+        .with_labelled_fields(personal_field_labels())
+    let pii_boxes = text_red.find_classified(cx, sent)?
+    assert pii_boxes.len() == 2
+
+    // ImagePrivacyGuardrail gates Content InlineData and embedded base64 tool results
+    let png = DecodedImage.filled(8, 8, [50, 100, 150, 255]).encode_png()?
+    let gate_deny = EgressGate.new(badk_core.EgressPolicy.allow_private_networks(), EgressConfig.default().with_default(.Deny))
+    let guard = ImagePrivacyGuardrail.new(move gate_deny, "cloud-llm", ["api.anthropic.com"])
+    let content = badk_core.Content {
+        role: .User
+        parts: [.InlineData { mime_type: "image/png", data: png.clone(), uri: .None, annotations: .None }]
+    }
+    let res = badk_guardrail.Guardrail.validate(guard.clone(), content)
+    assert res is .Transform { .. }
+
+    let b64 = std.enc.base64_str(png.view_of(), .Standard)
+    let tool_json = badk_core.JsonValue.from_entries(["screenshot"], [badk_core.JsonValue.from_str("data:image/png;base64,${b64}")])
+    let tres = badk_guardrail.ToolGuardrail.validate_result(guard, "screenshot", badk_core.JsonValue.null(), tool_json)
+    assert tres is .Revise { .. }
+}

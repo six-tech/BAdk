@@ -1,0 +1,366 @@
+/// ONNX Whisper / Distil-Whisper encoder-decoder logic and pure-Blood inference seam (`onnx/stt/whisper.rs` parity).
+namespace badk_audio
+
+/// Whisper special token IDs matching OpenAI Whisper / HuggingFace ONNX models.
+pub const WHISPER_EOT_TOKEN: u32 = 50257
+pub const WHISPER_SOT_TOKEN: u32 = 50258
+pub const WHISPER_EN_TOKEN: u32 = 50259
+pub const WHISPER_TRANSLATE_TOKEN: u32 = 50358
+pub const WHISPER_TRANSCRIBE_TOKEN: u32 = 50359
+pub const WHISPER_NOSPEECH_TOKEN: u32 = 50362
+pub const WHISPER_NO_TIMESTAMPS_TOKEN: u32 = 50363
+pub const WHISPER_TIMESTAMP_BEGIN: u32 = 50364
+pub const WHISPER_TIMESTAMP_STEP_MS: u32 = 20
+pub const WHISPER_MAX_DECODE_TOKENS: u64 = 448
+pub const WHISPER_NOSPEECH_THRESHOLD: f64 = 0.6
+
+/// Encoder output tensor representation (`[1, T, D]` flattened).
+@derive(Eq)
+pub struct OnnxEncoderOutput {
+    pub data: Vec<f32>
+    pub shape: Vec<i64>
+}
+
+/// Pure Blood inference service seam replacing native `ort` encoder/decoder sessions for STT.
+pub shareable service OnnxSttSession {
+    /// Runs encoder on `input_features` (mel `[1, 80, 3000]` for Whisper, raw PCM `[1, N]` for Moonshine).
+    fn run_encoder(
+        encoder_path: str,
+        ep: OnnxExecutionProvider,
+        input_features: Vec<f32>,
+    ) -> OnnxEncoderOutput fails { AudioError }
+
+    /// Runs one decoder step over `encoder_hidden` and `input_ids`, returning next-token logits.
+    fn run_decoder_step(
+        decoder_path: str,
+        ep: OnnxExecutionProvider,
+        encoder_hidden: OnnxEncoderOutput,
+        input_ids: Vec<u32>,
+    ) -> Vec<f32> fails { AudioError }
+}
+
+/// Computes softmax probability of index `target_idx` in `logits`.
+pub fn softmax_prob_at(logits: [f32], target_idx: u64) -> f64 {
+    if target_idx >= logits.len() {
+        return 0.0
+    }
+    let max_l: f64 = std.f64.NEG_INFINITY
+    let i: u64 = 0
+    while i < logits.len() {
+        let v = logits[i].to_f64()
+        if v > max_l { max_l = v }
+        i += 1
+    }
+    let sum_exp: f64 = 0.0
+    let j: u64 = 0
+    while j < logits.len() {
+        sum_exp += std.f64.exp(logits[j].to_f64() - max_l)
+        j += 1
+    }
+    if sum_exp <= 0.0 {
+        0.0
+    } else {
+        std.f64.exp(logits[target_idx].to_f64() - max_l) / sum_exp
+    }
+}
+
+/// Computes log-softmax over `logits`.
+priv fn log_softmax(logits: [f32]) -> Vec<f64> {
+    let n = logits.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    if n == 0 { return out }
+    let max_l: f64 = std.f64.NEG_INFINITY
+    let i: u64 = 0
+    while i < n {
+        let v = logits[i].to_f64()
+        if v > max_l { max_l = v }
+        i += 1
+    }
+    let sum_exp: f64 = 0.0
+    let j: u64 = 0
+    while j < n {
+        sum_exp += std.f64.exp(logits[j].to_f64() - max_l)
+        j += 1
+    }
+    let log_z = max_l + std.f64.ln(sum_exp)
+    let k: u64 = 0
+    while k < n {
+        out.push(logits[k].to_f64() - log_z)
+        k += 1
+    }
+    out
+}
+
+/// Beam search candidate for `OnnxWhisperDecoder`.
+priv struct WhisperBeam {
+    priv tokens: Vec<u32>
+    priv score: f64
+    priv finished: bool
+}
+
+/// ONNX Whisper / Distil-Whisper encoder-decoder runner.
+@derive(Eq)
+pub struct OnnxWhisperDecoder {
+    pub config: OnnxSttConfig
+    pub tokenizer: SimpleTokenizer
+}
+
+/// Creates an `OnnxWhisperDecoder`.
+pub fn OnnxWhisperDecoder.new(move config: OnnxSttConfig, move tokenizer: SimpleTokenizer) -> OnnxWhisperDecoder {
+    OnnxWhisperDecoder { config, tokenizer }
+}
+
+/// Builds the initial prompt token sequence (`SOT`, language, `TRANSCRIBE`, optional `NO_TIMESTAMPS`).
+pub fn OnnxWhisperDecoder.initial_tokens(
+    me: OnnxWhisperDecoder,
+    options: SttOptions,
+) -> (Vec<u32>, Option<str>) {
+    let tokens: Vec<u32> = [WHISPER_SOT_TOKEN]
+    let lang_hint: Option<str> = match options.language {
+        .Some(l) => .Some(l.clone())
+        .None => me.config.language.clone()
+    }
+    let detected: Option<str> = match lang_hint {
+        .Some(lang) => {
+            let tid = match me.tokenizer.token_to_id("<|${lang}|>") {
+                .Some(id) => id
+                .None => WHISPER_EN_TOKEN
+            }
+            tokens.push(tid)
+            .Some(lang)
+        }
+        .None => {
+            tokens.push(WHISPER_EN_TOKEN)
+            .Some("en")
+        }
+    }
+    tokens.push(WHISPER_TRANSCRIBE_TOKEN)
+    if !options.word_timestamps {
+        tokens.push(WHISPER_NO_TIMESTAMPS_TOKEN)
+    }
+    (tokens, detected)
+}
+
+/// Builds a `Transcript` (including timestamped `Word`s when timestamp tokens `>= 50364` are present).
+pub fn OnnxWhisperDecoder.build_transcript(
+    me: OnnxWhisperDecoder,
+    tokens: [u32],
+    detected_language: Option<str>,
+) -> Transcript {
+    let text_ids: Vec<u32> = []
+    let words: Vec<Word> = []
+    let cur_start_ms: u32 = 0
+    let cur_seg_ids: Vec<u32> = []
+
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tid = tokens[i]
+        if tid >= WHISPER_TIMESTAMP_BEGIN {
+            let ts_ms = (tid - WHISPER_TIMESTAMP_BEGIN) * WHISPER_TIMESTAMP_STEP_MS
+            if !cur_seg_ids.is_empty() {
+                let seg_text = me.tokenizer.decode(cur_seg_ids.view_of(), true).trim()
+                if !seg_text.is_empty() {
+                    words.push(Word {
+                        text: seg_text
+                        start_ms: cur_start_ms
+                        end_ms: ts_ms
+                        confidence: 1.0
+                        speaker: .None
+                    })
+                }
+                cur_seg_ids.clear()
+            }
+            cur_start_ms = ts_ms
+        } else if tid < WHISPER_EOT_TOKEN {
+            text_ids.push(tid)
+            cur_seg_ids.push(tid)
+        }
+        i += 1
+    }
+    let text = me.tokenizer.decode(text_ids.view_of(), true).trim()
+    Transcript {
+        text
+        words
+        speakers: []
+        confidence: 1.0
+        language_detected: detected_language.clone()
+    }
+}
+
+/// Runs the full Whisper encoder -> greedy/beam decoder -> transcript pipeline via `OnnxSttSession`.
+pub fn OnnxWhisperDecoder.transcribe(
+    me: OnnxWhisperDecoder,
+    encoder_path: view str,
+    decoder_path: view str,
+    mel: Vec<f32>,
+    options: SttOptions,
+) -> Transcript needs { OnnxSttSession } fails { AudioError } {
+    let enc_out = OnnxSttSession.run_encoder(
+        encoder_path.to_owned(),
+        me.config.execution_provider,
+        mel,
+    )?
+    let (init_tokens, detected_lang) = me.initial_tokens(options)
+    let decoded: Vec<u32> = if me.config.beam_size > 1 {
+        me.beam_decode(decoder_path, enc_out, init_tokens, me.config.beam_size.to_u64())?
+    } else {
+        me.greedy_decode(decoder_path, enc_out, init_tokens)?
+    }
+    me.build_transcript(decoded.view_of(), detected_lang)
+}
+
+priv fn OnnxWhisperDecoder.greedy_decode(
+    me: OnnxWhisperDecoder,
+    decoder_path: view str,
+    enc_out: OnnxEncoderOutput,
+    move init_tokens: Vec<u32>,
+) -> Vec<u32> needs { OnnxSttSession } fails { AudioError } {
+    let seq = init_tokens
+    let generated: Vec<u32> = []
+    let step: u64 = 0
+    while step < WHISPER_MAX_DECODE_TOKENS {
+        let logits = OnnxSttSession.run_decoder_step(
+            decoder_path.to_owned(),
+            me.config.execution_provider,
+            enc_out,
+            seq,
+        )?
+        if logits.is_empty() { break }
+        if step == 0 && softmax_prob_at(logits.view_of(), WHISPER_NOSPEECH_TOKEN.to_u64()) > WHISPER_NOSPEECH_THRESHOLD {
+            return []
+        }
+        let best_id: u64 = 0
+        let best_v: f32 = std.f32.NEG_INFINITY
+        let i: u64 = 0
+        while i < logits.len() {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_id = i
+            }
+            i += 1
+        }
+        let next_tok = best_id.to_u32()
+        if next_tok == WHISPER_EOT_TOKEN {
+            break
+        }
+        generated.push(next_tok)
+        seq.push(next_tok)
+        step += 1
+    }
+    generated
+}
+
+priv fn OnnxWhisperDecoder.beam_decode(
+    me: OnnxWhisperDecoder,
+    decoder_path: view str,
+    enc_out: OnnxEncoderOutput,
+    move init_tokens: Vec<u32>,
+    beam_width: u64,
+) -> Vec<u32> needs { OnnxSttSession } fails { AudioError } {
+    let prompt_len = init_tokens.len()
+    let beams: Vec<WhisperBeam> = [WhisperBeam { tokens: init_tokens, score: 0.0, finished: false }]
+    let step: u64 = 0
+    while step < WHISPER_MAX_DECODE_TOKENS {
+        let all_done = true
+        let candidates: Vec<WhisperBeam> = []
+        let b_i: u64 = 0
+        while b_i < beams.len() {
+            if beams[b_i].finished {
+                candidates.push(WhisperBeam {
+                    tokens: beams[b_i].tokens.clone()
+                    score: beams[b_i].score
+                    finished: true
+                })
+                b_i += 1
+                continue
+            }
+            all_done = false
+            let logits = OnnxSttSession.run_decoder_step(
+                decoder_path.to_owned(),
+                me.config.execution_provider,
+                enc_out,
+                beams[b_i].tokens.clone(),
+            )?
+            if logits.is_empty() {
+                candidates.push(WhisperBeam {
+                    tokens: beams[b_i].tokens.clone()
+                    score: beams[b_i].score
+                    finished: true
+                })
+                b_i += 1
+                continue
+            }
+            let log_probs = log_softmax(logits.view_of())
+            // Pick top-k tokens for this beam.
+            let k_take = std.num.min(beam_width, log_probs.len())
+            let picked: Vec<u64> = []
+            let t: u64 = 0
+            while t < k_take {
+                let best_j: u64 = 0
+                let best_p: f64 = std.f64.NEG_INFINITY
+                let j: u64 = 0
+                while j < log_probs.len() {
+                    if !picked.contains(j) && log_probs[j] > best_p {
+                        best_p = log_probs[j]
+                        best_j = j
+                    }
+                    j += 1
+                }
+                picked.push(best_j)
+                let next_tok = best_j.to_u32()
+                let next_seq = beams[b_i].tokens.clone()
+                let fin = next_tok == WHISPER_EOT_TOKEN
+                if !fin {
+                    next_seq.push(next_tok)
+                }
+                candidates.push(WhisperBeam {
+                    tokens: move next_seq
+                    score: beams[b_i].score + best_p
+                    finished: fin
+                })
+                t += 1
+            }
+            b_i += 1
+        }
+        if all_done || candidates.is_empty() {
+            break
+        }
+        // Keep top `beam_width` candidates by score.
+        let next_beams: Vec<WhisperBeam> = []
+        let used: Vec<u64> = []
+        let keep = std.num.min(beam_width, candidates.len())
+        let c_i: u64 = 0
+        while c_i < keep {
+            let best_idx: u64 = 0
+            let best_sc: f64 = std.f64.NEG_INFINITY
+            let j: u64 = 0
+            while j < candidates.len() {
+                if !used.contains(j) && candidates[j].score > best_sc {
+                    best_sc = candidates[j].score
+                    best_idx = j
+                }
+                j += 1
+            }
+            used.push(best_idx)
+            next_beams.push(WhisperBeam {
+                tokens: candidates[best_idx].tokens.clone()
+                score: candidates[best_idx].score
+                finished: candidates[best_idx].finished
+            })
+            c_i += 1
+        }
+        beams = next_beams
+        step += 1
+    }
+    if beams.is_empty() {
+        return []
+    }
+    let best_seq = beams[0].tokens.clone()
+    let out: Vec<u32> = []
+    let i = prompt_len
+    while i < best_seq.len() {
+        out.push(best_seq[i])
+        i += 1
+    }
+    out
+}

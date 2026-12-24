@@ -1,0 +1,334 @@
+/// `EventStream` — resilient SSE stream with auto-reconnect (`caps: []`).
+///
+/// Implements Requirements 6.1-6.8:
+/// - `stream_events(session_id)` opens `GET /sessions/{id}/events/stream`
+/// - SSE frame parsing: buffer chunks, split on `\n\n`, extract `event:`, `data:`, `id:`
+/// - Auto-reconnect on disconnect, timeout, or network error using `Last-Event-ID`
+/// - Unknown event types -> `SessionEvent.Unknown`
+/// - Invalid JSON -> skip and continue stream
+/// - Configurable max reconnect attempts (default: 5) before terminal error
+namespace badk_enterprise
+
+/// Default maximum reconnect attempts before yielding a terminal error.
+pub const DEFAULT_MAX_RECONNECT_ATTEMPTS: u32 = 5
+
+/// Brief base delay before reconnecting after a connection drop (milliseconds).
+pub const RECONNECT_DELAY_MS: u64 = 500
+
+/// A parsed SSE frame with its extracted fields.
+@derive(Eq)
+pub struct SseFrame {
+    /// The `event:` field value (optional).
+    pub event: Option<str>
+    /// The `data:` field value (multi-line data concatenated with `\n`).
+    pub data: Option<str>
+    /// The `id:` field value (used for reconnection via `Last-Event-ID`).
+    pub id: Option<str>
+}
+
+priv fn strip_optional_leading_space(s: view str) -> view str {
+    if s.starts_with(" ") {
+        s[1..s.len()]
+    } else {
+        s
+    }
+}
+
+/// Parses a complete SSE event block (text between `\n\n` boundaries) into an `SseFrame`.
+///
+/// Per the SSE specification:
+/// - Lines starting with `:` are comments and skipped
+/// - `event:` sets the event type
+/// - `data:` appends to the data buffer (multi-line data joined with `\n`)
+/// - `id:` sets the last event ID (empty `id:` ignored)
+/// - Returns `.None` if no `data:` field was present
+pub fn parse_sse_block(block: view str) -> Option<SseFrame> {
+    let ev: Option<str> = .None
+    let data_buf: str = ""
+    let has_data = false
+    let id_val: Option<str> = .None
+
+    for line in block.lines() {
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with(":") {
+            continue
+        }
+        if line.starts_with("data:") {
+            let rest: view str = line[5..line.len()]
+            let val = strip_optional_leading_space(rest)
+            if has_data {
+                data_buf.push("\n")
+                data_buf.push(val)
+            } else {
+                data_buf.push(val)
+                has_data = true
+            }
+        } else if line.starts_with("event:") {
+            let rest: view str = line[6..line.len()]
+            let val = strip_optional_leading_space(rest)
+            ev = .Some(val.to_owned())
+        } else if line.starts_with("id:") {
+            let rest: view str = line[3..line.len()]
+            let val = strip_optional_leading_space(rest)
+            if !val.is_empty() {
+                id_val = .Some(val.to_owned())
+            }
+        }
+    }
+
+    if has_data {
+        .Some(SseFrame { event: ev, data: .Some(data_buf), id: id_val })
+    } else {
+        .None
+    }
+}
+
+/// Deserializes the `data:` JSON payload into a `SessionEvent`.
+///
+/// - Valid JSON -> corresponding `SessionEvent` variant
+/// - Unknown event type -> `SessionEvent.Unknown`
+/// - Invalid JSON -> `.None` (caller skips and continues stream)
+pub fn deserialize_event(data: view str) -> Option<SessionEvent> {
+    let parsed: Option<badk_core.JsonValue> = try {
+        .Some(badk_core.JsonValue.parse(data)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(v) = parsed else {
+        return .None
+    }
+    let res: Result<SessionEvent, EnterpriseError> = try SessionEvent.from_json_value(v)
+    res.ok()
+}
+
+/// Map an HTTP error status from an SSE connection attempt to an `EnterpriseError`.
+pub fn map_sse_connect_error(status: u16, body: view str) -> EnterpriseError {
+    let message: str = if body.is_empty() {
+        "SSE connection failed with status ${status_display(status)}"
+    } else {
+        let extracted: Option<str> = try {
+            let v = badk_core.JsonValue.parse(body)?
+            match v.get_cloned("message") {
+                .Some(mv) => mv.as_str()
+                .None => .None
+            }
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        extracted ?? "SSE connection failed with status ${status_display(status)}"
+    }
+    match status {
+        401 => .Authentication { message }
+        403 => .Permission { message }
+        404 => .NotFound { message }
+        409 => .Conflict { message }
+        429 => .RateLimit { message, retry_after_ms: .None }
+        500 => .Internal { message }
+        503 => .Unavailable { message, retry_after_ms: .None }
+        _ => .Stream { message }
+    }
+}
+
+priv fn build_sse_request(
+    client: EnterpriseClient,
+    url: view str,
+    last_event_id: Option<str>,
+) -> EnterpriseWireRequest {
+    let headers: Vec<HttpHeader> = [
+        HttpHeader.new("Authorization", "Bearer ${client.config.api_key}"),
+        HttpHeader.new(VERSION_HEADER, client.config.version),
+        HttpHeader.new("Accept", "text/event-stream"),
+    ]
+    if last_event_id is .Some(id) {
+        headers.push(HttpHeader.new("Last-Event-ID", id))
+    }
+    EnterpriseWireRequest {
+        method: "GET"
+        url: url.to_owned()
+        headers
+        query: []
+        body: []
+    }
+}
+
+/// A resilient SSE event stream that tracks `Last-Event-ID` and auto-reconnects
+/// on disconnects, timeouts, and chunk read errors.
+pub struct EventStream {
+    priv client: EnterpriseClient
+    priv url: str
+    priv handle: u64
+    priv last_event_id: Option<str>
+    priv reconnect_attempts: u32
+    priv max_reconnect_attempts: u32
+    priv buffer: str
+    priv pending: Vec<SessionEvent>
+    priv pending_idx: u64
+    priv closed: bool
+}
+
+/// Returns the most recently seen SSE `id:` value (used as `Last-Event-ID` on reconnect).
+pub fn EventStream.last_event_id(stream: EventStream) -> Option<str> {
+    stream.last_event_id.clone()
+}
+
+/// Closes the underlying SSE stream handle.
+pub fn EventStream.close(mut stream: EventStream) needs { EnterpriseWireTransport } {
+    if !stream.closed {
+        EnterpriseWireTransport.close_sse(stream.handle)
+        stream.closed = true
+    }
+}
+
+priv fn drain_buffer_events(mut stream: EventStream) {
+    loop {
+        let split_pos_opt: Option<u64> = try {
+            .Some(stream.buffer.find("\n\n")?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        let .Some(split_pos) = split_pos_opt else {
+            break
+        }
+        let block_view: view str = stream.buffer[0..split_pos]
+        let block = block_view.to_owned()
+        let rest_start = split_pos + 2
+        let rest_view: view str = stream.buffer[rest_start..stream.buffer.len()]
+        let rest_owned = rest_view.to_owned()
+        stream.buffer = rest_owned
+
+        if block.trim().is_empty() {
+            continue
+        }
+        if parse_sse_block(block) is .Some(frame) {
+            if frame.id is .Some(id_val) {
+                stream.last_event_id = .Some(id_val)
+            }
+            if frame.data is .Some(data_str) {
+                if deserialize_event(data_str) is .Some(ev) {
+                    stream.pending.push(ev)
+                }
+            }
+        }
+    }
+}
+
+priv fn attempt_reconnect(
+    mut stream: EventStream,
+) -> () needs { EnterpriseWireTransport, EnterpriseRuntime } fails { EnterpriseError } {
+    EnterpriseWireTransport.close_sse(stream.handle)
+    stream.reconnect_attempts += 1
+    if stream.reconnect_attempts > stream.max_reconnect_attempts {
+        stream.closed = true
+        fail EnterpriseError.Stream {
+            message: "SSE reconnection failed after ${stream.max_reconnect_attempts} attempts"
+        }
+    }
+    let delay_ms = RECONNECT_DELAY_MS * stream.reconnect_attempts.to_u64()
+    EnterpriseRuntime.sleep_ms(delay_ms)
+    let req = build_sse_request(stream.client, stream.url, stream.last_event_id.clone())
+    let open_res: Result<SseOpenResponse, EnterpriseError> = try EnterpriseWireTransport.open_sse(req)
+    match open_res {
+        .Ok(open_resp) => {
+            if open_resp.status < 200 || open_resp.status >= 300 {
+                stream.closed = true
+                fail map_sse_connect_error(open_resp.status, open_resp.body)
+            }
+            stream.handle = open_resp.handle
+            stream.buffer = ""
+        }
+        .Err(err) => {
+            stream.closed = true
+            fail err
+        }
+    }
+}
+
+/// Reads the next `SessionEvent` from the stream, transparently reconnecting on
+/// disconnect, timeout, or chunk read error using `Last-Event-ID`.
+pub fn EventStream.next(
+    mut stream: EventStream,
+) -> Option<SessionEvent> needs { EnterpriseWireTransport, EnterpriseRuntime } fails { EnterpriseError } {
+    loop {
+        if stream.pending_idx < stream.pending.len() {
+            let ev = stream.pending[stream.pending_idx].clone()
+            stream.pending_idx += 1
+            if stream.pending_idx >= stream.pending.len() {
+                stream.pending.clear()
+                stream.pending_idx = 0
+            }
+            return .Some(ev)
+        }
+        if stream.closed {
+            return .None
+        }
+        let chunk = EnterpriseWireTransport.next_sse_chunk(stream.handle, stream.client.config.sse_timeout_ms)
+        match chunk {
+            .Data { bytes } => {
+                stream.reconnect_attempts = 0
+                let text_opt: Option<str> = try {
+                    .Some(std.text.from_utf8(bytes)?)
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                if text_opt is .Some(text) {
+                    stream.buffer.push(text)
+                    drain_buffer_events(mut stream)
+                }
+            }
+            .Timeout => {
+                attempt_reconnect(mut stream)?
+            }
+            .Eof => {
+                attempt_reconnect(mut stream)?
+            }
+            .NetworkError { .. } => {
+                attempt_reconnect(mut stream)?
+            }
+        }
+    }
+}
+
+/// Collects up to `count` events from the stream.
+pub fn EventStream.take(
+    mut stream: EventStream,
+    count: u64,
+) -> Vec<SessionEvent> needs { EnterpriseWireTransport, EnterpriseRuntime } fails { EnterpriseError } {
+    let out: Vec<SessionEvent> = Vec.with_capacity(count)
+    while out.len() < count {
+        match stream.next()? {
+            .Some(ev) => out.push(ev)
+            .None => break
+        }
+    }
+    out
+}
+
+/// Open a real-time SSE event stream for a session (`GET /sessions/{id}/events/stream`).
+///
+/// Fails fast on initial HTTP error (e.g., 401, 404). Subsequent disconnects or
+/// timeouts trigger transparent reconnection with `Last-Event-ID`.
+pub fn EnterpriseClient.stream_events(
+    client: EnterpriseClient,
+    session_id: view str,
+) -> EventStream needs { EnterpriseWireTransport } fails { EnterpriseError } {
+    let url = client.build_url("/sessions/${session_id}/events/stream")
+    let req = build_sse_request(client, url, .None)
+    let open_resp = EnterpriseWireTransport.open_sse(req)?
+    if open_resp.status < 200 || open_resp.status >= 300 {
+        fail map_sse_connect_error(open_resp.status, open_resp.body)
+    }
+    EventStream {
+        client: client.clone()
+        url
+        handle: open_resp.handle
+        last_event_id: .None
+        reconnect_attempts: 0
+        max_reconnect_attempts: DEFAULT_MAX_RECONNECT_ATTEMPTS
+        buffer: ""
+        pending: []
+        pending_idx: 0
+        closed: false
+    }
+}

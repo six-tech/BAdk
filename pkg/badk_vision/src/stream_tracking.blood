@@ -1,0 +1,1212 @@
+/// Multi-object tracking (GreedyIoU + Kalman + ByteTrack 2-stage association + re-ID),
+/// stream privacy redaction with temporal hold, evidence frame retention & erasure,
+/// spatial rule engine (zone enter/dwell/crowd/loiter + directed line-crossing + hysteresis),
+/// incident timeline, stream metrics, and deterministic replay harness (`caps: []`).
+namespace badk_vision
+
+/// Default evidence frame retention duration (30 days in milliseconds).
+pub const STREAM_EVIDENCE_RETENTION_MS: u64 = 2592000000
+
+/// One detected or tracked object in a stream frame.
+@derive(Eq)
+pub struct StreamTrackedRegion {
+    pub bbox: CloudBox
+    pub label: str
+    pub score: f32
+    pub track_id: Option<u64>
+    pub reid: Vec<f32>
+}
+
+/// Constructs an untracked `StreamTrackedRegion`.
+pub fn StreamTrackedRegion.new(bbox: CloudBox, label: view str, score: f32) -> StreamTrackedRegion {
+    StreamTrackedRegion {
+        bbox
+        label: label.to_owned()
+        score
+        track_id: .None
+        reid: []
+    }
+}
+
+/// Attaches a normalized re-ID appearance embedding vector.
+pub fn StreamTrackedRegion.with_reid(move me: StreamTrackedRegion, move embedding: Vec<f32>) -> StreamTrackedRegion {
+    StreamTrackedRegion {
+        bbox: me.bbox
+        label: me.label
+        score: me.score
+        track_id: me.track_id
+        reid: embedding
+    }
+}
+
+// ─── Greedy IoU Reference Tracker ────────────────────────────────────────────
+
+@derive(Eq)
+priv struct StreamGreedyTrack {
+    priv id: u64
+    priv bbox: CloudBox
+    priv label: str
+    priv missed: u32
+}
+
+/// Label-partitioned highest-score-first greedy IoU tracker.
+@derive(Eq)
+pub struct StreamGreedyIouTracker {
+    pub min_iou: f64
+    pub max_missed: u32
+    priv next_id: u64
+    priv live: Vec<StreamGreedyTrack>
+}
+
+/// Constructs a `StreamGreedyIouTracker`.
+pub fn StreamGreedyIouTracker.new(min_iou: f64, max_missed: u32) -> StreamGreedyIouTracker {
+    StreamGreedyIouTracker { min_iou, max_missed, next_id: 0, live: [] }
+}
+
+/// Resets track IDs and clears live tracks (anonymous per-session IDs).
+pub fn StreamGreedyIouTracker.reset(mut me: StreamGreedyIouTracker) {
+    me.live.clear()
+    me.next_id = 0
+}
+
+/// Returns all currently live track identifiers.
+pub fn StreamGreedyIouTracker.live_tracks(me: StreamGreedyIouTracker) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(me.live.len())
+    let i: u64 = 0
+    while i < me.live.len() {
+        out.push(me.live[i].id)
+        i += 1
+    }
+    out
+}
+
+/// Associates one frame's detections and assigns `track_id`.
+pub fn StreamGreedyIouTracker.update(
+    mut me: StreamGreedyIouTracker,
+    move detections: Vec<StreamTrackedRegion>,
+) -> Vec<StreamTrackedRegion> {
+    let order: Vec<u64> = Vec.with_capacity(detections.len())
+    let i: u64 = 0
+    while i < detections.len() { order.push(i); i += 1 }
+    order.sort_by { a, b =>
+        let sa = detections[a].score
+        let sb = detections[b].score
+        if sa > sb { .Less } else if sa < sb { .Greater } else { .Equal }
+    }
+    let matched: Vec<bool> = Vec.with_capacity(me.live.len())
+    let m: u64 = 0
+    while m < me.live.len() { matched.push(false); m += 1 }
+
+    let oi: u64 = 0
+    while oi < order.len() {
+        let idx = order[oi]
+        let det_box = detections[idx].bbox
+        let det_lbl = detections[idx].label.clone()
+        if det_box.area() <= 0.0 {
+            detections[idx].track_id = .None
+            oi += 1
+            continue
+        }
+        let best_t: Option<u64> = .None
+        let best_iou: f64 = me.min_iou
+        let t: u64 = 0
+        while t < me.live.len() {
+            if !matched[t] && me.live[t].label == det_lbl {
+                let iou = cloud_box_iou(me.live[t].bbox, det_box)
+                if iou >= best_iou {
+                    best_iou = iou
+                    best_t = .Some(t)
+                }
+            }
+            t += 1
+        }
+        match best_t {
+            .Some(ti) => {
+                matched[ti] = true
+                me.live[ti].bbox = det_box
+                me.live[ti].missed = 0
+                detections[idx].track_id = .Some(me.live[ti].id)
+            }
+            .None => {
+                let tid = me.next_id
+                me.next_id += 1
+                me.live.push(StreamGreedyTrack { id: tid, bbox: det_box, label: det_lbl, missed: 0 })
+                matched.push(true)
+                detections[idx].track_id = .Some(tid)
+            }
+        }
+        oi += 1
+    }
+    let kept: Vec<StreamGreedyTrack> = []
+    let k: u64 = 0
+    while k < me.live.len() {
+        let tr = me.live[k].clone()
+        if !matched[k] {
+            tr.missed += 1
+        }
+        if tr.missed <= me.max_missed {
+            kept.push(tr)
+        }
+        k += 1
+    }
+    me.live = kept
+    detections
+}
+
+// ─── Constant-Velocity Kalman + ByteTrack 2-Stage Tracker with Re-ID ────────
+
+/// 8-state constant-velocity box Kalman filter `[cx, cy, w, h, vx, vy, vw, vh]`.
+@derive(Copy, Eq)
+pub struct StreamKalmanBox {
+    pub cx: f64
+    pub cy: f64
+    pub w: f64
+    pub h: f64
+    pub vx: f64
+    pub vy: f64
+    pub vw: f64
+    pub vh: f64
+}
+
+/// Initializes a `StreamKalmanBox` from an initial bounding box with zero velocity.
+pub fn StreamKalmanBox.from_box(b: CloudBox) -> StreamKalmanBox {
+    let c = b.center()
+    StreamKalmanBox {
+        cx: c.0
+        cy: c.1
+        w: b.width()
+        h: b.height()
+        vx: 0.0
+        vy: 0.0
+        vw: 0.0
+        vh: 0.0
+    }
+}
+
+/// Predicts one frame forward under constant velocity.
+pub fn StreamKalmanBox.predict(mut me: StreamKalmanBox) -> CloudBox {
+    me.cx = me.cx + me.vx
+    me.cy = me.cy + me.vy
+    me.w = std.f64.max(1.0, me.w + me.vw)
+    me.h = std.f64.max(1.0, me.h + me.vh)
+    me.to_box()
+}
+
+/// Updates the Kalman state with a matched measurement (alpha-beta gain filter).
+pub fn StreamKalmanBox.update(mut me: StreamKalmanBox, b: CloudBox) {
+    let c = b.center()
+    let mw = b.width()
+    let mh = b.height()
+    let alpha = 0.65
+    let beta = 0.35
+    let r_cx = c.0 - me.cx
+    let r_cy = c.1 - me.cy
+    let r_w = mw - me.w
+    let r_h = mh - me.h
+    me.cx = me.cx + alpha * r_cx
+    me.cy = me.cy + alpha * r_cy
+    me.w = std.f64.max(1.0, me.w + alpha * r_w)
+    me.h = std.f64.max(1.0, me.h + alpha * r_h)
+    me.vx = me.vx + beta * r_cx
+    me.vy = me.vy + beta * r_cy
+    me.vw = me.vw + beta * r_w
+    me.vh = me.vh + beta * r_h
+}
+
+/// Converts the filter state back to `[x0, y0, x1, y1]`.
+pub fn StreamKalmanBox.to_box(me: StreamKalmanBox) -> CloudBox {
+    CloudBox.new(me.cx - me.w * 0.5, me.cy - me.h * 0.5, me.cx + me.w * 0.5, me.cy + me.h * 0.5)
+}
+
+/// ByteTrack configuration matching upstream `ByteTrackConfig`.
+@derive(Copy, Eq)
+pub struct StreamByteTrackConfig {
+    pub max_missed: u32
+    pub high_score: f32
+    pub new_track_score: f32
+    pub match_iou: f64
+    pub low_match_iou: f64
+    pub reid_weight: f64
+}
+
+/// Default ByteTrack reference settings (`30, 0.5, 0.6, 0.2, 0.5, 0.15`).
+pub fn StreamByteTrackConfig.default() -> StreamByteTrackConfig {
+    StreamByteTrackConfig {
+        max_missed: 30
+        high_score: 0.5f32
+        new_track_score: 0.6f32
+        match_iou: 0.2
+        low_match_iou: 0.5
+        reid_weight: 0.15
+    }
+}
+
+@derive(Eq)
+priv struct StreamByteTrackState {
+    priv id: u64
+    priv label: str
+    priv kf: StreamKalmanBox
+    priv predicted: CloudBox
+    priv reid: Vec<f32>
+    priv missed: u32
+    priv hits: u64
+}
+
+/// Pure-Blood ByteTrack multi-object tracker: per-label isolation, Kalman prediction,
+/// high-score first pass, low-score second pass recovery, optional cosine re-ID tie-breaking.
+@derive(Eq)
+pub struct StreamByteTracker {
+    pub config: StreamByteTrackConfig
+    priv next_id: u64
+    priv tracks: Vec<StreamByteTrackState>
+}
+
+/// Constructs a `StreamByteTracker`.
+pub fn StreamByteTracker.new(config: StreamByteTrackConfig) -> StreamByteTracker {
+    StreamByteTracker { config, next_id: 0, tracks: [] }
+}
+
+/// Resets track state and anonymous counter.
+pub fn StreamByteTracker.reset(mut me: StreamByteTracker) {
+    me.tracks.clear()
+    me.next_id = 0
+}
+
+/// Returns sorted live track identifiers.
+pub fn StreamByteTracker.live_tracks(me: StreamByteTracker) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(me.tracks.len())
+    let i: u64 = 0
+    while i < me.tracks.len() { out.push(me.tracks[i].id); i += 1 }
+    out.sort()
+    out
+}
+
+priv fn stream_reid_cosine(a: [f32], b: [f32]) -> f64 {
+    if a.len == 0 || a.len != b.len { return 0.0 }
+    let sim = badk_rag.cosine_similarity_f32(a, b).to_f64()
+    std.f64.max(0.0, sim)
+}
+
+/// Steps Kalman prediction and runs two-stage ByteTrack association on one frame.
+pub fn StreamByteTracker.update(
+    mut me: StreamByteTracker,
+    move detections: Vec<StreamTrackedRegion>,
+) -> Vec<StreamTrackedRegion> {
+    // Step 1: Predict all existing tracks forward by one frame.
+    let ti: u64 = 0
+    while ti < me.tracks.len() {
+        me.tracks[ti].predicted = me.tracks[ti].kf.predict()
+        ti += 1
+    }
+    let track_matched: Vec<bool> = Vec.with_capacity(me.tracks.len())
+    let m: u64 = 0
+    while m < me.tracks.len() { track_matched.push(false); m += 1 }
+
+    // Partition valid detections into high-score and low-score indices.
+    let high_idx: Vec<u64> = []
+    let low_idx: Vec<u64> = []
+    let di: u64 = 0
+    while di < detections.len() {
+        detections[di].track_id = .None
+        let b = detections[di].bbox
+        if b.width() > 0.0 && b.height() > 0.0 && std.f64.is_finite(b.x0) && std.f64.is_finite(b.y0) {
+            if detections[di].score >= me.config.high_score {
+                high_idx.push(di)
+            } else {
+                low_idx.push(di)
+            }
+        }
+        di += 1
+    }
+    high_idx.sort_by { a, b =>
+        let sa = detections[a].score
+        let sb = detections[b].score
+        if sa > sb { .Less } else if sa < sb { .Greater } else { .Equal }
+    }
+    low_idx.sort_by { a, b =>
+        let sa = detections[a].score
+        let sb = detections[b].score
+        if sa > sb { .Less } else if sa < sb { .Greater } else { .Equal }
+    }
+
+    // Pass 1: Match high-score detections against live tracks of the same label.
+    let unmatched_high: Vec<u64> = []
+    let hi: u64 = 0
+    while hi < high_idx.len() {
+        let idx = high_idx[hi]
+        let dbox = detections[idx].bbox
+        let dlbl = detections[idx].label.clone()
+        let dreid = detections[idx].reid.clone()
+        let best_t: Option<u64> = .None
+        let best_affinity: f64 = -1.0
+        let t: u64 = 0
+        while t < me.tracks.len() {
+            if !track_matched[t] && me.tracks[t].label == dlbl {
+                let iou = cloud_box_iou(me.tracks[t].predicted, dbox)
+                if iou >= me.config.match_iou {
+                    let reid_bonus = if !dreid.is_empty() && !me.tracks[t].reid.is_empty() {
+                        me.config.reid_weight * stream_reid_cosine(me.tracks[t].reid.view_of(), dreid.view_of())
+                    } else {
+                        0.0
+                    }
+                    let aff = iou + reid_bonus
+                    if aff > best_affinity {
+                        best_affinity = aff
+                        best_t = .Some(t)
+                    }
+                }
+            }
+            t += 1
+        }
+        match best_t {
+            .Some(tid_idx) => {
+                track_matched[tid_idx] = true
+                me.tracks[tid_idx].kf.update(dbox)
+                me.tracks[tid_idx].missed = 0
+                me.tracks[tid_idx].hits += 1
+                if !dreid.is_empty() { me.tracks[tid_idx].reid = dreid }
+                detections[idx].track_id = .Some(me.tracks[tid_idx].id)
+            }
+            .None => unmatched_high.push(idx)
+        }
+        hi += 1
+    }
+
+    // Pass 2 (ByteTrack recovery): Match low-score detections to remaining unmatched tracks.
+    let li: u64 = 0
+    while li < low_idx.len() {
+        let idx = low_idx[li]
+        let dbox = detections[idx].bbox
+        let dlbl = detections[idx].label.clone()
+        let best_t: Option<u64> = .None
+        let best_iou: f64 = me.config.low_match_iou
+        let t: u64 = 0
+        while t < me.tracks.len() {
+            if !track_matched[t] && me.tracks[t].label == dlbl {
+                let iou = cloud_box_iou(me.tracks[t].predicted, dbox)
+                if iou >= best_iou {
+                    best_iou = iou
+                    best_t = .Some(t)
+                }
+            }
+            t += 1
+        }
+        if best_t is .Some(tid_idx) {
+            track_matched[tid_idx] = true
+            me.tracks[tid_idx].kf.update(dbox)
+            me.tracks[tid_idx].missed = 0
+            me.tracks[tid_idx].hits += 1
+            detections[idx].track_id = .Some(me.tracks[tid_idx].id)
+        }
+        li += 1
+    }
+
+    // Age unmatched tracks and prune beyond max_missed.
+    let survivors: Vec<StreamByteTrackState> = []
+    let si: u64 = 0
+    while si < me.tracks.len() {
+        let tr = me.tracks[si].clone()
+        if !track_matched[si] {
+            tr.missed += 1
+        }
+        if tr.missed <= me.config.max_missed {
+            survivors.push(tr)
+        }
+        si += 1
+    }
+    me.tracks = survivors
+
+    // Start new tracks for unmatched high-score detections >= new_track_score.
+    let ui: u64 = 0
+    while ui < unmatched_high.len() {
+        let idx = unmatched_high[ui]
+        if detections[idx].score >= me.config.new_track_score {
+            let tid = me.next_id
+            me.next_id += 1
+            let b = detections[idx].bbox
+            me.tracks.push(StreamByteTrackState {
+                id: tid
+                label: detections[idx].label.clone()
+                kf: StreamKalmanBox.from_box(b)
+                predicted: b
+                reid: detections[idx].reid.clone()
+                missed: 0
+                hits: 1
+            })
+            detections[idx].track_id = .Some(tid)
+        }
+        ui += 1
+    }
+    detections
+}
+
+// ─── Stream Privacy Redaction with Temporal Hold (S18 parity) ───────────────
+
+/// Pixel redaction algorithm applied to sensitive boxes before downstream consumption.
+@derive(Copy, Eq)
+pub enum StreamPrivacyMethod {
+    None
+    Fill
+    Pixelate { block: u32 }
+    BoxBlur { radius: u32 }
+}
+
+/// Stateful privacy redactor supporting temporal box hold (0.25x growth per missed frame).
+@derive(Eq)
+pub struct StreamPrivacyRedactor {
+    pub name: str
+    pub method: StreamPrivacyMethod
+    pub hold_frames: u64
+    priv held: Vec<(u64, CloudBox)>
+}
+
+/// Creates a `StreamPrivacyRedactor`.
+pub fn StreamPrivacyRedactor.new(name: view str, method: StreamPrivacyMethod, hold_frames: u64) -> StreamPrivacyRedactor {
+    StreamPrivacyRedactor {
+        name: name.to_owned()
+        method
+        hold_frames
+        held: []
+    }
+}
+
+priv fn stream_redact_box_rgba(mut rgba: Vec<u8>, w: u32, h: u32, b: CloudBox, method: StreamPrivacyMethod) {
+    let clamped = b.clamp(w, h)
+    let x0 = std.f64.floor(clamped.x0).to_u32()
+    let y0 = std.f64.floor(clamped.y0).to_u32()
+    let x1 = std.f64.ceil(clamped.x1).to_u32()
+    let y1 = std.f64.ceil(clamped.y1).to_u32()
+    if x1 <= x0 || y1 <= y0 { return }
+    match method {
+        .None => ()
+        .Fill => {
+            let y = y0
+            while y < y1 {
+                let x = x0
+                while x < x1 {
+                    let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                    rgba[idx] = 0
+                    rgba[idx + 1] = 0
+                    rgba[idx + 2] = 0
+                    rgba[idx + 3] = 255
+                    x += 1
+                }
+                y += 1
+            }
+        }
+        .Pixelate { block } => {
+            let blk = std.num.max(1u32, block)
+            let by = y0
+            while by < y1 {
+                let bx = x0
+                while bx < x1 {
+                    let ex = std.num.min(x1, bx + blk)
+                    let ey = std.num.min(y1, by + blk)
+                    let sr: u64 = 0
+                    let sg: u64 = 0
+                    let sb: u64 = 0
+                    let cnt: u64 = 0
+                    let py = by
+                    while py < ey {
+                        let px = bx
+                        while px < ex {
+                            let idx = (py.to_u64() * w.to_u64() + px.to_u64()) * 4
+                            sr += rgba[idx].to_u64()
+                            sg += rgba[idx + 1].to_u64()
+                            sb += rgba[idx + 2].to_u64()
+                            cnt += 1
+                            px += 1
+                        }
+                        py += 1
+                    }
+                    let ar = if cnt == 0 { 0u8 } else { (sr / cnt).to_u8() }
+                    let ag = if cnt == 0 { 0u8 } else { (sg / cnt).to_u8() }
+                    let ab = if cnt == 0 { 0u8 } else { (sb / cnt).to_u8() }
+                    let py2 = by
+                    while py2 < ey {
+                        let px2 = bx
+                        while px2 < ex {
+                            let idx = (py2.to_u64() * w.to_u64() + px2.to_u64()) * 4
+                            rgba[idx] = ar
+                            rgba[idx + 1] = ag
+                            rgba[idx + 2] = ab
+                            px2 += 1
+                        }
+                        py2 += 1
+                    }
+                    bx += blk
+                }
+                by += blk
+            }
+        }
+        .BoxBlur { radius } => {
+            let rad = std.num.max(1u32, radius)
+            let snap = rgba.clone()
+            let y = y0
+            while y < y1 {
+                let x = x0
+                while x < x1 {
+                    let ly0 = if y > rad { y - rad } else { 0u32 }
+                    let ly1 = std.num.min(h, y + rad + 1)
+                    let lx0 = if x > rad { x - rad } else { 0u32 }
+                    let lx1 = std.num.min(w, x + rad + 1)
+                    let sr: u64 = 0
+                    let sg: u64 = 0
+                    let sb: u64 = 0
+                    let cnt: u64 = 0
+                    let py = ly0
+                    while py < ly1 {
+                        let px = lx0
+                        while px < lx1 {
+                            let idx = (py.to_u64() * w.to_u64() + px.to_u64()) * 4
+                            sr += snap[idx].to_u64()
+                            sg += snap[idx + 1].to_u64()
+                            sb += snap[idx + 2].to_u64()
+                            cnt += 1
+                            px += 1
+                        }
+                        py += 1
+                    }
+                    let out_idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                    rgba[out_idx] = (sr / cnt).to_u8()
+                    rgba[out_idx + 1] = (sg / cnt).to_u8()
+                    rgba[out_idx + 2] = (sb / cnt).to_u8()
+                    x += 1
+                }
+                y += 1
+            }
+        }
+    }
+}
+
+/// Applies redaction to `frame` for `found_boxes` plus any temporarily held boxes, returning total redacted boxes.
+pub fn StreamPrivacyRedactor.apply(
+    mut me: StreamPrivacyRedactor,
+    mut frame: StreamFrame,
+    found_boxes: [CloudBox],
+) -> Vec<CloudBox> {
+    let w = frame.meta.width
+    let h = frame.meta.height
+    let fidx = frame.meta.index
+    let all_boxes: Vec<CloudBox> = Vec.with_capacity(found_boxes.len + me.held.len())
+    let i: u64 = 0
+    while i < found_boxes.len {
+        all_boxes.push(found_boxes[i])
+        i += 1
+    }
+    if me.hold_frames > 0 {
+        let next_held: Vec<(u64, CloudBox)> = []
+        let hi: u64 = 0
+        while hi < me.held.len() {
+            let then = me.held[hi].0
+            let hbox = me.held[hi].1
+            if fidx > then && (fidx - then) <= me.hold_frames {
+                next_held.push((then, hbox))
+                let age = (fidx - then).to_f64()
+                let grow = 0.25 * age * std.f64.max(hbox.width(), hbox.height())
+                let grown = CloudBox.new(hbox.x0 - grow, hbox.y0 - grow, hbox.x1 + grow, hbox.y1 + grow).clamp(w, h)
+                let overlapped = false
+                let fi: u64 = 0
+                while fi < found_boxes.len {
+                    if cloud_box_iou(found_boxes[fi], grown) > 0.0 {
+                        overlapped = true
+                        break
+                    }
+                    fi += 1
+                }
+                if !overlapped {
+                    all_boxes.push(grown)
+                }
+            }
+            hi += 1
+        }
+        let fi2: u64 = 0
+        while fi2 < found_boxes.len {
+            next_held.push((fidx, found_boxes[fi2]))
+            fi2 += 1
+        }
+        me.held = next_held
+    }
+    let bi: u64 = 0
+    while bi < all_boxes.len() {
+        stream_redact_box_rgba(mut frame.rgba, w, h, all_boxes[bi], me.method)
+        bi += 1
+    }
+    frame.meta.digest = stream_sha256_hex(frame.rgba.view_of())
+    all_boxes
+}
+
+// ─── Frame Retention & Evidence Keeper (Q13 parity) ─────────────────────────
+
+/// Reason an ephemeral frame was promoted to stored evidence.
+@derive(Copy, Eq)
+pub enum StreamKeepReason {
+    WakePayload
+    CardEvidence
+    PersonKept
+}
+
+/// Retention durations per keep reason (in milliseconds).
+@derive(Copy, Eq)
+pub struct StreamRetentionPolicy {
+    pub wake_payload_ms: u64
+    pub card_evidence_ms: u64
+    pub person_kept_ms: u64
+}
+
+/// Default 30-day retention policy.
+pub fn StreamRetentionPolicy.default() -> StreamRetentionPolicy {
+    StreamRetentionPolicy {
+        wake_payload_ms: STREAM_EVIDENCE_RETENTION_MS
+        card_evidence_ms: STREAM_EVIDENCE_RETENTION_MS
+        person_kept_ms: STREAM_EVIDENCE_RETENTION_MS
+    }
+}
+
+/// Returns retention duration for `reason`.
+pub fn StreamRetentionPolicy.for_reason(me: StreamRetentionPolicy, reason: StreamKeepReason) -> u64 {
+    match reason {
+        .WakePayload => me.wake_payload_ms
+        .CardEvidence => me.card_evidence_ms
+        .PersonKept => me.person_kept_ms
+    }
+}
+
+/// Metadata for one kept evidence frame.
+@derive(Eq)
+pub struct StreamRetentionEntry {
+    pub source_id: str
+    pub digest: str
+    pub frame_index: u64
+    pub reasons: Vec<StreamKeepReason>
+    pub kept_at_ms: i64
+    pub expires_at_ms: i64
+    pub privacy_hook: str
+    pub redacted_count: u64
+}
+
+/// Why an evidence entry was purged.
+@derive(Copy, Eq)
+pub enum StreamPurgeCause {
+    Expired
+    Erased
+}
+
+/// Record of a purged evidence entry.
+@derive(Eq)
+pub struct StreamPurgedFrame {
+    pub entry: StreamRetentionEntry
+    pub cause: StreamPurgeCause
+}
+
+/// In-memory evidence retention ledger deduplicating by digest and supporting expiry & source erasure.
+@derive(Eq)
+pub struct StreamFrameKeeper {
+    pub policy: StreamRetentionPolicy
+    priv entries: Vec<StreamRetentionEntry>
+}
+
+/// Constructs a `StreamFrameKeeper`.
+pub fn StreamFrameKeeper.new(policy: StreamRetentionPolicy) -> StreamFrameKeeper {
+    StreamFrameKeeper { policy, entries: [] }
+}
+
+/// Keeps a redacted frame for `reason` at `now_ms`, merging reasons & extending expiry on duplicate digest.
+pub fn StreamFrameKeeper.keep(
+    mut me: StreamFrameKeeper,
+    meta: StreamFrameMeta,
+    reason: StreamKeepReason,
+    now_ms: i64,
+    privacy_hook: view str,
+    redacted_count: u64,
+) -> StreamRetentionEntry {
+    let exp = now_ms + me.policy.for_reason(reason).to_i64()
+    let i: u64 = 0
+    while i < me.entries.len() {
+        if me.entries[i].digest == meta.digest && me.entries[i].source_id == meta.source_id {
+            if !me.entries[i].reasons.contains(reason) {
+                me.entries[i].reasons.push(reason)
+            }
+            if exp > me.entries[i].expires_at_ms {
+                me.entries[i].expires_at_ms = exp
+            }
+            return me.entries[i].clone()
+        }
+        i += 1
+    }
+    let entry = StreamRetentionEntry {
+        source_id: meta.source_id.clone()
+        digest: meta.digest.clone()
+        frame_index: meta.index
+        reasons: [reason]
+        kept_at_ms: now_ms
+        expires_at_ms: exp
+        privacy_hook: privacy_hook.to_owned()
+        redacted_count
+    }
+    me.entries.push(entry.clone())
+    entry
+}
+
+/// Purges all entries whose `expires_at_ms <= now_ms`.
+pub fn StreamFrameKeeper.purge_expired(mut me: StreamFrameKeeper, now_ms: i64) -> Vec<StreamPurgedFrame> {
+    let kept: Vec<StreamRetentionEntry> = []
+    let purged: Vec<StreamPurgedFrame> = []
+    let i: u64 = 0
+    while i < me.entries.len() {
+        if me.entries[i].expires_at_ms <= now_ms {
+            purged.push(StreamPurgedFrame { entry: me.entries[i].clone(), cause: .Expired })
+        } else {
+            kept.push(me.entries[i].clone())
+        }
+        i += 1
+    }
+    me.entries = kept
+    purged
+}
+
+/// Erases all entries belonging to `source_id`.
+pub fn StreamFrameKeeper.erase_source(mut me: StreamFrameKeeper, source_id: view str) -> Vec<StreamPurgedFrame> {
+    let kept: Vec<StreamRetentionEntry> = []
+    let purged: Vec<StreamPurgedFrame> = []
+    let i: u64 = 0
+    while i < me.entries.len() {
+        if me.entries[i].source_id == source_id {
+            purged.push(StreamPurgedFrame { entry: me.entries[i].clone(), cause: .Erased })
+        } else {
+            kept.push(me.entries[i].clone())
+        }
+        i += 1
+    }
+    me.entries = kept
+    purged
+}
+
+/// Returns total active retained entries.
+pub fn StreamFrameKeeper.len(me: StreamFrameKeeper) -> u64 {
+    me.entries.len()
+}
+
+// ─── Spatial Rule Engine (Zones, Line-Crossing, Dwell, Crowd, Loiter, Debounce) ─
+
+/// Directed line gate `(ax, ay) -> (bx, by)` for crossing detection.
+@derive(Copy, Eq)
+pub struct StreamLineGate {
+    pub ax: f64
+    pub ay: f64
+    pub bx: f64
+    pub by: f64
+}
+
+priv fn stream_cross_2d(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+/// Returns `1` if segment `p0 -> p1` crosses `gate` left-to-right, `-1` right-to-left, else `0`.
+pub fn stream_line_crossing(gate: StreamLineGate, p0: (f64, f64), p1: (f64, f64)) -> i32 {
+    let d0 = stream_cross_2d(gate.ax, gate.ay, gate.bx, gate.by, p0.0, p0.1)
+    let d1 = stream_cross_2d(gate.ax, gate.ay, gate.bx, gate.by, p1.0, p1.1)
+    if (d0 <= 0.0 && d1 <= 0.0) || (d0 > 0.0 && d1 > 0.0) {
+        return 0
+    }
+    let e0 = stream_cross_2d(p0.0, p0.1, p1.0, p1.1, gate.ax, gate.ay)
+    let e1 = stream_cross_2d(p0.0, p0.1, p1.0, p1.1, gate.bx, gate.by)
+    if (e0 < 0.0 && e1 < 0.0) || (e0 > 0.0 && e1 > 0.0) {
+        return 0
+    }
+    if d0 <= 0.0 && d1 > 0.0 { 1 } else { -1 }
+}
+
+/// Spatial/temporal rule specification evaluated over tracked stream frames.
+@derive(Eq)
+pub enum StreamRuleKind {
+    /// Track crosses `gate` in `direction` (`1`, `-1`, or `0` for either).
+    LineCross { gate: StreamLineGate, direction: i32 }
+    /// Track dwells inside `zone` for at least `min_ms`.
+    Dwell { zone: WatchZone, min_ms: u64 }
+    /// At least `min_count` simultaneous tracks inside `zone` (with hysteresis `exit_count`).
+    Crowd { zone: WatchZone, min_count: u64, exit_count: u64 }
+    /// Track stays within `max_displacement` pixels inside `zone` for at least `min_ms`.
+    Loiter { zone: WatchZone, min_ms: u64, max_displacement: f64 }
+}
+
+/// One named spatial/temporal stream rule with label filter and cooldown.
+@derive(Eq)
+pub struct StreamRule {
+    pub name: str
+    pub labels: Vec<str>
+    pub min_score: f32
+    pub cooldown_ms: u64
+    pub kind: StreamRuleKind
+}
+
+/// One incident emitted by `StreamRuleEngine`.
+@derive(Eq)
+pub struct StreamIncident {
+    pub rule_name: str
+    pub frame_index: u64
+    pub at_ms: i64
+    pub track_id: Option<u64>
+    pub summary: str
+}
+
+/// Per-track kinematics state maintained by `StreamRuleEngine`.
+@derive(Copy, Eq)
+priv struct StreamRuleTrackMemo {
+    priv last_x: f64
+    priv last_y: f64
+    priv anchor_x: f64
+    priv anchor_y: f64
+    priv entered_ms: i64
+    priv inside_zone: bool
+    priv fired: bool
+}
+
+/// Evaluates line-crossing, dwell, crowd (with hysteresis), and loiter rules with incident timeline.
+@derive(Eq)
+pub struct StreamRuleEngine {
+    pub rules: Vec<StreamRule>
+    priv memos: Map<str, StreamRuleTrackMemo>
+    priv crowd_active: Map<str, bool>
+    priv last_fire_ms: Map<str, i64>
+    pub timeline: Vec<StreamIncident>
+}
+
+/// Creates a `StreamRuleEngine`.
+pub fn StreamRuleEngine.new(move rules: Vec<StreamRule>) -> StreamRuleEngine {
+    StreamRuleEngine {
+        rules
+        memos: Map.new()
+        crowd_active: Map.new()
+        last_fire_ms: Map.new()
+        timeline: []
+    }
+}
+
+priv fn stream_rule_matches_label(rule: StreamRule, lbl: view str, score: f32) -> bool {
+    if score < rule.min_score { return false }
+    if rule.labels.is_empty() { return true }
+    let i: u64 = 0
+    while i < rule.labels.len() {
+        if rule.labels[i] == lbl { return true }
+        i += 1
+    }
+    false
+}
+
+/// Processes one tracked frame and returns newly triggered incidents (appended to `timeline`).
+pub fn StreamRuleEngine.observe(
+    mut me: StreamRuleEngine,
+    frame_index: u64,
+    at_ms: i64,
+    regions: [StreamTrackedRegion],
+) -> Vec<StreamIncident> {
+    let emitted: Vec<StreamIncident> = []
+    let ri: u64 = 0
+    while ri < me.rules.len() {
+        let rule = me.rules[ri].clone()
+        let cooling = match me.last_fire_ms.lookup(rule.name.clone()) {
+            .Some(last) => rule.cooldown_ms > 0 && at_ms >= last && (at_ms - last).to_u64() < rule.cooldown_ms
+            .None => false
+        }
+        match rule.kind {
+            .LineCross { gate, direction } => {
+                let i: u64 = 0
+                while i < regions.len {
+                    let r = regions[i]
+                    if r.track_id is .Some(tid) && stream_rule_matches_label(rule, r.label, r.score) {
+                        let c = r.bbox.center()
+                        let key = "${rule.name}:${tid}"
+                        match me.memos.lookup(key.clone()) {
+                            .Some(prev) => {
+                                let dir = stream_line_crossing(gate, (prev.last_x, prev.last_y), c)
+                                let dir_ok = dir != 0 && (direction == 0 || dir == direction)
+                                if dir_ok && !cooling {
+                                    let inc = StreamIncident {
+                                        rule_name: rule.name.clone()
+                                        frame_index
+                                        at_ms
+                                        track_id: .Some(tid)
+                                        summary: "track ${tid} (${r.label}) crossed line ${rule.name}"
+                                    }
+                                    emitted.push(inc.clone())
+                                    me.timeline.push(inc)
+                                    me.last_fire_ms.insert(rule.name.clone(), at_ms)
+                                }
+                                let updated = StreamRuleTrackMemo {
+                                    last_x: c.0, last_y: c.1, anchor_x: prev.anchor_x, anchor_y: prev.anchor_y,
+                                    entered_ms: prev.entered_ms, inside_zone: prev.inside_zone, fired: prev.fired
+                                }
+                                me.memos.insert(key, updated)
+                            }
+                            .None => {
+                                me.memos.insert(key, StreamRuleTrackMemo {
+                                    last_x: c.0, last_y: c.1, anchor_x: c.0, anchor_y: c.1,
+                                    entered_ms: at_ms, inside_zone: false, fired: false
+                                })
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+            .Dwell { zone, min_ms } => {
+                let i: u64 = 0
+                while i < regions.len {
+                    let r = regions[i]
+                    if r.track_id is .Some(tid) && stream_rule_matches_label(rule, r.label, r.score) {
+                        let c = r.bbox.center()
+                        let inside = zone.contains_box(r.bbox)
+                        let key = "${rule.name}:${tid}"
+                        let cur = match me.memos.lookup(key.clone()) {
+                            .Some(prev) => {
+                                if inside {
+                                    let start = if prev.inside_zone { prev.entered_ms } else { at_ms }
+                                    let already = if prev.inside_zone { prev.fired } else { false }
+                                    let dwell_ms = if at_ms >= start { (at_ms - start).to_u64() } else { 0u64 }
+                                    let fire_now = !already && !cooling && dwell_ms >= min_ms
+                                    if fire_now {
+                                        let inc = StreamIncident {
+                                            rule_name: rule.name.clone()
+                                            frame_index
+                                            at_ms
+                                            track_id: .Some(tid)
+                                            summary: "track ${tid} (${r.label}) dwelled ${dwell_ms}ms in ${rule.name}"
+                                        }
+                                        emitted.push(inc.clone())
+                                        me.timeline.push(inc)
+                                        me.last_fire_ms.insert(rule.name.clone(), at_ms)
+                                    }
+                                    StreamRuleTrackMemo {
+                                        last_x: c.0, last_y: c.1, anchor_x: prev.anchor_x, anchor_y: prev.anchor_y,
+                                        entered_ms: start, inside_zone: true, fired: already || fire_now
+                                    }
+                                } else {
+                                    StreamRuleTrackMemo {
+                                        last_x: c.0, last_y: c.1, anchor_x: c.0, anchor_y: c.1,
+                                        entered_ms: at_ms, inside_zone: false, fired: false
+                                    }
+                                }
+                            }
+                            .None => StreamRuleTrackMemo {
+                                last_x: c.0, last_y: c.1, anchor_x: c.0, anchor_y: c.1,
+                                entered_ms: at_ms, inside_zone: inside, fired: false
+                            }
+                        }
+                        me.memos.insert(key, cur)
+                    }
+                    i += 1
+                }
+            }
+            .Crowd { zone, min_count, exit_count } => {
+                let count: u64 = 0
+                let i: u64 = 0
+                while i < regions.len {
+                    let r = regions[i]
+                    if stream_rule_matches_label(rule, r.label, r.score) && zone.contains_box(r.bbox) {
+                        count += 1
+                    }
+                    i += 1
+                }
+                let active = me.crowd_active.lookup(rule.name.clone()) ?? false
+                if !active && count >= min_count && !cooling {
+                    me.crowd_active.insert(rule.name.clone(), true)
+                    let inc = StreamIncident {
+                        rule_name: rule.name.clone()
+                        frame_index
+                        at_ms
+                        track_id: .None
+                        summary: "crowd threshold reached (${count}/${min_count}) in ${rule.name}"
+                    }
+                    emitted.push(inc.clone())
+                    me.timeline.push(inc)
+                    me.last_fire_ms.insert(rule.name.clone(), at_ms)
+                } else if active && count <= exit_count {
+                    me.crowd_active.insert(rule.name.clone(), false)
+                }
+            }
+            .Loiter { zone, min_ms, max_displacement } => {
+                let i: u64 = 0
+                while i < regions.len {
+                    let r = regions[i]
+                    if r.track_id is .Some(tid) && stream_rule_matches_label(rule, r.label, r.score) {
+                        let c = r.bbox.center()
+                        let inside = zone.contains_box(r.bbox)
+                        let key = "${rule.name}:${tid}"
+                        let next_m = match me.memos.lookup(key.clone()) {
+                            .Some(prev) => {
+                                if !inside {
+                                    StreamRuleTrackMemo {
+                                        last_x: c.0, last_y: c.1, anchor_x: c.0, anchor_y: c.1,
+                                        entered_ms: at_ms, inside_zone: false, fired: false
+                                    }
+                                } else {
+                                    let dx = c.0 - prev.anchor_x
+                                    let dy = c.1 - prev.anchor_y
+                                    let dist = std.f64.sqrt(dx * dx + dy * dy)
+                                    if !prev.inside_zone || dist > max_displacement {
+                                        StreamRuleTrackMemo {
+                                            last_x: c.0, last_y: c.1, anchor_x: c.0, anchor_y: c.1,
+                                            entered_ms: at_ms, inside_zone: true, fired: false
+                                        }
+                                    } else {
+                                        let dur = if at_ms >= prev.entered_ms { (at_ms - prev.entered_ms).to_u64() } else { 0u64 }
+                                        let fire_now = !prev.fired && !cooling && dur >= min_ms
+                                        if fire_now {
+                                            let inc = StreamIncident {
+                                                rule_name: rule.name.clone()
+                                                frame_index
+                                                at_ms
+                                                track_id: .Some(tid)
+                                                summary: "track ${tid} (${r.label}) loitered ${dur}ms in ${rule.name}"
+                                            }
+                                            emitted.push(inc.clone())
+                                            me.timeline.push(inc)
+                                            me.last_fire_ms.insert(rule.name.clone(), at_ms)
+                                        }
+                                        StreamRuleTrackMemo {
+                                            last_x: c.0, last_y: c.1, anchor_x: prev.anchor_x, anchor_y: prev.anchor_y,
+                                            entered_ms: prev.entered_ms, inside_zone: true, fired: prev.fired || fire_now
+                                        }
+                                    }
+                                }
+                            }
+                            .None => StreamRuleTrackMemo {
+                                last_x: c.0, last_y: c.1, anchor_x: c.0, anchor_y: c.1,
+                                entered_ms: at_ms, inside_zone: inside, fired: false
+                            }
+                        }
+                        me.memos.insert(key, next_m)
+                    }
+                    i += 1
+                }
+            }
+        }
+        ri += 1
+    }
+    emitted
+}
+
+// ─── Stream Metrics & Deterministic Replay Harness ──────────────────────────
+
+/// Summary metrics collected across a `StreamReplayHarness` run.
+@derive(Eq)
+pub struct StreamMetrics {
+    pub received: u64
+    pub sampled: u64
+    pub thinned: u64
+    pub paused: u64
+    pub keyframes: u64
+    pub observations: u64
+    pub incidents: u64
+    pub watch_events: u64
+    pub kept_frames: u64
+}
+
+/// Swappable per-frame detector service for `StreamReplayHarness`.
+pub shareable service StreamFrameDetector {
+    fn detect_frame(frame: StreamFrame) -> Vec<StreamTrackedRegion> fails { badk_core.AdkError }
+}
+
+/// Deterministic end-to-end replay harness wiring sampler -> governor -> motion -> privacy ->
+/// detector -> ByteTracker -> rules + watch evaluator -> retention keeper.
+@derive(Eq)
+pub struct StreamReplayResult {
+    pub metrics: StreamMetrics
+    pub incidents: Vec<StreamIncident>
+    pub watch_events: Vec<WatchEvent>
+    pub live_tracks: Vec<u64>
+    pub retained_count: u64
+}
+
+/// Replays `frames` through the full streaming vision pipeline deterministically.
+pub fn stream_replay_pipeline(
+    session_id: view str,
+    sampling: StreamSampling,
+    budget: StreamFrameBudget,
+    motion_threshold: f32,
+    mut privacy: StreamPrivacyRedactor,
+    mut tracker: StreamByteTracker,
+    mut rules: StreamRuleEngine,
+    mut watch: WatchEvaluator,
+    mut keeper: StreamFrameKeeper,
+    move frames: Vec<StreamFrame>,
+) -> StreamReplayResult needs { StreamFrameDetector } fails { badk_core.AdkError } {
+    let sampler = StreamSampler.new(sampling)?
+    let governor = StreamFrameGovernor.new(budget)?
+    let motion = StreamMotionDetector.new(motion_threshold, 0)
+    let metrics = StreamMetrics {
+        received: 0, sampled: 0, thinned: 0, paused: 0,
+        keyframes: 0, observations: 0, incidents: 0, watch_events: 0, kept_frames: 0
+    }
+    let all_watch: Vec<WatchEvent> = []
+    let i: u64 = 0
+    while i < frames.len() {
+        let frame = frames[i].clone()
+        metrics.received += 1
+        if !sampler.admit_ms(frame.meta.pts_ms) {
+            i += 1
+            continue
+        }
+        metrics.sampled += 1
+        let adm = governor.offer(frame.meta.captured_ms)
+        match adm.verdict {
+            .Paused => { metrics.paused += 1; i += 1; continue }
+            .Thinned => { metrics.thinned += 1; i += 1; continue }
+            .Process => ()
+        }
+        let m_res = motion.evaluate(frame.rgba.view_of(), frame.meta.width, frame.meta.height, frame.meta.pts_ms)
+        if m_res.0 { metrics.keyframes += 1 }
+        let raw_dets = StreamFrameDetector.detect_frame(frame)?
+        let redact_boxes: Vec<CloudBox> = []
+        let rd_i: u64 = 0
+        while rd_i < raw_dets.len() {
+            if raw_dets[rd_i].label == "face" {
+                redact_boxes.push(raw_dets[rd_i].bbox)
+            }
+            rd_i += 1
+        }
+        let redacted = privacy.apply(mut frame, redact_boxes.view_of())
+        let tracked = tracker.update(move raw_dets)
+        let live = tracker.live_tracks()
+        metrics.observations += 1
+
+        let incs = rules.observe(frame.meta.index, frame.meta.captured_ms, tracked.view_of())
+        metrics.incidents += incs.len()
+
+        let wref = WatchFrameRef {
+            index: frame.meta.index
+            captured_ms: frame.meta.captured_ms
+            digest: frame.meta.digest.clone()
+            width: frame.meta.width
+            height: frame.meta.height
+            artifact: .None
+        }
+        let obs = WatchTrackedObservation {
+            source_id: frame.meta.source_id.clone()
+            session: session_id.to_owned()
+            frame: wref
+            regions: tracked
+            tracks: live
+        }
+        let wevents = watch.observe(obs)
+        if !wevents.is_empty() || !incs.is_empty() {
+            let _ = keeper.keep(frame.meta, .WakePayload, frame.meta.captured_ms, privacy.name, redacted.len())
+            metrics.kept_frames += 1
+        }
+        let wi: u64 = 0
+        while wi < wevents.len() {
+            all_watch.push(wevents[wi].clone())
+            metrics.watch_events += 1
+            wi += 1
+        }
+        i += 1
+    }
+    StreamReplayResult {
+        metrics
+        incidents: rules.timeline.clone()
+        watch_events: all_watch
+        live_tracks: tracker.live_tracks()
+        retained_count: keeper.len()
+    }
+}

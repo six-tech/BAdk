@@ -1,0 +1,538 @@
+/// Visual analyst engine (`analyst/` parity): fixed & scene-change chunk cutting, offline
+/// deterministic `AnalystWordHashEmbedding` (stop-words + stemmer + FNV-1a + L2), chunk
+/// caption indexing in `badk_rag.InMemoryVectorStore` + `badk_memory.InMemoryMemoryService`
+/// + `badk_memory.GraphMemoryService`, cited Q&A retrieval, cost-per-hour accounting, and
+/// complete source erasure (`caps: []`).
+namespace badk_vision
+
+/// Audit action constants for the visual analyst.
+pub const VISION_ANALYST_INDEXED: str = "vision.analyst.indexed"
+pub const VISION_ANALYST_ASKED: str = "vision.analyst.asked"
+pub const VISION_ANALYST_ERASED: str = "vision.analyst.erased"
+pub const VISION_ANALYST_CHUNK_KIND: str = "videoChunk"
+
+/// Chunking strategy for cutting a frame stream into captioned chunks.
+@derive(Copy, Eq)
+pub enum AnalystChunking {
+    Fixed { window_ms: u64 }
+    SceneChange { threshold: f32, min_ms: u64, max_ms: u64 }
+}
+
+/// Validates chunking parameters.
+pub fn AnalystChunking.validate(me: AnalystChunking) -> () fails { badk_core.AdkError } {
+    match me {
+        .Fixed { window_ms } => {
+            if window_ms == 0 {
+                fail badk_core.AdkError.invalid_input(.Tool, "vision.analyst.zero_window", "fixed window_ms must be >= 1")
+            }
+        }
+        .SceneChange { threshold, min_ms, max_ms } => {
+            let t64 = threshold.to_f64()
+            if !std.f64.is_finite(t64) || t64 < 0.0 || t64 > 1.0 || max_ms == 0 || min_ms > max_ms {
+                fail badk_core.AdkError.invalid_input(.Tool, "vision.analyst.bad_scene_chunking", "invalid scene-change chunking bounds")
+            }
+        }
+    }
+}
+
+/// One closed chunk produced by `AnalystChunkCutter`.
+@derive(Eq)
+pub struct AnalystPendingChunk {
+    pub index: u64
+    pub start_ms: u64
+    pub end_ms: u64
+    pub frame_indices: Vec<u64>
+    pub frame_pts_ms: Vec<u64>
+}
+
+/// Stateful stream chunk cutter supporting fixed windows and 32x18 greyscale MAD scene cuts.
+@derive(Eq)
+pub struct AnalystChunkCutter {
+    pub chunking: AnalystChunking
+    pub step_ms: u64
+    priv next_index: u64
+    priv has_open: bool
+    priv open_start_ms: u64
+    priv open_window: u64
+    priv open_thumb: Vec<f32>
+    priv open_indices: Vec<u64>
+    priv open_pts: Vec<u64>
+}
+
+/// Creates a validated `AnalystChunkCutter`.
+pub fn AnalystChunkCutter.new(chunking: AnalystChunking, step_ms: u64) -> AnalystChunkCutter fails { badk_core.AdkError } {
+    chunking.validate()?
+    AnalystChunkCutter {
+        chunking
+        step_ms
+        next_index: 0
+        has_open: false
+        open_start_ms: 0
+        open_window: 0
+        open_thumb: []
+        open_indices: []
+        open_pts: []
+    }
+}
+
+priv fn cutter_close_open(mut me: AnalystChunkCutter, next_pts: Option<u64>) -> AnalystPendingChunk {
+    let last_pts = if me.open_pts.is_empty() { me.open_start_ms } else { me.open_pts[me.open_pts.len() - 1] }
+    let step = std.num.max(1u64, me.step_ms)
+    let end_ms: u64 = match me.chunking {
+        .Fixed { window_ms } => {
+            let win_end = me.open_start_ms + window_ms
+            let cap1 = match next_pts { .Some(n) => std.num.min(win_end, n), .None => win_end }
+            let cap2 = std.num.min(cap1, last_pts + step)
+            std.num.max(cap2, last_pts + 1)
+        }
+        .SceneChange { .. } => match next_pts {
+            .Some(n) => n
+            .None => last_pts + step
+        }
+    }
+    let idx = me.next_index
+    me.next_index += 1
+    let res = AnalystPendingChunk {
+        index: idx
+        start_ms: me.open_start_ms
+        end_ms
+        frame_indices: me.open_indices.clone()
+        frame_pts_ms: me.open_pts.clone()
+    }
+    me.has_open = false
+    me.open_indices = []
+    me.open_pts = []
+    me.open_thumb = []
+    res
+}
+
+priv fn cutter_open_new(mut me: AnalystChunkCutter, frame_idx: u64, pts_ms: u64, move thumb: Vec<f32>) {
+    match me.chunking {
+        .Fixed { window_ms } => {
+            let w = pts_ms / window_ms
+            me.open_window = w
+            me.open_start_ms = w * window_ms
+        }
+        .SceneChange { .. } => {
+            me.open_window = 0
+            me.open_start_ms = pts_ms
+        }
+    }
+    me.open_thumb = thumb
+    me.open_indices = [frame_idx]
+    me.open_pts = [pts_ms]
+    me.has_open = true
+}
+
+/// Pushes one frame into the cutter; returns `.Some(chunk)` when a chunk closes.
+pub fn AnalystChunkCutter.push(
+    mut me: AnalystChunkCutter,
+    frame_idx: u64,
+    pts_ms: u64,
+    rgba: [u8],
+    width: u32,
+    height: u32,
+) -> Option<AnalystPendingChunk> fails { badk_core.AdkError } {
+    let thumb: Vec<f32> = match me.chunking {
+        .SceneChange { .. } => stream_grey_thumbnail(rgba, width, height)
+        .Fixed { .. } => []
+    }
+    if !me.has_open {
+        cutter_open_new(mut me, frame_idx, pts_ms, move thumb)
+        return .None
+    }
+    let last_pts = me.open_pts[me.open_pts.len() - 1]
+    if pts_ms < last_pts {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.analyst.pts_order", "frames must arrive in non-decreasing PTS order")
+    }
+    let cut = match me.chunking {
+        .Fixed { window_ms } => (pts_ms / window_ms) != me.open_window
+        .SceneChange { threshold, min_ms, max_ms } => {
+            let dur = pts_ms - me.open_start_ms
+            dur >= max_ms || (dur >= min_ms && stream_thumbnail_mad(me.open_thumb.view_of(), thumb.view_of()) > threshold)
+        }
+    }
+    if !cut {
+        me.open_thumb = thumb
+        me.open_indices.push(frame_idx)
+        me.open_pts.push(pts_ms)
+        return .None
+    }
+    let closed = cutter_close_open(mut me, .Some(pts_ms))
+    cutter_open_new(mut me, frame_idx, pts_ms, move thumb)
+    .Some(closed)
+}
+
+/// Closes any remaining open chunk at end-of-stream.
+pub fn AnalystChunkCutter.finish(mut me: AnalystChunkCutter) -> Option<AnalystPendingChunk> {
+    if !me.has_open { return .None }
+    .Some(cutter_close_open(mut me, .None))
+}
+
+// ─── Offline WordHashEmbedding (Stop-words + Stemmer + FNV-1a + L2) ─────────
+
+priv fn analyst_is_stop_word(w: view str) -> bool {
+    w == "a" || w == "about" || w == "an" || w == "and" || w == "any" || w == "are"
+        || w == "as" || w == "at" || w == "be" || w == "been" || w == "by" || w == "can"
+        || w == "do" || w == "does" || w == "did" || w == "during" || w == "for" || w == "from"
+        || w == "has" || w == "have" || w == "here" || w == "in" || w == "into" || w == "is"
+        || w == "it" || w == "its" || w == "of" || w == "on" || w == "one" || w == "or"
+        || w == "over" || w == "part" || w == "seen" || w == "so" || w == "some" || w == "that"
+        || w == "the" || w == "their" || w == "them" || w == "then" || w == "there" || w == "these"
+        || w == "this" || w == "those" || w == "to" || w == "up" || w == "was" || w == "were"
+        || w == "what" || w == "when" || w == "where" || w == "which" || w == "while" || w == "who"
+        || w == "with" || w == "image" || w == "images" || w == "frame" || w == "frames"
+        || w == "video" || w == "scene" || w == "show" || w == "shows" || w == "shown" || w == "visible"
+}
+
+/// Strips plural, `-ing`, `-ed`, `-ies`, `-ied` suffixes matching upstream `analyst/embedding.rs`.
+pub fn analyst_stem_word(word: view str) -> str {
+    let n = word.len()
+    if n > 4 && word.ends_with("ies") {
+        let base = word[0..n - 3]
+        return "${base}y"
+    }
+    if n > 5 && word.ends_with("ing") {
+        return word[0..n - 3]
+    }
+    if n > 4 && word.ends_with("ied") {
+        let base = word[0..n - 3]
+        return "${base}y"
+    }
+    if n > 4 && word.ends_with("ed") {
+        return word[0..n - 2]
+    }
+    if n > 4 && (word.ends_with("ches") || word.ends_with("shes") || word.ends_with("xes")) {
+        return word[0..n - 2]
+    }
+    if n > 3 && word.ends_with("s") && !word.ends_with("ss") {
+        return word[0..n - 1]
+    }
+    word.to_owned()
+}
+
+/// Offline deterministic word-hash text embedder (default 1024 dimensions, min 16).
+@derive(Copy, Eq)
+pub struct AnalystWordHashEmbedding {
+    pub dimensions: u64
+}
+
+/// Constructs an `AnalystWordHashEmbedding` with `dimensions >= 16`.
+pub fn AnalystWordHashEmbedding.new(dimensions: u64) -> AnalystWordHashEmbedding {
+    AnalystWordHashEmbedding { dimensions: std.num.max(16u64, dimensions) }
+}
+
+/// Computes a unit-length FNV-1a hashed bag-of-stems vector for `text`.
+pub fn AnalystWordHashEmbedding.vector(me: AnalystWordHashEmbedding, text: view str) -> Vec<f32> {
+    let vec: Vec<f32> = Vec.with_capacity(me.dimensions)
+    let z: u64 = 0
+    while z < me.dimensions { vec.push(0.0f32); z += 1 }
+
+    // Tokenize on non-ASCII-alphanumeric boundaries.
+    let token = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i <= text.len() {
+        let is_alnum = if i < text.len() {
+            let b = text.byte(i)
+            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        } else {
+            false
+        }
+        if is_alnum {
+            let b = text.byte(i)
+            let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            token.push_byte(lb)
+        } else if !token.is_empty() {
+            let word_opt: Option<str> = try { .Some(token.to_str()?) } catch { std.Malformed { .. } => .None }
+            if word_opt is .Some(word) && !word.is_empty() && !analyst_is_stop_word(word) {
+                let stemmed = analyst_stem_word(word)
+                let h = std.hash.fnv1a(std.bytes.of_str(stemmed).view_of())
+                let bucket = h % me.dimensions
+                vec[bucket] = vec[bucket] + 1.0f32
+            }
+            token.clear()
+        }
+        i += 1
+    }
+    let norm_sq: f64 = 0.0
+    let j: u64 = 0
+    while j < me.dimensions {
+        let v = vec[j].to_f64()
+        norm_sq += v * v
+        j += 1
+    }
+    let norm = std.f64.sqrt(norm_sq)
+    if norm == 0.0 {
+        vec[0] = 1.0f32
+    } else {
+        let k: u64 = 0
+        while k < me.dimensions {
+            vec[k] = (vec[k].to_f64() / norm).to_f32()
+            k += 1
+        }
+    }
+    vec
+}
+
+// ─── Visual Analyst Index & Cited Q&A Engine ─────────────────────────────────
+
+/// One captioned video chunk stored by `AnalystEngine`.
+@derive(Eq)
+pub struct AnalystVideoChunk {
+    pub id: str
+    pub source: str
+    pub index: u64
+    pub start_ms: u64
+    pub end_ms: u64
+    pub caption: str
+    pub labels: Vec<str>
+    pub day: str
+    pub run_id: Option<str>
+}
+
+/// Citation linking an analyst answer to a retrieved video chunk.
+@derive(Eq)
+pub struct AnalystCitation {
+    pub chunk_id: str
+    pub source: str
+    pub start_ms: u64
+    pub end_ms: u64
+    pub caption: str
+    pub score: f32
+}
+
+/// Analyst retrieval answer with ranked citations.
+@derive(Eq)
+pub struct AnalystAnswer {
+    pub text: str
+    pub citations: Vec<AnalystCitation>
+}
+
+/// Summary of indexing a clip, including cost-per-hour calculation.
+@derive(Eq)
+pub struct AnalystIndexedClip {
+    pub source: str
+    pub duration_ms: u64
+    pub chunks_indexed: u64
+    pub frames_captioned: u64
+    pub cost_micro_usd: Option<u64>
+}
+
+/// Computes captioning cost per hour of video in micro-USD.
+pub fn AnalystIndexedClip.cost_per_hour_micro_usd(me: AnalystIndexedClip) -> Option<u64> {
+    if me.duration_ms == 0 { return .None }
+    match me.cost_micro_usd {
+        .Some(c) => .Some(std.f64.round(c.to_f64() * 3600000.0 / me.duration_ms.to_f64()).to_u64())
+        .None => .None
+    }
+}
+
+/// Report returned by `AnalystEngine.erase_source`.
+@derive(Copy, Eq)
+pub struct AnalystEraseReport {
+    pub chunks_deleted: u64
+    pub captions_deleted: u64
+    pub graph_entities_deleted: u64
+}
+
+/// Visual analyst indexing chunks into `badk_rag.InMemoryVectorStore`, `badk_memory.InMemoryMemoryService`,
+/// and `badk_memory.GraphMemoryService`.
+@derive(Eq)
+pub struct AnalystEngine {
+    pub collection: str
+    pub app_name: str
+    pub user_id: str
+    pub embedder: AnalystWordHashEmbedding
+    pub store: badk_rag.InMemoryVectorStore
+    pub memory: badk_memory.InMemoryMemoryService
+    pub graph: badk_memory.GraphMemoryService
+    priv chunks_by_id: Map<str, AnalystVideoChunk>
+}
+
+/// Opens a new `AnalystEngine` collection backed by `badk_rag` and `badk_memory`.
+pub fn AnalystEngine.open(
+    collection: view str,
+    app_name: view str,
+    user_id: view str,
+    dimensions: u64,
+) -> AnalystEngine fails { badk_core.AdkError } {
+    let embedder = AnalystWordHashEmbedding.new(dimensions)
+    let store = badk_rag.InMemoryVectorStore.new()
+    let spec = badk_rag.CollectionSpec.new(embedder.dimensions).with_filterable(["kind", "day", "run"])
+    try {
+        badk_rag.VectorStoreBackend.create_collection(mut store, collection, spec)?
+    } catch {
+        e => fail badk_core.AdkError.new(.Tool, .Internal, "vision.analyst.rag_init", "failed to init analyst RAG collection: ${e}")
+    }
+    AnalystEngine {
+        collection: collection.to_owned()
+        app_name: app_name.to_owned()
+        user_id: user_id.to_owned()
+        embedder
+        store
+        memory: badk_memory.InMemoryMemoryService.new()
+        graph: badk_memory.GraphMemoryService.new()
+        chunks_by_id: Map.new()
+    }
+}
+
+/// Indexes captioned video chunks into vector store, keyword memory, and knowledge graph.
+pub fn AnalystEngine.index_chunks(
+    mut me: AnalystEngine,
+    scope_key: view str,
+    source: view str,
+    duration_ms: u64,
+    frames_captioned: u64,
+    cost_micro_usd: Option<u64>,
+    move chunks: Vec<AnalystVideoChunk>,
+) -> AnalystIndexedClip fails { badk_core.AdkError } {
+    let scope = try {
+        badk_rag.Scope.new(scope_key)?
+    } catch {
+        e => fail badk_core.AdkError.invalid_input(.Tool, "vision.analyst.bad_scope", "bad scope: ${e}")
+    }
+    let rag_chunks: Vec<badk_rag.Chunk> = Vec.with_capacity(chunks.len())
+    let mem_entries: Vec<badk_memory.MemoryEntry> = Vec.with_capacity(chunks.len())
+    let obs_texts: Vec<str> = Vec.with_capacity(chunks.len())
+    let all_labels: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < chunks.len() {
+        let ch = chunks[i].clone()
+        let embed_text = ch.caption.clone()
+        let li: u64 = 0
+        while li < ch.labels.len() {
+            embed_text.push(" ")
+            embed_text.push(ch.labels[li])
+            let _ = all_labels.insert(ch.labels[li].clone())
+            li += 1
+        }
+        let vec = me.embedder.vector(embed_text)
+        let rch = badk_rag.Chunk.new(ch.id, ch.source, ch.caption)
+        rch.metadata.insert("kind", VISION_ANALYST_CHUNK_KIND.clone())
+        rch.metadata.insert("day", ch.day.clone())
+        if ch.run_id is .Some(rid) { rch.metadata.insert("run", rid.clone()) }
+        rch = rch.with_embedding(move vec)
+        rag_chunks.push(rch)
+
+        let mtext = "[${video_format_timestamp(ch.start_ms)}-${video_format_timestamp(ch.end_ms)}] ${ch.caption}"
+        let content = badk_core.Content.with_text(.User, mtext)
+        mem_entries.push(badk_memory.MemoryEntry.new(move content, "analyst").with_id(ch.id))
+        obs_texts.push(mtext)
+        me.chunks_by_id.insert(ch.id.clone(), ch)
+        i += 1
+    }
+    try {
+        badk_rag.VectorStoreBackend.upsert(mut me.store, me.collection, scope, rag_chunks.view_of())?
+    } catch {
+        e => fail badk_core.AdkError.new(.Tool, .Internal, "vision.analyst.rag_upsert", "RAG upsert failed: ${e}")
+    }
+    badk_memory.MemoryService.add_session(mut me.memory, me.app_name, me.user_id, source, move mem_entries)?
+    let entity_inputs: Vec<badk_memory.CreateEntityInput> = [
+        badk_memory.CreateEntityInput {
+            name: source.to_owned()
+            entity_type: "video_clip"
+            observations: obs_texts
+        }
+    ]
+    for lbl in all_labels.items_view() {
+        entity_inputs.push(badk_memory.CreateEntityInput {
+            name: lbl.clone()
+            entity_type: "visual_object"
+            observations: []
+        })
+    }
+    let _ = me.graph.create_entities(me.app_name, me.user_id, move entity_inputs)
+    AnalystIndexedClip {
+        source: source.to_owned()
+        duration_ms
+        chunks_indexed: chunks.len()
+        frames_captioned
+        cost_micro_usd
+    }
+}
+
+/// Retrieves top-K chunks answering `question` (optionally filtered by `day` or `run_id`) with citations.
+pub fn AnalystEngine.ask(
+    me: AnalystEngine,
+    scope_key: view str,
+    question: view str,
+    top_k: u64,
+    day_filter: Option<view str>,
+) -> AnalystAnswer fails { badk_core.AdkError } {
+    let scope = try {
+        badk_rag.Scope.new(scope_key)?
+    } catch {
+        e => fail badk_core.AdkError.invalid_input(.Tool, "vision.analyst.bad_scope", "bad scope: ${e}")
+    }
+    let qvec = me.embedder.vector(question)
+    let vq = badk_rag.VectorQuery.new(move qvec, std.num.max(1u64, top_k))
+    if day_filter is .Some(day) {
+        vq = vq.with_filter(badk_rag.Filter.eq(badk_rag.Field.metadata("day"), day))
+    }
+    let hits = try {
+        badk_rag.VectorStoreBackend.search(me.store, me.collection, scope, vq)?
+    } catch {
+        e => fail badk_core.AdkError.new(.Tool, .Internal, "vision.analyst.rag_search", "RAG search failed: ${e}")
+    }
+    let citations: Vec<AnalystCitation> = Vec.with_capacity(hits.len())
+    let i: u64 = 0
+    while i < hits.len() {
+        let h = hits[i]
+        if me.chunks_by_id.lookup(h.chunk.id.clone()) is .Some(ch) {
+            citations.push(AnalystCitation {
+                chunk_id: ch.id
+                source: ch.source
+                start_ms: ch.start_ms
+                end_ms: ch.end_ms
+                caption: ch.caption
+                score: h.score
+            })
+        }
+        i += 1
+    }
+    let text: str = if citations.is_empty() {
+        "No matching video segments found."
+    } else {
+        let c0 = citations[0]
+        "[${video_format_timestamp(c0.start_ms)}-${video_format_timestamp(c0.end_ms)}] ${c0.caption}"
+    }
+    AnalystAnswer { text, citations }
+}
+
+/// Erases all indexed chunks, captions, and graph entity for `source`.
+pub fn AnalystEngine.erase_source(
+    mut me: AnalystEngine,
+    scope_key: view str,
+    source: view str,
+) -> AnalystEraseReport fails { badk_core.AdkError } {
+    let scope = try {
+        badk_rag.Scope.new(scope_key)?
+    } catch {
+        e => fail badk_core.AdkError.invalid_input(.Tool, "vision.analyst.bad_scope", "bad scope: ${e}")
+    }
+    let del_ids: Vec<str> = []
+    let kept: Map<str, AnalystVideoChunk> = Map.new()
+    me.chunks_by_id.for_each { id, ch =>
+        if ch.source == source {
+            del_ids.push(id.clone())
+        } else {
+            kept.insert(id.clone(), ch.clone())
+        }
+    }
+    me.chunks_by_id = kept
+    let chunks_deleted = del_ids.len()
+    if !del_ids.is_empty() {
+        try {
+            badk_rag.VectorStoreBackend.delete(mut me.store, me.collection, scope, del_ids.view_of())?
+        } catch {
+            e => fail badk_core.AdkError.new(.Tool, .Internal, "vision.analyst.rag_delete", "RAG delete failed: ${e}")
+        }
+    }
+    badk_memory.MemoryService.delete_session(mut me.memory, me.app_name, me.user_id, source)?
+    let _ = me.graph.delete_entities(me.app_name, me.user_id, [source.to_owned()])
+    AnalystEraseReport {
+        chunks_deleted
+        captions_deleted: chunks_deleted
+        graph_entities_deleted: 1
+    }
+}

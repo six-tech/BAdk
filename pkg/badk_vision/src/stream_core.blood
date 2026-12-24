@@ -1,0 +1,912 @@
+/// Streaming vision core: frame metadata, bounded ring buffer with backpressure/drop policies,
+/// presentation-time sampler, motion/keyframe detector, platform capture device parsers
+/// (AVFoundation, V4L2, DirectShow), and `StreamFrameGovernor` 3-step pressure ladder (`caps: []`).
+namespace badk_vision
+
+/// Default minimum billed frames per remote video escalation request.
+pub const STREAM_MIN_ESCALATION_FRAMES: u64 = 50
+/// Default frame-budget quota period (one day in seconds).
+pub const STREAM_DEFAULT_PERIOD_SECS: u64 = 86400
+
+/// Metadata attached to one frame in a vision stream.
+@derive(Eq)
+pub struct StreamFrameMeta {
+    pub source_id: str
+    pub index: u64
+    pub pts_ms: u64
+    pub captured_ms: i64
+    pub width: u32
+    pub height: u32
+    pub digest: str
+}
+
+/// One decoded RGBA8 frame flowing through the stream pipeline.
+@derive(Eq)
+pub struct StreamFrame {
+    pub meta: StreamFrameMeta
+    pub rgba: Vec<u8>
+}
+
+/// Computes a deterministic `"sha256:..."` hex digest for a byte slice.
+pub fn stream_sha256_hex(data: [u8]) -> str {
+    let raw = std.crypto.sha256(data)
+    let hex_chars: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    ]
+    let out = std.bytes.Bytes.with_capacity(71)
+    out.push_str("sha256:")
+    let i: u64 = 0
+    while i < 32 {
+        let b = raw[i]
+        out.push_byte(hex_chars[((b >> 4) & 15).to_u64()])
+        out.push_byte(hex_chars[(b & 15).to_u64()])
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "sha256:" }
+}
+
+/// Backpressure drop policy for a bounded `StreamRingBuffer`.
+@derive(Copy, Eq)
+pub enum StreamDropPolicy {
+    /// Evict oldest queued item so consumers always see freshest frames.
+    DropOldest
+    /// Reject incoming item when full.
+    DropNewest
+    /// Refuse incoming item with `.Full` without mutating existing items.
+    Backpressure
+}
+
+/// Outcome of pushing an item into a `StreamRingBuffer`.
+@derive(Copy, Eq)
+pub enum StreamPushOutcome {
+    Queued
+    DroppedOldest
+    DroppedNewest
+    BackpressureFull
+    Closed
+}
+
+/// Bounded FIFO ring buffer with explicit drop counters and backpressure policies.
+@derive(Eq)
+pub struct StreamRingBuffer<T> {
+    pub capacity: u64
+    pub policy: StreamDropPolicy
+    priv items: Vec<T>
+    pub dropped_oldest: u64
+    pub dropped_newest: u64
+    pub closed: bool
+}
+
+/// Creates a bounded `StreamRingBuffer` with `capacity >= 1`.
+pub fn StreamRingBuffer.new<T>(capacity: u64, policy: StreamDropPolicy) -> StreamRingBuffer<T> {
+    let cap = if capacity == 0 { 1u64 } else { capacity }
+    StreamRingBuffer {
+        capacity: cap
+        policy
+        items: Vec.with_capacity(cap)
+        dropped_oldest: 0
+        dropped_newest: 0
+        closed: false
+    }
+}
+
+/// Current number of buffered items.
+pub fn StreamRingBuffer.len<T>(me: StreamRingBuffer<T>) -> u64 {
+    me.items.len()
+}
+
+/// Returns true if no items are buffered.
+pub fn StreamRingBuffer.is_empty<T>(me: StreamRingBuffer<T>) -> bool {
+    me.items.is_empty()
+}
+
+/// Total items dropped due to backpressure.
+pub fn StreamRingBuffer.total_dropped<T>(me: StreamRingBuffer<T>) -> u64 {
+    me.dropped_oldest + me.dropped_newest
+}
+
+/// Pushes an item according to the configured `StreamDropPolicy`.
+pub fn StreamRingBuffer.push<T>(mut me: StreamRingBuffer<T>, move item: T) -> StreamPushOutcome {
+    if me.closed {
+        return .Closed
+    }
+    if me.items.len() >= me.capacity {
+        match me.policy {
+            .DropOldest => {
+                let _ = try { let _ = me.items.remove(0)?; true } catch { NotFound => false }
+                me.items.push(move item)
+                me.dropped_oldest += 1
+                return .DroppedOldest
+            }
+            .DropNewest => {
+                me.dropped_newest += 1
+                return .DroppedNewest
+            }
+            .Backpressure => {
+                return .BackpressureFull
+            }
+        }
+    }
+    me.items.push(move item)
+    .Queued
+}
+
+/// Pops the oldest queued item, or `.None` if empty.
+pub fn StreamRingBuffer.pop<T>(mut me: StreamRingBuffer<T>) -> Option<T> {
+    if me.items.is_empty() {
+        return .None
+    }
+    try { .Some(me.items.remove(0)?) } catch { NotFound => .None }
+}
+
+/// Drops all currently buffered items (e.g., camera off / flush).
+pub fn StreamRingBuffer.clear<T>(mut me: StreamRingBuffer<T>) {
+    me.items.clear()
+}
+
+/// Marks the ring buffer closed to further pushes.
+pub fn StreamRingBuffer.close<T>(mut me: StreamRingBuffer<T>) {
+    me.closed = true
+}
+
+/// Frame sampling rate and optional downscale ceiling.
+@derive(Copy, Eq)
+pub struct StreamSampling {
+    pub fps: f32
+    pub max_long_edge: Option<u32>
+}
+
+/// Presentation-time grid sampler with 1/8-interval jitter slack, stall re-anchoring,
+/// and backwards-PTS grid reset.
+@derive(Copy, Eq)
+pub struct StreamSampler {
+    pub interval_us: u64
+    pub slack_us: u64
+    pub max_long_edge: Option<u32>
+    pub next_due_us: Option<u64>
+    pub last_us: Option<u64>
+}
+
+/// Constructs and validates a `StreamSampler`.
+pub fn StreamSampler.new(sampling: StreamSampling) -> StreamSampler fails { badk_core.AdkError } {
+    let fps64 = sampling.fps.to_f64()
+    if !std.f64.is_finite(fps64) || fps64 <= 0.0 {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.stream.bad_fps", "sampling fps must be finite positive")
+    }
+    if sampling.max_long_edge == .Some(0u32) {
+        fail badk_core.AdkError.invalid_input(.Tool, "vision.stream.bad_edge", "max_long_edge must be >= 1")
+    }
+    let interval_us = std.f64.round(1000000.0 / fps64).to_u64()
+    let safe_iv = if interval_us == 0 { 1u64 } else { interval_us }
+    StreamSampler {
+        interval_us: safe_iv
+        slack_us: safe_iv / 8
+        max_long_edge: sampling.max_long_edge
+        next_due_us: .None
+        last_us: .None
+    }
+}
+
+/// Returns `true` if a frame presented at `pts_us` microseconds should be kept.
+pub fn StreamSampler.admit_us(mut me: StreamSampler, pts_us: u64) -> bool {
+    let backwards = match me.last_us {
+        .Some(last) => pts_us < last
+        .None => false
+    }
+    let keep = match me.next_due_us {
+        .None => true
+        .Some(due) => if backwards { true } else { pts_us + me.slack_us >= due }
+    }
+    if keep {
+        let base = if backwards {
+            pts_us
+        } else {
+            me.next_due_us ?? pts_us
+        }
+        let next_a = base + me.interval_us
+        let next_b = pts_us + me.interval_us
+        me.next_due_us = .Some(std.num.max(next_a, next_b))
+        me.last_us = .Some(pts_us)
+    }
+    keep
+}
+
+/// Convenience wrapper accepting presentation time in milliseconds.
+pub fn StreamSampler.admit_ms(mut me: StreamSampler, pts_ms: u64) -> bool {
+    me.admit_us(pts_ms * 1000)
+}
+
+/// Computes the aspect-preserving downscaled `(width, height)` within `max_long_edge`.
+pub fn StreamSampler.fitted_size(me: StreamSampler, width: u32, height: u32) -> (u32, u32) {
+    let .Some(max_e) = me.max_long_edge else { return (width, height) }
+    let long = if width > height { width } else { height }
+    if long <= max_e || long == 0 {
+        return (width, height)
+    }
+    let scale = max_e.to_f64() / long.to_f64()
+    let nw = std.num.clamp(std.f64.round(width.to_f64() * scale).to_u32(), 1u32, max_e)
+    let nh = std.num.clamp(std.f64.round(height.to_f64() * scale).to_u32(), 1u32, max_e)
+    (nw, nh)
+}
+
+/// Computes a 32x18 greyscale `[0.0, 1.0]` thumbnail from an RGBA8 frame for fast motion/scene diffing.
+pub fn stream_grey_thumbnail(rgba: [u8], width: u32, height: u32) -> Vec<f32> {
+    let tw: u32 = 32
+    let th: u32 = 18
+    let total = (tw * th).to_u64()
+    let sums: Vec<f64> = Vec.with_capacity(total)
+    let counts: Vec<u32> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total {
+        sums.push(0.0)
+        counts.push(0)
+        i += 1
+    }
+    if width == 0 || height == 0 || rgba.len < width.to_u64() * height.to_u64() * 4 {
+        let zeros: Vec<f32> = Vec.with_capacity(total)
+        let z: u64 = 0
+        while z < total { zeros.push(0.0f32); z += 1 }
+        return zeros
+    }
+    let sx = std.num.max(1u32, width / (tw * 8))
+    let sy = std.num.max(1u32, height / (th * 8))
+    let y: u32 = 0
+    while y < height {
+        let x: u32 = 0
+        while x < width {
+            let pidx = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
+            let r = rgba[pidx].to_f64()
+            let g = rgba[pidx + 1].to_f64()
+            let b = rgba[pidx + 2].to_f64()
+            let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+            let cx = std.num.min(tw - 1, (x.to_u64() * tw.to_u64() / width.to_u64()).to_u32())
+            let cy = std.num.min(th - 1, (y.to_u64() * th.to_u64() / height.to_u64()).to_u32())
+            let cell = (cy * tw + cx).to_u64()
+            sums[cell] = sums[cell] + luma
+            counts[cell] = counts[cell] + 1
+            x += sx
+        }
+        y += sy
+    }
+    let out: Vec<f32> = Vec.with_capacity(total)
+    let k: u64 = 0
+    while k < total {
+        let v: f32 = if counts[k] == 0 { 0.0f32 } else { (sums[k] / counts[k].to_f64()).to_f32() }
+        out.push(v)
+        k += 1
+    }
+    out
+}
+
+/// Computes mean absolute difference (`0.0..=1.0`) between two equal-length greyscale thumbnails.
+pub fn stream_thumbnail_mad(a: [f32], b: [f32]) -> f32 {
+    if a.len != b.len || a.len == 0 { return 1.0f32 }
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < a.len {
+        let d = a[i].to_f64() - b[i].to_f64()
+        sum += if d < 0.0 { -d } else { d }
+        i += 1
+    }
+    (sum / a.len.to_f64()).to_f32()
+}
+
+/// Motion / change detector and periodic keyframe selector.
+@derive(Eq)
+pub struct StreamMotionDetector {
+    pub mad_threshold: f32
+    pub max_keyframe_interval_ms: u64
+    priv last_thumb: Vec<f32>
+    priv last_keyframe_ms: Option<u64>
+}
+
+/// Creates a `StreamMotionDetector` triggering on `mad_threshold` or after `max_keyframe_interval_ms`.
+pub fn StreamMotionDetector.new(mad_threshold: f32, max_keyframe_interval_ms: u64) -> StreamMotionDetector {
+    StreamMotionDetector {
+        mad_threshold
+        max_keyframe_interval_ms
+        last_thumb: []
+        last_keyframe_ms: .None
+    }
+}
+
+/// Evaluates whether a frame exhibits motion or is due as a periodic keyframe, returning `(is_keyframe, mad_score)`.
+pub fn StreamMotionDetector.evaluate(
+    mut me: StreamMotionDetector,
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    pts_ms: u64,
+) -> (bool, f32) {
+    let thumb = stream_grey_thumbnail(rgba, width, height)
+    if me.last_thumb.is_empty() {
+        me.last_thumb = thumb
+        me.last_keyframe_ms = .Some(pts_ms)
+        return (true, 1.0f32)
+    }
+    let mad = stream_thumbnail_mad(me.last_thumb.view_of(), thumb.view_of())
+    let due_periodic = match me.last_keyframe_ms {
+        .Some(last_ms) => me.max_keyframe_interval_ms > 0 && pts_ms >= last_ms && (pts_ms - last_ms) >= me.max_keyframe_interval_ms
+        .None => true
+    }
+    if mad >= me.mad_threshold || due_periodic {
+        me.last_thumb = thumb
+        me.last_keyframe_ms = .Some(pts_ms)
+        return (true, mad)
+    }
+    (false, mad)
+}
+
+// ─── Platform capture device listing parsers (ffmpeg-devices fixtures) ──────
+
+/// Platform capture API.
+@derive(Copy, Eq)
+pub enum StreamDeviceApi {
+    AvFoundation
+    V4l2
+    DirectShow
+}
+
+/// Kind of listed capture device.
+@derive(Copy, Eq)
+pub enum StreamDeviceKind {
+    Camera
+    Screen
+}
+
+/// Device selector parsed from user input or ffmpeg output.
+@derive(Eq)
+pub enum StreamDeviceSelector {
+    Index { index: u32 }
+    Name { name: str }
+    Path { path: str }
+}
+
+/// Parses a device selector string (`"0"` -> Index, `"/dev/..."` -> Path, else Name).
+pub fn StreamDeviceSelector.parse(text: view str) -> StreamDeviceSelector {
+    let t = text.trim()
+    if !t.is_empty() {
+        let all_digits = true
+        let i: u64 = 0
+        while i < t.len() {
+            let b = t.byte(i)
+            if b < '0' || b > '9' { all_digits = false; break }
+            i += 1
+        }
+        if all_digits {
+            let parsed_u: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            if parsed_u is .Some(n) {
+                return .Index { index: n.to_u32() }
+            }
+        }
+    }
+    if t.starts_with("/dev/") {
+        return .Path { path: t }
+    }
+    .Name { name: t }
+}
+
+/// One video capture device discovered from ffmpeg output.
+@derive(Eq)
+pub struct StreamCaptureDevice {
+    pub index: u32
+    pub name: str
+    pub kind: StreamDeviceKind
+    pub selector: StreamDeviceSelector
+}
+
+priv fn stream_strip_ffmpeg_log_prefix(line: view str) -> str {
+    let raw = line.trim()
+    let start: u64 = 0
+    if raw.starts_with("[") {
+        let end_opt: Option<u64> = try { .Some(raw.find("] ")?) } catch { NotFound => .None }
+        if end_opt is .Some(end_i) {
+            let header = raw[0..end_i]
+            if header.contains(" @ ") {
+                start = end_i + 2
+            }
+        }
+    }
+    let text = raw[start..raw.len()]
+    if text.starts_with("[info] ") { return text[7..text.len()].clone() }
+    if text.starts_with("[warning] ") { return text[10..text.len()].clone() }
+    if text.starts_with("[error] ") { return text[8..text.len()].clone() }
+    if text.starts_with("[fatal] ") { return text[8..text.len()].clone() }
+    text.clone()
+}
+
+priv fn stream_is_all_digits(s: view str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn stream_parse_avfoundation(output: view str) -> Vec<StreamCaptureDevice> {
+    let video = false
+    let devices: Vec<StreamCaptureDevice> = []
+    for line in output.lines() {
+        let text = stream_strip_ffmpeg_log_prefix(line).trim()
+        if text.starts_with("AVFoundation video devices") {
+            video = true
+            continue
+        }
+        if text.starts_with("AVFoundation audio devices") {
+            video = false
+            continue
+        }
+        if !video || !text.starts_with("[") {
+            continue
+        }
+        let close_opt: Option<u64> = try { .Some(text.find("] ")?) } catch { NotFound => .None }
+        if close_opt is .Some(ci) {
+            let idx_str = text[1..ci]
+            let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(idx_str)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            if idx_opt is .Some(idx_u64) {
+                let raw_name = text[ci + 2..text.len()]
+                let uid_pos: Option<u64> = try { .Some(raw_name.find("  [uid:")?) } catch { NotFound => .None }
+                let name_cut = match uid_pos {
+                    .Some(u_pos) => raw_name[0..u_pos].trim()
+                    .None => raw_name.trim()
+                }
+                if !name_cut.is_empty() {
+                    let kind: StreamDeviceKind = if name_cut.starts_with("Capture screen ")
+                        && stream_is_all_digits(name_cut[15..name_cut.len()])
+                    {
+                        .Screen
+                    } else {
+                        .Camera
+                    }
+                    let idx32 = idx_u64.to_u32()
+                    devices.push(StreamCaptureDevice {
+                        index: idx32
+                        name: name_cut
+                        kind
+                        selector: .Index { index: idx32 }
+                    })
+                }
+            }
+        }
+    }
+    devices
+}
+
+priv fn stream_parse_v4l2(output: view str) -> Vec<StreamCaptureDevice> {
+    let devices: Vec<StreamCaptureDevice> = []
+    for line in output.lines() {
+        let raw_line = line.trim()
+        let lead: u64 = 0
+        while lead < raw_line.len() && (raw_line.byte(lead) == '*' || raw_line.byte(lead) == ' ') {
+            lead += 1
+        }
+        let body = raw_line[lead..raw_line.len()]
+        let split_opt: Option<u64> = try { .Some(body.find(" [")?) } catch { NotFound => .None }
+        if split_opt is .Some(sp) {
+            let node = body[0..sp]
+            let rest = body[sp + 2..body.len()]
+            if node.starts_with("/dev/video") {
+                let num_str = node[10..node.len()]
+                let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(num_str)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                if idx_opt is .Some(idx_u64) {
+                    let close_paren_opt: Option<u64> = try { .Some(rest.find("] (")?) } catch { NotFound => .None }
+                    let card_opt: Option<str> = match close_paren_opt {
+                        .Some(end_i) if rest.ends_with(")") => .Some(rest[0..end_i].trim())
+                        _ => if rest.ends_with("]") { .Some(rest[0..rest.len() - 1].trim()) } else { .None }
+                    }
+                    if card_opt is .Some(card) {
+                        devices.push(StreamCaptureDevice {
+                            index: idx_u64.to_u32()
+                            name: card
+                            kind: .Camera
+                            selector: .Path { path: node.clone() }
+                        })
+                    }
+                }
+            }
+        }
+    }
+    devices.sort_by { a, b =>
+        if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+    }
+    devices
+}
+
+priv fn stream_parse_dshow(output: view str) -> Vec<StreamCaptureDevice> {
+    let video_section: Option<bool> = .None
+    let devices: Vec<StreamCaptureDevice> = []
+    for line in output.lines() {
+        let text = stream_strip_ffmpeg_log_prefix(line).trim()
+        if text.starts_with("DirectShow video devices") {
+            video_section = .Some(true)
+            continue
+        }
+        if text.starts_with("DirectShow audio devices") {
+            video_section = .Some(false)
+            continue
+        }
+        if !text.starts_with("\"") {
+            continue
+        }
+        let rest = text[1..text.len()]
+        // Find last double quote on the line.
+        let close_opt: Option<u64> = .None
+        let qi: u64 = 0
+        while qi < rest.len() {
+            if rest.byte(qi) == '"' { close_opt = .Some(qi) }
+            qi += 1
+        }
+        if close_opt is .Some(close_i) {
+            let name = rest[0..close_i]
+            let types = rest[close_i + 1..rest.len()].trim()
+            let is_video = if types.starts_with("(") && types.ends_with(")") {
+                let inner = types[1..types.len() - 1].clone()
+                let found = false
+                for tok in inner.split(",") {
+                    if tok.trim() == "video" { found = true }
+                }
+                found
+            } else {
+                video_section == .Some(true)
+            }
+            if is_video && !name.is_empty() {
+                let idx = devices.len().to_u32()
+                devices.push(StreamCaptureDevice {
+                    index: idx
+                    name: name.clone()
+                    kind: .Camera
+                    selector: .Name { name: name.clone() }
+                })
+            }
+        }
+    }
+    devices
+}
+
+/// Parses ffmpeg device-list text for AVFoundation, V4L2, or DirectShow (video devices only).
+pub fn stream_parse_device_list(api: StreamDeviceApi, output: view str) -> Vec<StreamCaptureDevice> {
+    match api {
+        .AvFoundation => stream_parse_avfoundation(output)
+        .V4l2 => stream_parse_v4l2(output)
+        .DirectShow => stream_parse_dshow(output)
+    }
+}
+
+// ─── Frame Governor (3-step pressure ladder, S11 parity) ────────────────────
+
+/// Quotas and local sampling floor governing a vision stream.
+@derive(Copy, Eq)
+pub struct StreamFrameBudget {
+    pub local_fps: f32
+    pub min_local_fps: f32
+    pub local_frames_per_period: Option<u64>
+    pub escalations_per_minute: Option<u32>
+    pub escalated_frames_per_period: Option<u64>
+    pub min_frames_per_escalation: u64
+    pub period_secs: u64
+}
+
+/// Constructs a `StreamFrameBudget` at `local_fps` with defaults matching upstream.
+pub fn StreamFrameBudget.new(local_fps: f32) -> StreamFrameBudget {
+    StreamFrameBudget {
+        local_fps
+        min_local_fps: local_fps / 10.0f32
+        local_frames_per_period: .None
+        escalations_per_minute: .None
+        escalated_frames_per_period: .None
+        min_frames_per_escalation: STREAM_MIN_ESCALATION_FRAMES
+        period_secs: STREAM_DEFAULT_PERIOD_SECS
+    }
+}
+
+/// Validates a `StreamFrameBudget`.
+pub fn StreamFrameBudget.validate(me: StreamFrameBudget) -> () fails { badk_core.AdkError } {
+    let lf = me.local_fps.to_f64()
+    let mf = me.min_local_fps.to_f64()
+    if !std.f64.is_finite(lf) || lf <= 0.0 || !std.f64.is_finite(mf) || mf <= 0.0 {
+        fail badk_core.AdkError.invalid_input(.Guardrail, "vision.governor.bad_fps", "governor fps must be finite positive")
+    }
+    if mf > lf {
+        fail badk_core.AdkError.invalid_input(.Guardrail, "vision.governor.floor_above_fps", "min_local_fps exceeds local_fps")
+    }
+    if me.period_secs == 0 {
+        fail badk_core.AdkError.invalid_input(.Guardrail, "vision.governor.zero_period", "period_secs must be >= 1")
+    }
+    if me.min_frames_per_escalation == 0 {
+        fail badk_core.AdkError.invalid_input(.Guardrail, "vision.governor.zero_min_esc", "min_frames_per_escalation must be >= 1")
+    }
+}
+
+/// Why the governor stopped escalation or paused the source.
+@derive(Copy, Eq)
+pub enum StreamStopReason {
+    LocalQuotaPressure
+    LocalQuotaReached
+    EscalationQuotaReached
+}
+
+/// One state transition emitted by `StreamFrameGovernor`.
+@derive(Copy, Eq)
+pub enum StreamGovernorChange {
+    RateLowered { from_fps: f32, to_fps: f32 }
+    EscalationStopped { reason: StreamStopReason }
+    Paused { reason: StreamStopReason }
+    Resumed
+    RateRestored { from_fps: f32, to_fps: f32 }
+    EscalationResumed
+}
+
+/// Snapshot of the governor's counters at one timestamp.
+@derive(Copy, Eq)
+pub struct StreamGovernorState {
+    pub period: u64
+    pub period_ends_ms: i64
+    pub local_frames: u64
+    pub escalated_frames: u64
+    pub fps: f32
+    pub escalation_stopped: Option<StreamStopReason>
+    pub paused: Option<StreamStopReason>
+}
+
+/// Recorded governor transition step.
+@derive(Copy, Eq)
+pub struct StreamGovernorStep {
+    pub at_ms: i64
+    pub change: StreamGovernorChange
+    pub state: StreamGovernorState
+}
+
+/// Frame admission verdict.
+@derive(Copy, Eq)
+pub enum StreamFrameVerdict {
+    Process
+    Thinned
+    Paused
+}
+
+/// Result of offering one frame timestamp to `StreamFrameGovernor`.
+@derive(Eq)
+pub struct StreamAdmission {
+    pub verdict: StreamFrameVerdict
+    pub steps: Vec<StreamGovernorStep>
+}
+
+/// Why an escalation request was refused.
+@derive(Copy, Eq)
+pub enum StreamEscalationRefusal {
+    SourcePaused
+    Stopped { reason: StreamStopReason }
+    PerMinute { limit: u32 }
+    OverRemaining { remaining: u64 }
+}
+
+/// Escalation decision verdict.
+@derive(Copy, Eq)
+pub enum StreamEscalationVerdict {
+    Granted { billed_frames: u64 }
+    Refused { refusal: StreamEscalationRefusal }
+}
+
+/// Escalation decision plus any governor steps emitted.
+@derive(Eq)
+pub struct StreamEscalationDecision {
+    pub verdict: StreamEscalationVerdict
+    pub steps: Vec<StreamGovernorStep>
+}
+
+/// Pure deterministic frame governor enforcing local FPS step-down, escalation caps, and pause/resume.
+@derive(Eq)
+pub struct StreamFrameGovernor {
+    pub budget: StreamFrameBudget
+    priv period: Option<u64>
+    priv local_frames: u64
+    priv escalated_frames: u64
+    priv fps: f32
+    priv escalation_stopped: Option<StreamStopReason>
+    priv paused: Option<StreamStopReason>
+    priv last_admitted_ms: Option<i64>
+    priv grant_times_ms: Vec<i64>
+}
+
+/// Constructs a validated `StreamFrameGovernor`.
+pub fn StreamFrameGovernor.new(budget: StreamFrameBudget) -> StreamFrameGovernor fails { badk_core.AdkError } {
+    budget.validate()?
+    StreamFrameGovernor {
+        budget
+        period: .None
+        local_frames: 0
+        escalated_frames: 0
+        fps: budget.local_fps
+        escalation_stopped: .None
+        paused: .None
+        last_admitted_ms: .None
+        grant_times_ms: []
+    }
+}
+
+priv fn gov_period_ms(b: StreamFrameBudget) -> i64 {
+    (b.period_secs * 1000).to_i64()
+}
+
+priv fn gov_period_of(b: StreamFrameBudget, at_ms: i64) -> u64 {
+    let pms = gov_period_ms(b)
+    if at_ms <= 0 || pms <= 0 { 0u64 } else { (at_ms / pms).to_u64() }
+}
+
+priv fn gov_period_end(b: StreamFrameBudget, period: u64) -> i64 {
+    ((period + 1) * b.period_secs * 1000).to_i64()
+}
+
+/// Returns current governor snapshot.
+pub fn StreamFrameGovernor.state(me: StreamFrameGovernor) -> StreamGovernorState {
+    let p = me.period ?? 0u64
+    StreamGovernorState {
+        period: p
+        period_ends_ms: gov_period_end(me.budget, p)
+        local_frames: me.local_frames
+        escalated_frames: me.escalated_frames
+        fps: me.fps
+        escalation_stopped: me.escalation_stopped
+        paused: me.paused
+    }
+}
+
+priv fn gov_push_step(me: StreamFrameGovernor, at_ms: i64, change: StreamGovernorChange, mut steps: Vec<StreamGovernorStep>) {
+    steps.push(StreamGovernorStep { at_ms, change, state: me.state() })
+}
+
+priv fn gov_lower_rate(mut me: StreamFrameGovernor, at_ms: i64, to_fps: f32, mut steps: Vec<StreamGovernorStep>) {
+    if to_fps < me.fps {
+        let from_fps = me.fps
+        me.fps = to_fps
+        gov_push_step(me, at_ms, .RateLowered { from_fps, to_fps }, mut steps)
+    }
+}
+
+priv fn gov_stop_escalation(mut me: StreamFrameGovernor, at_ms: i64, reason: StreamStopReason, mut steps: Vec<StreamGovernorStep>) {
+    if me.escalation_stopped.is_none() {
+        me.escalation_stopped = .Some(reason)
+        gov_push_step(me, at_ms, .EscalationStopped { reason }, mut steps)
+    }
+}
+
+priv fn gov_pressure(mut me: StreamFrameGovernor, at_ms: i64, mut steps: Vec<StreamGovernorStep>) {
+    if me.paused.is_some() { return }
+    let floor = me.budget.min_local_fps
+    if me.budget.local_frames_per_period is .Some(quota) {
+        if me.local_frames >= quota {
+            gov_lower_rate(mut me, at_ms, floor, mut steps)
+            gov_stop_escalation(mut me, at_ms, .LocalQuotaReached, mut steps)
+            me.paused = .Some(.LocalQuotaReached)
+            gov_push_step(me, at_ms, .Paused { reason: .LocalQuotaReached }, mut steps)
+            return
+        }
+        let p = me.period ?? gov_period_of(me.budget, at_ms)
+        let rem_ms = gov_period_end(me.budget, p) - at_ms
+        let remaining_s = if rem_ms > 0 { rem_ms.to_f64() / 1000.0 } else { 0.0 }
+        let taken: f64 = if me.last_admitted_ms == .Some(at_ms) { 1.0 } else { 0.0 }
+        let used = me.local_frames.to_f64()
+        let target = me.fps
+        loop {
+            let proj = used + std.f64.max(target.to_f64() * remaining_s - taken, 0.0)
+            if proj > quota.to_f64() && target > floor {
+                let half = target / 2.0f32
+                target = if half < floor { floor } else { half }
+            } else {
+                break
+            }
+        }
+        gov_lower_rate(mut me, at_ms, target, mut steps)
+        let final_proj = used + std.f64.max(me.fps.to_f64() * remaining_s - taken, 0.0)
+        if final_proj > quota.to_f64() {
+            gov_stop_escalation(mut me, at_ms, .LocalQuotaPressure, mut steps)
+        }
+    }
+    if me.budget.escalated_frames_per_period is .Some(eq) {
+        if me.escalated_frames + me.budget.min_frames_per_escalation > eq {
+            gov_stop_escalation(mut me, at_ms, .EscalationQuotaReached, mut steps)
+        }
+    }
+}
+
+priv fn gov_evaluate(mut me: StreamFrameGovernor, at_ms: i64, mut steps: Vec<StreamGovernorStep>) {
+    let p = gov_period_of(me.budget, at_ms)
+    match me.period {
+        .None => me.period = .Some(p)
+        .Some(cur) if p > cur => {
+            me.period = .Some(p)
+            me.local_frames = 0
+            me.escalated_frames = 0
+            if me.paused.is_some() {
+                me.paused = .None
+                gov_push_step(me, at_ms, .Resumed, mut steps)
+            }
+            if me.fps < me.budget.local_fps {
+                let from_fps = me.fps
+                me.fps = me.budget.local_fps
+                gov_push_step(me, at_ms, .RateRestored { from_fps, to_fps: me.fps }, mut steps)
+            }
+            if me.escalation_stopped.is_some() {
+                me.escalation_stopped = .None
+                gov_push_step(me, at_ms, .EscalationResumed, mut steps)
+            }
+        }
+        _ => ()
+    }
+    gov_pressure(mut me, at_ms, mut steps)
+}
+
+/// Evaluates whether a frame captured at `at_ms` should be processed, thinned, or paused.
+pub fn StreamFrameGovernor.offer(mut me: StreamFrameGovernor, at_ms: i64) -> StreamAdmission {
+    let steps: Vec<StreamGovernorStep> = []
+    gov_evaluate(mut me, at_ms, mut steps)
+    if me.paused.is_some() {
+        return StreamAdmission { verdict: .Paused, steps }
+    }
+    if me.last_admitted_ms is .Some(last) && at_ms >= last {
+        let interval_s = 1.0 / me.fps.to_f64()
+        let since_s = (at_ms - last).to_f64() / 1000.0
+        if since_s + interval_s / 8.0 < interval_s {
+            return StreamAdmission { verdict: .Thinned, steps }
+        }
+    }
+    me.local_frames += 1
+    me.last_admitted_ms = .Some(at_ms)
+    gov_pressure(mut me, at_ms, mut steps)
+    StreamAdmission { verdict: .Process, steps }
+}
+
+/// Evaluates an escalation request for `frames` at `at_ms` and bills quota when granted.
+pub fn StreamFrameGovernor.request_escalation(
+    mut me: StreamFrameGovernor,
+    at_ms: i64,
+    frames: u64,
+) -> StreamEscalationDecision {
+    let steps: Vec<StreamGovernorStep> = []
+    gov_evaluate(mut me, at_ms, mut steps)
+    if me.paused.is_some() {
+        return StreamEscalationDecision { verdict: .Refused { refusal: .SourcePaused }, steps }
+    }
+    if me.escalation_stopped is .Some(reason) {
+        return StreamEscalationDecision { verdict: .Refused { refusal: .Stopped { reason } }, steps }
+    }
+    if me.budget.escalations_per_minute is .Some(limit) {
+        let cutoff = at_ms - 60000
+        let kept: Vec<i64> = []
+        let i: u64 = 0
+        while i < me.grant_times_ms.len() {
+            if me.grant_times_ms[i] > cutoff {
+                kept.push(me.grant_times_ms[i])
+            }
+            i += 1
+        }
+        me.grant_times_ms = kept
+        if me.grant_times_ms.len() >= limit.to_u64() {
+            return StreamEscalationDecision { verdict: .Refused { refusal: .PerMinute { limit } }, steps }
+        }
+    }
+    let billed = std.num.max(frames, me.budget.min_frames_per_escalation)
+    if me.budget.escalated_frames_per_period is .Some(quota) {
+        let remaining = if quota > me.escalated_frames { quota - me.escalated_frames } else { 0u64 }
+        if billed > remaining {
+            if me.budget.min_frames_per_escalation > remaining {
+                gov_stop_escalation(mut me, at_ms, .EscalationQuotaReached, mut steps)
+                return StreamEscalationDecision {
+                    verdict: .Refused { refusal: .Stopped { reason: .EscalationQuotaReached } }
+                    steps
+                }
+            }
+            return StreamEscalationDecision {
+                verdict: .Refused { refusal: .OverRemaining { remaining } }
+                steps
+            }
+        }
+    }
+    me.escalated_frames += billed
+    me.grant_times_ms.push(at_ms)
+    gov_pressure(mut me, at_ms, mut steps)
+    StreamEscalationDecision { verdict: .Granted { billed_frames: billed }, steps }
+}
