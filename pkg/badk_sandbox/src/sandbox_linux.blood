@@ -1,0 +1,420 @@
+/// Linux bubblewrap (`bwrap`) sandbox enforcer.
+///
+/// Pure Blood port of upstream `adk-sandbox/src/sandbox/linux.rs` with `caps: []` and
+/// `LinuxProbeService` / `LinuxEnforcerLayer` DI seams.
+namespace badk_sandbox
+
+/// File descriptor bubblewrap reads the process-creation seccomp program from.
+pub const SECCOMP_FD: i32 = 64
+
+/// File descriptor bubblewrap writes its JSON info (including `child-pid`) to under `Proxied`.
+pub const INFO_FD: i32 = 65
+
+/// File descriptor bubblewrap waits on before executing the program under `Proxied`.
+pub const BLOCK_FD: i32 = 66
+
+/// Shared host directories where daemons and sessions keep Unix-domain sockets.
+pub const SOCKET_DIRECTORIES: [str; 4] = ["/run", "/tmp", "/var/tmp", "/dev/shm"]
+
+priv const LINUX_ENFORCER_NAME: str = "bubblewrap"
+
+/// Linux bubblewrap sandbox enforcer.
+@derive(Copy, Eq)
+pub struct LinuxEnforcer {
+    /// Whether `NetworkAccess.Proxied` egress-proxy namespace wiring is enabled.
+    pub egress_proxy_enabled: bool
+}
+
+/// Creates a new Linux bubblewrap enforcer (egress-proxy disabled by default, matching upstream
+/// default features).
+pub fn LinuxEnforcer.new() -> LinuxEnforcer {
+    LinuxEnforcer { egress_proxy_enabled: false }
+}
+
+/// Enables or disables `Proxied` egress-proxy support on this enforcer.
+pub fn LinuxEnforcer.with_egress_proxy(move me: LinuxEnforcer, enabled: bool) -> LinuxEnforcer {
+    LinuxEnforcer { egress_proxy_enabled: enabled }
+}
+
+/// Generates bubblewrap arguments from `policy` (without `-- <program> <args...>`).
+pub fn LinuxEnforcer.generate_args(policy: EnforcerPolicy) -> Vec<str> {
+    LinuxEnforcer.generate_args_from_paths(
+        policy.allowed_paths.view_of(),
+        policy.network,
+        policy.allow_process_spawn,
+    )
+}
+
+/// Generates bubblewrap arguments from pre-canonicalized paths.
+///
+/// Always starts with `--die-with-parent`, `--unshare-pid`, optional `--unshare-net` /
+/// `--info-fd` / `--block-fd`, always `--new-session`, optional `--seccomp <SECCOMP_FD>`,
+/// then bind mounts ordered by `Layering.mounts()` with `--tmpfs` / `--remount-ro` covers for
+/// `SOCKET_DIRECTORIES` strictly below any mount under a restrictive network.
+pub fn LinuxEnforcer.generate_args_from_paths(
+    paths: [AllowedPath],
+    network: NetworkAccess,
+    allow_process_spawn: bool,
+) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(16)
+
+    args.push("--die-with-parent")
+    args.push("--unshare-pid")
+
+    if network.restricts() {
+        args.push("--unshare-net")
+    }
+    if network is .Proxied { .. } {
+        args.push("--info-fd")
+        args.push("${INFO_FD}")
+        args.push("--block-fd")
+        args.push("${BLOCK_FD}")
+    }
+
+    // Always a new session with no controlling terminal (TIOCSTI protection).
+    args.push("--new-session")
+
+    if !allow_process_spawn {
+        args.push("--seccomp")
+        args.push("${SECCOMP_FD}")
+    }
+
+    let covered: Vec<str> = []
+    let mounts = Layering.new(paths).mounts()
+    let mi: u64 = 0
+    while mi < mounts.len() {
+        let entry = mounts[mi]
+        match entry.mode {
+            .ReadOnly => {
+                args.push("--ro-bind")
+                args.push(entry.path.clone())
+                args.push(entry.path.clone())
+            }
+            .ReadWrite => {
+                args.push("--bind")
+                args.push(entry.path.clone())
+                args.push(entry.path.clone())
+            }
+        }
+        if network.restricts() {
+            let si: u64 = 0
+            while si < 4 {
+                let dir = SOCKET_DIRECTORIES[si]
+                let below = dir != entry.path && posix_starts_with(dir, entry.path)
+                if below && !covered.contains(dir.clone()) {
+                    args.push("--tmpfs")
+                    args.push(dir.clone())
+                    covered.push(dir.clone())
+                }
+                si += 1
+            }
+        }
+        mi += 1
+    }
+
+    let ci: u64 = 0
+    while ci < covered.len() {
+        args.push("--remount-ro")
+        args.push(covered[ci].clone())
+        ci += 1
+    }
+
+    args
+}
+
+/// Parses bubblewrap's `--info-fd` JSON payload and returns its `"child-pid"` integer.
+pub fn parse_bwrap_child_pid(info_json: view str) -> Option<u32> {
+    let needle = "\"child-pid\""
+    let found = info_json.find(needle) catch { NotFound { .. } => return .None }
+    let i = found + needle.len()
+    while i < info_json.len() {
+        let b = info_json.byte(i)
+        if b == 58 || b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    let start = i
+    while i < info_json.len() {
+        let b = info_json.byte(i)
+        if b >= 48 && b <= 57 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == start {
+        return .None
+    }
+    let digits = info_json[start..i]
+    let parsed = std.num.parse_u64(digits) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if parsed > 4294967295 {
+        return .None
+    }
+    .Some(parsed.to_u32())
+}
+
+/// Returns `true` if `path` is, or contains within `budget` entries, a Unix-domain socket.
+///
+/// Unreadable or unstatable paths and trees exceeding `budget` conservatively return `true`.
+pub fn holds_socket(path: view str, mut budget: u64) -> bool needs { PathResolver } {
+    if PathResolver.is_socket(path) {
+        return true
+    }
+    if PathResolver.is_file(path) {
+        return false
+    }
+    if !PathResolver.is_dir(path) {
+        return true
+    }
+    let entries_res = try PathResolver.list_dir_entries(path)
+    let .Ok(entries) = entries_res else { return true }
+    let i: u64 = 0
+    while i < entries.len() {
+        if budget == 0 {
+            return true
+        }
+        budget -= 1
+        let child = entries[i]
+        let child_path = if child.starts_with("/") {
+            child.clone()
+        } else {
+            join_posix(path, child)
+        }
+        if PathResolver.is_socket(child_path) {
+            return true
+        }
+        if PathResolver.is_dir(child_path) {
+            if holds_socket(child_path, mut budget) {
+                return true
+            }
+        } else if !PathResolver.is_file(child_path) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Refuses grants of shared socket directories (`/run`, `/tmp`, `/var/tmp`, `/dev/shm`),
+/// or any path under `/run` that holds a Unix-domain socket (or cannot be safely inspected).
+pub fn refuse_socket_directories(
+    paths: [AllowedPath],
+    network: NetworkAccess,
+) -> () needs { PathResolver } fails { SandboxError } {
+    let i: u64 = 0
+    while i < paths.len() {
+        let entry = paths[i]
+        let shared = false
+        let si: u64 = 0
+        while si < 4 {
+            if entry.path == SOCKET_DIRECTORIES[si] {
+                shared = true
+            }
+            si += 1
+        }
+        let under_run_with_socket = false
+        if !shared && posix_starts_with(entry.path, "/run") {
+            let budget: u64 = 4096
+            under_run_with_socket = holds_socket(entry.path, mut budget)
+        }
+        if shared || under_run_with_socket {
+            fail .Unenforceable {
+                enforcer: LINUX_ENFORCER_NAME.clone(),
+                requirement: "network access ${network.to_str()} while granting '${entry.path}': Unix sockets there (Docker, D-Bus, systemd, SSH agents) stay reachable through a bind mount; grant a directory below it that holds none",
+            }
+        }
+        i += 1
+    }
+}
+
+/// Wraps `program` and `args` in `bwrap <args> -- <program> <args...>` after checking
+/// network support, canonicalizing paths, and refusing socket directories under restrictive
+/// networks.
+pub fn LinuxEnforcer.wrap_command(
+    me: LinuxEnforcer,
+    program: view str,
+    args: [str],
+    policy: EnforcerPolicy,
+) -> WrappedCommand needs { PathResolver } fails { SandboxError } {
+    me.network_support().check(me.enforcer_name(), policy.network)?
+    let canonicalized = canonicalize_paths(policy.allowed_paths.view_of())?
+    if policy.network.restricts() {
+        refuse_socket_directories(canonicalized.view_of(), policy.network)?
+    }
+    me.wrap_command_resolved(program, args, policy, canonicalized.view_of())?
+}
+
+/// Prepares the encoded seccomp BPF filter for `configure_command` when `allow_process_spawn`
+/// is `false`, or returns `.None` when process spawning is allowed.
+pub fn LinuxEnforcer.prepare_seccomp_filter(
+    _me: LinuxEnforcer,
+    policy: EnforcerPolicy,
+    abi: Option<SeccompAbi>,
+) -> Option<Vec<u8>> fails { SandboxError } {
+    if policy.allow_process_spawn {
+        return .None
+    }
+    let target_abi = abi ?? fail .EnforcerFailed {
+        enforcer: LINUX_ENFORCER_NAME.clone(),
+        message: "no process-creation seccomp filter exists for this architecture; allow process spawning in the policy or run on x86_64 or aarch64",
+    }
+    let insns = deny_process_creation(target_abi)
+    .Some(encode_seccomp(insns.view_of()))
+}
+
+/// Probes bubblewrap availability via `LinuxProbeService`, passing `--ro-bind / /` to the
+/// user-namespace check so `/bin/true` exists inside the new mount namespace.
+pub fn LinuxEnforcer.probe_bwrap(
+    _me: LinuxEnforcer,
+) -> () needs { LinuxProbeService } fails { SandboxError } {
+    LinuxProbeService.check_bwrap_version()?
+    let ns_args: Vec<str> = ["--ro-bind", "/", "/", "--unshare-user", "--", "/bin/true"]
+    LinuxProbeService.check_user_namespace(ns_args.view_of())?
+}
+
+impl SandboxEnforcer for LinuxEnforcer {
+    fn enforcer_name(_me: LinuxEnforcer) -> str {
+        LINUX_ENFORCER_NAME.clone()
+    }
+
+    fn network_support(me: LinuxEnforcer) -> NetworkSupport {
+        NetworkSupport { denied: true, proxied: me.egress_proxy_enabled }
+    }
+
+    fn proxy_listener(_me: LinuxEnforcer) -> ProxyListener {
+        .SandboxLoopback
+    }
+
+    fn probe(_me: LinuxEnforcer) -> () fails { SandboxError } {
+        ()
+    }
+
+    fn wrap_command_resolved(
+        me: LinuxEnforcer,
+        program: view str,
+        args: [str],
+        policy: EnforcerPolicy,
+        resolved_paths: [AllowedPath],
+    ) -> WrappedCommand fails { SandboxError } {
+        me.network_support().check(me.enforcer_name(), policy.network)?
+        let bwrap_args = LinuxEnforcer.generate_args_from_paths(
+            resolved_paths,
+            policy.network,
+            policy.allow_process_spawn,
+        )
+        let wrapped_args: Vec<str> = Vec.with_capacity(bwrap_args.len() + 2 + args.len())
+        let bi: u64 = 0
+        while bi < bwrap_args.len() {
+            wrapped_args.push(bwrap_args[bi].clone())
+            bi += 1
+        }
+        wrapped_args.push("--")
+        wrapped_args.push(program.to_owned())
+        let ai: u64 = 0
+        while ai < args.len() {
+            wrapped_args.push(args[ai].clone())
+            ai += 1
+        }
+        WrappedCommand { program: "bwrap", args: wrapped_args }
+    }
+}
+
+/// Pure probe outcome configuration for `InMemoryLinuxProbe`.
+@derive(Eq)
+pub enum LinuxProbeOutcome {
+    /// Both `bwrap --version` and user-namespace check with root bind succeed.
+    Available
+    /// `bwrap` binary was not found.
+    BinaryNotFound { reason: str }
+    /// `bwrap --version` returned a non-zero exit code.
+    VersionFailed
+    /// `bwrap --version` succeeded, but unprivileged user namespaces are unavailable.
+    UserNamespacesUnavailable
+}
+
+/// Service seam for probing bubblewrap binary presence and user namespace support.
+pub shareable service LinuxProbeService {
+    fn check_bwrap_version() -> () fails { SandboxError }
+    fn check_user_namespace(args: [str]) -> () fails { SandboxError }
+}
+
+priv fn linux_has_root_ro_bind(args: [str]) -> bool {
+    let i: u64 = 0
+    while i + 2 < args.len() {
+        if args[i] == "--ro-bind" && args[i + 1] == "/" && args[i + 2] == "/" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Pure in-memory `LinuxProbeService` layer for deterministic cross-platform testing.
+///
+/// Mirrors real bubblewrap semantics: `check_user_namespace` rejects any probe invocation
+/// that omits `--ro-bind / /` (without which `/bin/true` does not exist in the empty root).
+pub layer InMemoryLinuxProbe(move outcome: LinuxProbeOutcome): LinuxProbeService {
+    fn check_bwrap_version() -> () fails { SandboxError } {
+        match outcome {
+            .BinaryNotFound { reason } => fail .EnforcerUnavailable {
+                enforcer: LINUX_ENFORCER_NAME.clone(),
+                message: "bwrap binary not found: ${reason}. Install bubblewrap: `apt install bubblewrap` (Debian/Ubuntu) or `dnf install bubblewrap` (Fedora/RHEL).",
+            }
+            .VersionFailed => fail .EnforcerUnavailable {
+                enforcer: LINUX_ENFORCER_NAME.clone(),
+                message: "bwrap binary found but returned an error. Verify installation is complete.",
+            }
+            _ => ()
+        }
+    }
+    fn check_user_namespace(args: [str]) -> () fails { SandboxError } {
+        if !linux_has_root_ro_bind(args) {
+            fail .EnforcerUnavailable {
+                enforcer: LINUX_ENFORCER_NAME.clone(),
+                message: "user namespaces are not available. Check that `kernel.unprivileged_userns_clone` sysctl is set to 1.",
+            }
+        }
+        match outcome {
+            .Available => ()
+            _ => fail .EnforcerUnavailable {
+                enforcer: LINUX_ENFORCER_NAME.clone(),
+                message: "user namespaces are not available. Check that `kernel.unprivileged_userns_clone` sysctl is set to 1.",
+            }
+        }
+    }
+}
+
+/// `SandboxEnforcerService` layer backed by `LinuxEnforcer`, `PathResolver`, and `LinuxProbeService`.
+pub layer LinuxEnforcerLayer(enforcer: LinuxEnforcer, abi: Option<SeccompAbi>): SandboxEnforcerService needs { PathResolver, LinuxProbeService } {
+    fn enforcer_name() -> str {
+        enforcer.enforcer_name()
+    }
+    fn network_support() -> NetworkSupport {
+        enforcer.network_support()
+    }
+    fn proxy_listener() -> ProxyListener {
+        enforcer.proxy_listener()
+    }
+    fn probe() -> () fails { SandboxError } {
+        enforcer.probe_bwrap()?
+    }
+    fn wrap_command(
+        program: view str,
+        args: [str],
+        policy: EnforcerPolicy,
+    ) -> WrappedCommand fails { SandboxError } {
+        enforcer.wrap_command(program, args, policy)?
+    }
+    fn configure_command(
+        mut _env: Map<str, str>,
+        policy: EnforcerPolicy,
+    ) -> () fails { SandboxError } {
+        let _ = enforcer.prepare_seccomp_filter(policy, abi)?
+        ()
+    }
+}

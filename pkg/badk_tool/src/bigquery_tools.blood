@@ -1,0 +1,759 @@
+/// Native BigQuery tools: SQL execution (read-only by default with lexical + dry-run guard),
+/// table schema inspection, dataset listing, and table listing behind a pure `BigQueryBackend` seam.
+namespace badk_tool
+
+/// Default maximum number of result rows returned by `bigquery_execute_sql`.
+pub const BIGQUERY_DEFAULT_MAX_RESULTS: i64 = 1000
+
+/// The statement type a BigQuery dry run reports for a query that only reads.
+pub const BIGQUERY_SELECT_STATEMENT_TYPE: str = "SELECT"
+
+/// How BigQuery credentials are resolved at runtime.
+@derive(Eq)
+pub enum BigQueryCredentialSource {
+    /// Use Google Cloud Application Default Credentials.
+    ApplicationDefault
+    /// A secret name resolved via `badk_core.SecretService` at execution time.
+    SecretRef { secret_name: str }
+}
+
+/// Result returned by a BigQuery dry-run query validation.
+@derive(Eq)
+pub struct BigQueryDryRunResult {
+    pub statement_type: Option<str>
+}
+
+/// Single column descriptor returned by `bigquery_get_table_schema`.
+@derive(Eq)
+pub struct BigQueryTableColumn {
+    pub name: str
+    pub column_type: str
+    pub mode: Option<str>
+    pub description: Option<str>
+}
+
+/// Summary descriptor returned by `bigquery_list_datasets`.
+@derive(Eq)
+pub struct BigQueryDatasetSummary {
+    pub dataset_id: str
+    pub friendly_name: Option<str>
+}
+
+/// Summary descriptor returned by `bigquery_list_tables`.
+@derive(Eq)
+pub struct BigQueryTableSummary {
+    pub table_id: str
+    pub table_type: Option<str>
+    pub friendly_name: Option<str>
+}
+
+/// Resolved BigQuery authentication material passed to `BigQueryBackend`.
+@derive(Eq)
+pub enum BigQueryResolvedCredentials {
+    ServiceAccountPath { path: str }
+    ServiceAccountJson { json: str }
+}
+
+/// Swappable pure backend seam for BigQuery API operations.
+pub shareable service BigQueryBackend {
+    fn resolve_adc_key_path() -> Option<str> fails { badk_core.AdkError }
+    fn dry_run_query(
+        project_id: str,
+        sql: str,
+        credentials: BigQueryResolvedCredentials,
+    ) -> BigQueryDryRunResult fails { badk_core.AdkError }
+    fn execute_query(
+        project_id: str,
+        sql: str,
+        max_results: i64,
+        credentials: BigQueryResolvedCredentials,
+    ) -> Vec<badk_core.JsonValue> fails { badk_core.AdkError }
+    fn get_table_schema(
+        project_id: str,
+        dataset_id: str,
+        table_id: str,
+        credentials: BigQueryResolvedCredentials,
+    ) -> Vec<BigQueryTableColumn> fails { badk_core.AdkError }
+    fn list_datasets(
+        project_id: str,
+        credentials: BigQueryResolvedCredentials,
+    ) -> Vec<BigQueryDatasetSummary> fails { badk_core.AdkError }
+    fn list_tables(
+        project_id: str,
+        dataset_id: str,
+        credentials: BigQueryResolvedCredentials,
+    ) -> Vec<BigQueryTableSummary> fails { badk_core.AdkError }
+}
+
+priv fn bq_ascii_lower(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? raw.to_owned()
+}
+
+priv fn bq_ascii_upper(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? raw.to_owned()
+}
+
+/// Validates a Google service-account key JSON string in memory without echoing secret contents.
+pub fn validate_service_account_key_json(raw_json: view str) -> bool {
+    let parsed = try {
+        badk_core.JsonValue.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if !parsed.is_object() {
+        return false
+    }
+    let has_pk = match parsed.get_raw_view("private_key") {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => !s.is_empty()
+            .None => false
+        }
+        .None => false
+    }
+    let has_email = match parsed.get_raw_view("client_email") {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => !s.is_empty()
+            .None => false
+        }
+        .None => false
+    }
+    has_pk && has_email
+}
+
+priv fn bq_resolve_credentials(
+    credentials: BigQueryCredentialSource,
+    inv: badk_core.ToolInvocation,
+) -> BigQueryResolvedCredentials needs { BigQueryBackend, badk_core.SecretService } fails { badk_core.AdkError } {
+    match credentials {
+        .ApplicationDefault => {
+            let path_opt = BigQueryBackend.resolve_adc_key_path()?
+            match path_opt {
+                .Some(path) => .ServiceAccountPath { path }
+                .None => fail badk_core.AdkError.new(
+                    .Tool,
+                    .Unauthorized,
+                    "tool.bigquery.missing_credentials",
+                    "GOOGLE_APPLICATION_CREDENTIALS environment variable not set. Set it to the path of your service account key file, or use BigQueryToolset.from_secret() with a SecretService.",
+                )
+            }
+        }
+        .SecretRef { secret_name } => {
+            let req = inv.ctx.secret_request(secret_name)
+            let secret_opt: Option<str> = try {
+                .Some(badk_core.SecretService.get_secret_for(req)?)
+            } catch {
+                e => if e.is_not_found() { .None } else { fail e }
+            }
+            let .Some(secret_json) = secret_opt else {
+                fail badk_core.AdkError.new(
+                    .Tool,
+                    .Unauthorized,
+                    "tool.bigquery.missing_secret",
+                    "BigQuery credentials secret '${secret_name}' not found. Configure a SecretProvider or use BigQueryToolset.new() with Application Default Credentials.",
+                )
+            }
+            // Never echo parser errors or secret content because they can quote key material.
+            if !validate_service_account_key_json(secret_json) {
+                fail badk_core.AdkError.new(
+                    .Tool,
+                    .Unauthorized,
+                    "tool.bigquery.auth_error",
+                    "BigQuery credentials secret '${secret_name}' is not a valid service account key JSON. Store the full key file contents in the secret.",
+                )
+            }
+            .ServiceAccountJson { json: secret_json }
+        }
+    }
+}
+
+priv fn bq_resolve_project_id(
+    args: badk_core.JsonValue,
+    default_project: Option<str>,
+) -> str fails { badk_core.AdkError } {
+    if args.get_raw_view("project_id") is .Some(v) {
+        if v.as_str() is .Some(project) {
+            return project
+        }
+    }
+    if default_project is .Some(project) {
+        return project.clone()
+    }
+    fail badk_core.AdkError.new(
+        .Tool,
+        .InvalidInput,
+        "tool.bigquery.missing_project_id",
+        "Missing required parameter 'project_id'. Either provide it in the tool arguments or configure BigQueryToolset.with_project().",
+    )
+}
+
+/// Categorizes a BigQuery error message into an `(ErrorCategory, code)` pair.
+pub fn categorize_bigquery_error(msg: view str) -> (badk_core.ErrorCategory, str) {
+    let lower = bq_ascii_lower(msg)
+    if lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("permission denied")
+        || lower.contains("access denied")
+        || lower.contains("forbidden")
+        || lower.contains("invalid credentials")
+        || lower.contains("401")
+        || lower.contains("403")
+    {
+        return (.Unauthorized, "tool.bigquery.auth_error")
+    }
+    if lower.contains("quota")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+        || lower.contains("exceeded")
+    {
+        return (.RateLimited, "tool.bigquery.quota_exceeded")
+    }
+    if lower.contains("not found")
+        || lower.contains("notfound")
+        || lower.contains("404")
+        || lower.contains("does not exist")
+    {
+        return (.NotFound, "tool.bigquery.not_found")
+    }
+    if lower.contains("invalid")
+        || lower.contains("syntax error")
+        || lower.contains("parse error")
+        || lower.contains("bad request")
+        || lower.contains("400")
+        || lower.contains("unrecognized")
+    {
+        return (.InvalidInput, "tool.bigquery.invalid_request")
+    }
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("connection")
+        || lower.contains("network")
+        || lower.contains("unavailable")
+        || lower.contains("503")
+    {
+        return (.Unavailable, "tool.bigquery.unavailable")
+    }
+    (.Internal, "tool.bigquery.api_error")
+}
+
+/// Maps a BigQuery backend failure message to a structured `AdkError`.
+pub fn map_bigquery_error(operation: view str, msg: view str) -> badk_core.AdkError {
+    let (category, code) = categorize_bigquery_error(msg)
+    badk_core.AdkError.new(.Tool, category, code, "BigQuery ${operation} failed: ${msg}")
+}
+
+priv fn bq_read_only_violation(reason: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(
+        .Tool,
+        .Forbidden,
+        "tool.bigquery.read_only_violation",
+        "bigquery_execute_sql is read-only and refused the query: ${reason}. Send a single SELECT or WITH query, or build the toolset with BigQueryToolset.with_read_only(false) to allow writes.",
+    )
+}
+
+priv fn bq_is_whitespace(ch: u32) -> bool {
+    ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 11 || ch == 12 || ch == 0x00A0
+}
+
+priv fn bq_is_ident_char(ch: u32) -> bool {
+    (ch >= 65 && ch <= 90)
+        || (ch >= 97 && ch <= 122)
+        || (ch >= 48 && ch <= 57)
+        || ch == 95
+}
+
+priv fn bq_chars_to_str(chars: [u32], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let cp = chars[i]
+        if cp < 0x80 {
+            out.push_byte(cp.to_u8())
+        } else if cp < 0x800 {
+            out.push_byte((0xC0 | (cp >> 6)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else if cp < 0x10000 {
+            out.push_byte((0xE0 | (cp >> 12)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (cp >> 18)).to_u8())
+            out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Rejects SQL that is not a single read-only SELECT or WITH query before any request is sent.
+pub fn check_bigquery_read_only_sql(sql: view str) -> () fails { badk_core.AdkError } {
+    let owned = sql.to_owned()
+    let chars: Vec<u32> = Vec.with_capacity(owned.len())
+    for ch in owned.chars() {
+        let code: u32 = ch
+        chars.push(code)
+    }
+    let slice = chars.view_of()
+    let n = slice.len
+    let i: u64 = 0
+    let started = false
+    let terminated = false
+    while i < n {
+        let c = slice[i]
+        let has_next = (i + 1) < n
+        let next: u32 = if has_next { slice[i + 1] } else { 0 }
+        if bq_is_whitespace(c) {
+            i += 1
+        } else if c == 35 || (c == 45 && has_next && next == 45) {
+            // Line comment: '#' or '--'
+            while i < n && slice[i] != 10 {
+                i += 1
+            }
+        } else if c == 47 && has_next && next == 42 {
+            // Block comment: slash-star ... star-slash
+            let found_close: Option<u64> = .None
+            let j = i + 2
+            while j + 1 < n {
+                if slice[j] == 42 && slice[j + 1] == 47 {
+                    found_close = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            let .Some(close) = found_close else {
+                fail bq_read_only_violation("the query has an unterminated comment")
+            }
+            i = close + 2
+        } else if terminated {
+            fail bq_read_only_violation("multiple statements are not allowed")
+        } else if c == 59 {
+            // ';'
+            terminated = true
+            i += 1
+        } else if !started && c == 40 {
+            // '('
+            i += 1
+        } else if !started {
+            let end = i
+            while end < n && bq_is_ident_char(slice[end]) {
+                end += 1
+            }
+            let kw = bq_chars_to_str(slice, i, end)
+            let upper = bq_ascii_upper(kw)
+            if upper != "SELECT" && upper != "WITH" {
+                let found = if kw.is_empty() { bq_chars_to_str(slice, i, i + 1) } else { upper }
+                fail bq_read_only_violation("it starts with ${found}, not SELECT or WITH")
+            }
+            started = true
+            i = end
+        } else if c == 39 || c == 34 || c == 96 {
+            // Single-quoted, double-quoted, or backtick-quoted literal/identifier
+            let triple = c != 96 && (i + 2) < n && slice[i + 1] == c && slice[i + 2] == c
+            let width: u64 = if triple { 3 } else { 1 }
+            let j = i + width
+            let closed = false
+            while j < n {
+                let cur = slice[j]
+                if cur == 92 {
+                    // Backslash escape
+                    j += 2
+                } else if cur == c {
+                    if !triple || ((j + 2) < n && slice[j + 1] == c && slice[j + 2] == c) {
+                        closed = true
+                        break
+                    }
+                    j += 1
+                } else {
+                    j += 1
+                }
+            }
+            if !closed {
+                fail bq_read_only_violation("the query has an unterminated string or quoted identifier")
+            }
+            i = j + width
+        } else {
+            i += 1
+        }
+    }
+    if !started {
+        fail bq_read_only_violation("the query is empty")
+    }
+}
+
+priv fn bq_schema_json(raw: view str) -> badk_core.JsonValue {
+    try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+}
+
+// ---------------------------------------------------------------------------
+// bigquery_execute_sql
+// ---------------------------------------------------------------------------
+
+/// Tool that executes a SQL query against Google BigQuery and returns rows as JSON.
+@derive(Eq)
+pub struct BigQueryExecuteSql {
+    pub project_id: Option<str>
+    pub credentials: BigQueryCredentialSource
+    pub read_only: bool
+}
+
+/// Constructs a `BigQueryExecuteSql` tool.
+pub fn BigQueryExecuteSql.new(
+    move project_id: Option<str>,
+    move credentials: BigQueryCredentialSource,
+    read_only: bool,
+) -> BigQueryExecuteSql {
+    BigQueryExecuteSql { project_id, credentials, read_only }
+}
+
+/// Returns the tool metadata for `bigquery_execute_sql`.
+pub fn BigQueryExecuteSql.metadata(me: BigQueryExecuteSql) -> badk_core.ToolMetadata {
+    let desc: view str = if me.read_only {
+        "Run a read-only SQL query (a single SELECT or WITH statement) against Google BigQuery and return results as a JSON array of row objects."
+    } else {
+        "Execute a SQL statement against Google BigQuery and return results as a JSON array of row objects."
+    }
+    let schema = bq_schema_json(
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The SQL query to execute.\"},\"project_id\":{\"type\":\"string\",\"description\":\"The Google Cloud project ID. Uses the toolset default if not provided.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum number of rows to return (default 1000).\"}},\"required\":[\"query\"]}"
+    )
+    let eff: badk_core.ToolEffect = if me.read_only { .ReadOnly } else { .NonIdempotent }
+    let eff_cls: badk_core.EffectClass = if me.read_only { .Read } else { .SendExternal }
+    badk_core.ToolMetadata.new("bigquery_execute_sql", desc)
+        .with_parameters_schema(move schema)
+        .with_effect(eff)
+        .with_effect_class(eff_cls)
+        .with_concurrency_safe(me.read_only)
+        .with_origin_source("bigquery")
+}
+
+/// Returns whether this tool is configured in read-only mode.
+pub fn BigQueryExecuteSql.is_read_only(me: BigQueryExecuteSql) -> bool {
+    me.read_only
+}
+
+/// Executes `bigquery_execute_sql` against the provided `BigQueryBackend` and `SecretService`.
+pub fn BigQueryExecuteSql.execute(
+    me: BigQueryExecuteSql,
+    inv: badk_core.ToolInvocation,
+) -> badk_core.JsonValue needs { BigQueryBackend, badk_core.SecretService } fails { badk_core.AdkError } {
+    let sql_opt: Option<str> = match inv.args.get_raw_view("query") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let .Some(sql) = sql_opt else {
+        fail badk_core.AdkError.new(
+            .Tool,
+            .InvalidInput,
+            "tool.bigquery.missing_query",
+            "Missing required parameter 'query'",
+        )
+    }
+    if me.read_only {
+        check_bigquery_read_only_sql(sql)?
+    }
+    let project_id = bq_resolve_project_id(inv.args, me.project_id)?
+    let creds = bq_resolve_credentials(me.credentials, inv)?
+    if me.read_only {
+        let dry = BigQueryBackend.dry_run_query(project_id, sql, creds)?
+        let is_select = match dry.statement_type {
+            .Some(st) => st == BIGQUERY_SELECT_STATEMENT_TYPE
+            .None => false
+        }
+        if !is_select {
+            let reported = match dry.statement_type {
+                .Some(st) => st
+                .None => "no statement type"
+            }
+            fail bq_read_only_violation("BigQuery classifies it as ${reported}")
+        }
+    }
+    let max_results: i64 = match inv.args.get_raw_view("max_results") {
+        .Some(v) => v.as_i64() ?? BIGQUERY_DEFAULT_MAX_RESULTS
+        .None => BIGQUERY_DEFAULT_MAX_RESULTS
+    }
+    let rows = BigQueryBackend.execute_query(project_id, sql, max_results, creds)?
+    let total = rows.len()
+    badk_core.JsonValue.from_entries(
+        ["rows", "total_rows"],
+        [badk_core.JsonValue.from_list(move rows), badk_core.JsonValue.from_u64(total)],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// bigquery_get_table_schema
+// ---------------------------------------------------------------------------
+
+/// Tool that retrieves column definitions for a BigQuery table.
+@derive(Eq)
+pub struct BigQueryGetTableSchema {
+    pub project_id: Option<str>
+    pub credentials: BigQueryCredentialSource
+}
+
+/// Constructs a `BigQueryGetTableSchema` tool.
+pub fn BigQueryGetTableSchema.new(
+    move project_id: Option<str>,
+    move credentials: BigQueryCredentialSource,
+) -> BigQueryGetTableSchema {
+    BigQueryGetTableSchema { project_id, credentials }
+}
+
+/// Returns the tool metadata for `bigquery_get_table_schema`.
+pub fn BigQueryGetTableSchema.metadata(me: BigQueryGetTableSchema) -> badk_core.ToolMetadata {
+    let _ = me
+    let schema = bq_schema_json(
+        "{\"type\":\"object\",\"properties\":{\"project_id\":{\"type\":\"string\",\"description\":\"The Google Cloud project ID. Uses the toolset default if not provided.\"},\"dataset_id\":{\"type\":\"string\",\"description\":\"The BigQuery dataset ID containing the table.\"},\"table_id\":{\"type\":\"string\",\"description\":\"The BigQuery table ID.\"}},\"required\":[\"dataset_id\",\"table_id\"]}"
+    )
+    badk_core.ToolMetadata.new(
+        "bigquery_get_table_schema",
+        "Retrieve the schema (column definitions) for a BigQuery table.",
+    )
+        .with_parameters_schema(move schema)
+        .with_effect(.ReadOnly)
+        .with_effect_class(.Read)
+        .with_concurrency_safe(true)
+        .with_origin_source("bigquery")
+}
+
+/// Executes `bigquery_get_table_schema`.
+pub fn BigQueryGetTableSchema.execute(
+    me: BigQueryGetTableSchema,
+    inv: badk_core.ToolInvocation,
+) -> badk_core.JsonValue needs { BigQueryBackend, badk_core.SecretService } fails { badk_core.AdkError } {
+    let creds = bq_resolve_credentials(me.credentials, inv)?
+    let project_id = bq_resolve_project_id(inv.args, me.project_id)?
+    let dataset_opt: Option<str> = match inv.args.get_raw_view("dataset_id") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let .Some(dataset_id) = dataset_opt else {
+        fail badk_core.AdkError.new(
+            .Tool,
+            .InvalidInput,
+            "tool.bigquery.missing_dataset_id",
+            "Missing required parameter 'dataset_id'",
+        )
+    }
+    let table_opt: Option<str> = match inv.args.get_raw_view("table_id") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let .Some(table_id) = table_opt else {
+        fail badk_core.AdkError.new(
+            .Tool,
+            .InvalidInput,
+            "tool.bigquery.missing_table_id",
+            "Missing required parameter 'table_id'",
+        )
+    }
+    let cols = BigQueryBackend.get_table_schema(
+        project_id,
+        dataset_id,
+        table_id,
+        creds,
+    )?
+    let col_json: Vec<badk_core.JsonValue> = Vec.with_capacity(cols.len())
+    for col in cols {
+        let mode_v = match col.mode {
+            .Some(m) => badk_core.JsonValue.from_str(m)
+            .None => badk_core.JsonValue.null()
+        }
+        let desc_v = match col.description {
+            .Some(d) => badk_core.JsonValue.from_str(d)
+            .None => badk_core.JsonValue.null()
+        }
+        col_json.push(badk_core.JsonValue.from_entries(
+            ["name", "type", "mode", "description"],
+            [
+                badk_core.JsonValue.from_str(col.name),
+                badk_core.JsonValue.from_str(col.column_type),
+                move mode_v,
+                move desc_v,
+            ],
+        ))
+    }
+    badk_core.JsonValue.from_entries(
+        ["table", "columns"],
+        [
+            badk_core.JsonValue.from_str("${project_id}.${dataset_id}.${table_id}"),
+            badk_core.JsonValue.from_list(move col_json),
+        ],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// bigquery_list_datasets
+// ---------------------------------------------------------------------------
+
+/// Tool that lists available datasets in a BigQuery project.
+@derive(Eq)
+pub struct BigQueryListDatasets {
+    pub project_id: Option<str>
+    pub credentials: BigQueryCredentialSource
+}
+
+/// Constructs a `BigQueryListDatasets` tool.
+pub fn BigQueryListDatasets.new(
+    move project_id: Option<str>,
+    move credentials: BigQueryCredentialSource,
+) -> BigQueryListDatasets {
+    BigQueryListDatasets { project_id, credentials }
+}
+
+/// Returns the tool metadata for `bigquery_list_datasets`.
+pub fn BigQueryListDatasets.metadata(me: BigQueryListDatasets) -> badk_core.ToolMetadata {
+    let _ = me
+    let schema = bq_schema_json(
+        "{\"type\":\"object\",\"properties\":{\"project_id\":{\"type\":\"string\",\"description\":\"The Google Cloud project ID. Uses the toolset default if not provided.\"}}}"
+    )
+    badk_core.ToolMetadata.new(
+        "bigquery_list_datasets",
+        "List available datasets in a Google BigQuery project.",
+    )
+        .with_parameters_schema(move schema)
+        .with_effect(.ReadOnly)
+        .with_effect_class(.Read)
+        .with_concurrency_safe(true)
+        .with_origin_source("bigquery")
+}
+
+/// Executes `bigquery_list_datasets`.
+pub fn BigQueryListDatasets.execute(
+    me: BigQueryListDatasets,
+    inv: badk_core.ToolInvocation,
+) -> badk_core.JsonValue needs { BigQueryBackend, badk_core.SecretService } fails { badk_core.AdkError } {
+    let creds = bq_resolve_credentials(me.credentials, inv)?
+    let project_id = bq_resolve_project_id(inv.args, me.project_id)?
+    let datasets = BigQueryBackend.list_datasets(project_id, creds)?
+    let list_json: Vec<badk_core.JsonValue> = Vec.with_capacity(datasets.len())
+    for ds in datasets {
+        let friendly = match ds.friendly_name {
+            .Some(f) => f.clone()
+            .None => ""
+        }
+        list_json.push(badk_core.JsonValue.from_entries(
+            ["dataset_id", "friendly_name"],
+            [badk_core.JsonValue.from_str(ds.dataset_id), badk_core.JsonValue.from_str(friendly)],
+        ))
+    }
+    let total = list_json.len()
+    badk_core.JsonValue.from_entries(
+        ["project_id", "datasets", "total"],
+        [
+            badk_core.JsonValue.from_str(project_id),
+            badk_core.JsonValue.from_list(move list_json),
+            badk_core.JsonValue.from_u64(total),
+        ],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// bigquery_list_tables
+// ---------------------------------------------------------------------------
+
+/// Tool that lists tables in a BigQuery dataset.
+@derive(Eq)
+pub struct BigQueryListTables {
+    pub project_id: Option<str>
+    pub credentials: BigQueryCredentialSource
+}
+
+/// Constructs a `BigQueryListTables` tool.
+pub fn BigQueryListTables.new(
+    move project_id: Option<str>,
+    move credentials: BigQueryCredentialSource,
+) -> BigQueryListTables {
+    BigQueryListTables { project_id, credentials }
+}
+
+/// Returns the tool metadata for `bigquery_list_tables`.
+pub fn BigQueryListTables.metadata(me: BigQueryListTables) -> badk_core.ToolMetadata {
+    let _ = me
+    let schema = bq_schema_json(
+        "{\"type\":\"object\",\"properties\":{\"project_id\":{\"type\":\"string\",\"description\":\"The Google Cloud project ID. Uses the toolset default if not provided.\"},\"dataset_id\":{\"type\":\"string\",\"description\":\"The BigQuery dataset ID to list tables from.\"}},\"required\":[\"dataset_id\"]}"
+    )
+    badk_core.ToolMetadata.new(
+        "bigquery_list_tables",
+        "List tables in a Google BigQuery dataset.",
+    )
+        .with_parameters_schema(move schema)
+        .with_effect(.ReadOnly)
+        .with_effect_class(.Read)
+        .with_concurrency_safe(true)
+        .with_origin_source("bigquery")
+}
+
+/// Executes `bigquery_list_tables`.
+pub fn BigQueryListTables.execute(
+    me: BigQueryListTables,
+    inv: badk_core.ToolInvocation,
+) -> badk_core.JsonValue needs { BigQueryBackend, badk_core.SecretService } fails { badk_core.AdkError } {
+    let creds = bq_resolve_credentials(me.credentials, inv)?
+    let project_id = bq_resolve_project_id(inv.args, me.project_id)?
+    let dataset_opt: Option<str> = match inv.args.get_raw_view("dataset_id") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let .Some(dataset_id) = dataset_opt else {
+        fail badk_core.AdkError.new(
+            .Tool,
+            .InvalidInput,
+            "tool.bigquery.missing_dataset_id",
+            "Missing required parameter 'dataset_id'",
+        )
+    }
+    let tables = BigQueryBackend.list_tables(project_id, dataset_id, creds)?
+    let list_json: Vec<badk_core.JsonValue> = Vec.with_capacity(tables.len())
+    for t in tables {
+        let ttype = match t.table_type {
+            .Some(tt) => tt.clone()
+            .None => "TABLE"
+        }
+        let friendly = match t.friendly_name {
+            .Some(f) => f.clone()
+            .None => ""
+        }
+        list_json.push(badk_core.JsonValue.from_entries(
+            ["table_id", "type", "friendly_name"],
+            [
+                badk_core.JsonValue.from_str(t.table_id),
+                badk_core.JsonValue.from_str(ttype),
+                badk_core.JsonValue.from_str(friendly),
+            ],
+        ))
+    }
+    let total = list_json.len()
+    badk_core.JsonValue.from_entries(
+        ["project_id", "dataset_id", "tables", "total"],
+        [
+            badk_core.JsonValue.from_str(project_id),
+            badk_core.JsonValue.from_str(dataset_id),
+            badk_core.JsonValue.from_list(move list_json),
+            badk_core.JsonValue.from_u64(total),
+        ],
+    )
+}

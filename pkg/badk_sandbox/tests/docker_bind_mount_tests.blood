@@ -1,0 +1,259 @@
+/// Tests for `DockerClient`, `DockerSession`, hardening configuration builders,
+/// bind mounts, read-only root, and orphan container cleanup.
+namespace badk_sandbox
+
+test "docker debug Show does not expose internal secrets or transport" {
+    provide { InMemoryDockerLayer } {
+        let client = DockerClient.with_image("alpine:3.20")?
+        let shown = std.text.show(client)
+        assert shown.contains("alpine:3.20")
+        assert shown.contains("DockerClient")
+        let handle = client.provision(Manifest.empty())?
+        let session = client.start(handle)?
+        let s_shown = std.text.show(session)
+        assert s_shown.contains("DockerSession")
+        client.stop(handle)?
+    }
+}
+
+test "docker container_config runs as configured user in workspace" {
+    let host = docker_host_config(.None, .None, DEFAULT_NETWORK_MODE, .None, [])?
+    let as_user = docker_container_config("alpine:3.20", .Some("1000:1000"), host.clone())
+    let as_image = docker_container_config("alpine:3.20", .None, host)
+
+    assert as_user.user == .Some("1000:1000")
+    assert as_image.user == .None
+    assert as_user.image == .Some("alpine:3.20")
+    assert as_user.working_dir == .Some(DOCKER_WORKSPACE_ROOT)
+    assert as_user.cmd == .Some(["sleep", "infinity"])
+    assert as_image.image == .Some("alpine:3.20")
+    assert as_image.working_dir == .Some(DOCKER_WORKSPACE_ROOT)
+    assert as_image.cmd == .Some(["sleep", "infinity"])
+    assert DOCKER_WORKSPACE_ROOT.starts_with("/")
+}
+
+test "docker runtime and read_only_root hardening configuration" {
+    let base = docker_host_config(.None, .None, DEFAULT_NETWORK_MODE, .None, [])?
+    let untouched = apply_runtime_and_root(base.clone(), .None, .None, [])
+    assert untouched.runtime == .None
+    assert untouched.readonly_rootfs == .None
+    assert untouched.tmpfs == .None
+
+    let with_rt = apply_runtime_and_root(base.clone(), .Some("runsc"), .None, [])
+    assert with_rt.runtime == .Some("runsc")
+    assert with_rt.cap_drop == .Some(["ALL"])
+
+    let root = ReadOnlyRoot { workspace_mib: 512, tmp_mib: 32 }
+    let ro = apply_runtime_and_root(base.clone(), .Some("runsc"), .Some(root), [])
+    assert ro.readonly_rootfs == .Some(true)
+    let .Some(tmpfs) = ro.tmpfs else { assert false; return () }
+    assert tmpfs.len() == 2
+    assert tmpfs.get_cloned(DOCKER_WORKSPACE_ROOT) == .Some("rw,nosuid,nodev,mode=1777,size=512m")
+    assert tmpfs.get_cloned("/tmp") == .Some("rw,nosuid,nodev,noexec,mode=1777,size=32m")
+
+    // A bind mount at /workspace replaces the /workspace tmpfs while keeping /tmp tmpfs.
+    let mounts: Vec<BindMount> = [BindMount {
+        host: "/srv/job-42",
+        container: DOCKER_WORKSPACE_ROOT,
+        read_only: false,
+    }]
+    let base_m = docker_host_config(.None, .None, DEFAULT_NETWORK_MODE, .None, mounts.view_of())?
+    let ro_m = apply_runtime_and_root(base_m, .None, .Some(ReadOnlyRoot.default()), mounts.view_of())
+    let .Some(tmpfs_m) = ro_m.tmpfs else { assert false; return () }
+    assert !tmpfs_m.contains(DOCKER_WORKSPACE_ROOT)
+    assert tmpfs_m.get_cloned("/tmp") == .Some("rw,nosuid,nodev,noexec,mode=1777,size=64m")
+    let .Some(m_list) = ro_m.mounts else { assert false; return () }
+    assert m_list.len() == 1
+}
+
+test "docker host_config defaults, caller overrides, saturation, and bind mounts" {
+    let def = docker_host_config(.None, .None, DEFAULT_NETWORK_MODE, .Some(DEFAULT_PIDS_LIMIT), [])?
+    assert def.network_mode == .Some("none")
+    assert def.cap_drop == .Some(["ALL"])
+    assert def.security_opt == .Some(["no-new-privileges"])
+    assert def.pids_limit == .Some(DEFAULT_PIDS_LIMIT)
+    assert def.memory == .None
+    assert def.nano_cpus == .None
+    assert def.cap_add == .None
+    assert def.privileged == .None
+    assert def.mounts == .None
+    assert def.binds == .None
+
+    let custom = docker_host_config(.Some(536870912), .Some(1.5), "bridge", .None, [])?
+    assert custom.network_mode == .Some("bridge")
+    assert custom.memory == .Some(536870912)
+    assert custom.nano_cpus == .Some(1500000000)
+    assert custom.pids_limit == .None
+    assert custom.cap_drop == .Some(["ALL"])
+
+    let sat = docker_host_config(.Some(std.u64.MAX), .None, DEFAULT_NETWORK_MODE, .None, [])?
+    assert sat.memory == .Some(std.i64.MAX)
+
+    let mounts: Vec<BindMount> = [
+        BindMount { host: "/home/me/project", container: "/workspace", read_only: false },
+        BindMount { host: "/home/me/a:b", container: "/opt/ref", read_only: true },
+    ]
+    let with_m = docker_host_config(.None, .None, DEFAULT_NETWORK_MODE, .None, mounts.view_of())?
+    assert with_m.binds == .None
+    assert with_m.cap_drop == .Some(["ALL"])
+    assert with_m.security_opt == .Some(["no-new-privileges"])
+    let .Some(dm) = with_m.mounts else { assert false; return () }
+    assert dm.len() == 2
+    assert dm[0] == DockerMount {
+        target: .Some("/workspace"),
+        source: .Some("/home/me/project"),
+        mount_type: "bind",
+        read_only: .Some(false),
+    }
+    assert dm[1] == DockerMount {
+        target: .Some("/opt/ref"),
+        source: .Some("/home/me/a:b"),
+        mount_type: "bind",
+        read_only: .Some(true),
+    }
+
+    // Non-UTF-8 host path bytes must fail ProvisionFailed.
+    let bad_utf8: Vec<u8> = [47, 104, 111, 109, 101, 47, 255]
+    let bad_res = try docker_validate_host_path_bytes(bad_utf8.view_of())
+    assert bad_res is .Err(.ProvisionFailed { .. })
+}
+
+test "docker command builders pass untrusted strings as positional arguments" {
+    let hostile = "/workspace/x'; touch /pwned; echo '.txt"
+    let wcmd = docker_write_file_command(hostile)
+    assert wcmd == ["sh", "-c", "cat > \"$1\"", "adk-write", hostile]
+
+    let gcmds = docker_git_clone_commands("https://x/'$(id)'.git", .Some("main"), "/workspace/r'p")?
+    assert gcmds.len() == 2
+    assert gcmds[0] == ["git", "clone", "--", "https://x/'$(id)'.git", "/workspace/r'p"]
+    assert gcmds[1] == ["git", "-C", "/workspace/r'p", "checkout", "main"]
+    let no_branch = docker_git_clone_commands("u", .None, "/workspace/p")?
+    assert no_branch.len() == 1
+
+    let opt_branch = try docker_git_clone_commands("u", .Some("--upload-pack=touch /pwned"), "/workspace/p")
+    assert opt_branch is .Err(.ProvisionFailed { .. })
+
+    let tcmd = docker_timed_exec_command("echo 'hi'", "/tmp/p.pid")
+    assert tcmd == ["sh", "-c", TIMED_EXEC_SCRIPT, "adk-exec", "echo 'hi'", "/tmp/p.pid"]
+    assert TIMED_EXEC_SCRIPT.contains("echo $$$$ >")
+    assert TIMED_EXEC_SCRIPT.contains("exit $$status")
+
+    let kcmd = docker_kill_tree_command("/tmp/p.pid")
+    assert kcmd == ["sh", "-c", KILL_TREE_SCRIPT, "adk-kill", "/tmp/p.pid"]
+    assert KILL_TREE_SCRIPT.contains("kill -s STOP")
+    assert KILL_TREE_SCRIPT.contains("kill -s KILL")
+}
+
+test "docker bind mount shares workspace and enforces read-only mount" {
+    let cfg = InMemoryDockerConfig.new()
+        .with_host_dir("/host/ws")
+        .with_host_dir("/host/ref")
+        .with_host_file("/host/ws/from-host.txt", std.bytes.of_str("written on the host\n").view_of())
+        .with_host_file("/host/ref/pinned.txt", std.bytes.of_str("read-only reference\n").view_of())
+
+    provide { InMemoryDockerLayerWith(InMemDockerState.from_config(move cfg)) } {
+        let client = DockerClient.with_image("alpine:3.20")?
+            .with_bind_mount("/host/ws", "/workspace", false)
+            .with_bind_mount("/host/ref", "/reference", true)
+            .with_user("1000:1000")
+        assert client.provider() == "docker"
+        assert client.capabilities().snapshot
+        assert client.capabilities().network_blocked
+
+        let handle = client.provision(Manifest.empty())?
+        let session = client.start(handle)?
+
+        let read = session.exec_command("cat from-host.txt /reference/pinned.txt", .None)?
+        assert read.exit_code == 0
+        assert read.stdout == "written on the host\nread-only reference\n"
+
+        let write = session.exec_command("echo written in the container > from-container.txt", .None)?
+        assert write.exit_code == 0
+        let read_back = session.read_file("from-container.txt")?
+        assert lossy_utf8(read_back.view_of()) == "written in the container\n"
+
+        let ro_attempt = session.exec_command("echo tampered > /reference/pinned.txt", .None)?
+        assert ro_attempt.exit_code != 0
+        assert ro_attempt.stderr.contains("Read-only file system")
+
+        // Still untouched in the read-only reference mount.
+        let ref_check = session.exec_command("cat /reference/pinned.txt", .None)?
+        assert ref_check.stdout == "read-only reference\n"
+
+        client.stop(handle)?
+    }
+}
+
+test "docker container runs as configured uid:gid" {
+    let cfg = InMemoryDockerConfig.new().with_host_dir("/host/ws")
+    provide { InMemoryDockerLayerWith(InMemDockerState.from_config(move cfg)) } {
+        let client = DockerClient.with_image("alpine:3.20")?
+            .with_bind_mount("/host/ws", "/workspace", false)
+            .with_user("1000:1000")
+        let handle = client.provision(Manifest.empty())?
+        let session = client.start(handle)?
+        let id_out = session.exec_command("id -u; id -g", .None)?
+        assert id_out.exit_code == 0
+        assert id_out.stdout == "1000\n1000\n"
+        client.stop(handle)?
+    }
+}
+
+test "docker missing host path fails provisioning" {
+    let cfg = InMemoryDockerConfig.new()
+    provide { InMemoryDockerLayerWith(InMemDockerState.from_config(move cfg)) } {
+        let client = DockerClient.with_image("alpine:3.20")?
+            .with_bind_mount("/host/does-not-exist", "/workspace", false)
+        let res = try client.provision(Manifest.empty())
+        assert res is .Err(.ProvisionFailed { .. })
+    }
+}
+
+test "docker failed provisioning leaves no orphan container" {
+    let cfg = InMemoryDockerConfig.new().with_host_dir("/host/ws")
+    provide { InMemoryDockerLayerWith(InMemDockerState.from_config(move cfg)) } {
+        let client = DockerClient.with_image("alpine:3.20")?
+            .with_bind_mount("/host/ws", "/workspace", false)
+        let manifest = Manifest.new([
+            .File { path: "../escape.txt", content: [120] },
+        ])
+        let res = try client.provision(manifest)
+        assert res is .Err(.PathTraversal { .. })
+        // Container created before manifest population must have been removed.
+        let remaining = DockerTransport.list_containers()
+        assert remaining.is_empty()
+    }
+}
+
+test "docker snapshot resume pause and DockerWorkspaceLayer lifecycle" {
+    provide { InMemoryDockerLayer } {
+        let client = DockerClient.new()?
+        let handle = client.provision(Manifest.new([
+            .File { path: "hello.txt", content: std.bytes.of_str("from-docker") },
+        ]))?
+        let pause_res = try client.pause(handle)
+        assert pause_res is .Err(.Unsupported { provider, operation }) && provider == "docker" && operation == "pause"
+
+        let snap = client.snapshot(handle)?
+        let resumed = client.resume(snap)?
+        let sess = client.start(resumed)?
+        let content = sess.read_file("hello.txt")?
+        assert lossy_utf8(content.view_of()) == "from-docker"
+
+        client.stop(handle)?
+        client.stop(resumed)?
+    }
+
+    provide { DockerWorkspaceLayer } {
+        assert WorkspaceClientService.provider() == "docker"
+        let h = WorkspaceClientService.provision(Manifest.empty())?
+        WorkspaceClientService.write_file(h, "a.txt", std.bytes.of_str("ok").view_of())?
+        let data = WorkspaceClientService.read_file(h, "a.txt")?
+        assert lossy_utf8(data.view_of()) == "ok"
+        let snap = WorkspaceClientService.snapshot(h)?
+        let h2 = WorkspaceClientService.resume(snap)?
+        assert lossy_utf8(WorkspaceClientService.read_file(h2, "a.txt")?.view_of()) == "ok"
+        WorkspaceClientService.stop(h)?
+        WorkspaceClientService.stop(h2)?
+    }
+}

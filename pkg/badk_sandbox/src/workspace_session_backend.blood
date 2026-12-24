@@ -1,0 +1,195 @@
+/// `SessionBackend`: executes `ExecRequest`s inside one persistent workspace session
+/// provisioned lazily through `WorkspaceClientService`.
+namespace badk_sandbox
+
+/// The directory, relative to the workspace root, that holds each request's program and stdin
+/// while it runs.
+pub const EXEC_DIR: str = ".adk-exec"
+
+/// Returns `(file_extension, interpreter_program)` for `language`, or `.None` for languages
+/// without an assumed workspace interpreter (`TypeScript`, `Wasm`).
+pub fn interpreter_for_language(language: Language) -> Option<(str, str)> {
+    match language {
+        .Python => .Some(("py", "python3"))
+        .JavaScript => .Some(("js", "node"))
+        .Command => .Some(("sh", "sh"))
+        .Rust => .Some(("rs", "rustc"))
+        .TypeScript => .None
+        .Wasm => .None
+    }
+}
+
+/// Execution backend that provisions a single workspace environment on first use, stages
+/// each request under `.adk-exec/`, removes staged files after execution, and destroys the
+/// environment on `close()` or mid-run cancellation (`cancel_and_release()`).
+@derive(Eq)
+pub struct SessionBackend {
+    priv manifest: Manifest
+    priv languages: Vec<Language>
+    priv live_handle: Option<SessionHandle>
+    priv next_exec_seq: u64
+}
+
+/// Creates a `SessionBackend` with an empty manifest and default languages
+/// (`Python`, `JavaScript`, `Command`).
+pub fn SessionBackend.new() -> SessionBackend {
+    SessionBackend {
+        manifest: Manifest.empty(),
+        languages: [.Python, .JavaScript, .Command],
+        live_handle: .None,
+        next_exec_seq: 0,
+    }
+}
+
+/// Provisions the environment from `manifest` instead of an empty one.
+pub fn SessionBackend.with_manifest(move me: SessionBackend, move manifest: Manifest) -> SessionBackend {
+    let b = me
+    b.manifest = manifest
+    b
+}
+
+/// Configures which languages requests may use (`Wasm` and `TypeScript` are always refused).
+pub fn SessionBackend.with_languages(move me: SessionBackend, move languages: Vec<Language>) -> SessionBackend {
+    let b = me
+    b.languages = languages
+    b
+}
+
+/// Returns the handle of the live environment, if one has been provisioned.
+pub fn SessionBackend.handle(me: SessionBackend) -> Option<SessionHandle> {
+    me.live_handle.clone()
+}
+
+/// Returns the underlying workspace provider name.
+pub fn SessionBackend.backend_name(_me: SessionBackend) -> str needs { WorkspaceClientService } {
+    WorkspaceClientService.provider()
+}
+
+/// Returns `BackendCapabilities` reflecting whether the workspace client is remote.
+pub fn SessionBackend.capabilities(me: SessionBackend) -> BackendCapabilities needs { WorkspaceClientService } {
+    let remote = WorkspaceClientService.capabilities().remote
+    BackendCapabilities {
+        supported_languages: me.languages.clone(),
+        isolation_class: if remote { "remote" } else { "session" },
+        enforced_limits: EnforcedLimits {
+            timeout: true,
+            memory: false,
+            network_isolation: false,
+            filesystem_write_isolation: remote,
+            filesystem_read_isolation: remote,
+            environment_isolation: remote,
+        },
+    }
+}
+
+/// Destroys the live environment, if any; the next `execute` call provisions a fresh one.
+pub fn SessionBackend.close(mut me: SessionBackend) -> () needs { WorkspaceClientService } fails { SandboxError } {
+    let taken = me.live_handle.clone()
+    me.live_handle = .None
+    match taken {
+        .Some(handle) => WorkspaceClientService.stop(handle)?
+        .None => ()
+    }
+}
+
+/// Clears the live slot immediately and releases the environment via `release_workspace_handle`
+/// (mirroring upstream `CancelGuard` / `Drop` release semantics).
+pub fn SessionBackend.cancel_and_release(
+    mut me: SessionBackend,
+    reason: view str,
+) -> Option<ReleaseRecord> needs { WorkspaceClientService } {
+    let taken = me.live_handle.clone()
+    me.live_handle = .None
+    match taken {
+        .Some(handle) => .Some(release_workspace_handle(handle, reason))
+        .None => .None
+    }
+}
+
+priv fn ensure_live_handle(mut me: SessionBackend) -> SessionHandle needs { WorkspaceClientService } fails { SandboxError } {
+    if me.live_handle is .Some(h) {
+        return h.clone()
+    }
+    let provisioned = WorkspaceClientService.provision(me.manifest)?
+    let started_res = try WorkspaceClientService.start(provisioned)
+    match started_res {
+        .Ok(live) => {
+            me.live_handle = .Some(live.clone())
+            live
+        }
+        .Err(err) => {
+            let stop_res = try WorkspaceClientService.stop(provisioned)
+            let _ = stop_res.is_ok()
+            fail err
+        }
+    }
+}
+
+/// Executes `request` in the persistent workspace session, staging code and stdin under
+/// `.adk-exec/` and cleaning them up on exit.
+pub fn SessionBackend.execute(
+    mut me: SessionBackend,
+    request: ExecRequest,
+) -> ExecResult needs { WorkspaceClientService } fails { SandboxError } {
+    let allowed = me.languages.contains(request.language)
+    let pair: Option<(str, str)> = if allowed { interpreter_for_language(request.language) } else { .None }
+    let .Some((extension, program)) = pair else {
+        let names: Vec<str> = []
+        for lang in me.languages {
+            names.push(lang.as_str_view().to_owned())
+        }
+        let joined = std.text.join(names, ", ")
+        fail .InvalidRequest {
+            message: "${WorkspaceClientService.provider()} cannot run ${request.language.as_str_view()} code; it runs ${joined}",
+        }
+    }
+
+    let handle = ensure_live_handle(mut me)?
+    me.next_exec_seq += 1
+    let id = "exec-${me.next_exec_seq}"
+    let source = "${EXEC_DIR}/${id}.${extension}"
+    WorkspaceClientService.write_file(handle, source, std.bytes.of_str(request.code).view_of())?
+
+    let stdin_arg: str = match request.stdin {
+        .Some(input) => {
+            let spath = "${EXEC_DIR}/${id}.stdin"
+            WorkspaceClientService.write_file(handle, spath, std.bytes.of_str(input).view_of())?
+            shell_quote(spath)
+        }
+        .None => "/dev/null"
+    }
+
+    let run: str = match request.language {
+        .Rust => {
+            let binary = shell_quote("${EXEC_DIR}/${id}.bin")
+            "rustc -O -o ${binary} ${shell_quote(source)} && ${binary}"
+        }
+        _ => "${program} ${shell_quote(source)}"
+    }
+
+    let prefix_quoted = shell_quote("${EXEC_DIR}/${id}")
+    let wrapper = "{ ${run}; } < ${stdin_arg}; adk_status=$?; rm -f ${prefix_quoted}.*; exit $$adk_status"
+    let cmd = CommandRequest {
+        command: wrapper,
+        working_dir: .None,
+        timeout_ms: .Some(request.timeout_ms),
+        env: request.env.clone(),
+    }
+
+    let output = WorkspaceClientService.exec(handle, cmd)?
+    if output.timed_out {
+        fail .Timeout { timeout_ms: request.timeout_ms }
+    }
+    ExecResult {
+        stdout: output.stdout,
+        stderr: output.stderr,
+        exit_code: output.exit_code,
+        duration_ms: output.duration_ms,
+    }
+}
+
+impl std.Show for SessionBackend {
+    fn show(me: SessionBackend, mut s: str) {
+        s.push("SessionBackend { languages: ${me.languages.len()} }")
+    }
+}

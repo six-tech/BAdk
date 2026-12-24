@@ -1,0 +1,655 @@
+/// Windows restricted-token sandbox enforcer, binary SID/token planner, launch service seam,
+/// and cross-platform enforcer selector.
+///
+/// Pure Blood port of upstream `adk-sandbox/src/sandbox/windows.rs` and `get_enforcer` from
+/// `adk-sandbox/src/sandbox/mod.rs` with `caps: []` and zero `unsafe`.
+namespace badk_sandbox
+
+/// Canonical enforcer name reported in `SandboxEnforcer`, audit records, and diagnostics.
+pub const WINDOWS_ENFORCER_NAME: str = "restricted-token"
+
+/// `SE_GROUP_LOGON_ID` (`0xC000_0000`): both bits mark the logon session's SID.
+pub const WIN_SE_GROUP_LOGON_ID: u32 = 3221225472
+
+/// `SE_GROUP_INTEGRITY` (`0x0000_0020`): mandatory integrity label, cannot be made deny-only.
+pub const WIN_SE_GROUP_INTEGRITY: u32 = 32
+
+/// Outcome of a confined Windows run.
+@derive(Copy, Eq)
+pub struct ConfinedOutcome {
+    pub exit_code: Option<i32>
+    pub timed_out: bool
+}
+
+/// Strips the Windows extended-length prefix `\\?\` (or `\\?\UNC\`) that canonicalization adds.
+pub fn strip_unc_prefix(path: view str) -> str {
+    let unc_prefix = "\\\\?\\UNC\\"
+    if path.starts_with(unc_prefix) {
+        let rest = path[unc_prefix.len()..path.len()]
+        return "\\\\${rest}"
+    }
+    let ext_prefix = "\\\\?\\"
+    if path.starts_with(ext_prefix) {
+        return path[ext_prefix.len()..path.len()].clone()
+    }
+    path.to_owned()
+}
+
+/// Deduplicates and canonicalizes the policy's allowed paths for `RESTRICTED` ACL grants;
+/// for duplicate paths, `ReadWrite` wins over `ReadOnly`.
+pub fn grant_targets(policy: EnforcerPolicy) -> Vec<AllowedPath> needs { PathResolver } {
+    let best: Vec<AllowedPath> = []
+    let i: u64 = 0
+    while i < policy.allowed_paths.len() {
+        let entry = policy.allowed_paths[i]
+        let canon_res = try PathResolver.canonicalize(entry.path)
+        let canon = match canon_res {
+            .Ok(c) => c
+            .Err(_) => entry.path.clone()
+        }
+        let found = false
+        let j: u64 = 0
+        while j < best.len() {
+            if best[j].path == canon {
+                found = true
+                if entry.mode == .ReadWrite {
+                    best[j] = AllowedPath { path: canon.clone(), mode: .ReadWrite }
+                }
+                break
+            }
+            j += 1
+        }
+        if !found {
+            best.push(AllowedPath { path: canon, mode: entry.mode })
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn win_eq_ascii_ci(a: view str, b: view str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la: u8 = if ba >= 65 && ba <= 90 { ba + 32 } else { ba }
+        let lb: u8 = if bb >= 65 && bb <= 90 { bb + 32 } else { bb }
+        if la != lb {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Computes the confined command's environment: `policy.env`, or `inherited` when the policy
+/// sets none, plus `SystemRoot` from `inherited` when absent so the shell and DLLs can start.
+pub fn confined_environment(
+    policy: EnforcerPolicy,
+    inherited: [(str, str)],
+) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    if policy.env.is_empty() {
+        let i: u64 = 0
+        while i < inherited.len() {
+            let (k, v) = inherited[i]
+            pairs.push((k.clone(), v.clone()))
+            i += 1
+        }
+    } else {
+        let keys = policy.env.keys_view()
+        let i: u64 = 0
+        while i < keys.len() {
+            let k = keys[i].clone()
+            let v = policy.env.get_cloned(k.clone()) ?? ""
+            pairs.push((move k, move v))
+            i += 1
+        }
+    }
+
+    let has_system_root = false
+    let pi: u64 = 0
+    while pi < pairs.len() {
+        let (k, _) = pairs[pi]
+        if win_eq_ascii_ci(k, "SystemRoot") {
+            has_system_root = true
+            break
+        }
+        pi += 1
+    }
+    if !has_system_root {
+        let ii: u64 = 0
+        while ii < inherited.len() {
+            let (k, v) = inherited[ii]
+            if win_eq_ascii_ci(k, "SystemRoot") {
+                pairs.push((k.clone(), v.clone()))
+                break
+            }
+            ii += 1
+        }
+    }
+    pairs
+}
+
+// ---------------------------------------------------------------------------
+// Binary Windows SIDs & Restricted-Token Planner
+// ---------------------------------------------------------------------------
+
+/// A Windows security identifier (SID) in binary form, stored in word-aligned `u32` chunks.
+@derive(Eq)
+pub struct WinSid {
+    priv words: Vec<u32>
+    priv byte_len: u64
+}
+
+/// Constructs a `WinSid` from its raw binary representation.
+pub fn WinSid.from_bytes(bytes: [u8]) -> WinSid {
+    let word_count = (bytes.len() + 3) / 4
+    let words: Vec<u32> = Vec.with_capacity(word_count)
+    let wi: u64 = 0
+    while wi < word_count {
+        words.push(0)
+        wi += 1
+    }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let shift = ((i % 4) * 8).to_u32()
+        words[i / 4] = words[i / 4] | (bytes[i].to_u32() << shift)
+        i += 1
+    }
+    WinSid { words, byte_len: bytes.len() }
+}
+
+priv fn win_well_known_sid(authority: u8, subs: [u32]) -> WinSid {
+    let buf = std.bytes.Bytes.with_capacity(8 + subs.len() * 4)
+    buf.push_byte(1)
+    buf.push_byte(subs.len().to_u8())
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(authority)
+    let i: u64 = 0
+    while i < subs.len() {
+        buf.push_u32_le(subs[i])
+        i += 1
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    WinSid.from_bytes(bytes.view_of())
+}
+
+/// Returns the binary bytes of this SID.
+pub fn WinSid.as_bytes(me: WinSid) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(me.byte_len)
+    let i: u64 = 0
+    while i < me.byte_len {
+        let shift = ((i % 4) * 8).to_u32()
+        let b = ((me.words[i / 4] >> shift) & 255).to_u8()
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+/// `Everyone` (`S-1-1-0`).
+pub fn WinSid.everyone() -> WinSid {
+    let subs: Vec<u32> = [0]
+    win_well_known_sid(1, subs.view_of())
+}
+
+/// `NT AUTHORITY\INTERACTIVE` (`S-1-5-4`).
+pub fn WinSid.interactive() -> WinSid {
+    let subs: Vec<u32> = [4]
+    win_well_known_sid(5, subs.view_of())
+}
+
+/// `NT AUTHORITY\Authenticated Users` (`S-1-5-11`).
+pub fn WinSid.authenticated_users() -> WinSid {
+    let subs: Vec<u32> = [11]
+    win_well_known_sid(5, subs.view_of())
+}
+
+/// `NT AUTHORITY\RESTRICTED` (`S-1-5-12`).
+pub fn WinSid.restricted() -> WinSid {
+    let subs: Vec<u32> = [12]
+    win_well_known_sid(5, subs.view_of())
+}
+
+/// `NT AUTHORITY\SYSTEM` (`S-1-5-18`).
+pub fn WinSid.system() -> WinSid {
+    let subs: Vec<u32> = [18]
+    win_well_known_sid(5, subs.view_of())
+}
+
+/// Low mandatory integrity level (`S-1-16-4096`).
+pub fn WinSid.low_integrity() -> WinSid {
+    let subs: Vec<u32> = [4096]
+    win_well_known_sid(16, subs.view_of())
+}
+
+/// Medium mandatory integrity level (`S-1-16-8192`).
+pub fn WinSid.medium_integrity() -> WinSid {
+    let subs: Vec<u32> = [8192]
+    win_well_known_sid(16, subs.view_of())
+}
+
+/// `BUILTIN\Users` (`S-1-5-32-545`).
+pub fn WinSid.users() -> WinSid {
+    let subs: Vec<u32> = [32, 545]
+    win_well_known_sid(5, subs.view_of())
+}
+
+/// `BUILTIN\Administrators` (`S-1-5-32-544`).
+pub fn WinSid.administrators() -> WinSid {
+    let subs: Vec<u32> = [32, 544]
+    win_well_known_sid(5, subs.view_of())
+}
+
+/// One group entry from the caller's access token.
+@derive(Eq)
+pub struct WinTokenGroup {
+    pub sid: WinSid
+    pub attributes: u32
+}
+
+/// Computed `CreateRestrictedToken` group plan.
+@derive(Eq)
+pub struct WinTokenPlan {
+    /// Groups converted to deny-only (`Administrators`, org groups, etc.).
+    pub deny_only: Vec<WinSid>
+    /// Restricting SIDs that every access check must pass.
+    pub restricting: Vec<WinSid>
+    /// SIDs granted full access in the token's default DACL.
+    pub default_dacl: Vec<WinSid>
+}
+
+priv fn win_sid_list_contains(list: [WinSid], target: WinSid) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Computes the restricted token plan for `user` and `groups`, returning `.None` if `groups`
+/// contains no logon SID (`SE_GROUP_LOGON_ID`).
+pub fn plan_restricted_token(user: WinSid, groups: [WinTokenGroup]) -> Option<WinTokenPlan> {
+    let keep: Vec<WinSid> = [
+        WinSid.everyone(),
+        WinSid.users(),
+        WinSid.authenticated_users(),
+        WinSid.interactive(),
+    ]
+    let logon_opt: Option<WinSid> = .None
+    let i: u64 = 0
+    while i < groups.len() {
+        let g = groups[i]
+        if (g.attributes & WIN_SE_GROUP_LOGON_ID) == WIN_SE_GROUP_LOGON_ID {
+            logon_opt = .Some(g.sid.clone())
+            break
+        }
+        i += 1
+    }
+    let .Some(logon) = logon_opt else { return .None }
+
+    let deny_only: Vec<WinSid> = []
+    let j: u64 = 0
+    while j < groups.len() {
+        let g = groups[j]
+        let is_logon = (g.attributes & WIN_SE_GROUP_LOGON_ID) == WIN_SE_GROUP_LOGON_ID
+        let is_integrity = (g.attributes & WIN_SE_GROUP_INTEGRITY) != 0
+        if !is_logon && !is_integrity && !win_sid_list_contains(keep.view_of(), g.sid) {
+            deny_only.push(g.sid.clone())
+        }
+        j += 1
+    }
+
+    let restricting: Vec<WinSid> = [
+        WinSid.everyone(),
+        WinSid.users(),
+        WinSid.restricted(),
+        logon.clone(),
+        user.clone(),
+    ]
+    let default_dacl: Vec<WinSid> = [
+        user.clone(),
+        WinSid.system(),
+        WinSid.restricted(),
+        logon,
+    ]
+    .Some(WinTokenPlan { deny_only, restricting, default_dacl })
+}
+
+// ---------------------------------------------------------------------------
+// WindowsEnforcer & WindowsLaunchService Seam
+// ---------------------------------------------------------------------------
+
+/// Windows restricted-token sandbox enforcer.
+@derive(Copy, Eq)
+pub struct WindowsEnforcer {
+    priv open_net_acked: bool
+}
+
+/// Creates a new Windows restricted-token enforcer that refuses `Denied`/`Proxied` policies
+/// unless `acknowledge_open_network` is called.
+pub fn WindowsEnforcer.new() -> WindowsEnforcer {
+    WindowsEnforcer { open_net_acked: false }
+}
+
+/// Acknowledges that the restricted token cannot restrict the network, allowing `Denied` and
+/// `Proxied` policies to run with open network access.
+pub fn WindowsEnforcer.acknowledge_open_network(move me: WindowsEnforcer) -> WindowsEnforcer {
+    let _ = me
+    WindowsEnforcer { open_net_acked: true }
+}
+
+/// Returns whether `acknowledge_open_network` was enabled on this enforcer.
+pub fn WindowsEnforcer.open_network_acknowledged(me: WindowsEnforcer) -> bool {
+    me.open_net_acked
+}
+
+/// Refuses a restrictive network mode unless `acknowledge_open_network` was called.
+pub fn WindowsEnforcer.check_network(
+    me: WindowsEnforcer,
+    policy: EnforcerPolicy,
+) -> () fails { SandboxError } {
+    if me.open_net_acked {
+        return ()
+    }
+    me.network_support().check(WINDOWS_ENFORCER_NAME, policy.network)?
+}
+
+/// Runs `program` with `args` under the restricted token via `WindowsLaunchService`.
+pub fn WindowsEnforcer.run_confined(
+    me: WindowsEnforcer,
+    policy: EnforcerPolicy,
+    program: view str,
+    args: [str],
+    cwd: view str,
+    timeout_ms: Option<u64>,
+) -> ConfinedOutcome needs { PathResolver, WindowsLaunchService } fails { SandboxError } {
+    me.check_network(policy)?
+    let grants = grant_targets(policy)
+    WindowsLaunchService.launch_confined(
+        policy,
+        grants.view_of(),
+        program,
+        args,
+        cwd,
+        timeout_ms,
+    )?
+}
+
+/// Probes the working confined execution path by running `cmd.exe /d /c exit 0` with an open
+/// network policy and no path grants.
+pub fn WindowsEnforcer.probe_confined(
+    me: WindowsEnforcer,
+) -> () needs { PathResolver, WindowsLaunchService } fails { SandboxError } {
+    if !WindowsLaunchService.is_windows_host() {
+        fail .EnforcerUnavailable {
+            enforcer: WINDOWS_ENFORCER_NAME.clone(),
+            message: "the restricted-token enforcer runs only on Windows with the sandbox-windows feature",
+        }
+    }
+    let policy = EnforcerPolicyBuilder.new().allow_network().build()
+    let probe_args: Vec<str> = ["/d", "/c", "exit 0"]
+    let run_res = try me.run_confined(
+        policy,
+        "C:\\Windows\\System32\\cmd.exe",
+        probe_args.view_of(),
+        "C:\\Windows\\System32",
+        .Some(15000),
+    )
+    let outcome = match run_res {
+        .Ok(o) => o
+        .Err(err) => fail .EnforcerUnavailable {
+            enforcer: WINDOWS_ENFORCER_NAME.clone(),
+            message: "a probe command could not start under the restricted token: ${err.to_str()}",
+        }
+    }
+    if outcome.exit_code == .Some(0) && !outcome.timed_out {
+        return ()
+    }
+    fail .EnforcerUnavailable {
+        enforcer: WINDOWS_ENFORCER_NAME.clone(),
+        message: "a probe command under the restricted token did not exit with code 0",
+    }
+}
+
+/// Wraps `program` and `args` unchanged after canonicalizing policy paths so missing paths
+/// fail early with `PolicyViolation`.
+pub fn WindowsEnforcer.wrap_command(
+    me: WindowsEnforcer,
+    program: view str,
+    args: [str],
+    policy: EnforcerPolicy,
+) -> WrappedCommand needs { PathResolver } fails { SandboxError } {
+    let canonicalized = canonicalize_paths(policy.allowed_paths.view_of())?
+    me.wrap_command_resolved(program, args, policy, canonicalized.view_of())?
+}
+
+/// Always fails: a restricted token is applied at process creation and cannot be attached to
+/// a generic command after construction.
+pub fn WindowsEnforcer.configure_command(
+    _me: WindowsEnforcer,
+    _policy: EnforcerPolicy,
+) -> () fails { SandboxError } {
+    fail .EnforcerFailed {
+        enforcer: WINDOWS_ENFORCER_NAME.clone(),
+        message: "the restricted token is applied at process creation and cannot be set on a generic command; run the command through WindowsEnforcer.run_confined instead.",
+    }
+}
+
+impl SandboxEnforcer for WindowsEnforcer {
+    fn enforcer_name(_me: WindowsEnforcer) -> str {
+        WINDOWS_ENFORCER_NAME.clone()
+    }
+
+    fn network_support(_me: WindowsEnforcer) -> NetworkSupport {
+        NETWORK_SUPPORT_NONE
+    }
+
+    fn proxy_listener(_me: WindowsEnforcer) -> ProxyListener {
+        .HostLoopback
+    }
+
+    fn probe(_me: WindowsEnforcer) -> () fails { SandboxError } {
+        fail .EnforcerUnavailable {
+            enforcer: WINDOWS_ENFORCER_NAME.clone(),
+            message: "the Windows restricted-token enforcer confines a command only through WindowsEnforcer.run_confined; it cannot be applied through the generic configure_command path, because a restricted token is set at process creation (CreateProcessAsUserW).",
+        }
+    }
+
+    fn wrap_command_resolved(
+        _me: WindowsEnforcer,
+        program: view str,
+        args: [str],
+        _policy: EnforcerPolicy,
+        _resolved_paths: [AllowedPath],
+    ) -> WrappedCommand fails { SandboxError } {
+        let out_args: Vec<str> = Vec.with_capacity(args.len())
+        let i: u64 = 0
+        while i < args.len() {
+            out_args.push(args[i].clone())
+            i += 1
+        }
+        WrappedCommand { program: program.to_owned(), args: out_args }
+    }
+}
+
+/// Service seam for launching confined Windows processes under a restricted token + Job Object.
+pub shareable service WindowsLaunchService {
+    fn is_windows_host() -> bool
+    fn launch_confined(
+        policy: EnforcerPolicy,
+        grants: [AllowedPath],
+        program: view str,
+        args: [str],
+        cwd: view str,
+        timeout_ms: Option<u64>,
+    ) -> ConfinedOutcome fails { SandboxError }
+}
+
+/// Configuration for `InMemoryWindowsLaunch`.
+@derive(Eq)
+pub struct WindowsLaunchConfig {
+    pub is_windows: bool
+    pub outcome: ConfinedOutcome
+    pub fail_message: Option<str>
+}
+
+/// Constructs an `InMemoryWindowsLaunch` config simulating a healthy Windows host.
+pub fn WindowsLaunchConfig.windows_ok(exit_code: i32) -> WindowsLaunchConfig {
+    WindowsLaunchConfig {
+        is_windows: true,
+        outcome: ConfinedOutcome { exit_code: .Some(exit_code), timed_out: false },
+        fail_message: .None,
+    }
+}
+
+/// Constructs an `InMemoryWindowsLaunch` config simulating a timed-out confined run.
+pub fn WindowsLaunchConfig.windows_timeout() -> WindowsLaunchConfig {
+    WindowsLaunchConfig {
+        is_windows: true,
+        outcome: ConfinedOutcome { exit_code: .None, timed_out: true },
+        fail_message: .None,
+    }
+}
+
+/// Constructs an `InMemoryWindowsLaunch` config simulating a non-Windows host.
+pub fn WindowsLaunchConfig.non_windows() -> WindowsLaunchConfig {
+    WindowsLaunchConfig {
+        is_windows: false,
+        outcome: ConfinedOutcome { exit_code: .None, timed_out: false },
+        fail_message: .None,
+    }
+}
+
+/// Pure in-memory `WindowsLaunchService` layer for deterministic cross-platform testing.
+pub layer InMemoryWindowsLaunch(move config: WindowsLaunchConfig): WindowsLaunchService {
+    fn is_windows_host() -> bool {
+        config.is_windows
+    }
+    fn launch_confined(
+        _policy: EnforcerPolicy,
+        _grants: [AllowedPath],
+        _program: view str,
+        _args: [str],
+        _cwd: view str,
+        _timeout_ms: Option<u64>,
+    ) -> ConfinedOutcome fails { SandboxError } {
+        if !config.is_windows {
+            fail .EnforcerUnavailable {
+                enforcer: WINDOWS_ENFORCER_NAME.clone(),
+                message: "the restricted-token enforcer runs only on Windows with the sandbox-windows feature",
+            }
+        }
+        if config.fail_message is .Some(msg) {
+            fail .EnforcerFailed {
+                enforcer: WINDOWS_ENFORCER_NAME.clone(),
+                message: msg.clone(),
+            }
+        }
+        config.outcome
+    }
+}
+
+/// `SandboxEnforcerService` layer backed by `WindowsEnforcer` and `PathResolver`.
+pub layer WindowsEnforcerLayer: SandboxEnforcerService needs { PathResolver } {
+    fn enforcer_name() -> str {
+        WindowsEnforcer.new().enforcer_name()
+    }
+    fn network_support() -> NetworkSupport {
+        WindowsEnforcer.new().network_support()
+    }
+    fn proxy_listener() -> ProxyListener {
+        WindowsEnforcer.new().proxy_listener()
+    }
+    fn probe() -> () fails { SandboxError } {
+        WindowsEnforcer.new().probe()?
+    }
+    fn wrap_command(
+        program: view str,
+        args: [str],
+        policy: EnforcerPolicy,
+    ) -> WrappedCommand fails { SandboxError } {
+        WindowsEnforcer.new().wrap_command(program, args, policy)?
+    }
+    fn configure_command(
+        mut _env: Map<str, str>,
+        policy: EnforcerPolicy,
+    ) -> () fails { SandboxError } {
+        WindowsEnforcer.new().configure_command(policy)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform enforcer registry (`get_enforcer_for_platform`)
+// ---------------------------------------------------------------------------
+
+/// Identifies the platform OS sandbox enforcer selected for a host OS.
+@derive(Copy, Eq, Hash)
+pub enum PlatformEnforcerKind {
+    Seatbelt
+    Bubblewrap
+    RestrictedToken
+    Unsupported
+}
+
+/// Metadata returned when `get_enforcer_for_platform` probes and selects a platform enforcer.
+@derive(Eq)
+pub struct PlatformEnforcerSelection {
+    pub kind: PlatformEnforcerKind
+    pub name: str
+    pub network_support: NetworkSupport
+    pub proxy_listener: ProxyListener
+}
+
+/// Selects and probes the OS sandbox enforcer for `platform` (`"macos"`, `"linux"`,
+/// `"windows"`), mirroring upstream `adk-sandbox::sandbox::get_enforcer`.
+pub fn get_enforcer_for_platform(
+    platform: view str,
+    linux_egress_proxy: bool,
+) -> PlatformEnforcerSelection needs { MacOsProbeService, LinuxProbeService } fails { SandboxError } {
+    if platform == "macos" || platform == "darwin" {
+        let enf = MacOsEnforcer.new()
+        enf.probe_seatbelt()?
+        return PlatformEnforcerSelection {
+            kind: .Seatbelt,
+            name: enf.enforcer_name(),
+            network_support: enf.network_support(),
+            proxy_listener: enf.proxy_listener(),
+        }
+    }
+    if platform == "linux" {
+        let enf = LinuxEnforcer.new().with_egress_proxy(linux_egress_proxy)
+        enf.probe_bwrap()?
+        return PlatformEnforcerSelection {
+            kind: .Bubblewrap,
+            name: enf.enforcer_name(),
+            network_support: enf.network_support(),
+            proxy_listener: enf.proxy_listener(),
+        }
+    }
+    if platform == "windows" {
+        let enf = WindowsEnforcer.new()
+        enf.probe()?
+        return PlatformEnforcerSelection {
+            kind: .RestrictedToken,
+            name: enf.enforcer_name(),
+            network_support: enf.network_support(),
+            proxy_listener: enf.proxy_listener(),
+        }
+    }
+    fail .EnforcerUnavailable {
+        enforcer: "none",
+        message: "no sandbox feature flag is enabled for this platform",
+    }
+}

@@ -1,0 +1,1205 @@
+/// Lifecycle manager for multiple local MCP servers (`McpServerManager`).
+///
+/// Manages spawning (via `ProcessTreeGuard`), health checks, exponential backoff auto-restart,
+/// ordered status transition publishing, dynamic registry updates with rollback, and
+/// collision-resolved tool aggregation.
+namespace badk_tool_mcp
+
+/// Default `Toolset.name()` for `McpServerManager`.
+pub const DEFAULT_MANAGER_NAME: str = "mcp_server_manager"
+/// Default interval between health check cycles (30 seconds).
+pub const DEFAULT_HEALTH_CHECK_INTERVAL_MS: u64 = 30000
+/// Default grace period for cancelling pending tasks and closing a server (5 seconds).
+pub const DEFAULT_GRACE_PERIOD_MS: u64 = 5000
+/// Default longest time a server's spawn and MCP handshake may take (30 seconds).
+pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 30000
+/// Status channel retention capacity (256 transitions).
+pub const MANAGER_STATUS_CHANNEL_CAPACITY: u64 = STATUS_CHANNEL_CAPACITY
+
+/// Defunctionalized stdio launcher policy configuring how `McpServerManager` builds/spawns servers.
+@derive(Eq)
+pub enum StdioLauncherPolicy {
+    /// Spawn the configured `command`, `args`, and `env` directly.
+    Default
+    /// Wrap the configured command with `wrapper_command`, injecting `extra_env` and optional `tag`.
+    WrapCommand {
+        wrapper_command: str
+        extra_env: Map<str, str>
+        tag: Option<str>
+    }
+    /// Reject every start with `error_message` unchanged (leaving status `FailedToStart`).
+    AlwaysFail { error_message: str }
+    /// Allow the first `allow_count` launches to succeed, then reject subsequent launches with `error_message`.
+    FailAfterN {
+        allow_count: u64
+        error_message: str
+        extra_env: Map<str, str>
+        tag: Option<str>
+    }
+    /// Simulate a server whose handshake never finishes within `startup_timeout_ms`.
+    SimulateTimeout
+}
+
+/// Manages the lifecycle of multiple local MCP servers.
+@derive(Eq)
+pub struct McpServerManager {
+    /// Name returned by `Toolset.name()`. Default: `"mcp_server_manager"`.
+    pub name: str
+    /// Interval between health check cycles in milliseconds. Default: 30000.
+    pub health_check_interval_ms: u64
+    /// Grace period for cancelling pending tasks and closing sessions in milliseconds. Default: 5000.
+    pub grace_period_ms: u64
+    /// Longest time a server's spawn and handshake may take in milliseconds. Default: 30000.
+    pub startup_timeout_ms: u64
+    /// Size limits applied to the tool schemas of every managed server.
+    pub schema_limits: McpSchemaLimits
+    /// Bounds on each catalog listing of every managed server.
+    pub discovery_limits: McpDiscoveryLimits
+    /// Whether the health monitoring loop is currently marked active.
+    pub monitoring_active: bool
+    /// Whether the monitor cancellation flag has been signalled.
+    pub monitor_cancelled: bool
+    /// Whether a shared elicitation handler is configured.
+    pub elicitation_configured: bool
+    /// Whether a shared resource notification handler is configured.
+    pub resource_notifications_configured: bool
+    /// Server IDs that have a per-server elicitation handler registered.
+    pub server_elicitation_handlers: Set<str>
+    /// Server IDs that have a per-server sampling handler registered.
+    pub server_sampling_handlers: Set<str>
+    priv servers: Map<str, McpServerEntry>
+    priv resource_subscriptions: Map<str, Set<str>>
+    priv status_events: StatusEventBus
+    priv launcher_policy: StdioLauncherPolicy
+    priv backend_templates: Map<str, ManagedServerBackend>
+    priv launched_configs: Vec<McpServerConfig>
+    priv launch_count: u64
+    priv next_pid: u32
+}
+
+/// Validates a managed MCP server ID: non-empty ASCII letters, digits, `'-'`, or `'_'`.
+pub fn validate_server_id(id: view str) -> () fails { badk_core.AdkError } {
+    if id.is_empty() {
+        fail badk_core.AdkError.tool("MCP server IDs must contain only ASCII letters, numbers, '-' or '_'")
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if !ok {
+            fail badk_core.AdkError.tool("MCP server IDs must contain only ASCII letters, numbers, '-' or '_'")
+        }
+        i += 1
+    }
+}
+
+/// Creates a new `McpServerManager` from a map of server configurations.
+///
+/// Servers with `disabled: true` start in `ServerStatus.Disabled`; all others start in
+/// `ServerStatus.Stopped`. No servers are started automatically.
+pub fn McpServerManager.new(move configs: Map<str, McpServerConfig>) -> McpServerManager {
+    let servers: Map<str, McpServerEntry> = Map.new()
+    let ks: Vec<str> = []
+    for k in configs.keys_view() {
+        ks.push(k.clone())
+    }
+    ks.sort()
+    for id in ks {
+        if configs.lookup(id) is .Some(cfg) {
+            servers.insert(id.clone(), McpServerEntry.new(move cfg))
+        }
+    }
+    McpServerManager {
+        name: DEFAULT_MANAGER_NAME
+        health_check_interval_ms: DEFAULT_HEALTH_CHECK_INTERVAL_MS
+        grace_period_ms: DEFAULT_GRACE_PERIOD_MS
+        startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS
+        schema_limits: McpSchemaLimits.default()
+        discovery_limits: McpDiscoveryLimits.default()
+        monitoring_active: false
+        monitor_cancelled: false
+        elicitation_configured: false
+        resource_notifications_configured: false
+        server_elicitation_handlers: Set.new()
+        server_sampling_handlers: Set.new()
+        servers
+        resource_subscriptions: Map.new()
+        status_events: StatusEventBus.with_capacity(MANAGER_STATUS_CHANNEL_CAPACITY)
+        launcher_policy: .Default
+        backend_templates: Map.new()
+        launched_configs: []
+        launch_count: 0
+        next_pid: 10000
+    }
+}
+
+/// Creates an `McpServerManager` by parsing a JSON string in Kiro `mcp.json` format.
+pub fn McpServerManager.from_json(raw: view str) -> McpServerManager fails { badk_core.AdkError } {
+    let file = McpJsonFile.from_json(raw)?
+    for id in file.mcp_servers.keys_view() {
+        validate_server_id(id)?
+    }
+    McpServerManager.new(move file.mcp_servers)
+}
+
+/// Creates an `McpServerManager` by reading and parsing a JSON file from disk.
+pub fn McpServerManager.from_json_file(path: view str) -> McpServerManager needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let file = McpJsonFile.from_file(path)?
+    for id in file.mcp_servers.keys_view() {
+        validate_server_id(id)?
+    }
+    McpServerManager.new(move file.mcp_servers)
+}
+
+/// Sets the name returned by `Toolset.name()`.
+pub fn McpServerManager.with_name(move m: McpServerManager, name: view str) -> McpServerManager {
+    McpServerManager { name: name.to_owned(), ..m }
+}
+
+/// Sets the interval between health check cycles in milliseconds.
+pub fn McpServerManager.with_health_check_interval_ms(move m: McpServerManager, interval_ms: u64) -> McpServerManager {
+    McpServerManager { health_check_interval_ms: interval_ms, ..m }
+}
+
+/// Sets the grace period reserved for managed-session shutdown in milliseconds.
+pub fn McpServerManager.with_grace_period_ms(move m: McpServerManager, period_ms: u64) -> McpServerManager {
+    McpServerManager { grace_period_ms: period_ms, ..m }
+}
+
+/// Sets the longest time a server's spawn and MCP handshake may take in milliseconds.
+pub fn McpServerManager.with_startup_timeout_ms(move m: McpServerManager, timeout_ms: u64) -> McpServerManager {
+    McpServerManager { startup_timeout_ms: timeout_ms, ..m }
+}
+
+/// Sets the size limits applied to the tool schemas of every managed server.
+pub fn McpServerManager.with_schema_limits(move m: McpServerManager, schema_limits: McpSchemaLimits) -> McpServerManager {
+    McpServerManager { schema_limits, ..m }
+}
+
+/// Sets the bounds on each catalog listing of every managed server.
+pub fn McpServerManager.with_discovery_limits(move m: McpServerManager, discovery_limits: McpDiscoveryLimits) -> McpServerManager {
+    McpServerManager { discovery_limits, ..m }
+}
+
+/// Marks whether a shared elicitation handler is configured for managed connections.
+pub fn McpServerManager.with_elicitation_enabled(move m: McpServerManager, enabled: bool) -> McpServerManager {
+    McpServerManager { elicitation_configured: enabled, ..m }
+}
+
+/// Marks whether a shared resource notification handler is configured for managed connections.
+pub fn McpServerManager.with_resource_notifications_enabled(move m: McpServerManager, enabled: bool) -> McpServerManager {
+    McpServerManager { resource_notifications_configured: enabled, ..m }
+}
+
+/// Registers a per-server elicitation handler for `id` (preferred over the shared handler).
+pub fn McpServerManager.with_server_elicitation_handler(move m: McpServerManager, id: view str) -> McpServerManager {
+    let s = m.server_elicitation_handlers
+    let _ = s.insert(id.to_owned())
+    McpServerManager { server_elicitation_handlers: s, ..m }
+}
+
+/// Returns true if server `id` has a dedicated elicitation handler registered.
+pub fn McpServerManager.has_server_elicitation_handler(m: McpServerManager, id: view str) -> bool {
+    m.server_elicitation_handlers.contains(id.to_owned())
+}
+
+/// Registers a per-server sampling handler for `id` (preferred over the shared handler).
+pub fn McpServerManager.with_server_sampling_handler(move m: McpServerManager, id: view str) -> McpServerManager {
+    let s = m.server_sampling_handlers
+    let _ = s.insert(id.to_owned())
+    McpServerManager { server_sampling_handlers: s, ..m }
+}
+
+/// Returns true if server `id` has a dedicated sampling handler registered.
+pub fn McpServerManager.has_server_sampling_handler(m: McpServerManager, id: view str) -> bool {
+    m.server_sampling_handlers.contains(id.to_owned())
+}
+
+/// Configures the defunctionalized stdio launcher policy for this manager.
+pub fn McpServerManager.with_stdio_launcher_policy(
+    move m: McpServerManager,
+    move policy: StdioLauncherPolicy,
+) -> McpServerManager {
+    McpServerManager { launcher_policy: policy, ..m }
+}
+
+/// Registers a template `ManagedServerBackend` used when starting server `id`.
+pub fn McpServerManager.with_backend_template(
+    move m: McpServerManager,
+    id: view str,
+    move backend: ManagedServerBackend,
+) -> McpServerManager {
+    let map = m.backend_templates
+    map.insert(id.to_owned(), move backend)
+    McpServerManager { backend_templates: map, ..m }
+}
+
+/// Subscribes to every `ServerStatus` transition published after this call.
+pub fn McpServerManager.subscribe_status_transitions(m: McpServerManager) -> StatusSubscription {
+    m.status_events.subscribe()
+}
+
+/// Drains all unread status transitions for `sub` in publication order.
+pub fn McpServerManager.drain_status_transitions(
+    m: McpServerManager,
+    mut sub: StatusSubscription,
+) -> Vec<ServerStatusTransition> {
+    m.status_events.drain(mut sub)
+}
+
+/// Drains unread status transitions for `sub` together with the count of evicted/lagged events.
+pub fn McpServerManager.drain_status_transitions_with_lag(
+    m: McpServerManager,
+    mut sub: StatusSubscription,
+) -> StatusDrainResult {
+    m.status_events.drain_with_lag(mut sub)
+}
+
+/// Receives the next unread status transition for `sub`, or `.None` if caught up.
+pub fn McpServerManager.try_recv_status_transition(
+    m: McpServerManager,
+    mut sub: StatusSubscription,
+) -> Option<ServerStatusTransition> {
+    m.status_events.try_recv(mut sub)
+}
+
+/// Returns all transitions currently retained in the manager's status bus.
+pub fn McpServerManager.all_recorded_transitions(m: McpServerManager) -> Vec<ServerStatusTransition> {
+    m.status_events.retained()
+}
+
+/// Returns the total number of launch attempts performed by this manager.
+pub fn McpServerManager.launch_count(m: McpServerManager) -> u64 {
+    m.launch_count
+}
+
+/// Returns the list of `McpServerConfig` values passed to the launcher so far.
+pub fn McpServerManager.launched_configs(m: McpServerManager) -> Vec<McpServerConfig> {
+    m.launched_configs.clone()
+}
+
+priv fn unknown_server_err(id: view str) -> badk_core.AdkError {
+    badk_core.AdkError.tool("unknown server ID: '${id}'")
+}
+
+priv fn sorted_server_ids(m: McpServerManager) -> Vec<str> {
+    let ids: Vec<str> = []
+    for k in m.servers.keys_view() {
+        ids.push(k.clone())
+    }
+    ids.sort()
+    ids
+}
+
+priv fn alloc_pid(mut m: McpServerManager) -> u32 {
+    let pid = m.next_pid
+    m.next_pid += 1
+    pid
+}
+
+priv fn restore_subscriptions(m: McpServerManager, id: view str, mut backend: ManagedServerBackend) {
+    if m.resource_subscriptions.lookup(id.to_owned()) is .Some(uris) {
+        let sorted: Vec<str> = []
+        for u in uris.items_view() {
+            sorted.push(u.clone())
+        }
+        sorted.sort()
+        for uri in sorted {
+            backend.subscribe_resource(uri)
+        }
+    }
+}
+
+priv fn apply_manager_limits(
+    m: McpServerManager,
+    config: McpServerConfig,
+    move backend: ManagedServerBackend,
+) -> ManagedServerBackend {
+    backend
+        .with_schema_limits(m.schema_limits)
+        .with_discovery_limits(m.discovery_limits)
+        .with_task_config(config.task_config)
+        .with_lifecycle(config.lifecycle.to_client_lifecycle())
+}
+
+priv fn build_backend_with_policy(
+    mut m: McpServerManager,
+    id: view str,
+    config: McpServerConfig,
+) -> ManagedServerBackend fails { badk_core.AdkError } {
+    m.launched_configs.push(config.clone())
+    let idx = m.launch_count
+    m.launch_count += 1
+
+    let pid = alloc_pid(mut m)
+    let launch_tag: Option<str> = .None
+    let guard: ProcessTreeGuard = match m.launcher_policy {
+        .Default => {
+            ProcessTreeGuard.spawn(id, config, pid)?
+        }
+        .AlwaysFail { error_message } => {
+            fail badk_core.AdkError.tool(error_message)
+        }
+        .SimulateTimeout => {
+            fail badk_core.AdkError.tool(
+                "MCP server '${id}' did not complete its handshake within ${m.startup_timeout_ms}ms; raise McpServerManager.with_startup_timeout_ms if it starts this slowly",
+            )
+        }
+        .WrapCommand { wrapper_command, extra_env, tag } => {
+            let wrapped_args: Vec<str> = [config.command.clone()]
+            for a in config.args {
+                wrapped_args.push(a.clone())
+            }
+            let merged_env: Map<str, str> = config.env.clone()
+            for ek in extra_env.keys_view() {
+                if extra_env.lookup(ek.clone()) is .Some(ev) {
+                    merged_env.insert(ek.clone(), ev)
+                }
+            }
+            let spec = ProcessTreeSpec {
+                server_id: id.to_owned()
+                command: wrapper_command.clone()
+                args: wrapped_args
+                env: merged_env
+            }
+            launch_tag = tag.clone()
+            ProcessTreeGuard.spawn_spec(move spec, .JobObject, pid)?
+        }
+        .FailAfterN { allow_count, error_message, extra_env, tag } => {
+            if idx >= allow_count {
+                fail badk_core.AdkError.tool(error_message)
+            }
+            let merged_env: Map<str, str> = config.env.clone()
+            for ek in extra_env.keys_view() {
+                if extra_env.lookup(ek.clone()) is .Some(ev) {
+                    merged_env.insert(ek.clone(), ev)
+                }
+            }
+            let spec = ProcessTreeSpec {
+                server_id: id.to_owned()
+                command: config.command.clone()
+                args: config.args.clone()
+                env: merged_env
+            }
+            launch_tag = tag.clone()
+            ProcessTreeGuard.spawn_spec(move spec, .JobObject, pid)?
+        }
+    }
+
+    let base = match m.backend_templates.lookup(id.to_owned()) {
+        .Some(tpl) => tpl
+        .None => ManagedServerBackend.new(id)
+    }
+    let backend = base.with_process_tree(move guard)
+    if launch_tag is .Some(t) {
+        backend = backend.with_launch_tag(t)
+    }
+    let backend = apply_manager_limits(m, config, move backend)
+    restore_subscriptions(m, id, mut backend)
+    backend
+}
+
+priv fn stop_entry_inner(
+    id: view str,
+    mut entry: McpServerEntry,
+    grace_period_ms: u64,
+    mut events: StatusEventBus,
+) {
+    entry.generation += 1
+    entry.startup_cancelled = true
+    if entry.status == .Starting {
+        entry.set_status(id, .Stopped, mut events)
+        return
+    }
+    if entry.status != .Running && entry.status != .Restarting {
+        return
+    }
+    if std.mem.replace(mut entry.toolset, .None) is .Some(handle) {
+        let h = handle
+        let (cancelled, terminated) = h.close_within(grace_period_ms)
+        entry.cancelled_tasks_total += cancelled.len()
+        for pid in terminated {
+            entry.terminated_pids_history.push(pid)
+        }
+    }
+    if std.mem.replace(mut entry.process_tree, .None) is .Some(guard) {
+        let g = guard
+        let terminated = g.close_and_terminate(grace_period_ms)
+        for pid in terminated {
+            entry.terminated_pids_history.push(pid)
+        }
+    }
+    if entry.status != .Restarting {
+        entry.set_status(id, .Stopped, mut events)
+    }
+}
+
+/// Begins starting server `id`, transitioning it to `Starting` and returning its start generation.
+///
+/// Allows non-blocking split-phase starts: while in `Starting`, `all_statuses()` reports `Starting`
+/// and `tools()` continues to serve other running servers. Pair with `finish_server_start`.
+pub fn McpServerManager.begin_server_start(
+    mut m: McpServerManager,
+    id: view str,
+) -> Option<(McpServerConfig, u64)> fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    if entry.status == .Running {
+        m.servers.insert(key, move entry)
+        return .None
+    }
+    if entry.config.disabled {
+        entry.set_status(id, .Disabled, mut m.status_events)
+        m.servers.insert(key, move entry)
+        fail badk_core.AdkError.tool("MCP server '${id}' is disabled; enable it before starting")
+    }
+    if entry.config.command.trim().is_empty() {
+        entry.set_status(id, .FailedToStart, mut m.status_events)
+        m.servers.insert(key, move entry)
+        fail badk_core.AdkError.tool("MCP server '${id}' has an empty command")
+    }
+    entry.set_status(id, .Starting, mut m.status_events)
+    entry.generation += 1
+    entry.startup_cancelled = false
+    let gen = entry.generation
+    let cfg = entry.config.clone()
+    m.servers.insert(key, move entry)
+    .Some((cfg, gen))
+}
+
+/// Completes a split-phase start initiated by `begin_server_start`.
+///
+/// If the server was stopped, updated, or removed while starting (generation mismatch),
+/// any newly created backend has its process tree terminated immediately and this returns an error.
+pub fn McpServerManager.finish_server_start(
+    mut m: McpServerManager,
+    id: view str,
+    generation: u64,
+    move connected: Result<ManagedServerBackend, badk_core.AdkError>,
+) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let maybe_entry = m.servers.remove(key.clone())
+    match move maybe_entry {
+        .None => {
+            if connected is .Ok(backend) {
+                let b = backend
+                let _ = b.close_within(0)
+            }
+            fail badk_core.AdkError.tool("MCP server '${id}' was stopped while it was starting")
+        }
+        .Some(entry) => {
+            if entry.generation != generation {
+                if connected is .Ok(backend) {
+                    let b = backend
+                    let (_, terminated) = b.close_within(0)
+                    for pid in terminated {
+                        entry.terminated_pids_history.push(pid)
+                    }
+                }
+                m.servers.insert(key, move entry)
+                fail badk_core.AdkError.tool("MCP server '${id}' was stopped while it was starting")
+            }
+            match move connected {
+                .Ok(backend) => {
+                    entry.set_status(id, .Running, mut m.status_events)
+                    entry.toolset = .Some(ManagedToolsetHandle.new(move backend, generation))
+                    entry.process_tree = .None
+                    m.servers.insert(key, move entry)
+                }
+                .Err(err) => {
+                    entry.set_status(id, .FailedToStart, mut m.status_events)
+                    m.servers.insert(key, move entry)
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+/// Starts a managed MCP server by ID using the manager's configured `StdioLauncherPolicy`.
+///
+/// If the server is already `Running`, this is a no-op.
+pub fn McpServerManager.start_server(mut m: McpServerManager, id: view str) -> () fails { badk_core.AdkError } {
+    let started = m.begin_server_start(id)?
+    let (config, gen) = match started {
+        .None => return
+        .Some(pair) => pair
+    }
+    let connected = try build_backend_with_policy(mut m, id, config)
+    m.finish_server_start(id, gen, move connected)?
+}
+
+/// Starts a managed MCP server by ID using an inline Blood closure to construct its backend.
+pub fn McpServerManager.start_server_with_launcher(
+    mut m: McpServerManager,
+    id: view str,
+    launcher: (McpServerConfig) -> Result<ManagedServerBackend, badk_core.AdkError>,
+) -> () fails { badk_core.AdkError } {
+    let started = m.begin_server_start(id)?
+    let (config, gen) = match started {
+        .None => return
+        .Some(pair) => pair
+    }
+    m.launched_configs.push(config.clone())
+    m.launch_count += 1
+    let res = launcher(config.clone())
+    let finalized: Result<ManagedServerBackend, badk_core.AdkError> = match move res {
+        .Ok(backend) => {
+            let b = apply_manager_limits(m, config, move backend)
+            restore_subscriptions(m, id, mut b)
+            .Ok(move b)
+        }
+        .Err(err) => .Err(err)
+    }
+    m.finish_server_start(id, gen, move finalized)?
+}
+
+/// Stops a managed MCP server by ID, cancelling pending tasks and terminating its process tree.
+pub fn McpServerManager.stop_server(mut m: McpServerManager, id: view str) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    stop_entry_inner(id, mut entry, m.grace_period_ms, mut m.status_events)
+    m.servers.insert(key, move entry)
+}
+
+/// Restarts a managed MCP server by ID: transitions to `Restarting`, stops the old process tree,
+/// then starts a fresh instance.
+pub fn McpServerManager.restart_server(mut m: McpServerManager, id: view str) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    if entry.status != .Starting {
+        entry.set_status(id, .Restarting, mut m.status_events)
+    }
+    stop_entry_inner(id, mut entry, m.grace_period_ms, mut m.status_events)
+    m.servers.insert(key, move entry)
+    m.start_server(id)?
+}
+
+/// Returns the current `ServerStatus` for server `id`.
+pub fn McpServerManager.server_status(m: McpServerManager, id: view str) -> ServerStatus fails { badk_core.AdkError } {
+    let entry = m.servers.get_view(id.to_owned()) ?? fail unknown_server_err(id)
+    entry.status
+}
+
+/// Returns a map of all server IDs to their current `ServerStatus`.
+pub fn McpServerManager.all_statuses(m: McpServerManager) -> Map<str, ServerStatus> {
+    let out: Map<str, ServerStatus> = Map.new()
+    for id in sorted_server_ids(m) {
+        if m.servers.get_view(id.clone()) is .Some(entry) {
+            out.insert(id.clone(), entry.status)
+        }
+    }
+    out
+}
+
+/// Returns the number of servers currently in `ServerStatus.Running`.
+pub fn McpServerManager.running_server_count(m: McpServerManager) -> u64 {
+    let count: u64 = 0
+    for id in m.servers.keys_view() {
+        if m.servers.get_view(id.clone()) is .Some(entry) {
+            if entry.status == .Running {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Returns a copy of server `id`'s current configuration.
+pub fn McpServerManager.server_config(m: McpServerManager, id: view str) -> McpServerConfig fails { badk_core.AdkError } {
+    let entry = m.servers.get_view(id.to_owned()) ?? fail unknown_server_err(id)
+    entry.config.clone()
+}
+
+/// Returns a snapshot of every managed server configuration.
+pub fn McpServerManager.all_configs(m: McpServerManager) -> Map<str, McpServerConfig> {
+    let out: Map<str, McpServerConfig> = Map.new()
+    for id in sorted_server_ids(m) {
+        if m.servers.get_view(id.clone()) is .Some(entry) {
+            out.insert(id.clone(), entry.config.clone())
+        }
+    }
+    out
+}
+
+/// Registers a new server configuration at runtime (validating ID and rejecting duplicates).
+pub fn McpServerManager.add_server(
+    mut m: McpServerManager,
+    id: view str,
+    move config: McpServerConfig,
+) -> () fails { badk_core.AdkError } {
+    validate_server_id(id)?
+    let key = id.to_owned()
+    if m.servers.contains(key.clone()) {
+        fail badk_core.AdkError.tool("server ID '${id}' already exists")
+    }
+    m.servers.insert(key, McpServerEntry.new(move config))
+}
+
+/// Removes a server configuration at runtime, stopping it first if running or starting.
+pub fn McpServerManager.remove_server(mut m: McpServerManager, id: view str) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    stop_entry_inner(id, mut entry, m.grace_period_ms, mut m.status_events)
+    let _ = m.resource_subscriptions.remove(key)
+}
+
+/// Replaces a server configuration at runtime.
+///
+/// A running server is stopped and restarted with the new configuration. If the replacement
+/// fails to start, the previous configuration is restored and restarted before returning the error.
+pub fn McpServerManager.update_server(
+    mut m: McpServerManager,
+    id: view str,
+    move config: McpServerConfig,
+) -> () fails { badk_core.AdkError } {
+    validate_server_id(id)?
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    let previous = entry.config.clone()
+    let was_running = entry.status == .Running
+    stop_entry_inner(id, mut entry, m.grace_period_ms, mut m.status_events)
+    let is_disabled = config.disabled
+    entry.backoff = BackoffState.new(config.restart_policy)
+    entry.config = config
+    let next_status: ServerStatus = if is_disabled { .Disabled } else { .Stopped }
+    entry.set_status(id, next_status, mut m.status_events)
+    m.servers.insert(key.clone(), move entry)
+
+    if !was_running || is_disabled {
+        return
+    }
+
+    let start_res = try m.start_server(id)
+    if start_res is .Err(replacement_err) {
+        let rb_entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+        rb_entry.backoff = BackoffState.new(previous.restart_policy)
+        rb_entry.config = previous
+        rb_entry.set_status(id, .Stopped, mut m.status_events)
+        m.servers.insert(key, move rb_entry)
+
+        let rb_res = try m.start_server(id)
+        if rb_res is .Err(rollback_err) {
+            fail badk_core.AdkError.tool(
+                "replacement for MCP server '${id}' failed (${replacement_err.message}); restoring the previous server also failed (${rollback_err.message})",
+            )
+        }
+        fail badk_core.AdkError.tool(
+            "replacement for MCP server '${id}' failed and the previous configuration was restored: ${replacement_err.message}",
+        )
+    }
+}
+
+/// Enables a disabled server without starting it (`Disabled -> Stopped`).
+pub fn McpServerManager.enable_server(mut m: McpServerManager, id: view str) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    entry.config.disabled = false
+    if entry.status == .Disabled {
+        entry.set_status(id, .Stopped, mut m.status_events)
+    }
+    m.servers.insert(key, move entry)
+}
+
+/// Stops and disables a server until explicitly enabled again (`* -> Disabled`).
+pub fn McpServerManager.disable_server(mut m: McpServerManager, id: view str) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    stop_entry_inner(id, mut entry, m.grace_period_ms, mut m.status_events)
+    entry.config.disabled = true
+    entry.set_status(id, .Disabled, mut m.status_events)
+    m.servers.insert(key, move entry)
+}
+
+/// Serializes the current in-memory configuration as compatible pretty-printed `mcp.json`.
+pub fn McpServerManager.to_json(m: McpServerManager) -> str fails { badk_core.AdkError } {
+    let file = McpJsonFile.new(m.all_configs())
+    file.to_json()?
+}
+
+/// Persists the current configuration atomically to `path`.
+pub fn McpServerManager.save_json_file(
+    m: McpServerManager,
+    path: view str,
+) -> () needs { std.sys.Fs } fails { badk_core.AdkError } {
+    let json = m.to_json()?
+    let bytes = std.bytes.of_str(json)
+    try { std.sys.Fs.write_atomic(path.to_owned(), bytes.view_of())? } catch {
+        std.sys.IoError { .. } => fail badk_core.AdkError.tool("failed to write MCP config to '${path}'")
+    }
+}
+
+/// Starts all non-disabled servers in sorted ID order, reporting each outcome independently.
+/// Disabled servers are skipped and omitted from the returned map.
+pub fn McpServerManager.start_all(
+    mut m: McpServerManager,
+) -> Map<str, Result<(), badk_core.AdkError>> {
+    let ids_to_start: Vec<str> = []
+    for id in sorted_server_ids(m) {
+        if m.servers.get_view(id.clone()) is .Some(entry) {
+            if !entry.config.disabled {
+                ids_to_start.push(id.clone())
+            }
+        }
+    }
+    let results: Map<str, Result<(), badk_core.AdkError>> = Map.new()
+    for id in ids_to_start {
+        let res = try m.start_server(id)
+        results.insert(id.clone(), move res)
+    }
+    results
+}
+
+/// Marks health monitoring as active (clearing any prior cancellation flag).
+pub fn McpServerManager.start_monitoring(mut m: McpServerManager) {
+    if m.monitoring_active {
+        return
+    }
+    m.monitor_cancelled = false
+    m.monitoring_active = true
+}
+
+/// Signals cancellation to the health monitor.
+pub fn McpServerManager.stop_monitoring(mut m: McpServerManager) {
+    m.monitor_cancelled = true
+    m.monitoring_active = false
+}
+
+/// Simulates a sudden crash of a running server's root process (marking the backend unhealthy
+/// while leaving any descendants until crash cleanup terminates the process tree).
+pub fn McpServerManager.simulate_server_crash(
+    mut m: McpServerManager,
+    id: view str,
+) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    if std.mem.replace(mut entry.toolset, .None) is .Some(handle) {
+        let h = handle
+        h.backend.healthy = false
+        h.backend.closed = true
+        if std.mem.replace(mut h.backend.process_tree, .None) is .Some(guard) {
+            let g = guard
+            g.mark_root_crashed()
+            h.backend.process_tree = .Some(move g)
+        }
+        entry.toolset = .Some(move h)
+    }
+    m.servers.insert(key, move entry)
+}
+
+/// Runs one deterministic health-check and auto-restart cycle across all managed servers.
+///
+/// - Detects any `Running` server whose backend is closed/unhealthy, terminates its entire
+///   process tree before transitioning `Running -> Crashed`.
+/// - For any `Crashed` or `FailedToStart` server with a `RestartPolicy`:
+///   - If max restart attempts are exhausted, sets `FailedToStart` and makes no further attempt.
+///   - Otherwise advances backoff, transitions to `Restarting`, and invokes `start_server`.
+///     On success, resets backoff; on failure, status stays `FailedToStart`.
+/// Returns the IDs of all servers acted upon in this cycle.
+pub fn McpServerManager.health_check_once(mut m: McpServerManager) -> Vec<str> {
+    let candidates: Vec<str> = []
+    for id in sorted_server_ids(m) {
+        if m.servers.get_view(id.clone()) is .Some(entry) {
+            match entry.status {
+                .Running => {
+                    let is_closed = match entry.toolset {
+                        .Some(h) => h.is_closed()
+                        .None => true
+                    }
+                    if is_closed {
+                        candidates.push(id.clone())
+                    }
+                }
+                .Crashed => {
+                    if entry.config.restart_policy is .Some(policy) {
+                        if !entry.backoff.exceeded_max_attempts(policy) {
+                            candidates.push(id.clone())
+                        }
+                    }
+                }
+                .FailedToStart => {
+                    if entry.config.restart_policy is .Some(policy) {
+                        if !entry.backoff.exceeded_max_attempts(policy) {
+                            candidates.push(id.clone())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let acted: Vec<str> = []
+    for id in candidates {
+        let key = id.clone()
+        let entry = match m.servers.remove(key.clone()) {
+            .Some(e) => e
+            .None => continue
+        }
+
+        if entry.status == .Running {
+            // Terminate the crashed server's entire process tree BEFORE reporting Crashed.
+            if std.mem.replace(mut entry.toolset, .None) is .Some(handle) {
+                let h = handle
+                let (cancelled, terminated) = h.close_within(0)
+                entry.cancelled_tasks_total += cancelled.len()
+                for pid in terminated {
+                    entry.terminated_pids_history.push(pid)
+                }
+            }
+            if std.mem.replace(mut entry.process_tree, .None) is .Some(guard) {
+                let g = guard
+                let terminated = g.terminate_immediately()
+                for pid in terminated {
+                    entry.terminated_pids_history.push(pid)
+                }
+            }
+            entry.set_status(id, .Crashed, mut m.status_events)
+        } else if entry.status != .Crashed && entry.status != .FailedToStart {
+            m.servers.insert(key, move entry)
+            continue
+        }
+
+        acted.push(id.clone())
+        let policy_opt = entry.config.restart_policy
+        match policy_opt {
+            .None => {
+                m.servers.insert(key, move entry)
+            }
+            .Some(policy) => {
+                if entry.backoff.exceeded_max_attempts(policy) {
+                    entry.set_status(id, .FailedToStart, mut m.status_events)
+                    m.servers.insert(key, move entry)
+                    continue
+                }
+                let _ = entry.backoff.next_delay(policy)
+                if m.monitor_cancelled {
+                    m.servers.insert(key, move entry)
+                    break
+                }
+                entry.set_status(id, .Restarting, mut m.status_events)
+                m.servers.insert(key.clone(), move entry)
+
+                let restart_res = try m.start_server(id)
+                if restart_res is .Ok(()) {
+                    if m.servers.remove(key.clone()) is .Some(ok_entry) {
+                        ok_entry.backoff.reset(policy)
+                        m.servers.insert(key, move ok_entry)
+                    }
+                }
+            }
+        }
+    }
+    acted
+}
+
+/// Shuts down all managed servers and stops health monitoring.
+///
+/// Cancels pending tasks and terminates process trees of all `Running` / `Starting` servers,
+/// then sets every non-`Disabled` server to `Stopped`.
+pub fn McpServerManager.shutdown(mut m: McpServerManager) {
+    m.stop_monitoring()
+    for id in sorted_server_ids(m) {
+        if m.servers.remove(id.clone()) is .Some(entry) {
+            if entry.status == .Running || entry.status == .Starting {
+                stop_entry_inner(id, mut entry, m.grace_period_ms, mut m.status_events)
+            }
+            if entry.status != .Disabled {
+                entry.set_status(id, .Stopped, mut m.status_events)
+            }
+            m.servers.insert(id.clone(), move entry)
+        }
+    }
+}
+
+priv fn running_backend_cloned(m: McpServerManager, id: view str) -> ManagedServerBackend fails { badk_core.AdkError } {
+    let entry = m.servers.get_view(id.to_owned()) ?? fail badk_core.AdkError.tool("MCP server not found: ${id}")
+    if entry.status != .Running {
+        fail badk_core.AdkError.tool("MCP server is not running: ${id}")
+    }
+    match entry.toolset {
+        .Some(h) => h.backend.clone()
+        .None => fail badk_core.AdkError.tool("MCP server has no active connection: ${id}")
+    }
+}
+
+/// Aggregates and collision-resolves tool metadata from all `Running` servers.
+/// Servers whose tool listing fails are skipped so healthy servers still resolve.
+pub fn McpServerManager.manager_tools(m: McpServerManager) -> Vec<badk_core.ToolMetadata> {
+    let server_tools: Map<str, Vec<badk_core.ToolMetadata>> = Map.new()
+    for id in sorted_server_ids(m) {
+        if m.servers.get_view(id.clone()) is .Some(entry) {
+            if entry.status == .Running {
+                if entry.toolset is .Some(handle) {
+                    let listed = try handle.list_tool_metadata()
+                    if listed is .Ok(tools) {
+                        server_tools.insert(id.clone(), move tools)
+                    }
+                }
+            }
+        }
+    }
+    resolve_tool_names(server_tools)
+}
+
+/// Aggregates and collision-resolves tools from all `Running` servers with routing metadata.
+pub fn McpServerManager.manager_tools_detailed(m: McpServerManager) -> Vec<ResolvedManagerTool> {
+    let server_tools: Map<str, Vec<badk_core.ToolMetadata>> = Map.new()
+    for id in sorted_server_ids(m) {
+        if m.servers.get_view(id.clone()) is .Some(entry) {
+            if entry.status == .Running {
+                if entry.toolset is .Some(handle) {
+                    let listed = try handle.list_tool_metadata()
+                    if listed is .Ok(tools) {
+                        server_tools.insert(id.clone(), move tools)
+                    }
+                }
+            }
+        }
+    }
+    resolve_tool_names_detailed(server_tools)
+}
+
+/// Returns the resolved agent-facing tool name for server `id`'s tool `tool`, or `.None`
+/// if omitted, over the length limit, or shadowed by another server's tool.
+pub fn McpServerManager.agent_tool_name(
+    m: McpServerManager,
+    id: view str,
+    tool: view str,
+) -> Option<str> fails { badk_core.AdkError } {
+    let _ = running_backend_cloned(m, id)?
+    let origin = "mcp:${id}"
+    let prefixed = "${id}__${tool}"
+    let tools = m.manager_tools()
+    for known in tools {
+        if known.origin_source == origin && (known.descriptor.name == tool || known.descriptor.name == prefixed) {
+            return .Some(known.descriptor.name.clone())
+        }
+    }
+    .None
+}
+
+/// Lists static resources published by one running managed server.
+pub fn McpServerManager.list_server_resources(m: McpServerManager, id: view str) -> Vec<Resource> fails { badk_core.AdkError } {
+    running_backend_cloned(m, id)?.resources
+}
+
+/// Lists resource URI templates published by one running managed server.
+pub fn McpServerManager.list_server_resource_templates(
+    m: McpServerManager,
+    id: view str,
+) -> Vec<ResourceTemplate> fails { badk_core.AdkError } {
+    running_backend_cloned(m, id)?.resource_templates
+}
+
+/// Lists prompt templates published by one running managed server.
+pub fn McpServerManager.list_server_prompts(m: McpServerManager, id: view str) -> Vec<Prompt> fails { badk_core.AdkError } {
+    running_backend_cloned(m, id)?.prompts
+}
+
+/// Reads one resource from a running managed server.
+pub fn McpServerManager.read_server_resource(
+    m: McpServerManager,
+    id: view str,
+    uri: view str,
+) -> Vec<ResourceContents> fails { badk_core.AdkError } {
+    let backend = running_backend_cloned(m, id)?
+    backend.resource_contents.lookup(uri.to_owned()) ?? []
+}
+
+/// Returns MCP Apps UI bindings for one running managed server.
+pub fn McpServerManager.server_ui_bindings(m: McpServerManager, id: view str) -> Vec<McpUiBinding> fails { badk_core.AdkError } {
+    running_backend_cloned(m, id)?.ui_bindings()
+}
+
+/// Returns MCP Apps visibility declarations for one running managed server.
+pub fn McpServerManager.server_tool_visibility(
+    m: McpServerManager,
+    id: view str,
+) -> Vec<(str, McpUiVisibility)> fails { badk_core.AdkError } {
+    running_backend_cloned(m, id)?.tool_visibility()
+}
+
+/// Reads an MCP App resource at `uri` from one running managed server.
+pub fn McpServerManager.read_server_app(
+    m: McpServerManager,
+    id: view str,
+    uri: view str,
+) -> McpAppResource fails { badk_core.AdkError } {
+    running_backend_cloned(m, id)?.read_app(uri)?
+}
+
+/// Subscribes to resource updates for `uri` on running server `id` and records it for restore on reconnect.
+pub fn McpServerManager.subscribe_server_resource(
+    mut m: McpServerManager,
+    id: view str,
+    uri: view str,
+) -> () fails { badk_core.AdkError } {
+    let _ = running_backend_cloned(m, id)?
+    let key = id.to_owned()
+    if m.servers.remove(key.clone()) is .Some(entry) {
+        if std.mem.replace(mut entry.toolset, .None) is .Some(handle) {
+            let h = handle
+            h.backend.subscribe_resource(uri)
+            entry.toolset = .Some(move h)
+        }
+        m.servers.insert(key.clone(), move entry)
+    }
+    let set = m.resource_subscriptions.remove(key.clone()) ?? Set.new()
+    let _ = set.insert(uri.to_owned())
+    m.resource_subscriptions.insert(key, move set)
+}
+
+/// Unsubscribes from resource updates for `uri` on running server `id`.
+pub fn McpServerManager.unsubscribe_server_resource(
+    mut m: McpServerManager,
+    id: view str,
+    uri: view str,
+) -> () fails { badk_core.AdkError } {
+    let _ = running_backend_cloned(m, id)?
+    let key = id.to_owned()
+    if m.servers.remove(key.clone()) is .Some(entry) {
+        if std.mem.replace(mut entry.toolset, .None) is .Some(handle) {
+            let h = handle
+            h.backend.unsubscribe_resource(uri)
+            entry.toolset = .Some(move h)
+        }
+        m.servers.insert(key.clone(), move entry)
+    }
+    if m.resource_subscriptions.remove(key.clone()) is .Some(set) {
+        let _ = set.remove(uri.to_owned())
+        if set.len() > 0 {
+            m.resource_subscriptions.insert(key, move set)
+        }
+    }
+}
+
+/// Attaches a pre-built running `ManagedServerBackend` directly to server `id` (for deterministic testing).
+pub fn McpServerManager.attach_running_backend(
+    mut m: McpServerManager,
+    id: view str,
+    move backend: ManagedServerBackend,
+) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    entry.generation += 1
+    let gen = entry.generation
+    entry.status = .Running
+    entry.toolset = .Some(ManagedToolsetHandle.new(move backend, gen))
+    m.servers.insert(key, move entry)
+}
+
+/// Sets server `id`'s status directly (without publishing a transition) for test setup.
+pub fn McpServerManager.force_status_for_test(
+    mut m: McpServerManager,
+    id: view str,
+    status: ServerStatus,
+) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    entry.status = status
+    m.servers.insert(key, move entry)
+}
+
+/// Registers a pending MCP task ID on running server `id`.
+pub fn McpServerManager.add_server_pending_task(
+    mut m: McpServerManager,
+    id: view str,
+    task_id: view str,
+) -> () fails { badk_core.AdkError } {
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    if std.mem.replace(mut entry.toolset, .None) is .Some(handle) {
+        let h = handle
+        h.backend.add_pending_task(task_id)
+        entry.toolset = .Some(move h)
+        m.servers.insert(key, move entry)
+        return
+    }
+    m.servers.insert(key, move entry)
+    fail badk_core.AdkError.tool("MCP server is not running: ${id}")
+}
+
+/// Returns `(generation, cancelled_tasks_total, terminated_pids_history)` for server `id`.
+pub fn McpServerManager.server_entry_metrics(
+    m: McpServerManager,
+    id: view str,
+) -> Option<(u64, u64, Vec<u32>)> {
+    match m.servers.get_view(id.to_owned()) {
+        .Some(e) => .Some((e.generation, e.cancelled_tasks_total, e.terminated_pids_history.clone()))
+        .None => .None
+    }
+}
+
+/// Returns the root PID of running server `id`'s active `ProcessTreeGuard`, if any.
+pub fn McpServerManager.server_process_pid(m: McpServerManager, id: view str) -> Option<u32> {
+    let entry = m.servers.get_view(id.to_owned()) ?? return .None
+    if entry.toolset is .Some(handle) {
+        if handle.backend.process_tree is .Some(guard) {
+            if guard.is_alive() {
+                return .Some(guard.root_pid)
+            }
+        }
+    }
+    .None
+}
+
+/// Spawns and registers a synthetic descendant PID inside running server `id`'s active process tree.
+pub fn McpServerManager.spawn_server_descendant(
+    mut m: McpServerManager,
+    id: view str,
+) -> u32 fails { badk_core.AdkError } {
+    let desc_pid = alloc_pid(mut m)
+    let key = id.to_owned()
+    let entry = m.servers.remove(key.clone()) ?? fail unknown_server_err(id)
+    if std.mem.replace(mut entry.toolset, .None) is .Some(handle) {
+        let h = handle
+        if std.mem.replace(mut h.backend.process_tree, .None) is .Some(guard) {
+            let g = guard
+            g.register_descendant(desc_pid)
+            h.backend.process_tree = .Some(move g)
+            entry.toolset = .Some(move h)
+            m.servers.insert(key, move entry)
+            return desc_pid
+        }
+        entry.toolset = .Some(move h)
+    }
+    m.servers.insert(key, move entry)
+    fail badk_core.AdkError.tool("MCP server has no active process tree: ${id}")
+}
+
+/// Returns true if `pid` is currently alive inside any managed server's process tree.
+pub fn McpServerManager.is_process_alive(m: McpServerManager, pid: u32) -> bool {
+    for id in m.servers.keys_view() {
+        if m.servers.get_view(id.clone()) is .Some(entry) {
+            if entry.toolset is .Some(handle) {
+                if handle.backend.process_tree is .Some(guard) {
+                    if guard.is_pid_alive(pid) {
+                        return true
+                    }
+                }
+            }
+            if entry.process_tree is .Some(guard) {
+                if guard.is_pid_alive(pid) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns the launch tag applied to running server `id`, if any (or `"untagged"` if none set).
+pub fn McpServerManager.server_launch_tag(m: McpServerManager, id: view str) -> str fails { badk_core.AdkError } {
+    let backend = running_backend_cloned(m, id)?
+    backend.launch_tag ?? "untagged"
+}
+
+/// Returns subscribed resource URIs currently active on running server `id`.
+pub fn McpServerManager.server_subscribed_resources(m: McpServerManager, id: view str) -> Vec<str> fails { badk_core.AdkError } {
+    running_backend_cloned(m, id)?.subscribed_resources
+}

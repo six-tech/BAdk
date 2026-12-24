@@ -1,0 +1,614 @@
+/// Contract and unit tests for BigQuery, Spanner, and Slack toolsets.
+/// Covers `gcp_sql_toolset_tests.rs`, BigQuery lexical + dry-run read-only guard,
+/// Spanner session-cleanup guarantees, secret key non-leakage, and Slack Web API contracts.
+namespace badk_tool
+
+priv const TEST_KEY_MATERIAL: str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+
+priv fn malformed_key_secret_json() -> str {
+    badk_core.JsonValue.from_str(
+        "-----BEGIN PRIVATE KEY-----\n${TEST_KEY_MATERIAL}\n-----END PRIVATE KEY-----\n"
+    ).encode()
+}
+
+priv fn valid_service_account_json() -> str {
+    "{\"type\":\"service_account\",\"client_email\":\"svc@test-project.iam.gserviceaccount.com\",\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nfake\\n-----END PRIVATE KEY-----\\n\"}"
+}
+
+priv fn gcp_test_inv(tool_name: view str, move args: badk_core.JsonValue) -> badk_core.ToolInvocation fails { badk_core.IdentityError } {
+    let a = badk_core.AppName.from_str("test-app")?
+    let u = badk_core.UserId.from_str("user-1")?
+    let s = badk_core.SessionId.from_str("session-1")?
+    let inv = badk_core.InvocationId.from_str("inv-1")?
+    let id = badk_core.ExecutionIdentity {
+        adk: badk_core.AdkIdentity.new(move a, move u, move s)
+        invocation_id: inv
+        branch: ""
+        agent_name: "test-agent"
+    }
+    let ctx = badk_core.ExecutionContext.new(move id, true)
+    badk_core.ToolInvocation.new(ctx, "call-1", tool_name, move args)
+}
+
+priv layer FixedSecretLayer(move secret: Option<str>): badk_core.SecretService {
+    fn get_secret(name: str) -> str fails { badk_core.AdkError } {
+        match secret {
+            .Some(s) => s.clone()
+            .None => fail badk_core.AdkError.not_found(.Auth, "secret.not_found", "secret '${name}' not found")
+        }
+    }
+
+    fn get_secret_for(request: badk_core.SecretRequest) -> str fails { badk_core.AdkError } {
+        match secret {
+            .Some(s) => s.clone()
+            .None => fail badk_core.AdkError.not_found(.Auth, "secret.not_found", "secret '${request.name}' not found")
+        }
+    }
+}
+
+// ===========================================================================
+// BigQuery lexical read-only guard tests (from src/bigquery/tools.rs)
+// ===========================================================================
+
+test "bigquery: single read-only SQL queries are accepted" {
+    let cases: Vec<str> = [
+        "SELECT 1",
+        "select 1;",
+        "WITH t AS (SELECT 1 AS n) SELECT n FROM t",
+        "(SELECT 1) UNION ALL (SELECT 2)",
+        "  -- leading comment\n  SELECT 1",
+        "#standardSQL\nSELECT 1",
+        "/* block */ SELECT 1; -- trailing comment",
+        "SELECT ';DROP TABLE x' AS s",
+        "SELECT \"a;b\", 'it\\'s; fine', `col;name` FROM `p.d.t`",
+        "SELECT '''multi;\nline''' AS s, r\"raw;\" AS r",
+        "SELECT * FROM t WHERE note = '--not a comment'; ",
+    ]
+    for sql in cases {
+        let res = try check_bigquery_read_only_sql(sql)
+        assert res.is_ok()
+    }
+}
+
+test "bigquery: non-query statements are rejected in read-only mode" {
+    let cases: Vec<str> = [
+        "DROP TABLE x",
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET a = 1 WHERE true",
+        "DELETE FROM t WHERE true",
+        "MERGE t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "TRUNCATE TABLE t",
+        "CREATE TABLE t (a INT64)",
+        "ALTER TABLE t ADD COLUMN b INT64",
+        "EXPORT DATA OPTIONS(uri='gs://b/*') AS SELECT 1",
+        "CALL proc()",
+        "EXECUTE IMMEDIATE 'DROP TABLE x'",
+        "DECLARE x INT64",
+        "BEGIN SELECT 1; END",
+        "/* SELECT */ DELETE FROM t WHERE true",
+        "-- SELECT\nDROP TABLE x",
+        "'SELECT 1'",
+    ]
+    for sql in cases {
+        let res = try check_bigquery_read_only_sql(sql)
+        assert res.is_err()
+    }
+}
+
+test "bigquery: multiple statements are rejected in read-only mode" {
+    let cases: Vec<str> = [
+        "SELECT 1; DROP TABLE x",
+        "SELECT 1;DROP TABLE x",
+        "SELECT 1; SELECT 2",
+        "SELECT 1; /* c */ DROP TABLE x",
+        "SELECT 'a'; DROP TABLE x",
+        "SELECT 1;;",
+    ]
+    for sql in cases {
+        let res = try check_bigquery_read_only_sql(sql)
+        assert res.is_err()
+    }
+}
+
+test "bigquery: unterminated or empty SQL input is rejected" {
+    let cases: Vec<str> = [
+        "",
+        "   ",
+        "-- only a comment",
+        "SELECT 'open",
+        "SELECT 1 /* open",
+        "SELECT `x",
+    ]
+    for sql in cases {
+        let res = try check_bigquery_read_only_sql(sql)
+        assert res.is_err()
+    }
+}
+
+test "bigquery: read-only rejection explains how to allow writes" {
+    let res = try check_bigquery_read_only_sql("DROP TABLE x")
+    assert res is .Err(err)
+        && err.code == "tool.bigquery.read_only_violation"
+        && err.category == .Forbidden
+        && err.message.contains("with_read_only(false)")
+}
+
+// ===========================================================================
+// BigQuery toolset tests (from tests/gcp_sql_toolset_tests.rs)
+// ===========================================================================
+
+test "bigquery: execute_sql is read-only by default and mutating when writes allowed" {
+    let ro_ts = BigQueryToolset.with_project("p")
+    let ro_meta = ro_ts.find_tool_metadata("bigquery_execute_sql")
+    assert ro_meta is .Some(m) && m.is_read_only() && m.descriptor.concurrency_safe
+
+    let rw_ts = BigQueryToolset.with_project("p").with_read_only(false)
+    let rw_meta = rw_ts.find_tool_metadata("bigquery_execute_sql")
+    assert rw_meta is .Some(m) && !m.is_read_only() && !m.descriptor.concurrency_safe
+
+    let inspection: Vec<str> = [
+        "bigquery_get_table_schema",
+        "bigquery_list_datasets",
+        "bigquery_list_tables",
+    ]
+    for name in inspection {
+        let m_opt = rw_ts.find_tool_metadata(name)
+        assert m_opt is .Some(m) && m.is_read_only() && m.descriptor.concurrency_safe
+    }
+}
+
+test "bigquery: read-only mode refuses write statements before backend or secret access" {
+    let ts = BigQueryToolset.with_project("p")
+    let queries: Vec<str> = [
+        "DROP TABLE x",
+        "SELECT 1; DROP TABLE x",
+        "delete from ds.t where true",
+        "/* SELECT */ INSERT INTO ds.t VALUES (1)",
+        "MERGE ds.t USING ds.s ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "EXECUTE IMMEDIATE 'DROP TABLE x'",
+    ]
+    provide {
+        BigQueryBackend.InMemory(BigQueryMockState.default()),
+        FixedSecretLayer(.None),
+    } {
+        for q in queries {
+            let args = badk_core.JsonValue.from_entries(["query"], [badk_core.JsonValue.from_str(q)])
+            let inv = gcp_test_inv("bigquery_execute_sql", move args)?
+            let res = try ts.execute_tool("bigquery_execute_sql", inv)
+            assert res is .Err(err)
+                && err.code == "tool.bigquery.read_only_violation"
+                && err.category == .Forbidden
+        }
+    }
+}
+
+test "bigquery: read-only mode lets SELECT/WITH through to credentials check" {
+    let ts = BigQueryToolset.from_secret("bq")
+    let queries: Vec<str> = [
+        "SELECT 1",
+        "WITH t AS (SELECT 1 AS n) SELECT n FROM t",
+    ]
+    provide {
+        BigQueryBackend.InMemory(BigQueryMockState.default()),
+        FixedSecretLayer(.None),
+    } {
+        for q in queries {
+            let args = badk_core.JsonValue.from_entries(
+                ["query", "project_id"],
+                [badk_core.JsonValue.from_str(q), badk_core.JsonValue.from_str("p")],
+            )
+            let inv = gcp_test_inv("bigquery_execute_sql", move args)?
+            let res = try ts.execute_tool("bigquery_execute_sql", inv)
+            assert res is .Err(err) && err.code == "tool.bigquery.missing_secret"
+        }
+    }
+}
+
+test "bigquery: allowing writes turns the lexical read-only gate off" {
+    let ts = BigQueryToolset.from_secret("bq").with_read_only(false)
+    provide {
+        BigQueryBackend.InMemory(BigQueryMockState.default()),
+        FixedSecretLayer(.None),
+    } {
+        let args = badk_core.JsonValue.from_entries(
+            ["query", "project_id"],
+            [badk_core.JsonValue.from_str("DROP TABLE x"), badk_core.JsonValue.from_str("p")],
+        )
+        let inv = gcp_test_inv("bigquery_execute_sql", move args)?
+        let res = try ts.execute_tool("bigquery_execute_sql", inv)
+        assert res is .Err(err) && err.code == "tool.bigquery.missing_secret"
+    }
+}
+
+test "bigquery: malformed key secret is never echoed into the error" {
+    let ts = BigQueryToolset.from_secret("bq")
+    provide {
+        BigQueryBackend.InMemory(BigQueryMockState.default()),
+        FixedSecretLayer(.Some(malformed_key_secret_json())),
+    } {
+        let args = badk_core.JsonValue.from_entries(
+            ["query", "project_id"],
+            [badk_core.JsonValue.from_str("SELECT 1"), badk_core.JsonValue.from_str("p")],
+        )
+        let inv = gcp_test_inv("bigquery_execute_sql", move args)?
+        let res = try ts.execute_tool("bigquery_execute_sql", inv)
+        assert res is .Err(err)
+            && err.code == "tool.bigquery.auth_error"
+            && !err.message.contains(TEST_KEY_MATERIAL)
+    }
+}
+
+test "bigquery: dry-run non-SELECT rejection and end-to-end tool execution via InMemory backend" {
+    let bad_dry = BigQueryMockState {
+        dry_run_statement_type: .Some("DELETE")
+        ..BigQueryMockState.default()
+    }
+    let ts = BigQueryToolset.from_secret("bq")
+    provide {
+        BigQueryBackend.InMemory(move bad_dry),
+        FixedSecretLayer(.Some(valid_service_account_json())),
+    } {
+        let args = badk_core.JsonValue.from_entries(
+            ["query", "project_id"],
+            [badk_core.JsonValue.from_str("SELECT 1"), badk_core.JsonValue.from_str("p")],
+        )
+        let inv = gcp_test_inv("bigquery_execute_sql", move args)?
+        let res = try ts.execute_tool("bigquery_execute_sql", inv)
+        assert res is .Err(err)
+            && err.code == "tool.bigquery.read_only_violation"
+            && err.message.contains("DELETE")
+    }
+
+    let ok_state = BigQueryMockState {
+        adc_key_path: .Some("keys/sa.json")
+        dry_run_statement_type: .Some("SELECT")
+        rows: [badk_core.JsonValue.from_entries(["n"], [badk_core.JsonValue.from_i64(42)])]
+        columns: [BigQueryTableColumn { name: "id", column_type: "INT64", mode: .Some("REQUIRED"), description: .Some("PK") }]
+        datasets: [BigQueryDatasetSummary { dataset_id: "analytics", friendly_name: .Some("Analytics") }]
+        tables: [BigQueryTableSummary { table_id: "events", table_type: .Some("TABLE"), friendly_name: .None }]
+    }
+    let adc_ts = BigQueryToolset.with_project("my-proj")
+    provide {
+        BigQueryBackend.InMemory(move ok_state),
+        FixedSecretLayer(.None),
+    } {
+        let q_inv = gcp_test_inv(
+            "bigquery_execute_sql",
+            badk_core.JsonValue.from_entries(["query"], [badk_core.JsonValue.from_str("SELECT 42 AS n")]),
+        )?
+        let q_out = adc_ts.execute_tool("bigquery_execute_sql", q_inv)?
+        assert q_out.get_raw_view("total_rows") is .Some(tr) && tr.as_u64() == .Some(1)
+
+        let s_inv = gcp_test_inv(
+            "bigquery_get_table_schema",
+            badk_core.JsonValue.from_entries(
+                ["dataset_id", "table_id"],
+                [badk_core.JsonValue.from_str("analytics"), badk_core.JsonValue.from_str("events")],
+            ),
+        )?
+        let s_out = adc_ts.execute_tool("bigquery_get_table_schema", s_inv)?
+        assert s_out.get_raw_view("table") is .Some(tv) && tv.as_str() == .Some("my-proj.analytics.events")
+
+        let d_inv = gcp_test_inv("bigquery_list_datasets", badk_core.JsonValue.empty_object())?
+        let d_out = adc_ts.execute_tool("bigquery_list_datasets", d_inv)?
+        assert d_out.get_raw_view("total") is .Some(tv) && tv.as_u64() == .Some(1)
+
+        let t_inv = gcp_test_inv(
+            "bigquery_list_tables",
+            badk_core.JsonValue.from_entries(["dataset_id"], [badk_core.JsonValue.from_str("analytics")]),
+        )?
+        let t_out = adc_ts.execute_tool("bigquery_list_tables", t_inv)?
+        assert t_out.get_raw_view("total") is .Some(tv) && tv.as_u64() == .Some(1)
+    }
+
+    let (cat_auth, code_auth) = categorize_bigquery_error("403 Permission Denied")
+    assert cat_auth == .Unauthorized && code_auth == "tool.bigquery.auth_error"
+    let (cat_quota, code_quota) = categorize_bigquery_error("429 Quota exceeded")
+    assert cat_quota == .RateLimited && code_quota == "tool.bigquery.quota_exceeded"
+}
+
+// ===========================================================================
+// Spanner tests (from tests/gcp_sql_toolset_tests.rs & src/spanner/tools.rs)
+// ===========================================================================
+
+priv linear struct CountingSpannerClient {
+    priv closes: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn inc_spanner_closes(move s: std.sync.Shared<std.sync.Atomic<u64>>) {
+    s.with { a => let _ = a.fetch_add(1, .SeqCst) }
+    std.sync.Shared.release_atomic(move s)
+}
+
+priv fn read_spanner_closes(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    s.with { a => a.load(.SeqCst) }
+}
+
+impl SpannerCloseable for CountingSpannerClient {
+    fn close(move me: CountingSpannerClient) {
+        let CountingSpannerClient { closes } = move me
+        inc_spanner_closes(move closes)
+    }
+}
+
+test "spanner: client is closed both when query fails and when it succeeds" {
+    let closes = std.sync.Shared.new_atomic(0u64)
+    defer { std.sync.Shared.release_atomic(move closes) }
+
+    let failed: Result<badk_core.JsonValue, badk_core.AdkError> = try spanner_run_then_close(
+        CountingSpannerClient { closes: closes.share() },
+        { _client => fail badk_core.AdkError.tool("query execution failed") },
+    )
+    assert failed.is_err()
+    assert read_spanner_closes(closes) == 1
+
+    let done = spanner_run_then_close(
+        CountingSpannerClient { closes: closes.share() },
+        { _client => badk_core.JsonValue.from_entries(["rows"], [badk_core.JsonValue.empty_array()]) },
+    )
+    assert done == badk_core.JsonValue.from_entries(["rows"], [badk_core.JsonValue.empty_array()])
+    assert read_spanner_closes(closes) == 2
+}
+
+test "spanner: malformed key secret is never echoed into the error" {
+    let ts = SpannerToolset.from_secret(SpannerDatabaseConfig.new("p", "i", "d"), "spanner")
+    provide {
+        SpannerBackend.InMemory(SpannerMockState.default()),
+        FixedSecretLayer(.Some(malformed_key_secret_json())),
+    } {
+        let args = badk_core.JsonValue.from_entries(["query"], [badk_core.JsonValue.from_str("SELECT 1")])
+        let inv = gcp_test_inv("spanner_execute_sql", move args)?
+        let res = try ts.execute_tool("spanner_execute_sql", inv)
+        assert res is .Err(err)
+            && err.code == "tool.spanner.auth_error"
+            && !err.message.contains(TEST_KEY_MATERIAL)
+    }
+}
+
+priv struct TrackingSpannerState {
+    priv inner: SpannerMockState
+    priv opens: u64
+    priv closes: u64
+}
+
+priv fn sp_track_open(m: std.sync.Shared<std.sync.Mutex<TrackingSpannerState>>) -> u64 {
+    std.sync.Shared.with_mutex(m) { mut st =>
+        st.opens += 1
+        st.opens
+    }
+}
+
+priv fn sp_track_close(m: std.sync.Shared<std.sync.Mutex<TrackingSpannerState>>) {
+    std.sync.Shared.with_mutex(m) { mut st => st.closes += 1 }
+}
+
+priv fn sp_track_exec(m: std.sync.Shared<std.sync.Mutex<TrackingSpannerState>>) -> Result<Vec<badk_core.JsonValue>, badk_core.AdkError> {
+    std.sync.Shared.with_mutex(m) { mut st =>
+        match st.inner.fail_execute {
+            .Some(err) => .Err(map_spanner_error("query execution", err))
+            .None => .Ok(st.inner.rows.clone())
+        }
+    }
+}
+
+priv fn sp_track_cols(m: std.sync.Shared<std.sync.Mutex<TrackingSpannerState>>) -> Vec<SpannerColumnInfo> {
+    std.sync.Shared.with_mutex(m) { mut st => st.inner.columns.clone() }
+}
+
+priv fn sp_track_pks(m: std.sync.Shared<std.sync.Mutex<TrackingSpannerState>>) -> Vec<SpannerPrimaryKeyInfo> {
+    std.sync.Shared.with_mutex(m) { mut st => st.inner.primary_keys.clone() }
+}
+
+priv fn sp_track_tables(m: std.sync.Shared<std.sync.Mutex<TrackingSpannerState>>) -> Vec<SpannerTableSummary> {
+    std.sync.Shared.with_mutex(m) { mut st => st.inner.tables.clone() }
+}
+
+priv layer TrackingSpannerLayer(move state: std.sync.Shared<std.sync.Mutex<TrackingSpannerState>>): SpannerBackend {
+    fn open_session(database: str, credentials: SpannerResolvedCredentials) -> u64 fails { badk_core.AdkError } {
+        let _ = database
+        let _ = credentials
+        sp_track_open(state)
+    }
+    fn close_session(session_id: u64) {
+        let _ = session_id
+        sp_track_close(state)
+    }
+    fn execute_sql(session_id: u64, sql: str) -> Vec<badk_core.JsonValue> fails { badk_core.AdkError } {
+        let _ = session_id
+        let _ = sql
+        match sp_track_exec(state) {
+            .Ok(rows) => rows
+            .Err(err) => fail err
+        }
+    }
+    fn query_table_columns(session_id: u64, table_name: str) -> Vec<SpannerColumnInfo> fails { badk_core.AdkError } {
+        let _ = session_id
+        let _ = table_name
+        sp_track_cols(state)
+    }
+    fn query_primary_keys(session_id: u64, table_name: str) -> Vec<SpannerPrimaryKeyInfo> fails { badk_core.AdkError } {
+        let _ = session_id
+        let _ = table_name
+        sp_track_pks(state)
+    }
+    fn list_tables(session_id: u64) -> Vec<SpannerTableSummary> fails { badk_core.AdkError } {
+        let _ = session_id
+        sp_track_tables(state)
+    }
+}
+
+test "spanner: tools close sessions on both success and failure and return documented JSON" {
+    let mock = SpannerMockState {
+        fail_execute: .Some(.Grpc { code: 5, message: "table missing" })
+        rows: []
+        columns: [SpannerColumnInfo { name: "user_id", spanner_type: "STRING(64)", is_nullable: false, ordinal_position: 1 }]
+        primary_keys: [SpannerPrimaryKeyInfo { column: "user_id", ordering: .None }]
+        tables: [SpannerTableSummary { table_name: "Users", parent_table: .None, table_type: .None }]
+    }
+    let tracker = std.sync.Shared.new_mutex(TrackingSpannerState { inner: mock, opens: 0, closes: 0 })
+    defer { std.sync.Shared.release_mutex(move tracker) }
+    let ts = SpannerToolset.new("p", "inst", "db")
+
+    provide {
+        TrackingSpannerLayer(tracker.share()),
+        FixedSecretLayer(.None),
+    } {
+        let q_inv = gcp_test_inv(
+            "spanner_execute_sql",
+            badk_core.JsonValue.from_entries(["query"], [badk_core.JsonValue.from_str("SELECT * FROM Missing")]),
+        )?
+        let fail_res = try ts.execute_tool("spanner_execute_sql", q_inv)
+        assert fail_res is .Err(err) && err.category == .NotFound && err.code == "tool.spanner.not_found"
+
+        let s_inv = gcp_test_inv(
+            "spanner_get_table_schema",
+            badk_core.JsonValue.from_entries(["table_name"], [badk_core.JsonValue.from_str("Users")]),
+        )?
+        let s_out = ts.execute_tool("spanner_get_table_schema", s_inv)?
+        assert s_out.get_raw_view("database") is .Some(dv)
+            && dv.as_str() == .Some("projects/p/instances/inst/databases/db")
+
+        let l_inv = gcp_test_inv("spanner_list_tables", badk_core.JsonValue.empty_object())?
+        let l_out = ts.execute_tool("spanner_list_tables", l_inv)?
+        assert l_out.get_raw_view("total") is .Some(tv) && tv.as_u64() == .Some(1)
+    }
+
+    let (opens, closes) = std.sync.Shared.with_mutex(tracker) { mut st => (st.opens, st.closes) }
+    assert opens == 3 && closes == 3
+}
+
+// ===========================================================================
+// Slack toolset contract tests
+// ===========================================================================
+
+priv fn slack_record_and_reply(
+    captured: std.sync.Shared<std.sync.Mutex<Vec<SlackHttpRequest>>>,
+    responses: Map<str, SlackHttpResponse>,
+    req: SlackHttpRequest,
+) -> SlackHttpResponse {
+    std.sync.Shared.with_mutex(captured) { mut list => list.push(req.clone()) }
+    let key = "${req.method} ${req.url}"
+    match responses.get_view(key) {
+        .Some(resp) => resp.to_owned()
+        .None => SlackHttpResponse { status_code: 200, body: "{\"ok\":false,\"error\":\"channel_not_found\"}" }
+    }
+}
+
+priv layer RecordingSlackTransport(
+    move captured: std.sync.Shared<std.sync.Mutex<Vec<SlackHttpRequest>>>,
+    move responses: Map<str, SlackHttpResponse>,
+): SlackTransport {
+    fn send(req: SlackHttpRequest) -> SlackHttpResponse fails { badk_core.AdkError } {
+        slack_record_and_reply(captured, responses, req)
+    }
+}
+
+test "slack: send, read, react, list_threads, and error mapping follow Web API contracts" {
+    let empty_reqs: Vec<SlackHttpRequest> = []
+    let captured = std.sync.Shared.new_mutex(move empty_reqs)
+    defer { std.sync.Shared.release_mutex(move captured) }
+    let responses: Map<str, SlackHttpResponse> = Map.new()
+    responses.insert(
+        "POST https://slack.com/api/chat.postMessage",
+        SlackHttpResponse { status_code: 200, body: "{\"ok\":true,\"ts\":\"1700.001\",\"channel\":\"C123\"}" },
+    )
+    responses.insert(
+        "GET https://slack.com/api/conversations.history",
+        SlackHttpResponse {
+            status_code: 200
+            body: "{\"ok\":true,\"messages\":[{\"ts\":\"1700.001\",\"text\":\"root\",\"user\":\"U1\",\"reply_count\":2,\"latest_reply\":\"1700.009\"},{\"ts\":\"1700.002\",\"text\":\"plain\",\"user\":\"U2\"}]}"
+        },
+    )
+    responses.insert(
+        "POST https://slack.com/api/reactions.add",
+        SlackHttpResponse { status_code: 200, body: "{\"ok\":true}" },
+    )
+
+    let ts = SlackToolset.new("xoxb-test-token")
+    assert ts.find_tool_metadata("slack_send_message") is .Some(m) && !m.is_read_only()
+    assert ts.find_tool_metadata("slack_read_channel") is .Some(m) && m.is_read_only()
+    assert ts.find_tool_metadata("slack_add_reaction") is .Some(m) && !m.is_read_only()
+    assert ts.find_tool_metadata("slack_list_threads") is .Some(m) && m.is_read_only()
+
+    provide {
+        RecordingSlackTransport(captured.share(), move responses),
+        FixedSecretLayer(.None),
+    } {
+        let post_out = ts.execute_tool(
+            "slack_send_message",
+            gcp_test_inv(
+                "slack_send_message",
+                badk_core.JsonValue.from_entries(
+                    ["channel", "text", "thread_ts"],
+                    [
+                        badk_core.JsonValue.from_str("C123"),
+                        badk_core.JsonValue.from_str("hello"),
+                        badk_core.JsonValue.from_str("1700.000"),
+                    ],
+                ),
+            )?,
+        )?
+        assert post_out.get_raw_view("ts") is .Some(ts_v) && ts_v.as_str() == .Some("1700.001")
+
+        let read_out = ts.execute_tool(
+            "slack_read_channel",
+            gcp_test_inv(
+                "slack_read_channel",
+                badk_core.JsonValue.from_entries(["channel"], [badk_core.JsonValue.from_str("C123")]),
+            )?,
+        )?
+        assert read_out.get_raw_view("messages") is .Some(mv) && mv.len() == 2
+
+        let react_out = ts.execute_tool(
+            "slack_add_reaction",
+            gcp_test_inv(
+                "slack_add_reaction",
+                badk_core.JsonValue.from_entries(
+                    ["channel", "timestamp", "name"],
+                    [
+                        badk_core.JsonValue.from_str("C123"),
+                        badk_core.JsonValue.from_str("1700.001"),
+                        badk_core.JsonValue.from_str("thumbsup"),
+                    ],
+                ),
+            )?,
+        )?
+        assert react_out.get_raw_view("ok") is .Some(ov) && ov.as_bool() == .Some(true)
+
+        let threads_out = ts.execute_tool(
+            "slack_list_threads",
+            gcp_test_inv(
+                "slack_list_threads",
+                badk_core.JsonValue.from_entries(["channel"], [badk_core.JsonValue.from_str("C123")]),
+            )?,
+        )?
+        assert threads_out.get_raw_view("threads") is .Some(tv) && tv.len() == 1
+    }
+
+    let reqs = std.sync.Shared.with_mutex(captured) { mut list => list.clone() }
+    assert reqs.len() == 4
+    assert reqs[0].bearer_token == "xoxb-test-token"
+    assert reqs[1].query == [("channel", "C123"), ("limit", "20")]
+    assert reqs[3].query == [("channel", "C123"), ("limit", "50")]
+
+    let rate_err = try parse_slack_response(badk_core.JsonValue.parse("{\"ok\":false,\"error\":\"ratelimited\"}")?)
+    assert rate_err is .Err(e) && e.category == .RateLimited && e.code == "tool.slack.api_error"
+
+    let auth_err = try parse_slack_response(badk_core.JsonValue.parse("{\"ok\":false,\"error\":\"invalid_auth\"}")?)
+    assert auth_err is .Err(e) && e.category == .Unauthorized
+
+    let secret_ts = SlackToolset.from_secret("slack-bot-token")
+    provide {
+        SlackTransport.Fixtures(Map.new()),
+        FixedSecretLayer(.None),
+    } {
+        let miss = try secret_ts.execute_tool(
+            "slack_read_channel",
+            gcp_test_inv(
+                "slack_read_channel",
+                badk_core.JsonValue.from_entries(["channel"], [badk_core.JsonValue.from_str("C123")]),
+            )?,
+        )
+        assert miss is .Err(e) && e.category == .Unauthorized && e.code == "tool.slack.missing_token"
+    }
+}

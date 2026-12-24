@@ -1,0 +1,605 @@
+/// A command's output: its start and end in memory for the result, and all of it in a file
+/// an `OutputStore` names.
+namespace badk_devtools
+
+/// The most characters of output one `bash` result carries, stdout and stderr together.
+pub const INLINE_OUTPUT_CHARS: u64 = 30_000
+
+priv const KEEP_BYTES: u64 = INLINE_OUTPUT_CHARS * 4
+priv const SPILL_AT: u64 = 32 * 1024
+priv const LAST_LINE_CHARS: u64 = 200
+
+/// A file a command's full output goes to, as an `OutputStore` creates it.
+@derive(Eq)
+pub struct OutputFile {
+    /// Identifier passed back to read the file (e.g. `shell_id`).
+    pub id: str
+    /// Path where the output file lives; removed if the result turns out to fit inline.
+    pub path: str
+}
+
+/// Swappable service seam that persists full output of `bash` commands whose result is cut.
+pub shareable service OutputStore default NoopOutputStore {
+    /// Returns true if this store persists spilled output files.
+    fn is_enabled() -> bool
+    /// Creates a new empty output file for `command` run under `ctx`.
+    fn create(ctx: badk_core.ExecutionContext, command: str) -> OutputFile fails { std.sys.IoError }
+}
+
+/// Default no-op `OutputStore` (memory-only; cut results name only bytes left out).
+pub layer NoopOutputStore: OutputStore {
+    fn is_enabled() -> bool { false }
+    fn create(_ctx: badk_core.ExecutionContext, _command: str) -> OutputFile fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "no output store is configured")
+    }
+}
+
+/// Stream selector for output collection.
+@derive(Copy, Eq)
+pub enum OutputStream {
+    Stdout
+    Stderr
+}
+
+/// Returns the wire name (`"stdout"` or `"stderr"`) of `s`.
+pub fn OutputStream.name(s: OutputStream) -> str {
+    match s {
+        .Stdout => "stdout"
+        .Stderr => "stderr"
+    }
+}
+
+/// A finished command's bounded output as returned by `bash` and `bound_output`.
+@derive(Eq)
+pub struct BoundedOutput {
+    pub stdout: str
+    pub stderr: str
+    pub truncated: bool
+    pub output_id: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Lossy UTF-8 character counting & boundary-safe slicing
+// ---------------------------------------------------------------------------
+
+/// Decodes the UTF-8 sequence starting at `bytes[at]`, returning `(byte_len, is_valid)`.
+priv fn utf8_step(bytes: [u8], at: u64) -> (u64, bool) {
+    let n = bytes.len()
+    let b0 = bytes[at]
+    if b0 < 0x80 {
+        return (1, true)
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if at + 1 < n && (bytes[at + 1] & 0xC0) == 0x80 {
+            return (2, true)
+        }
+        return (1, false)
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if at + 1 < n && (bytes[at + 1] & 0xC0) == 0x80 {
+            let valid_b1 = !(b0 == 0xE0 && bytes[at + 1] < 0xA0)
+                && !(b0 == 0xED && bytes[at + 1] >= 0xA0)
+            if valid_b1 {
+                if at + 2 < n && (bytes[at + 2] & 0xC0) == 0x80 {
+                    return (3, true)
+                }
+                // Truncated 3-byte sequence (maximal subpart length 2).
+                return (2, false)
+            }
+        }
+        return (1, false)
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if at + 1 < n && (bytes[at + 1] & 0xC0) == 0x80 {
+            let valid_b1 = !(b0 == 0xF0 && bytes[at + 1] < 0x90)
+                && !(b0 == 0xF4 && bytes[at + 1] >= 0x90)
+            if valid_b1 {
+                if at + 2 < n && (bytes[at + 2] & 0xC0) == 0x80 {
+                    if at + 3 < n && (bytes[at + 3] & 0xC0) == 0x80 {
+                        return (4, true)
+                    }
+                    return (3, false)
+                }
+                return (2, false)
+            }
+        }
+        return (1, false)
+    }
+    (1, false)
+}
+
+/// Counts Unicode characters of `bytes` decoded lossily (each maximal invalid sequence is 1 char).
+pub fn utf8_lossy_char_count(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let step = utf8_step(bytes, i)
+        i += step.0
+        count += 1
+    }
+    count
+}
+
+/// Returns the byte length of the first `chars` characters of `bytes` decoded lossily.
+pub fn utf8_lossy_prefix_len(bytes: [u8], chars: u64) -> u64 {
+    let seen: u64 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n && seen < chars {
+        let step = utf8_step(bytes, i)
+        i += step.0
+        seen += 1
+    }
+    i
+}
+
+/// Returns the byte offset where the last `chars` lossily decoded characters of `bytes` begin.
+pub fn utf8_lossy_suffix_start(bytes: [u8], chars: u64) -> u64 {
+    let total = utf8_lossy_char_count(bytes)
+    if chars >= total {
+        0
+    } else {
+        utf8_lossy_prefix_len(bytes, total - chars)
+    }
+}
+
+/// Computes each stream's share of `INLINE_OUTPUT_CHARS` (`None` means more than any share).
+pub fn output_shares(stdout: Option<u64>, stderr: Option<u64>) -> (u64, u64) {
+    let half = INLINE_OUTPUT_CHARS / 2
+    match stdout {
+        .Some(out_c) => match stderr {
+            .Some(err_c) => {
+                if out_c + err_c <= INLINE_OUTPUT_CHARS {
+                    (out_c, err_c)
+                } else if err_c <= half {
+                    (INLINE_OUTPUT_CHARS - err_c, err_c)
+                } else if out_c <= half {
+                    (out_c, INLINE_OUTPUT_CHARS - out_c)
+                } else {
+                    (half, half)
+                }
+            }
+            .None => if out_c <= half { (out_c, INLINE_OUTPUT_CHARS - out_c) } else { (half, half) }
+        }
+        .None => match stderr {
+            .Some(err_c) => if err_c <= half { (INLINE_OUTPUT_CHARS - err_c, err_c) } else { (half, half) }
+            .None => (half, half)
+        }
+    }
+}
+
+/// Keeps the first `KEEP_BYTES` and last `KEEP_BYTES` of a stream plus total byte count.
+@derive(Eq)
+pub struct KeptStream {
+    priv head: Vec<u8>
+    priv tail: Vec<u8>
+    priv total: u64
+}
+
+/// Creates an empty `KeptStream`.
+pub fn KeptStream.new() -> KeptStream {
+    KeptStream { head: [], tail: [], total: 0 }
+}
+
+/// Appends `bytes` to `k`, keeping head/tail bounded by `KEEP_BYTES`.
+pub fn KeptStream.push(mut k: KeptStream, bytes: [u8]) {
+    let blen = bytes.len()
+    k.total += blen
+    let head_room = if KEEP_BYTES > k.head.len() { KEEP_BYTES - k.head.len() } else { 0 }
+    let to_head = std.num.min(head_room, blen)
+    let i: u64 = 0
+    while i < to_head {
+        k.head.push(bytes[i])
+        i += 1
+    }
+    let rem_start = to_head
+    let rem_len = blen - rem_start
+    if rem_len == 0 {
+        return ()
+    }
+    if rem_len >= KEEP_BYTES {
+        k.tail.clear()
+        let start = blen - KEEP_BYTES
+        let j = start
+        while j < blen {
+            k.tail.push(bytes[j])
+            j += 1
+        }
+    } else {
+        let j = rem_start
+        while j < blen {
+            k.tail.push(bytes[j])
+            j += 1
+        }
+        if k.tail.len() > KEEP_BYTES {
+            let drop_n = k.tail.len() - KEEP_BYTES
+            let kept_tail = k.tail.slice(drop_n, k.tail.len())
+            k.tail = kept_tail
+        }
+    }
+}
+
+/// Bytes between head and tail that memory did not keep.
+pub fn KeptStream.omitted(k: KeptStream) -> u64 {
+    k.total - k.head.len() - k.tail.len()
+}
+
+/// Total characters if memory kept the whole stream, or `.None` if bytes were omitted.
+pub fn KeptStream.chars(k: KeptStream) -> Option<u64> {
+    if k.omitted() != 0 {
+        return .None
+    }
+    let combined = concat_byte_vecs(k.head.view_of(), k.tail.view_of())
+    .Some(utf8_lossy_char_count(combined.view_of()))
+}
+
+priv fn concat_byte_vecs(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    while i < a.len() { out.push(a[i]); i += 1 }
+    let j: u64 = 0
+    while j < b.len() { out.push(b[j]); j += 1 }
+    out
+}
+
+/// Renders `kept` within `share` characters (first 1/3 + last 2/3 around `marker`).
+pub fn render_kept_stream(
+    kept: KeptStream,
+    share: u64,
+    marker: |u64| -> str from { marker },
+) -> (str, bool) {
+    let head_chars = share / 3
+    let tail_chars = share - head_chars
+    if kept.omitted() == 0 {
+        let bytes = concat_byte_vecs(kept.head.view_of(), kept.tail.view_of())
+        if utf8_lossy_char_count(bytes.view_of()) <= share {
+            return (decode_utf8_lossy(bytes.view_of()), false)
+        }
+        let end = utf8_lossy_prefix_len(bytes.view_of(), head_chars)
+        let raw_start = utf8_lossy_suffix_start(bytes.view_of(), tail_chars)
+        let start = if raw_start > end { raw_start } else { end }
+        let head_part = decode_utf8_lossy(bytes.slice(0, end).view_of())
+        let tail_part = decode_utf8_lossy(bytes.slice(start, bytes.len()).view_of())
+        let mark = marker(start - end)
+        return ("${head_part}${mark}${tail_part}", true)
+    }
+    // Tail may begin inside a multi-byte UTF-8 character; skip up to 3 continuation bytes.
+    let skipped: u64 = 0
+    while skipped < 3 && skipped < kept.tail.len() && (kept.tail[skipped] & 0xC0) == 0x80 {
+        skipped += 1
+    }
+    let tail = kept.tail.slice(skipped, kept.tail.len())
+    let end = utf8_lossy_prefix_len(kept.head.view_of(), head_chars)
+    let start = utf8_lossy_suffix_start(tail.view_of(), tail_chars)
+    let left = (kept.head.len() - end) + kept.omitted() + skipped + start
+    let head_part = decode_utf8_lossy(kept.head.slice(0, end).view_of())
+    let tail_part = decode_utf8_lossy(tail.slice(start, tail.len()).view_of())
+    let mark = marker(left)
+    ("${head_part}${mark}${tail_part}", true)
+}
+
+@derive(Eq)
+priv enum SpillState {
+    None
+    Pending { bytes: Vec<u8> }
+    Open { file: OutputFile, written: u64, cut: bool }
+    Failed
+}
+
+/// Collects stdout/stderr of one command, keeping head/tail in memory and spilling to an
+/// `OutputStore` file when output grows past `SPILL_AT` or requires persistence.
+@derive(Eq)
+pub struct OutputCollector {
+    priv stdout: KeptStream
+    priv stderr: KeptStream
+    priv spill: SpillState
+    priv kept: bool
+    priv last_line: str
+    priv partial: Vec<u8>
+    priv ctx: badk_core.ExecutionContext
+    priv command: str
+    priv cap: u64
+}
+
+/// Creates a new `OutputCollector` bounded on disk by `cap`.
+pub fn OutputCollector.new(
+    use_store: bool,
+    ctx: badk_core.ExecutionContext,
+    command: view str,
+    cap: u64,
+) -> OutputCollector {
+    let spill: SpillState = if use_store { .Pending { bytes: [] } } else { .None }
+    OutputCollector {
+        stdout: KeptStream.new()
+        stderr: KeptStream.new()
+        spill
+        kept: false
+        last_line: ""
+        partial: []
+        ctx: ctx.clone()
+        command: command.to_owned()
+        cap
+    }
+}
+
+priv fn take_first_chars(s: view str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if (b & 0xC0) != 0x80 {
+            if count == max_chars {
+                let head: view str = s[0..i]
+                return head.to_owned()
+            }
+            count += 1
+        }
+        i += 1
+    }
+    s.to_owned()
+}
+
+priv fn collector_note_last_line(mut c: OutputCollector, bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        c.partial.push(bytes[i])
+        i += 1
+    }
+    let last_nl: Option<u64> = .None
+    let k = c.partial.len()
+    while k > 0 {
+        k -= 1
+        if c.partial[k] == '\n' {
+            last_nl = .Some(k)
+            break
+        }
+    }
+    if last_nl is .Some(end) {
+        let complete = c.partial.slice(0, end + 1)
+        let rest = c.partial.slice(end + 1, c.partial.len())
+        let decoded = decode_utf8_lossy(complete.view_of())
+        let lines = decoded.lines()
+        let li = lines.len()
+        while li > 0 {
+            li -= 1
+            let t = lines[li].trim()
+            if !t.is_empty() {
+                c.last_line = take_first_chars(t, LAST_LINE_CHARS)
+                break
+            }
+        }
+        c.partial = rest
+    }
+    let max_partial = LAST_LINE_CHARS * 4
+    if c.partial.len() > max_partial {
+        c.partial = c.partial.slice(0, max_partial)
+    }
+}
+
+priv fn collector_write_spill(mut c: OutputCollector, bytes: [u8]) needs { std.sys.Fs } {
+    match c.spill {
+        .Open { file, written, cut } => {
+            let room = if c.cap > written { c.cap - written } else { 0 }
+            let take = std.num.min(room, bytes.len())
+            let new_cut = cut || take < bytes.len()
+            let new_written = written
+            if take > 0 {
+                let fd_res = try std.sys.Fs.open(file.path, .Append)
+                match fd_res {
+                    .Ok(fd) => {
+                        let slice: Vec<u8> = Vec.with_capacity(take)
+                        let i: u64 = 0
+                        while i < take { slice.push(bytes[i]); i += 1 }
+                        let w_res = try std.sys.Fs.write_all(fd, slice.view_of())
+                        std.sys.Fs.close_quiet(move fd)
+                        if w_res is .Ok(_) {
+                            new_written += take
+                        } else {
+                            new_cut = true
+                            new_written = c.cap
+                        }
+                    }
+                    .Err(_) => {
+                        new_cut = true
+                        new_written = c.cap
+                    }
+                }
+            }
+            c.spill = .Open { file: file.clone(), written: new_written, cut: new_cut }
+        }
+        _ => ()
+    }
+}
+
+priv fn collector_open_spill(mut c: OutputCollector) needs { std.sys.Fs, OutputStore } {
+    let pending: Vec<u8> = match c.spill {
+        .Pending { bytes } => bytes.clone()
+        _ => return ()
+    }
+    c.spill = .Failed
+    if !OutputStore.is_enabled() {
+        return ()
+    }
+    let created = try OutputStore.create(c.ctx.clone(), c.command.clone())
+    match created {
+        .Ok(file) => {
+            c.spill = .Open { file, written: 0, cut: false }
+            collector_write_spill(mut c, pending.view_of())
+        }
+        .Err(_) => {
+            c.spill = .Failed
+        }
+    }
+}
+
+/// Appends `bytes` read from `stream` into `c`.
+pub fn OutputCollector.push(
+    mut c: OutputCollector,
+    stream: OutputStream,
+    bytes: [u8],
+) needs { std.sys.Fs, OutputStore } {
+    match stream {
+        .Stdout => c.stdout.push(bytes)
+        .Stderr => c.stderr.push(bytes)
+    }
+    collector_note_last_line(mut c, bytes)
+    let spill_now = match c.spill {
+        .Pending { bytes: pending } => pending.len() + bytes.len() > SPILL_AT
+        _ => false
+    }
+    match c.spill {
+        .Pending { bytes: pending } => {
+            if !spill_now {
+                let updated = pending.clone()
+                let i: u64 = 0
+                while i < bytes.len() { updated.push(bytes[i]); i += 1 }
+                c.spill = .Pending { bytes: updated }
+            } else {
+                collector_open_spill(mut c)
+                collector_write_spill(mut c, bytes)
+            }
+        }
+        .Open { .. } => collector_write_spill(mut c, bytes)
+        .None => ()
+        .Failed => ()
+    }
+}
+
+/// Total bytes recorded across stdout and stderr.
+pub fn OutputCollector.total(c: OutputCollector) -> u64 {
+    c.stdout.total + c.stderr.total
+}
+
+/// Returns the last non-blank line of output so far (at most 200 characters).
+pub fn OutputCollector.last_line(c: OutputCollector) -> Option<str> {
+    let part = decode_utf8_lossy(c.partial.view_of())
+    let trimmed = part.trim()
+    let line = if trimmed.is_empty() { c.last_line.clone() } else { trimmed }
+    if line.is_empty() {
+        .None
+    } else {
+        .Some(take_first_chars(line, LAST_LINE_CHARS))
+    }
+}
+
+/// Forces output to be kept in an `OutputStore` file and returns its `id`.
+pub fn OutputCollector.keep(mut c: OutputCollector) -> str needs { std.sys.Fs, OutputStore } fails { std.sys.IoError } {
+    c.kept = true
+    if c.spill is .Pending { .. } {
+        collector_open_spill(mut c)
+    }
+    match c.spill {
+        .Open { file, .. } => file.id.clone()
+        .None => fail std.sys.io(.Invalid, "no output store is configured")
+        _ => fail std.sys.io(.Invalid, "the output file could not be created")
+    }
+}
+
+/// Renders stdout and stderr within `INLINE_OUTPUT_CHARS`, removing any unneeded spill file.
+pub fn OutputCollector.render(mut c: OutputCollector) -> BoundedOutput needs { std.sys.Fs, OutputStore } {
+    let out_chars = c.stdout.chars()
+    let err_chars = c.stderr.chars()
+    let sh = output_shares(out_chars, err_chars)
+    let out_share = sh.0
+    let err_share = sh.1
+    let out_needs_cut = match out_chars {
+        .Some(n) => n > out_share
+        .None => true
+    }
+    let err_needs_cut = match err_chars {
+        .Some(n) => n > err_share
+        .None => true
+    }
+    let cut = out_needs_cut || err_needs_cut
+    if cut && c.spill is .Pending { .. } {
+        collector_open_spill(mut c)
+    }
+    let output_info: Option<(str, bool)> = match c.spill {
+        .Open { file, cut: file_cut, .. } => {
+            if cut || c.kept {
+                .Some((file.id.clone(), file_cut))
+            } else {
+                let _removed = (try std.sys.Fs.remove(file.path)).is_ok()
+                .None
+            }
+        }
+        _ => .None
+    }
+    let cap = c.cap
+    let out_pair = render_kept_stream(c.stdout, out_share) { left =>
+        match output_info {
+            .Some(pair) => {
+                let id = pair.0
+                if !pair.1 {
+                    "\n\u{2026}[${left} bytes left out; shell_output {\"shell_id\": \"${id}\"} reads the whole output]\n"
+                } else {
+                    "\n\u{2026}[${left} bytes left out; shell_output {\"shell_id\": \"${id}\"} reads the first ${cap} bytes of the output]\n"
+                }
+            }
+            .None => "\n\u{2026}[${left} bytes left out]\n"
+        }
+    }
+    let err_pair = render_kept_stream(c.stderr, err_share) { left =>
+        match output_info {
+            .Some(pair) => {
+                let id = pair.0
+                if !pair.1 {
+                    "\n\u{2026}[${left} bytes left out; shell_output {\"shell_id\": \"${id}\"} reads the whole output]\n"
+                } else {
+                    "\n\u{2026}[${left} bytes left out; shell_output {\"shell_id\": \"${id}\"} reads the first ${cap} bytes of the output]\n"
+                }
+            }
+            .None => "\n\u{2026}[${left} bytes left out]\n"
+        }
+    }
+    let truncated = out_pair.1 || err_pair.1
+    let output_id: Option<str> = if truncated {
+        match output_info {
+            .Some(pair) => .Some(pair.0)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    BoundedOutput {
+        stdout: out_pair.0
+        stderr: err_pair.0
+        truncated
+        output_id
+    }
+}
+
+/// Bounds a command's stdout/stderr to `INLINE_OUTPUT_CHARS`, spilling to `OutputStore` if
+/// enabled and truncated (up to `cap` bytes on disk).
+pub fn bound_output(
+    use_store: bool,
+    ctx: badk_core.ExecutionContext,
+    command: view str,
+    stdout: [u8],
+    stderr: [u8],
+    cap: u64,
+) -> BoundedOutput needs { std.sys.Fs, OutputStore } {
+    let collector = OutputCollector.new(use_store, ctx, command, cap)
+    collector.push(.Stdout, stdout)
+    collector.push(.Stderr, stderr)
+    collector.render()
+}
+
+/// Bounds stdout/stderr purely in memory without touching `std.sys.Fs` or `OutputStore`.
+pub fn bound_output_in_memory(stdout: [u8], stderr: [u8]) -> BoundedOutput {
+    let out_k = KeptStream.new()
+    out_k.push(stdout)
+    let err_k = KeptStream.new()
+    err_k.push(stderr)
+    let sh = output_shares(out_k.chars(), err_k.chars())
+    let out_pair = render_kept_stream(out_k, sh.0) { left => "\n\u{2026}[${left} bytes left out]\n" }
+    let err_pair = render_kept_stream(err_k, sh.1) { left => "\n\u{2026}[${left} bytes left out]\n" }
+    BoundedOutput {
+        stdout: out_pair.0
+        stderr: err_pair.0
+        truncated: out_pair.1 || err_pair.1
+        output_id: .None
+    }
+}

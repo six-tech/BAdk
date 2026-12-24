@@ -1,0 +1,718 @@
+/// LanceDB embedded vector store backend with typed DataFusion filter AST, logical deletes + compaction, and `LanceStore` seam (`adk-rag/src/lancedb.rs` parity).
+namespace badk_rag
+
+/// Prefix of the column that holds a filterable metadata key (`m_<key>`).
+pub const LANCE_METADATA_COLUMN_PREFIX: str = "m_"
+
+/// Checks a collection name against LanceDB's table-name rule (1+ ASCII alphanumeric, `_`, `-`, `.`).
+pub fn lancedb_table_name(name: view str) -> str fails { RagError } {
+    if name.is_empty() {
+        fail RagError.VectorStoreError {
+            backend: "lancedb"
+            message: "invalid collection name `${name}`: use one or more ASCII letters, digits, underscores, hyphens, or periods"
+        }
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            fail RagError.VectorStoreError {
+                backend: "lancedb"
+                message: "invalid collection name `${name}`: use one or more ASCII letters, digits, underscores, hyphens, or periods"
+            }
+        }
+        i += 1
+    }
+    name.to_owned()
+}
+
+/// Returns the LanceDB column name for filterable metadata key `key` (`m_<key>`).
+pub fn lancedb_metadata_column(key: view str) -> str {
+    "${LANCE_METADATA_COLUMN_PREFIX}${key}"
+}
+
+/// Column data type in a `LanceSchema`.
+@derive(Copy, Eq, Hash)
+pub enum LanceDataType {
+    Utf8
+    FixedSizeListFloat32 { dimensions: u64 }
+}
+
+/// Column declaration in a `LanceSchema`.
+@derive(Eq)
+pub struct LanceField {
+    pub name: str
+    pub data_type: LanceDataType
+    pub nullable: bool
+}
+
+/// Table schema for a LanceDB collection.
+@derive(Eq)
+pub struct LanceSchema {
+    pub fields: Vec<LanceField>
+}
+
+/// Builds the canonical LanceDB Arrow schema for `dimensions` and `filterable` metadata keys.
+pub fn lancedb_build_schema(dimensions: u64, filterable: [str]) -> LanceSchema {
+    let fields: Vec<LanceField> = [
+        LanceField { name: "scope", data_type: .Utf8, nullable: false },
+        LanceField { name: "id", data_type: .Utf8, nullable: false },
+        LanceField { name: "text", data_type: .Utf8, nullable: false },
+        LanceField { name: "vector", data_type: .FixedSizeListFloat32 { dimensions }, nullable: true },
+        LanceField { name: "document_id", data_type: .Utf8, nullable: false },
+        LanceField { name: "metadata_json", data_type: .Utf8, nullable: false },
+        LanceField { name: "source_uri", data_type: .Utf8, nullable: true },
+        LanceField { name: "title", data_type: .Utf8, nullable: true },
+    ]
+    let i: u64 = 0
+    while i < filterable.len {
+        fields.push(LanceField { name: lancedb_metadata_column(filterable[i]), data_type: .Utf8, nullable: true })
+        i += 1
+    }
+    LanceSchema { fields }
+}
+
+/// Returns true if `schema` declares a column named `name`.
+pub fn LanceSchema.has_field(me: LanceSchema, name: view str) -> bool {
+    let i: u64 = 0
+    while i < me.fields.len() {
+        if me.fields[i].name == name { return true }
+        i += 1
+    }
+    false
+}
+
+/// Returns the vector dimensionality from the `vector` column, or `.None`.
+pub fn LanceSchema.vector_dimensions(me: LanceSchema) -> Option<u64> {
+    let i: u64 = 0
+    while i < me.fields.len() {
+        if me.fields[i].name == "vector" {
+            if me.fields[i].data_type is .FixedSizeListFloat32 { dimensions } {
+                return .Some(dimensions)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Returns the declared filterable metadata keys (stripping `m_` prefix from schema columns).
+pub fn LanceSchema.filterable_keys(me: LanceSchema) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < me.fields.len() {
+        let name = me.fields[i].name
+        if name.starts_with(LANCE_METADATA_COLUMN_PREFIX) {
+            let k: view str = name[LANCE_METADATA_COLUMN_PREFIX.len()..name.len()]
+            out.push(k.to_owned())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Typed DataFusion-style filter expression AST (keeps quotes inside typed string literals).
+@derive(Eq)
+pub enum LanceExpr {
+    Eq { column: str, value: str }
+    InList { column: str, values: Vec<str> }
+    IsNotNull { column: str }
+    And { left: Box<LanceExpr>, right: Box<LanceExpr> }
+    Or { left: Box<LanceExpr>, right: Box<LanceExpr> }
+    Not { inner: Box<LanceExpr> }
+}
+
+priv fn lance_escape_sql_literal(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('\'')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_byte('\'')
+            out.push_byte('\'')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+/// Renders `LanceExpr` to a DataFusion SQL string with single quotes escaped (`'` -> `''`).
+pub fn LanceExpr.to_sql_string(me: LanceExpr) -> str {
+    match me {
+        .Eq { column, value } => "${column} = ${lance_escape_sql_literal(value)}"
+        .InList { column, values } => {
+            let lits: Vec<str> = Vec.with_capacity(values.len())
+            for v in values { lits.push(lance_escape_sql_literal(v)) }
+            let joined = std.text.join(lits, ", ")
+            "${column} IN (${joined})"
+        }
+        .IsNotNull { column } => "${column} IS NOT NULL"
+        .And { left, right } => "(${left.get().to_sql_string()} AND ${right.get().to_sql_string()})"
+        .Or { left, right } => "(${left.get().to_sql_string()} OR ${right.get().to_sql_string()})"
+        .Not { inner } => "(NOT ${inner.get().to_sql_string()})"
+    }
+}
+
+/// Builds the typed predicate selecting `scope`'s rows (`scope = lit(scope)`).
+pub fn lancedb_scope_predicate(scope: Scope) -> LanceExpr {
+    .Eq { column: "scope", value: scope.to_str() }
+}
+
+/// Builds the typed predicate selecting `scope`'s rows whose `id` is in `ids`.
+pub fn lancedb_id_predicate(scope: Scope, ids: [str]) -> LanceExpr {
+    let id_vec: Vec<str> = Vec.with_capacity(ids.len)
+    let i: u64 = 0
+    while i < ids.len { id_vec.push(ids[i].clone()); i += 1 }
+    .And {
+        left: Box.new(lancedb_scope_predicate(scope))
+        right: Box.new(.InList { column: "id", values: id_vec })
+    }
+}
+
+priv fn lancedb_column_for_field(collection: view str, schema: LanceSchema, field: Field) -> str fails { RagError } {
+    match field {
+        .Metadata { key } => {
+            let name = lancedb_metadata_column(key)
+            if !schema.has_field(name) {
+                fail RagError.UnsupportedFilter {
+                    message: "metadata key `${key}` is not declared filterable on collection '${collection}'; create the collection with it in `CollectionSpec::with_filterable`"
+                }
+            }
+            name
+        }
+        .DocumentId => "document_id"
+        .SourceUri => "source_uri"
+        .ChunkId => "id"
+    }
+}
+
+/// Compiles a validated `Filter` into a two-valued `LanceExpr` over `schema`'s columns.
+pub fn lancedb_filter_expr(collection: view str, schema: LanceSchema, filter: Filter) -> LanceExpr fails { RagError } {
+    match filter {
+        .Eq { field, value } => {
+            let col = lancedb_column_for_field(collection, schema, field)?
+            .And {
+                left: Box.new(.IsNotNull { column: col.clone() })
+                right: Box.new(.Eq { column: col, value: value.clone() })
+            }
+        }
+        .In { field, values } => {
+            let col = lancedb_column_for_field(collection, schema, field)?
+            .And {
+                left: Box.new(.IsNotNull { column: col.clone() })
+                right: Box.new(.InList { column: col, values: values.clone() })
+            }
+        }
+        .Exists { field } => {
+            let col = lancedb_column_for_field(collection, schema, field)?
+            .IsNotNull { column: col }
+        }
+        .And { filters } => {
+            if filters.is_empty() {
+                fail RagError.UnsupportedFilter { message: "an `And` or `Or` filter needs a filter" }
+            }
+            let acc = lancedb_filter_expr(collection, schema, filters[0])?
+            let i: u64 = 1
+            while i < filters.len() {
+                let rhs = lancedb_filter_expr(collection, schema, filters[i])?
+                acc = .And { left: Box.new(move acc), right: Box.new(move rhs) }
+                i += 1
+            }
+            acc
+        }
+        .Or { filters } => {
+            if filters.is_empty() {
+                fail RagError.UnsupportedFilter { message: "an `And` or `Or` filter needs a filter" }
+            }
+            let acc = lancedb_filter_expr(collection, schema, filters[0])?
+            let i: u64 = 1
+            while i < filters.len() {
+                let rhs = lancedb_filter_expr(collection, schema, filters[i])?
+                acc = .Or { left: Box.new(move acc), right: Box.new(move rhs) }
+                i += 1
+            }
+            acc
+        }
+        .Not { filter: sub } => .Not { inner: Box.new(lancedb_filter_expr(collection, schema, sub.get())?) }
+    }
+}
+
+/// Row stored in a LanceDB table (including typed `m_<key>` metadata columns and deletion tombstone).
+@derive(Eq)
+pub struct LanceRow {
+    pub scope: str
+    pub id: str
+    pub text: str
+    pub vector: Vec<f32>
+    pub document_id: str
+    pub metadata_json: str
+    pub source_uri: Option<str>
+    pub title: Option<str>
+    pub filterable_cols: Map<str, str>
+}
+
+/// Evaluates a `LanceExpr` directly against a `LanceRow`.
+pub fn lance_eval_expr(expr: LanceExpr, row: LanceRow) -> bool {
+    match expr {
+        .Eq { column, value } => match lance_row_col(row, column) {
+            .Some(actual) => actual == value
+            .None => false
+        }
+        .InList { column, values } => match lance_row_col(row, column) {
+            .Some(actual) => values.contains(actual)
+            .None => false
+        }
+        .IsNotNull { column } => lance_row_col(row, column).is_some()
+        .And { left, right } => lance_eval_expr(left.get(), row) && lance_eval_expr(right.get(), row)
+        .Or { left, right } => lance_eval_expr(left.get(), row) || lance_eval_expr(right.get(), row)
+        .Not { inner } => !lance_eval_expr(inner.get(), row)
+    }
+}
+
+priv fn lance_row_col(row: LanceRow, column: view str) -> Option<str> {
+    if column == "scope" { return .Some(row.scope.clone()) }
+    if column == "id" { return .Some(row.id.clone()) }
+    if column == "text" { return .Some(row.text.clone()) }
+    if column == "document_id" { return .Some(row.document_id.clone()) }
+    if column == "source_uri" { return row.source_uri.clone() }
+    if column == "title" { return row.title.clone() }
+    if column.starts_with(LANCE_METADATA_COLUMN_PREFIX) {
+        return row.filterable_cols.get_cloned(column.to_owned())
+    }
+    .None
+}
+
+/// Swappable embedded LanceDB storage engine seam.
+pub shareable service LanceStore {
+    fn table_names() -> Vec<str> fails { RagError }
+    fn create_empty_table(name: str, schema: LanceSchema) -> () fails { RagError }
+    fn drop_table(name: str) -> () fails { RagError }
+    fn table_schema(name: str) -> LanceSchema fails { RagError }
+    fn merge_insert(name: str, rows: Vec<LanceRow>) -> () fails { RagError }
+    fn delete_rows(name: str, predicate: LanceExpr) -> u64 fails { RagError }
+    fn vector_search(name: str, predicate: LanceExpr, query_vec: Vec<f32>, top_k: u64) -> Vec<SearchResult> fails { RagError }
+    fn count_rows(name: str, predicate: LanceExpr) -> u64 fails { RagError }
+    fn compact_and_prune(name: str) -> u64 fails { RagError }
+    fn has_deleted_text_in_versions(name: str, needle: str) -> bool fails { RagError }
+}
+
+/// LanceDB vector store client communicating over `LanceStore`.
+@derive(Eq)
+pub struct LanceDBVectorStore {
+    pub path: str
+}
+
+/// Creates a `LanceDBVectorStore` handle targeting `path`.
+pub fn LanceDBVectorStore.new(path: view str) -> LanceDBVectorStore {
+    LanceDBVectorStore { path: path.to_owned() }
+}
+
+priv fn lance_store_err(message: view str) -> RagError {
+    .VectorStoreError { backend: "lancedb", message: message.to_owned() }
+}
+
+/// Creates a LanceDB table with schema for `spec` (idempotent no-op if already present).
+pub fn LanceDBVectorStore.create_collection(me: LanceDBVectorStore, name: view str, spec: CollectionSpec) -> () needs { LanceStore } fails { RagError } {
+    let _ = me
+    spec.validate()?
+    let valid_name = lancedb_table_name(name)?
+    let existing = LanceStore.table_names()?
+    if existing.contains(valid_name.clone()) { return }
+    let fkeys = spec.filterable.items_view()
+    let schema = lancedb_build_schema(spec.dimensions, fkeys)
+    LanceStore.create_empty_table(valid_name, schema)?
+}
+
+/// Drops a LanceDB table.
+pub fn LanceDBVectorStore.delete_collection(me: LanceDBVectorStore, name: view str) -> () needs { LanceStore } fails { RagError } {
+    let _ = me
+    let valid_name = lancedb_table_name(name)?
+    LanceStore.drop_table(valid_name)?
+}
+
+/// Merge-inserts `chunks` keyed on `(scope, id)` with last-duplicate-wins deduplication and dimension checks.
+pub fn LanceDBVectorStore.upsert(me: LanceDBVectorStore, collection: view str, scope: Scope, chunks: [Chunk]) -> () needs { LanceStore } fails { RagError } {
+    let _ = me
+    let valid_name = lancedb_table_name(collection)?
+    if chunks.len == 0 { return }
+    // Last occurrence wins for duplicate IDs in one batch.
+    let last_idx: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < chunks.len {
+        last_idx.insert(chunks[i].id.clone(), i)
+        i += 1
+    }
+    let deduped: Vec<Chunk> = []
+    let j: u64 = 0
+    while j < chunks.len {
+        if last_idx.get_cloned(chunks[j].id.clone()) == .Some(j) {
+            deduped.push(chunks[j].clone())
+        }
+        j += 1
+    }
+    let schema = LanceStore.table_schema(valid_name)?
+    let .Some(dims) = schema.vector_dimensions() else {
+        fail lance_store_err("collection '${collection}' has no fixed-size `vector` column; create it with `create_collection`")
+    }
+    let declared = schema.filterable_keys()
+    let k: u64 = 0
+    while k < deduped.len() {
+        let c = deduped[k]
+        if c.embedding.len() != dims {
+            fail lance_store_err("chunk '${c.id}' has a ${c.embedding.len()}-dimensional embedding but collection '${collection}' stores ${dims} dimensions")
+        }
+        k += 1
+    }
+    let rows: Vec<LanceRow> = Vec.with_capacity(deduped.len())
+    let m: u64 = 0
+    while m < deduped.len() {
+        let c = deduped[m]
+        let fcols: Map<str, str> = Map.new()
+        let fi: u64 = 0
+        while fi < declared.len() {
+            let dk = declared[fi]
+            if c.metadata.get_cloned(dk.clone()) is .Some(val) {
+                fcols.insert(lancedb_metadata_column(dk), move val)
+            }
+            fi += 1
+        }
+        rows.push(LanceRow {
+            scope: scope.to_str()
+            id: c.id.clone()
+            text: c.text.clone()
+            vector: c.embedding.clone()
+            document_id: c.effective_document_id().to_owned()
+            metadata_json: metadata_map_to_json(c.metadata).encode()
+            source_uri: c.source_uri.clone()
+            title: c.title.clone()
+            filterable_cols: fcols
+        })
+        m += 1
+    }
+    LanceStore.merge_insert(valid_name, rows)?
+}
+
+/// Deletes chunks by ID within `scope` using a typed DataFusion expression.
+pub fn LanceDBVectorStore.delete(me: LanceDBVectorStore, collection: view str, scope: Scope, ids: [str]) -> () needs { LanceStore } fails { RagError } {
+    let _ = me
+    let valid_name = lancedb_table_name(collection)?
+    if ids.len == 0 { return }
+    let pred = lancedb_id_predicate(scope, ids)
+    let _ = LanceStore.delete_rows(valid_name, pred)?
+}
+
+priv fn lancedb_build_predicate(
+    collection: view str,
+    scope: Scope,
+    filter: Option<Filter>,
+) -> LanceExpr needs { LanceStore } fails { RagError } {
+    let scope_pred = lancedb_scope_predicate(scope)
+    let .Some(f) = filter else { return scope_pred }
+    f.validate()?
+    let schema = LanceStore.table_schema(collection.to_owned())?
+    let fexpr = lancedb_filter_expr(collection, schema, f)?
+    .And { left: Box.new(scope_pred), right: Box.new(fexpr) }
+}
+
+/// Searches `collection` within `scope`, prefiltering with `query.filter` before top-k L2 ranking.
+pub fn LanceDBVectorStore.search(me: LanceDBVectorStore, collection: view str, scope: Scope, query: VectorQuery) -> Vec<SearchResult> needs { LanceStore } fails { RagError } {
+    let _ = me
+    let valid_name = lancedb_table_name(collection)?
+    let pred = lancedb_build_predicate(valid_name, scope, query.filter)?
+    LanceStore.vector_search(valid_name, pred, query.embedding, query.top_k)?
+}
+
+/// Counts rows in `collection` within `scope` matching `filter`.
+pub fn LanceDBVectorStore.count(me: LanceDBVectorStore, collection: view str, scope: Scope, filter: Option<Filter>) -> u64 needs { LanceStore } fails { RagError } {
+    let _ = me
+    let valid_name = lancedb_table_name(collection)?
+    let pred = lancedb_build_predicate(valid_name, scope, filter)?
+    LanceStore.count_rows(valid_name, pred)?
+}
+
+/// Logically deletes rows matching `filter` within `scope`, returning rows deleted.
+pub fn LanceDBVectorStore.delete_where(me: LanceDBVectorStore, collection: view str, scope: Scope, filter: Filter) -> u64 needs { LanceStore } fails { RagError } {
+    let _ = me
+    let valid_name = lancedb_table_name(collection)?
+    let pred = lancedb_build_predicate(valid_name, scope, .Some(filter.clone()))?
+    LanceStore.delete_rows(valid_name, pred)?
+}
+
+/// Logically deletes every row in `scope`, returning rows deleted.
+pub fn LanceDBVectorStore.purge_scope(me: LanceDBVectorStore, collection: view str, scope: Scope) -> u64 needs { LanceStore } fails { RagError } {
+    let _ = me
+    let valid_name = lancedb_table_name(collection)?
+    LanceStore.delete_rows(valid_name, lancedb_scope_predicate(scope))?
+}
+
+/// Physically compacts fragments and prunes old versions of `collection`, returning bytes freed.
+pub fn LanceDBVectorStore.purge_deleted(me: LanceDBVectorStore, collection: view str) -> u64 needs { LanceStore } fails { RagError } {
+    let _ = me
+    let valid_name = lancedb_table_name(collection)?
+    LanceStore.compact_and_prune(valid_name)?
+}
+
+/// `RagVectorStore` layer delegating to `LanceDBVectorStore` over `LanceStore`.
+pub layer LanceDBVectorStoreLayer: RagVectorStore needs { LanceStore } {
+    fn create_collection(name: str, spec: CollectionSpec) -> () fails { RagError } {
+        LanceDBVectorStore.new("memory://lancedb").create_collection(name, spec)?
+    }
+    fn delete_collection(name: str) -> () fails { RagError } {
+        LanceDBVectorStore.new("memory://lancedb").delete_collection(name)?
+    }
+    fn upsert(collection: str, scope: Scope, chunks: Vec<Chunk>) -> () fails { RagError } {
+        LanceDBVectorStore.new("memory://lancedb").upsert(collection, scope, chunks.view_of())?
+    }
+    fn delete(collection: str, scope: Scope, ids: Vec<str>) -> () fails { RagError } {
+        LanceDBVectorStore.new("memory://lancedb").delete(collection, scope, ids.view_of())?
+    }
+    fn search(collection: str, scope: Scope, query: VectorQuery) -> Vec<SearchResult> fails { RagError } {
+        LanceDBVectorStore.new("memory://lancedb").search(collection, scope, query)?
+    }
+    fn count(collection: str, scope: Scope, filter: Option<Filter>) -> u64 fails { RagError } {
+        LanceDBVectorStore.new("memory://lancedb").count(collection, scope, filter)?
+    }
+    fn delete_where(collection: str, scope: Scope, filter: Filter) -> u64 fails { RagError } {
+        LanceDBVectorStore.new("memory://lancedb").delete_where(collection, scope, filter)?
+    }
+    fn purge_scope(collection: str, scope: Scope) -> u64 fails { RagError } {
+        LanceDBVectorStore.new("memory://lancedb").purge_scope(collection, scope)?
+    }
+}
+
+// ── In-memory LanceDB engine faithfully modeling logical deletion, old versions, compaction & L2 scoring ──
+
+@derive(Eq)
+priv struct LanceTableState {
+    priv schema: LanceSchema
+    priv live_rows: Vec<LanceRow>
+    /// Rows retained in older table versions after logical delete until `compact_and_prune`.
+    priv tombstoned_versions: Vec<LanceRow>
+}
+
+@derive(Eq)
+priv struct LanceEngineState {
+    priv tables: Map<str, LanceTableState>
+}
+
+priv fn lance_l2_distance_sq(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len, b.len)
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let d = a[i].to_f64() - b[i].to_f64()
+        sum += d * d
+        i += 1
+    }
+    sum.to_f32()
+}
+
+priv fn lance_row_to_chunk(r: LanceRow) -> Chunk {
+    let meta = try { metadata_map_from_json(badk_core.JsonValue.parse(r.metadata_json)?) } catch { std.json.Bad { .. } => Map.new() }
+    let c = Chunk.new(r.id, r.document_id, r.text)
+    Chunk {
+        id: c.id
+        doc_id: c.doc_id
+        index: 0
+        text: c.text
+        heading: .None
+        metadata: meta
+        embedding: []
+        document_id: c.document_id
+        source_uri: r.source_uri.clone()
+        title: r.title.clone()
+    }
+}
+
+priv fn lance_missing(name: view str) -> RagError {
+    .VectorStoreError { backend: "lancedb", message: "Table '${name}' was not found" }
+}
+
+priv fn lance_table_names_h(sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        let out: Vec<str> = []
+        st.tables.for_each { k, _v => out.push(k.clone()) }
+        out
+    })
+}
+
+priv fn lance_create_h(sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>, name: str, schema: LanceSchema) {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        if !st.tables.contains(name.clone()) {
+            st.tables.insert(name.clone(), LanceTableState { schema: schema.clone(), live_rows: [], tombstoned_versions: [] })
+        }
+    })
+}
+
+priv fn lance_drop_h(sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>, name: str) -> Result<(), RagError> {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        let _ = st.tables.remove(name.clone())
+        .Ok(())
+    })
+}
+
+priv fn lance_schema_h(sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>, name: str) -> Result<LanceSchema, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        match st.tables.get_cloned(name.clone()) {
+            .Some(tbl) => .Ok(tbl.schema)
+            .None => .Err(lance_missing(name))
+        }
+    })
+}
+
+priv fn lance_merge_h(sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>, name: str, rows: Vec<LanceRow>) -> Result<(), RagError> {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        let .Some(tbl) = st.tables.remove(name.clone()) else {
+            return .Err(lance_missing(name))
+        }
+        for r in rows {
+            let replaced = false
+            let i: u64 = 0
+            while i < tbl.live_rows.len() {
+                if tbl.live_rows[i].scope == r.scope && tbl.live_rows[i].id == r.id {
+                    let old = std.mem.replace(mut tbl.live_rows[i], r.clone())
+                    tbl.tombstoned_versions.push(move old)
+                    replaced = true
+                    break
+                }
+                i += 1
+            }
+            if !replaced { tbl.live_rows.push(r.clone()) }
+        }
+        st.tables.insert(name.clone(), move tbl)
+        .Ok(())
+    })
+}
+
+priv fn lance_delete_h(sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>, name: str, pred: LanceExpr) -> Result<u64, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        let .Some(tbl) = st.tables.remove(name.clone()) else {
+            return .Err(lance_missing(name))
+        }
+        let kept: Vec<LanceRow> = []
+        let deleted: u64 = 0
+        for r in tbl.live_rows {
+            if lance_eval_expr(pred, r) {
+                tbl.tombstoned_versions.push(r.clone())
+                deleted += 1
+            } else {
+                kept.push(r.clone())
+            }
+        }
+        tbl.live_rows = kept
+        st.tables.insert(name.clone(), move tbl)
+        .Ok(deleted)
+    })
+}
+
+priv fn lance_search_h(
+    sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>,
+    name: str,
+    pred: LanceExpr,
+    qvec: Vec<f32>,
+    top_k: u64,
+) -> Result<Vec<SearchResult>, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        let .Some(tbl) = st.tables.get_cloned(name.clone()) else {
+            return .Err(lance_missing(name))
+        }
+        let scored: Vec<SearchResult> = []
+        for r in tbl.live_rows {
+            if lance_eval_expr(pred, r) {
+                let dist = lance_l2_distance_sq(r.vector.view_of(), qvec.view_of())
+                let score = 1.0 - dist
+                scored.push(SearchResult { chunk: lance_row_to_chunk(r), score })
+            }
+        }
+        sort_search_results_desc(mut scored)
+        .Ok(scored.slice(0, std.num.min(top_k, scored.len())))
+    })
+}
+
+priv fn lance_count_h(sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>, name: str, pred: LanceExpr) -> Result<u64, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        let .Some(tbl) = st.tables.get_cloned(name.clone()) else {
+            return .Err(lance_missing(name))
+        }
+        let n: u64 = 0
+        for r in tbl.live_rows {
+            if lance_eval_expr(pred, r) { n += 1 }
+        }
+        .Ok(n)
+    })
+}
+
+priv fn lance_compact_h(sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>, name: str) -> Result<u64, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        let .Some(tbl) = st.tables.remove(name.clone()) else {
+            return .Err(lance_missing(name))
+        }
+        let freed: u64 = 0
+        for r in tbl.tombstoned_versions {
+            freed += r.id.len() + r.text.len() + r.metadata_json.len() + r.vector.len() * 4 + 32
+        }
+        tbl.tombstoned_versions = []
+        st.tables.insert(name.clone(), move tbl)
+        .Ok(freed)
+    })
+}
+
+priv fn lance_has_text_h(sh: std.sync.Shared<std.sync.Mutex<LanceEngineState>>, name: str, needle: str) -> Result<bool, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut st: LanceEngineState| {
+        let .Some(tbl) = st.tables.get_cloned(name.clone()) else {
+            return .Err(lance_missing(name))
+        }
+        for r in tbl.live_rows {
+            if r.text.contains(needle) { return .Ok(true) }
+        }
+        for r in tbl.tombstoned_versions {
+            if r.text.contains(needle) { return .Ok(true) }
+        }
+        .Ok(false)
+    })
+}
+
+/// Pure in-memory `LanceStore` engine layer with logical-delete version retention and compaction/pruning.
+pub layer InMemoryLanceStoreLayer: LanceStore {
+    let engine: std.sync.Shared<std.sync.Mutex<LanceEngineState>> = std.sync.Shared.new_mutex(LanceEngineState { tables: Map.new() })
+    fn table_names() -> Vec<str> fails { RagError } {
+        lance_table_names_h(engine)
+    }
+    fn create_empty_table(name: str, schema: LanceSchema) -> () fails { RagError } {
+        lance_create_h(engine, name, schema)
+    }
+    fn drop_table(name: str) -> () fails { RagError } {
+        match lance_drop_h(engine, name) { .Ok(_) => (), .Err(e) => fail e }
+    }
+    fn table_schema(name: str) -> LanceSchema fails { RagError } {
+        match lance_schema_h(engine, name) { .Ok(s) => s, .Err(e) => fail e }
+    }
+    fn merge_insert(name: str, rows: Vec<LanceRow>) -> () fails { RagError } {
+        match lance_merge_h(engine, name, rows) { .Ok(_) => (), .Err(e) => fail e }
+    }
+    fn delete_rows(name: str, predicate: LanceExpr) -> u64 fails { RagError } {
+        match lance_delete_h(engine, name, predicate) { .Ok(n) => n, .Err(e) => fail e }
+    }
+    fn vector_search(name: str, predicate: LanceExpr, query_vec: Vec<f32>, top_k: u64) -> Vec<SearchResult> fails { RagError } {
+        match lance_search_h(engine, name, predicate, query_vec, top_k) { .Ok(r) => r, .Err(e) => fail e }
+    }
+    fn count_rows(name: str, predicate: LanceExpr) -> u64 fails { RagError } {
+        match lance_count_h(engine, name, predicate) { .Ok(n) => n, .Err(e) => fail e }
+    }
+    fn compact_and_prune(name: str) -> u64 fails { RagError } {
+        match lance_compact_h(engine, name) { .Ok(b) => b, .Err(e) => fail e }
+    }
+    fn has_deleted_text_in_versions(name: str, needle: str) -> bool fails { RagError } {
+        match lance_has_text_h(engine, name, needle) { .Ok(b) => b, .Err(e) => fail e }
+    }
+}

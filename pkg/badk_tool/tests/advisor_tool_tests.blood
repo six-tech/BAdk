@@ -1,0 +1,296 @@
+/// Tests for `AdvisorTool` (governance, metering, spend attribution, per-run cap, transcript)
+/// and `AgentTool` (session snapshot, history projection, state/artifact policies, failure modes).
+/// Ports `adk-tool/tests/advisor_tool_tests.rs` + unit tests from `advisor.rs` and `agent_tool.rs`.
+namespace badk_tool
+
+priv fn mk_advice_response(text: view str, cost: f64) -> badk_core.LlmResponse {
+    let resp = badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, text))
+    resp.model = .Some("claude-sonnet-5-5")
+    resp.provider = .Some("anthropic")
+    let u = badk_core.UsageMetadata.empty()
+    u.prompt_token_count = 100
+    u.candidates_token_count = 20
+    u.total_token_count = 120
+    u.cost = .Some(cost)
+    resp.usage_metadata = .Some(move u)
+    resp.finish_reason = .Some(.Stop)
+    resp
+}
+
+priv fn mk_advisor_ctx(run_id: view str) -> SimpleToolContext {
+    SimpleToolContext.new("acme").with_invocation_id(run_id).with_function_call_id("call-1")
+}
+
+test "AdvisorTool consultation returns advice and meters under advisor attribution" {
+    let ledger = badk_core.InMemorySpendLedger.new(badk_core.SpendLimits.new())
+    let tracker = badk_core.BudgetTracker.new(badk_core.RunBudget.new())
+    let scope = badk_core.ModelCallScope.new()
+        .with_budget(move tracker)
+        .with_spend_ledger(move ledger, "acme")
+    let scope_opt: Option<badk_core.ModelCallScope> = .Some(move scope)
+
+    let tool = AdvisorTool.builder("claude-sonnet-5-5")
+        .max_output_tokens(1024)
+        .build()
+    assert tool.name() == DEFAULT_ADVISOR_TOOL_NAME
+    assert tool.is_read_only()
+
+    let captured_reqs: Vec<badk_core.LlmRequest> = []
+    let args = badk_core.JsonValue.parse("""
+    { "question": "Release order 42?", "context": "Fraud check passed." }
+    """)?
+    let empty_hist: Vec<badk_core.Content> = []
+    let result = tool.execute_with(mk_advisor_ctx("run-1"), args, empty_hist.view_of(), mut scope_opt) { req =>
+        captured_reqs.push(req.clone())
+        .Ok([mk_advice_response("Release the order after the fraud check.", 0.003)])
+    }?
+
+    assert result.get_cloned("status") == .Some(badk_core.JsonValue.from_str("ok"))
+    assert result.get_cloned("advice") == .Some(badk_core.JsonValue.from_str("Release the order after the fraud check."))
+    assert result.get_cloned("advisorModel") == .Some(badk_core.JsonValue.from_str("claude-sonnet-5-5"))
+    let cons = result.get_cloned("consultations") ?? badk_core.JsonValue.null()
+    assert cons == badk_core.JsonValue.parse("{\"used\":1,\"max\":3,\"remaining\":2}")?
+
+    assert captured_reqs.len() == 1
+    assert captured_reqs[0].model == "claude-sonnet-5-5"
+    assert captured_reqs[0].tools.is_empty()
+    assert captured_reqs[0].contents[0].role == .System
+    if captured_reqs[0].config is .Some(cfg) {
+        assert cfg.max_output_tokens == .Some(1024)
+    } else {
+        assert false
+    }
+}
+
+test "AdvisorTool per-run cap refuses without calling advisor and isolates runs" {
+    let tool = AdvisorTool.builder("claude-sonnet-5-5")
+        .max_consultations_per_run(2)
+        .build()
+    let calls: u64 = 0
+    let answers: Vec<str> = ["a", "b", "c"]
+    let empty_hist: Vec<badk_core.Content> = []
+    let no_scope: Option<badk_core.ModelCallScope> = .None
+
+    let r1 = tool.execute_with(mk_advisor_ctx("run-1"), badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        let ans = answers[calls].clone()
+        calls += 1
+        .Ok([mk_advice_response(ans, 0.0)])
+    }?
+    assert r1.get_cloned("advice") == .Some(badk_core.JsonValue.from_str("a"))
+
+    let r2 = tool.execute_with(mk_advisor_ctx("run-1"), badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        let ans = answers[calls].clone()
+        calls += 1
+        .Ok([mk_advice_response(ans, 0.0)])
+    }?
+    assert r2.get_cloned("advice") == .Some(badk_core.JsonValue.from_str("b"))
+
+    let refused = tool.execute_with(mk_advisor_ctx("run-1"), badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        calls += 1
+        .Ok([mk_advice_response("never", 0.0)])
+    }?
+    assert refused.get_cloned("status") == .Some(badk_core.JsonValue.from_str("limit_reached"))
+    assert calls == 2
+    assert tool.consultations_used("run-1") == 2
+
+    // Separate run has its own allowance
+    let r3 = tool.execute_with(mk_advisor_ctx("run-2"), badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        let ans = answers[calls].clone()
+        calls += 1
+        .Ok([mk_advice_response(ans, 0.0)])
+    }?
+    assert r3.get_cloned("advice") == .Some(badk_core.JsonValue.from_str("c"))
+    assert calls == 3
+}
+
+test "AdvisorTool frozen run, budget exhaustion, provider error, refusal, cutoff, and empty question" {
+    let empty_hist: Vec<badk_core.Content> = []
+    let no_scope: Option<badk_core.ModelCallScope> = .None
+
+    // 1. Frozen run refused before model call
+    let gov = badk_core.GovernanceControl.new()
+    gov.freeze("incident")
+    let frozen_cfg = badk_core.RunConfig.builder().governance(move gov).build()
+    let frozen_ctx = mk_advisor_ctx("run-frozen").with_run_config(move frozen_cfg)
+    let tool = AdvisorTool.new("claude-sonnet-5-5")
+    let calls: u64 = 0
+    let fres = try tool.execute_with(frozen_ctx, badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        calls += 1
+        .Ok([mk_advice_response("a", 0.0)])
+    }
+    assert fres is .Err(e) && e.code == badk_core.GOVERNANCE_FROZEN_CODE
+    assert calls == 0 && tool.consultations_used("run-frozen") == 0
+
+    // 2. Budget refusal fails call and releases consultation count
+    let zero_budget = badk_core.BudgetTracker.new(badk_core.RunBudget.new().max_model_calls(0))
+    let bscope: Option<badk_core.ModelCallScope> = .Some(badk_core.ModelCallScope.new().with_budget(move zero_budget))
+    let bres = try tool.execute_with(mk_advisor_ctx("run-budget"), badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut bscope) { _ =>
+        calls += 1
+        .Ok([mk_advice_response("a", 0.0)])
+    }
+    assert bres is .Err(e) && e.category == .ResourceExhausted
+    assert calls == 0 && tool.consultations_used("run-budget") == 0
+
+    // 3. Model failure returns status=error and does not consume consultation
+    let merr = tool.execute_with(mk_advisor_ctx("run-err"), badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        .Err(badk_core.AdkError.new(.Model, .Unavailable, "model.anthropic.api_error", "overloaded"))
+    }?
+    assert merr.get_cloned("status") == .Some(badk_core.JsonValue.from_str("error"))
+    assert merr.get_cloned("error") == .Some(badk_core.JsonValue.from_str("model.anthropic.api_error"))
+    assert tool.consultations_used("run-err") == 0
+
+    // 4. Refusal and empty advice return status=error and count consultation
+    let ref_resp = badk_core.LlmResponse.empty()
+    ref_resp.finish_reason = .Some(.Refusal)
+    let r_ref = tool.execute_with(mk_advisor_ctx("run-ref"), badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        .Ok([ref_resp.clone()])
+    }?
+    assert r_ref.get_cloned("error") == .Some(badk_core.JsonValue.from_str("tool.advisor.refused"))
+
+    let r_emp = tool.execute_with(mk_advisor_ctx("run-ref"), badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        .Ok([mk_advice_response("   ", 0.0)])
+    }?
+    assert r_emp.get_cloned("error") == .Some(badk_core.JsonValue.from_str("tool.advisor.empty"))
+    assert tool.consultations_used("run-ref") == 2
+
+    // 5. MaxTokens cutoff appends note
+    let cut = mk_advice_response("Batch the delete and", 0.0)
+    cut.finish_reason = .Some(.MaxTokens)
+    let r_cut = tool.execute_with(mk_advisor_ctx("run-cut"), badk_core.JsonValue.parse("{\"question\":\"q\"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        .Ok([cut.clone()])
+    }?
+    assert r_cut.get_cloned("advice") == .Some(badk_core.JsonValue.from_str("Batch the delete and\n\n[The advice was cut off at the advisor's output limit.]"))
+
+    // 6. Blank question returns invalid_request
+    let r_inv = tool.execute_with(mk_advisor_ctx("run-inv"), badk_core.JsonValue.parse("{\"question\":\"   \"}")?, empty_hist.view_of(), mut no_scope) { _ =>
+        .Ok([mk_advice_response("x", 0.0)])
+    }?
+    assert r_inv.get_cloned("status") == .Some(badk_core.JsonValue.from_str("invalid_request"))
+}
+
+test "advisor_transcript keeps most recent conversation within budget" {
+    let history: Vec<badk_core.Content> = [
+        badk_core.Content.with_text(.User, "first question"),
+        badk_core.Content {
+            role: .Model
+            parts: [.FunctionCall { name: "lookup", args: badk_core.JsonValue.parse("{\"id\":42}")?, id: .None, thought_signature: .None }]
+        },
+        badk_core.Content {
+            role: .Tool
+            parts: [.FunctionResponse {
+                function_response: badk_core.FunctionResponseData.new("lookup", badk_core.JsonValue.parse("{\"status\":\"held\"}")?)
+                id: .None
+                annotations: .None
+            }]
+        },
+        badk_core.Content.with_text(.Model, "It is held."),
+    ]
+    let full = advisor_transcript(history.view_of(), 10000)
+    assert full == "User: first question\nAgent: [called lookup with {\"id\":42}]\nTool: [lookup returned {\"status\":\"held\"}]\nAgent: It is held."
+    assert advisor_transcript(history.view_of(), 18) == "[earlier conversation omitted]\nAgent: It is held."
+    let shortened = advisor_transcript(history.view_of(), 30)
+    assert shortened.starts_with("[earlier conversation omitted] \u{2026}")
+    assert shortened.ends_with("\nAgent: It is held.")
+}
+
+test "AgentTool history projection, response extraction, state policy, and failure modes" {
+    let tool = AgentTool.new("calculator", "Performs calculations")
+        .skip_summarization(true)
+        .forward_artifacts(false)
+        .timeout_ms(30000)
+    assert tool.name() == "calculator"
+    assert tool.is_agent_delegation()
+    assert tool.egress() == .Configured
+    assert tool.timeout_override() == .Custom { duration_ms: 30000 }
+    assert tool.extract_request(badk_core.JsonValue.parse("{\"request\":\"solve 2+2\"}")?) == "solve 2+2"
+    assert tool.extract_request(badk_core.JsonValue.from_str("direct request")) == "direct request"
+
+    // History projection removes progress between open tool call & trailing open call
+    let history: Vec<badk_core.Content> = [
+        badk_core.Content.with_text(.User, "first request"),
+        badk_core.Content {
+            role: .Model
+            parts: [.FunctionCall { name: "completed_tool", args: badk_core.JsonValue.empty_object(), id: .Some("c1"), thought_signature: .None }]
+        },
+        badk_core.Content.with_text(.Model, "forwarded child progress"),
+        badk_core.Content {
+            role: .Tool
+            parts: [.FunctionResponse {
+                function_response: badk_core.FunctionResponseData.new("completed_tool", badk_core.JsonValue.parse("{\"ok\":true}")?)
+                id: .Some("c1")
+                annotations: .None
+            }]
+        },
+        badk_core.Content.with_text(.Model, "completed result"),
+        badk_core.Content {
+            role: .Model
+            parts: [.FunctionCall { name: "delegated_agent", args: badk_core.JsonValue.empty_object(), id: .Some("c2"), thought_signature: .None }]
+        },
+    ]
+    let projected = AgentTool.project_parent_history(history.view_of(), .None)
+    assert projected.len() == 4
+    let bounded = AgentTool.project_parent_history(history.view_of(), .Some(2))
+    assert bounded.len() == 1
+
+    // Output state policy and conflict detection
+    let strict = AgentTool.new("worker", "Worker")
+        .output_state_keys(["allowed_key"])
+        .state_merge_policy(.RejectConflicts)
+        .propagate_failures(true)
+    let ctx = SimpleToolContext.new("app").with_session_id("s1")
+    let p_state: Map<str, badk_core.JsonValue> = Map.new()
+    p_state.insert("allowed_key", badk_core.JsonValue.from_str("v1"))
+    let p_curr: Map<str, badk_core.JsonValue> = Map.new()
+    p_curr.insert("allowed_key", badk_core.JsonValue.from_str("v2_concurrent"))
+    let empty_h: Vec<badk_core.Content> = []
+
+    let ctx1 = ctx.clone()
+    let conflict_res = try strict.execute_with(mut ctx1, badk_core.JsonValue.parse("{\"request\":\"go\"}")?, p_state.clone(), empty_h.view_of(), p_curr) { _ =>
+        let ev = badk_core.Event.with_id("e1", "inv")
+        ev.actions.state_delta.insert("allowed_key", badk_core.JsonValue.from_str("child_v"))
+        ev.llm_response.content = .Some(badk_core.Content.with_text(.Model, "done"))
+        .Ok([move ev])
+    }
+    assert conflict_res is .Err(e) && e.code == "tool.agent.state_policy_violation"
+
+    // Redacted error object by default
+    let safe_tool = AgentTool.new("worker", "Worker")
+    let err_obj = safe_tool.execute_with(mut ctx, badk_core.JsonValue.parse("{\"request\":\"go\"}")?, p_state.clone(), empty_h.view_of(), p_state) { _ =>
+        .Err(badk_core.AdkError.internal(.Tool, "tool.secret_boom", "secret-token-xyz"))
+    }?
+    let err_msg = match err_obj.get_raw_view("error") { .Some(v) => v.as_str() ?? "", .None => "" }
+    assert !err_msg.contains("secret-token-xyz")
+    assert err_msg.contains("tool.secret_boom")
+
+    // Replay-only copies never leak into parent server_tool_responses
+    let replay_ev = badk_core.Event.with_id("e_rep", "inv")
+    replay_ev.llm_response.content = .Some(badk_core.Content {
+        role: .Model
+        parts: [
+            .ServerToolResponse {
+                server_tool_response: badk_core.JsonValue.parse("{\"type\":\"anthropic_message\",\"adk_replay_only\":true}")?
+            },
+            .Text { text: "Done." },
+        ]
+    })
+    let replay_evs: Vec<badk_core.Event> = [replay_ev]
+    assert AgentTool.extract_response(replay_evs.view_of()) == badk_core.JsonValue.parse("{\"response\":\"Done.\"}")?
+
+    // Code execution server_tool_responses are included and empty placeholder suppressed
+    let code_res = badk_core.JsonValue.parse("{\"codeExecutionResult\":{\"outcome\":\"OUTCOME_OK\",\"output\":\"5117\\n\"}}")?
+    let code_only = badk_core.Event.with_id("e_code", "inv")
+    code_only.llm_response.content = .Some(badk_core.Content {
+        role: .Model
+        parts: [.ServerToolResponse { server_tool_response: code_res.clone() }]
+    })
+    let code_evs: Vec<badk_core.Event> = [code_only]
+    let code_out = AgentTool.extract_response(code_evs.view_of())
+    assert code_out.get_cloned("response") == .Some(badk_core.JsonValue.from_str(""))
+    assert code_out.get_cloned("server_tool_responses") == .Some(badk_core.JsonValue.from_list([move code_res]))
+
+    // Artifact boundary prefix guard
+    let guard = AgentToolArtifacts.new(["research/"])
+    let denied = try guard.check_write("private/report.txt")
+    assert denied is .Err(e) && e.code == "artifact.agent_tool.write_denied"
+    guard.check_write("research/report.txt")?
+}

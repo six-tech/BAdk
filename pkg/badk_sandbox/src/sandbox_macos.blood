@@ -1,0 +1,421 @@
+/// macOS Seatbelt sandbox enforcer (`sandbox-exec -p <profile>`).
+///
+/// Pure Blood port of upstream `adk-sandbox/src/sandbox/macos.rs` with `caps: []` and
+/// `MacOsProbeService` / `MacOsEnforcerLayer` DI seams.
+namespace badk_sandbox
+
+/// System runtime locations every sandboxed program may read.
+pub const SYSTEM_READ_PATHS: [str; 11] = [
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/System",
+    "/Library/Apple",
+    "/Library/Frameworks",
+    "/opt/homebrew",
+    "/private/etc",
+    "/private/var/db/dyld",
+    "/private/var/db/timezone",
+    "/private/var/select",
+]
+
+/// Credential stores under `SYSTEM_READ_PATHS` that stay unreadable unless explicitly granted.
+pub const SYSTEM_READ_DENIALS: [str; 3] = [
+    "/private/etc/master.passwd",
+    "/private/etc/sudoers",
+    "/private/etc/sudoers.d",
+]
+
+/// Mach services that ordinary process startup reaches.
+pub const STARTUP_MACH_SERVICES: [str; 8] = [
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    "com.apple.bsd.dirhelper",
+    "com.apple.system.notification_center",
+    "com.apple.system.logger",
+    "com.apple.logd",
+    "com.apple.cfprefsd.daemon",
+    "com.apple.cfprefsd.agent",
+]
+
+/// Mach services for name resolution, certificate trust, and network configuration.
+pub const NETWORK_MACH_SERVICES: [str; 5] = [
+    "com.apple.dnssd.service",
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+    "com.apple.SystemConfiguration.configd",
+    "com.apple.SystemConfiguration.DNSConfiguration",
+]
+
+priv const MACOS_ENFORCER_NAME: str = "seatbelt"
+
+priv fn macos_hex_nibble_lower(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+/// Renders `value` as an SBPL string literal, surrounding quotes included.
+///
+/// `\` and `"` are backslash-escaped and ASCII control characters (`0x00..=0x1f`, `0x7f`)
+/// become `\xHH` escapes so no path can terminate the literal and inject profile directives.
+pub fn sbpl_string(value: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else if b < 32 || b == 127 {
+            out.push_byte(92)
+            out.push_byte(120)
+            out.push_byte(macos_hex_nibble_lower(b >> 4))
+            out.push_byte(macos_hex_nibble_lower(b & 15))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Removes every SBPL string literal from `profile`, leaving `""` in its place so only the
+/// profile's structural directives remain.
+pub fn strip_string_literals(profile: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(profile.len())
+    let i: u64 = 0
+    while i < profile.len() {
+        let b = profile.byte(i)
+        if b != 34 {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        out.push_byte(34)
+        out.push_byte(34)
+        i += 1
+        while i < profile.len() {
+            let inner = profile.byte(i)
+            if inner == 92 {
+                i += 1
+                if i < profile.len() {
+                    let dec = std.text.decode_char(profile, i)
+                    i += dec.len
+                }
+            } else if inner == 34 {
+                i += 1
+                break
+            } else {
+                i += 1
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => profile.to_owned() }
+}
+
+priv fn macos_push_path_rule(mut buf: std.bytes.Bytes, action: view str, filter: view str, paths: [str]) {
+    buf.push_byte(40)
+    buf.push_str(action)
+    let i: u64 = 0
+    while i < paths.len() {
+        let lit = sbpl_string(paths[i])
+        buf.push_str(" (")
+        buf.push_str(filter)
+        buf.push_byte(32)
+        buf.push_str(lit)
+        buf.push_byte(41)
+        i += 1
+    }
+    buf.push_str(")\n")
+}
+
+priv fn macos_push_global_names(mut buf: std.bytes.Bytes, names: [str]) {
+    buf.push_str("(allow mach-lookup")
+    let i: u64 = 0
+    while i < names.len() {
+        let lit = sbpl_string(names[i])
+        buf.push_str(" (global-name ")
+        buf.push_str(lit)
+        buf.push_byte(41)
+        i += 1
+    }
+    buf.push_str(")\n")
+}
+
+/// macOS Seatbelt sandbox enforcer (`sandbox-exec -p <profile>`).
+@derive(Copy, Eq)
+pub struct MacOsEnforcer {
+    priv _unit: u8
+}
+
+/// Creates a new macOS Seatbelt enforcer.
+pub fn MacOsEnforcer.new() -> MacOsEnforcer {
+    MacOsEnforcer { _unit: 0 }
+}
+
+/// Generates a Seatbelt profile string from `policy`.
+pub fn MacOsEnforcer.generate_profile(policy: EnforcerPolicy) -> str {
+    MacOsEnforcer.generate_profile_from_paths(
+        policy.allowed_paths.view_of(),
+        policy.network,
+        policy.allow_process_spawn,
+    )
+}
+
+/// Generates a Seatbelt profile string from pre-canonicalized allowed paths.
+pub fn MacOsEnforcer.generate_profile_from_paths(
+    paths: [AllowedPath],
+    network: NetworkAccess,
+    allow_process_spawn: bool,
+) -> str {
+    let profile = std.bytes.Bytes.with_capacity(2048)
+
+    profile.push_str("(version 1)\n")
+    profile.push_str("(deny default)\n")
+    profile.push_str("(allow process-exec)\n")
+    if allow_process_spawn {
+        profile.push_str("(allow process-fork)\n")
+    }
+    profile.push_str("(allow signal (target same-sandbox))\n")
+    profile.push_str("(allow sysctl-read)\n")
+    profile.push_str("(allow user-preference-read)\n")
+
+    // Path resolution stats and reads links on every ancestor of every path it touches.
+    profile.push_str("(allow file-read-metadata)\n")
+    profile.push_str("(allow file-read* (literal \"/\"))\n")
+    let sys_paths: Vec<str> = []
+    let si: u64 = 0
+    while si < 11 {
+        sys_paths.push(SYSTEM_READ_PATHS[si].clone())
+        si += 1
+    }
+    macos_push_path_rule(mut profile, "allow file-read*", "subpath", sys_paths.view_of())
+    let rand_paths: Vec<str> = ["/dev/random", "/dev/urandom"]
+    macos_push_path_rule(mut profile, "allow file-read*", "literal", rand_paths.view_of())
+    let null_paths: Vec<str> = ["/dev/null", "/dev/zero"]
+    macos_push_path_rule(mut profile, "allow file-read* file-write-data", "literal", null_paths.view_of())
+    let dtrace_paths: Vec<str> = ["/dev/dtracehelper"]
+    macos_push_path_rule(
+        mut profile,
+        "allow file-read* file-write-data file-ioctl",
+        "literal",
+        dtrace_paths.view_of(),
+    )
+    let fd_paths: Vec<str> = ["/dev/fd"]
+    macos_push_path_rule(mut profile, "allow file-read-data file-write-data", "subpath", fd_paths.view_of())
+
+    // After system grants so these win over /private/etc, and before policy paths.
+    let denials: Vec<str> = []
+    let di: u64 = 0
+    while di < 3 {
+        denials.push(SYSTEM_READ_DENIALS[di].clone())
+        di += 1
+    }
+    macos_push_path_rule(mut profile, "deny file-read*", "subpath", denials.view_of())
+
+    let startup: Vec<str> = []
+    let mi: u64 = 0
+    while mi < 8 {
+        startup.push(STARTUP_MACH_SERVICES[mi].clone())
+        mi += 1
+    }
+    macos_push_global_names(mut profile, startup.view_of())
+    profile.push_str(
+        "(allow ipc-posix-shm-read* (ipc-posix-name \"apple.shm.notification_center\") (ipc-posix-name-prefix \"apple.cfprefs.\"))\n",
+    )
+
+    match network {
+        .Open => {
+            profile.push_str("(allow network*)\n")
+            let net_mach: Vec<str> = []
+            let ni: u64 = 0
+            while ni < 5 {
+                net_mach.push(NETWORK_MACH_SERVICES[ni].clone())
+                ni += 1
+            }
+            macos_push_global_names(mut profile, net_mach.view_of())
+            let resolv: Vec<str> = ["/private/var/run/resolv.conf"]
+            macos_push_path_rule(mut profile, "allow file-read*", "literal", resolv.view_of())
+        }
+        .Proxied { endpoint } => {
+            profile.push_str("(allow network-outbound (remote ip \"localhost:")
+            profile.push_u64(endpoint.port.to_u64())
+            profile.push_str("\"))\n")
+        }
+        .Denied => ()
+    }
+
+    let layering = Layering.new(paths)
+    let li: u64 = 0
+    while li < layering.layers.len() {
+        let entry = layering.layers[li]
+        let path_lit = sbpl_string(entry.path)
+        match entry.mode {
+            .ReadOnly => {
+                profile.push_str("(allow file-read* (subpath ")
+                profile.push_str(path_lit)
+                profile.push_str("))\n")
+                if entry.shielded {
+                    profile.push_str("(deny file-write* (subpath ")
+                    profile.push_str(path_lit)
+                    profile.push_str("))\n")
+                }
+            }
+            .ReadWrite => {
+                profile.push_str("(allow file-read* file-write* (subpath ")
+                profile.push_str(path_lit)
+                profile.push_str("))\n")
+            }
+        }
+        li += 1
+    }
+
+    let pi: u64 = 0
+    while pi < layering.pinned.len() {
+        let path_lit = sbpl_string(layering.pinned[pi])
+        profile.push_str("(deny file-write-unlink (literal ")
+        profile.push_str(path_lit)
+        profile.push_str("))\n")
+        pi += 1
+    }
+
+    profile.to_str() catch { std.Malformed { .. } => "(version 1)\n(deny default)\n" }
+}
+
+/// Wraps `program` and `args` in `sandbox-exec -p <profile> <program> <args...>` after
+/// checking network support and canonicalizing all policy paths through `PathResolver`.
+pub fn MacOsEnforcer.wrap_command(
+    me: MacOsEnforcer,
+    program: view str,
+    args: [str],
+    policy: EnforcerPolicy,
+) -> WrappedCommand needs { PathResolver } fails { SandboxError } {
+    me.network_support().check(me.enforcer_name(), policy.network)?
+    let canonicalized = canonicalize_paths(policy.allowed_paths.view_of())?
+    me.wrap_command_resolved(program, args, policy, canonicalized.view_of())?
+}
+
+/// Probes Seatbelt availability by asking `MacOsProbeService` to run `/usr/bin/true` under
+/// the most restrictive generated profile.
+pub fn MacOsEnforcer.probe_seatbelt(
+    _me: MacOsEnforcer,
+) -> () needs { MacOsProbeService } fails { SandboxError } {
+    let empty_paths: Vec<AllowedPath> = []
+    let profile = MacOsEnforcer.generate_profile_from_paths(empty_paths.view_of(), .Denied, false)
+    MacOsProbeService.run_probe(profile)?
+}
+
+impl SandboxEnforcer for MacOsEnforcer {
+    fn enforcer_name(_me: MacOsEnforcer) -> str {
+        MACOS_ENFORCER_NAME.clone()
+    }
+
+    fn network_support(_me: MacOsEnforcer) -> NetworkSupport {
+        NetworkSupport { denied: true, proxied: true }
+    }
+
+    fn proxy_listener(_me: MacOsEnforcer) -> ProxyListener {
+        .HostLoopback
+    }
+
+    fn probe(_me: MacOsEnforcer) -> () fails { SandboxError } {
+        ()
+    }
+
+    fn wrap_command_resolved(
+        me: MacOsEnforcer,
+        program: view str,
+        args: [str],
+        policy: EnforcerPolicy,
+        resolved_paths: [AllowedPath],
+    ) -> WrappedCommand fails { SandboxError } {
+        me.network_support().check(me.enforcer_name(), policy.network)?
+        let profile = MacOsEnforcer.generate_profile_from_paths(
+            resolved_paths,
+            policy.network,
+            policy.allow_process_spawn,
+        )
+        let wrapped_args: Vec<str> = Vec.with_capacity(3 + args.len())
+        wrapped_args.push("-p")
+        wrapped_args.push(profile)
+        wrapped_args.push(program.to_owned())
+        let i: u64 = 0
+        while i < args.len() {
+            wrapped_args.push(args[i].clone())
+            i += 1
+        }
+        WrappedCommand { program: "sandbox-exec", args: wrapped_args }
+    }
+}
+
+/// Pure probe outcome configuration for `InMemoryMacOsProbe`.
+@derive(Eq)
+pub enum MacOsProbeOutcome {
+    /// `sandbox-exec` executed `/usr/bin/true` with exit code 0.
+    Available
+    /// `sandbox-exec` ran but returned a non-zero exit code.
+    ExitFailure { exit_code: i32 }
+    /// `sandbox-exec` binary was not found.
+    NotFound { reason: str }
+}
+
+/// Service seam for probing whether `sandbox-exec` can enforce the base Seatbelt profile.
+pub shareable service MacOsProbeService {
+    fn run_probe(profile: view str) -> () fails { SandboxError }
+}
+
+/// Pure in-memory `MacOsProbeService` layer for deterministic cross-platform testing.
+pub layer InMemoryMacOsProbe(move outcome: MacOsProbeOutcome): MacOsProbeService {
+    fn run_probe(profile: view str) -> () fails { SandboxError } {
+        if !profile.contains("(version 1)") || !profile.contains("(deny default)") {
+            fail .EnforcerUnavailable {
+                enforcer: MACOS_ENFORCER_NAME.clone(),
+                message: "invalid base Seatbelt profile passed to probe",
+            }
+        }
+        match outcome {
+            .Available => ()
+            .ExitFailure { exit_code } => fail .EnforcerUnavailable {
+                enforcer: MACOS_ENFORCER_NAME.clone(),
+                message: "sandbox-exec could not run /usr/bin/true under the base profile (exit code ${exit_code}). Verify macOS version (10.5+), that System Integrity Protection has not removed sandbox-exec, and that this process is not already running inside a sandbox.",
+            }
+            .NotFound { reason } => fail .EnforcerUnavailable {
+                enforcer: MACOS_ENFORCER_NAME.clone(),
+                message: "sandbox-exec binary not found: ${reason}. Verify macOS version (10.5+) and that System Integrity Protection has not removed it.",
+            }
+        }
+    }
+}
+
+/// `SandboxEnforcerService` layer backed by `MacOsEnforcer`, `PathResolver`, and `MacOsProbeService`.
+pub layer MacOsEnforcerLayer: SandboxEnforcerService needs { PathResolver, MacOsProbeService } {
+    fn enforcer_name() -> str {
+        MacOsEnforcer.new().enforcer_name()
+    }
+    fn network_support() -> NetworkSupport {
+        MacOsEnforcer.new().network_support()
+    }
+    fn proxy_listener() -> ProxyListener {
+        MacOsEnforcer.new().proxy_listener()
+    }
+    fn probe() -> () fails { SandboxError } {
+        MacOsEnforcer.new().probe_seatbelt()?
+    }
+    fn wrap_command(
+        program: view str,
+        args: [str],
+        policy: EnforcerPolicy,
+    ) -> WrappedCommand fails { SandboxError } {
+        MacOsEnforcer.new().wrap_command(program, args, policy)?
+    }
+    fn configure_command(
+        mut _env: Map<str, str>,
+        _policy: EnforcerPolicy,
+    ) -> () fails { SandboxError } {
+        ()
+    }
+}

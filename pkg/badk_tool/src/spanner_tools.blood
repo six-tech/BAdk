@@ -1,0 +1,443 @@
+/// Native Cloud Spanner tools: SQL execution, INFORMATION_SCHEMA table schema inspection,
+/// and table listing behind a pure `SpannerBackend` seam with guaranteed session cleanup.
+namespace badk_tool
+
+/// How Spanner credentials are resolved at runtime.
+@derive(Eq)
+pub enum SpannerCredentialSource {
+    /// Use Google Cloud Application Default Credentials.
+    ApplicationDefault
+    /// A secret name resolved via `badk_core.SecretService` at execution time.
+    SecretRef { secret_name: str }
+}
+
+/// Resolved Spanner credentials passed to `SpannerBackend`.
+@derive(Eq)
+pub enum SpannerResolvedCredentials {
+    ApplicationDefault
+    ServiceAccountJson { json: str }
+}
+
+/// Column definition returned from Spanner `INFORMATION_SCHEMA.COLUMNS`.
+@derive(Eq)
+pub struct SpannerColumnInfo {
+    pub name: str
+    pub spanner_type: str
+    pub is_nullable: bool
+    pub ordinal_position: i64
+}
+
+/// Primary key column entry returned from Spanner `INFORMATION_SCHEMA.INDEX_COLUMNS`.
+@derive(Eq)
+pub struct SpannerPrimaryKeyInfo {
+    pub column: str
+    pub ordering: Option<str>
+}
+
+/// Table metadata entry returned from Spanner `INFORMATION_SCHEMA.TABLES`.
+@derive(Eq)
+pub struct SpannerTableSummary {
+    pub table_name: str
+    pub parent_table: Option<str>
+    pub table_type: Option<str>
+}
+
+/// Classification of Spanner client errors for uniform `AdkError` mapping.
+@derive(Eq)
+pub enum SpannerErrorKind {
+    Grpc { code: i32, message: str }
+    InvalidSession { message: str }
+    Connection { message: str }
+    InvalidConfig { message: str }
+    ParseError { message: str }
+}
+
+/// A resource holder (such as a Spanner client session pool) that must be closed on every exit.
+pub trait SpannerCloseable {
+    fn close(move me: Self)
+}
+
+/// Runs `work` with `client` and closes `client` regardless of whether `work` succeeds or fails.
+pub fn spanner_run_then_close<C: ?Discard + SpannerCloseable, T>(
+    move client: C,
+    work: (C) -> T fails E,
+) -> T fails E {
+    defer { SpannerCloseable.close(move client) }
+    work(client)?
+}
+
+/// Builds the canonical Cloud Spanner database resource path.
+pub fn spanner_database_path(project_id: view str, instance_id: view str, database_id: view str) -> str {
+    "projects/${project_id}/instances/${instance_id}/databases/${database_id}"
+}
+
+/// Categorizes a gRPC status code into `(ErrorCategory, code)` for Cloud Spanner.
+pub fn categorize_spanner_grpc_code(code: i32) -> (badk_core.ErrorCategory, str) {
+    match code {
+        7 => (.Unauthorized, "tool.spanner.auth_error")
+        16 => (.Unauthorized, "tool.spanner.auth_error")
+        5 => (.NotFound, "tool.spanner.not_found")
+        3 => (.InvalidInput, "tool.spanner.invalid_request")
+        8 => (.RateLimited, "tool.spanner.quota_exceeded")
+        4 => (.Unavailable, "tool.spanner.unavailable")
+        10 => (.Unavailable, "tool.spanner.unavailable")
+        14 => (.Unavailable, "tool.spanner.unavailable")
+        _ => (.Internal, "tool.spanner.api_error")
+    }
+}
+
+/// Maps a `SpannerErrorKind` to a structured `AdkError`.
+pub fn map_spanner_error(operation: view str, err: SpannerErrorKind) -> badk_core.AdkError {
+    match err {
+        .Grpc { code, message } => {
+            let (cat, err_code) = categorize_spanner_grpc_code(code)
+            badk_core.AdkError.new(.Tool, cat, err_code, "Spanner ${operation} failed: ${message}")
+        }
+        .InvalidSession { message } => badk_core.AdkError.new(
+            .Tool,
+            .Unavailable,
+            "tool.spanner.invalid_session",
+            "Spanner ${operation} failed: ${message}",
+        )
+        .Connection { message } => badk_core.AdkError.new(
+            .Tool,
+            .Unavailable,
+            "tool.spanner.connection",
+            "Spanner ${operation} failed: ${message}",
+        )
+        .InvalidConfig { message } => badk_core.AdkError.new(
+            .Tool,
+            .InvalidInput,
+            "tool.spanner.invalid_config",
+            "Spanner ${operation} failed: ${message}",
+        )
+        .ParseError { message } => badk_core.AdkError.new(
+            .Tool,
+            .Internal,
+            "tool.spanner.parse_error",
+            "Spanner ${operation} failed: ${message}",
+        )
+    }
+}
+
+/// Swappable pure backend seam for Cloud Spanner operations.
+pub shareable service SpannerBackend {
+    fn open_session(
+        database: str,
+        credentials: SpannerResolvedCredentials,
+    ) -> u64 fails { badk_core.AdkError }
+    fn close_session(session_id: u64)
+    fn execute_sql(session_id: u64, sql: str) -> Vec<badk_core.JsonValue> fails { badk_core.AdkError }
+    fn query_table_columns(
+        session_id: u64,
+        table_name: str,
+    ) -> Vec<SpannerColumnInfo> fails { badk_core.AdkError }
+    fn query_primary_keys(
+        session_id: u64,
+        table_name: str,
+    ) -> Vec<SpannerPrimaryKeyInfo> fails { badk_core.AdkError }
+    fn list_tables(session_id: u64) -> Vec<SpannerTableSummary> fails { badk_core.AdkError }
+}
+
+priv fn spanner_resolve_credentials(
+    credentials: SpannerCredentialSource,
+    inv: badk_core.ToolInvocation,
+) -> SpannerResolvedCredentials needs { badk_core.SecretService } fails { badk_core.AdkError } {
+    match credentials {
+        .ApplicationDefault => .ApplicationDefault
+        .SecretRef { secret_name } => {
+            let req = inv.ctx.secret_request(secret_name)
+            let secret_opt: Option<str> = try {
+                .Some(badk_core.SecretService.get_secret_for(req)?)
+            } catch {
+                e => if e.is_not_found() { .None } else { fail e }
+            }
+            let .Some(secret_json) = secret_opt else {
+                fail badk_core.AdkError.new(
+                    .Tool,
+                    .Unauthorized,
+                    "tool.spanner.missing_secret",
+                    "Spanner credentials secret '${secret_name}' not found. Configure a SecretProvider or use SpannerToolset.new() with Application Default Credentials.",
+                )
+            }
+            // Key stays in memory; parser messages are never echoed so key material cannot leak.
+            if !validate_service_account_key_json(secret_json) {
+                fail badk_core.AdkError.new(
+                    .Tool,
+                    .Unauthorized,
+                    "tool.spanner.auth_error",
+                    "Spanner credentials secret '${secret_name}' is not a valid service account key JSON. Store the full key file contents in the secret.",
+                )
+            }
+            .ServiceAccountJson { json: secret_json }
+        }
+    }
+}
+
+priv fn spanner_schema_json(raw: view str) -> badk_core.JsonValue {
+    try { badk_core.JsonValue.parse(raw)? } catch { std.json.Bad { .. } => badk_core.JsonValue.empty_object() }
+}
+
+// ---------------------------------------------------------------------------
+// spanner_execute_sql
+// ---------------------------------------------------------------------------
+
+/// Tool that executes a SQL query against Google Cloud Spanner and returns rows as JSON.
+@derive(Eq)
+pub struct SpannerExecuteSql {
+    pub project_id: str
+    pub instance_id: str
+    pub database_id: str
+    pub credentials: SpannerCredentialSource
+}
+
+/// Constructs a `SpannerExecuteSql` tool.
+pub fn SpannerExecuteSql.new(
+    project_id: view str,
+    instance_id: view str,
+    database_id: view str,
+    move credentials: SpannerCredentialSource,
+) -> SpannerExecuteSql {
+    SpannerExecuteSql {
+        project_id: project_id.to_owned()
+        instance_id: instance_id.to_owned()
+        database_id: database_id.to_owned()
+        credentials
+    }
+}
+
+/// Returns the tool metadata for `spanner_execute_sql`.
+pub fn SpannerExecuteSql.metadata(me: SpannerExecuteSql) -> badk_core.ToolMetadata {
+    let _ = me
+    let schema = spanner_schema_json(
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The SQL query to execute.\"}},\"required\":[\"query\"]}"
+    )
+    badk_core.ToolMetadata.new(
+        "spanner_execute_sql",
+        "Execute a SQL query against Google Cloud Spanner and return results as a JSON array of row objects.",
+    )
+        .with_parameters_schema(move schema)
+        .with_effect(.ReadOnly)
+        .with_effect_class(.Read)
+        .with_concurrency_safe(true)
+        .with_origin_source("spanner")
+}
+
+/// Executes `spanner_execute_sql`, closing the opened session on every exit path.
+pub fn SpannerExecuteSql.execute(
+    me: SpannerExecuteSql,
+    inv: badk_core.ToolInvocation,
+) -> badk_core.JsonValue needs { SpannerBackend, badk_core.SecretService } fails { badk_core.AdkError } {
+    let sql_opt: Option<str> = match inv.args.get_raw_view("query") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let .Some(sql) = sql_opt else {
+        fail badk_core.AdkError.new(
+            .Tool,
+            .InvalidInput,
+            "tool.spanner.missing_query",
+            "Missing required parameter 'query'",
+        )
+    }
+    let creds = spanner_resolve_credentials(me.credentials, inv)?
+    let db = spanner_database_path(me.project_id, me.instance_id, me.database_id)
+    let session_id = SpannerBackend.open_session(db, creds)?
+    defer { SpannerBackend.close_session(session_id) }
+    let rows = SpannerBackend.execute_sql(session_id, sql)?
+    let total = rows.len()
+    badk_core.JsonValue.from_entries(
+        ["rows", "total_rows"],
+        [badk_core.JsonValue.from_list(move rows), badk_core.JsonValue.from_u64(total)],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// spanner_get_table_schema
+// ---------------------------------------------------------------------------
+
+/// Tool that retrieves column definitions and primary key info for a Cloud Spanner table.
+@derive(Eq)
+pub struct SpannerGetTableSchema {
+    pub project_id: str
+    pub instance_id: str
+    pub database_id: str
+    pub credentials: SpannerCredentialSource
+}
+
+/// Constructs a `SpannerGetTableSchema` tool.
+pub fn SpannerGetTableSchema.new(
+    project_id: view str,
+    instance_id: view str,
+    database_id: view str,
+    move credentials: SpannerCredentialSource,
+) -> SpannerGetTableSchema {
+    SpannerGetTableSchema {
+        project_id: project_id.to_owned()
+        instance_id: instance_id.to_owned()
+        database_id: database_id.to_owned()
+        credentials
+    }
+}
+
+/// Returns the tool metadata for `spanner_get_table_schema`.
+pub fn SpannerGetTableSchema.metadata(me: SpannerGetTableSchema) -> badk_core.ToolMetadata {
+    let _ = me
+    let schema = spanner_schema_json(
+        "{\"type\":\"object\",\"properties\":{\"table_name\":{\"type\":\"string\",\"description\":\"The name of the Spanner table.\"}},\"required\":[\"table_name\"]}"
+    )
+    badk_core.ToolMetadata.new(
+        "spanner_get_table_schema",
+        "Retrieve the schema (column definitions and key information) for a Cloud Spanner table.",
+    )
+        .with_parameters_schema(move schema)
+        .with_effect(.ReadOnly)
+        .with_effect_class(.Read)
+        .with_concurrency_safe(true)
+        .with_origin_source("spanner")
+}
+
+/// Executes `spanner_get_table_schema`, closing the opened session on every exit path.
+pub fn SpannerGetTableSchema.execute(
+    me: SpannerGetTableSchema,
+    inv: badk_core.ToolInvocation,
+) -> badk_core.JsonValue needs { SpannerBackend, badk_core.SecretService } fails { badk_core.AdkError } {
+    let table_opt: Option<str> = match inv.args.get_raw_view("table_name") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let .Some(table_name) = table_opt else {
+        fail badk_core.AdkError.new(
+            .Tool,
+            .InvalidInput,
+            "tool.spanner.missing_table_name",
+            "Missing required parameter 'table_name'",
+        )
+    }
+    let creds = spanner_resolve_credentials(me.credentials, inv)?
+    let db = spanner_database_path(me.project_id, me.instance_id, me.database_id)
+    let session_id = SpannerBackend.open_session(db, creds)?
+    defer { SpannerBackend.close_session(session_id) }
+
+    let cols = SpannerBackend.query_table_columns(session_id, table_name)?
+    let pks = SpannerBackend.query_primary_keys(session_id, table_name)?
+
+    let col_json: Vec<badk_core.JsonValue> = Vec.with_capacity(cols.len())
+    for col in cols {
+        col_json.push(badk_core.JsonValue.from_entries(
+            ["name", "type", "nullable", "ordinal_position"],
+            [
+                badk_core.JsonValue.from_str(col.name),
+                badk_core.JsonValue.from_str(col.spanner_type),
+                badk_core.JsonValue.from_bool(col.is_nullable),
+                badk_core.JsonValue.from_i64(col.ordinal_position),
+            ],
+        ))
+    }
+
+    let pk_json: Vec<badk_core.JsonValue> = Vec.with_capacity(pks.len())
+    for pk in pks {
+        let ord = match pk.ordering {
+            .Some(o) => o.clone()
+            .None => "ASC"
+        }
+        pk_json.push(badk_core.JsonValue.from_entries(
+            ["column", "ordering"],
+            [badk_core.JsonValue.from_str(pk.column), badk_core.JsonValue.from_str(ord)],
+        ))
+    }
+
+    badk_core.JsonValue.from_entries(
+        ["table", "database", "columns", "primary_key"],
+        [
+            badk_core.JsonValue.from_str(table_name),
+            badk_core.JsonValue.from_str(db),
+            badk_core.JsonValue.from_list(move col_json),
+            badk_core.JsonValue.from_list(move pk_json),
+        ],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// spanner_list_tables
+// ---------------------------------------------------------------------------
+
+/// Tool that lists all tables in a Google Cloud Spanner database.
+@derive(Eq)
+pub struct SpannerListTables {
+    pub project_id: str
+    pub instance_id: str
+    pub database_id: str
+    pub credentials: SpannerCredentialSource
+}
+
+/// Constructs a `SpannerListTables` tool.
+pub fn SpannerListTables.new(
+    project_id: view str,
+    instance_id: view str,
+    database_id: view str,
+    move credentials: SpannerCredentialSource,
+) -> SpannerListTables {
+    SpannerListTables {
+        project_id: project_id.to_owned()
+        instance_id: instance_id.to_owned()
+        database_id: database_id.to_owned()
+        credentials
+    }
+}
+
+/// Returns the tool metadata for `spanner_list_tables`.
+pub fn SpannerListTables.metadata(me: SpannerListTables) -> badk_core.ToolMetadata {
+    let _ = me
+    let schema = spanner_schema_json("{\"type\":\"object\",\"properties\":{}}")
+    badk_core.ToolMetadata.new(
+        "spanner_list_tables",
+        "List all tables in a Google Cloud Spanner database.",
+    )
+        .with_parameters_schema(move schema)
+        .with_effect(.ReadOnly)
+        .with_effect_class(.Read)
+        .with_concurrency_safe(true)
+        .with_origin_source("spanner")
+}
+
+/// Executes `spanner_list_tables`, closing the opened session on every exit path.
+pub fn SpannerListTables.execute(
+    me: SpannerListTables,
+    inv: badk_core.ToolInvocation,
+) -> badk_core.JsonValue needs { SpannerBackend, badk_core.SecretService } fails { badk_core.AdkError } {
+    let creds = spanner_resolve_credentials(me.credentials, inv)?
+    let db = spanner_database_path(me.project_id, me.instance_id, me.database_id)
+    let session_id = SpannerBackend.open_session(db, creds)?
+    defer { SpannerBackend.close_session(session_id) }
+
+    let tables = SpannerBackend.list_tables(session_id)?
+    let list_json: Vec<badk_core.JsonValue> = Vec.with_capacity(tables.len())
+    for t in tables {
+        let parent_v = match t.parent_table {
+            .Some(p) => badk_core.JsonValue.from_str(p)
+            .None => badk_core.JsonValue.null()
+        }
+        let ttype = match t.table_type {
+            .Some(tt) => tt.clone()
+            .None => "BASE TABLE"
+        }
+        list_json.push(badk_core.JsonValue.from_entries(
+            ["table_name", "parent_table", "type"],
+            [
+                badk_core.JsonValue.from_str(t.table_name),
+                move parent_v,
+                badk_core.JsonValue.from_str(ttype),
+            ],
+        ))
+    }
+    let total = list_json.len()
+    badk_core.JsonValue.from_entries(
+        ["database", "tables", "total"],
+        [
+            badk_core.JsonValue.from_str(db),
+            badk_core.JsonValue.from_list(move list_json),
+            badk_core.JsonValue.from_u64(total),
+        ],
+    )
+}

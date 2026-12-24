@@ -1,0 +1,440 @@
+/// MCP Authentication support (Bearer, API Key, OAuth2 client-credentials with caching/refresh,
+/// and swappable `McpAuthProvider` service seam).
+///
+/// Security note: Blood `0.0.19` HTTP/TLS/crypto primitives are pre-alpha and unaudited.
+/// Keep production auth/token-signing behind the swappable `McpAuthProvider` seam.
+namespace badk_tool_mcp
+
+/// Authentication errors returned during MCP auth header resolution or OAuth2 token exchange.
+@derive(Eq)
+pub enum AuthError {
+    TokenFetch { message: str }
+    TokenParse { message: str }
+    TokenExpired { message: str }
+    NotSupported { message: str }
+}
+
+/// Human-readable message for an `AuthError`.
+pub fn AuthError.to_message(err: AuthError) -> str {
+    match err {
+        .TokenFetch { message } => "Token fetch failed: ${message}"
+        .TokenParse { message } => "Token parse failed: ${message}"
+        .TokenExpired { message } => "Token expired: ${message}"
+        .NotSupported { message } => "Not supported: ${message}"
+    }
+}
+
+/// Cached OAuth2 access token with monotonic expiry timestamp (ms).
+@derive(Eq)
+pub struct CachedToken {
+    pub access_token: str
+    pub expires_at_ms: Option<u64>
+    pub refresh_token: Option<str>
+}
+
+/// Builds a `CachedToken` applying the refresh margin: 60s before expiry, or half the lifetime
+/// when the lifetime is under 120s.
+pub fn CachedToken.from_expires_in(
+    access_token: view str,
+    expires_in_secs: Option<u64>,
+    refresh_token: Option<str>,
+    now_ms: u64,
+) -> CachedToken {
+    let expires_at_ms: Option<u64> = match expires_in_secs {
+        .Some(secs) => {
+            let half = secs / 2
+            let margin = if half < 60 { half } else { 60 }
+            let lifetime = if secs > margin { secs - margin } else { 0 }
+            .Some(now_ms + lifetime * 1000)
+        }
+        .None => .None
+    }
+    CachedToken { access_token: access_token.to_owned(), expires_at_ms, refresh_token: refresh_token.clone() }
+}
+
+/// Returns true when the cached token is due for refresh at `now_ms`.
+pub fn CachedToken.is_expired(t: CachedToken, now_ms: u64) -> bool {
+    match t.expires_at_ms {
+        .Some(exp) => now_ms >= exp
+        .None => false
+    }
+}
+
+/// OAuth2 client-credentials configuration with token cache and loopback-only HTTP enforcement.
+@derive(Eq)
+pub struct OAuth2Config {
+    pub client_id: str
+    pub client_secret: Option<str>
+    pub token_url: str
+    pub scopes: Vec<str>
+    pub timeout_ms: u64
+    priv cached: Option<CachedToken>
+}
+
+/// Creates a new `OAuth2Config` with default 30s timeout.
+pub fn OAuth2Config.new(client_id: view str, token_url: view str) -> OAuth2Config {
+    OAuth2Config {
+        client_id: client_id.to_owned()
+        client_secret: .None
+        token_url: token_url.to_owned()
+        scopes: []
+        timeout_ms: 30000
+        cached: .None
+    }
+}
+
+/// Sets the OAuth2 client secret.
+pub fn OAuth2Config.with_secret(move c: OAuth2Config, secret: view str) -> OAuth2Config {
+    let OAuth2Config { client_id, token_url, scopes, timeout_ms, cached, .. } = move c
+    OAuth2Config { client_id, client_secret: .Some(secret.to_owned()), token_url, scopes, timeout_ms, cached }
+}
+
+/// Sets requested OAuth2 scopes.
+pub fn OAuth2Config.with_scopes(move c: OAuth2Config, move scopes: Vec<str>) -> OAuth2Config {
+    let OAuth2Config { client_id, client_secret, token_url, timeout_ms, cached, .. } = move c
+    OAuth2Config { client_id, client_secret, token_url, scopes, timeout_ms, cached }
+}
+
+/// Sets the OAuth2 token request timeout in milliseconds.
+pub fn OAuth2Config.with_timeout_ms(move c: OAuth2Config, timeout_ms: u64) -> OAuth2Config {
+    let OAuth2Config { client_id, client_secret, token_url, scopes, cached, .. } = move c
+    OAuth2Config { client_id, client_secret, token_url, scopes, timeout_ms, cached }
+}
+
+/// Clears any cached OAuth2 token.
+pub fn OAuth2Config.clear_cache(mut c: OAuth2Config) {
+    c.cached = .None
+}
+
+/// Discards the cached token only if it matches `rejected`.
+pub fn OAuth2Config.discard_token(mut c: OAuth2Config, rejected: view str) {
+    let should_clear = match c.cached {
+        .Some(tok) => tok.access_token == rejected
+        .None => false
+    }
+    if should_clear {
+        c.cached = .None
+    }
+}
+
+priv fn ascii_lower_str(s: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        let low = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+        b.push_byte(low)
+        i += 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.to_owned() }
+}
+
+priv fn extract_host_from_url(url: view str) -> Option<(str, str)> {
+    let scheme_end = try { url.find("://")? } catch { NotFound { .. } => return .None }
+    let scheme_v: view str = url[0..scheme_end]
+    let scheme = ascii_lower_str(scheme_v)
+    let rest_start = scheme_end + 3
+    if rest_start >= url.len() {
+        return .None
+    }
+    let rest: view str = url[rest_start..url.len()]
+    let auth_end = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+        i += 1
+    }
+    let authority: view str = rest[0..auth_end]
+    if authority.is_empty() {
+        return .None
+    }
+    // Strip optional userinfo@
+    let at_res = try authority.find("@")
+    let hostport: view str = match at_res {
+        .Ok(at) => authority[(at + 1)..authority.len()]
+        .Err(_) => authority
+    }
+    if hostport.is_empty() {
+        return .None
+    }
+    if hostport.byte(0) == '[' {
+        let close = try { hostport.find("]")? } catch { NotFound { .. } => return .None }
+        let inner: view str = hostport[1..close]
+        return .Some((scheme, ascii_lower_str(inner)))
+    }
+    let colon_res = try hostport.find(":")
+    let host_only: view str = match colon_res {
+        .Ok(colon) => hostport[0..colon]
+        .Err(_) => hostport
+    }
+    if host_only.is_empty() {
+        return .None
+    }
+    .Some((scheme, ascii_lower_str(host_only)))
+}
+
+priv fn is_loopback_host(host: view str) -> bool {
+    if host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" {
+        return true
+    }
+    if host.starts_with("127.") {
+        // Validate 127.a.b.c where a,b,c are 0..=255
+        let owned_host = host.to_owned()
+        let parts = owned_host.split(".")
+        if parts.len() != 4 { return false }
+        let i: u64 = 1
+        while i < 4 {
+            let n = try { std.num.parse_u64(parts[i])? } catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+            if n > 255 { return false }
+            i += 1
+        }
+        return true
+    }
+    false
+}
+
+/// Validates that `token_url` uses `https` or plain `http` strictly on a loopback host.
+pub fn validate_oauth_token_url(token_url: view str) -> () fails { AuthError } {
+    let parsed = extract_host_from_url(token_url) ?? fail .TokenFetch { message: "invalid token URL '${token_url}'" }
+    let scheme = parsed.0
+    let host = parsed.1
+    if scheme == "https" {
+        return ()
+    }
+    if scheme == "http" && is_loopback_host(host) {
+        return ()
+    }
+    fail .TokenFetch { message: "token URL '${token_url}' must use https; plain http is accepted only for localhost" }
+}
+
+priv fn url_encode_component(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw.to_owned() }
+}
+
+/// Encodes OAuth2 client-credentials form body (`application/x-www-form-urlencoded`).
+pub fn OAuth2Config.form_body(c: OAuth2Config) -> str {
+    let parts: Vec<str> = [
+        "grant_type=client_credentials",
+        "client_id=${url_encode_component(c.client_id)}",
+    ]
+    if c.client_secret is .Some(sec) {
+        parts.push("client_secret=${url_encode_component(sec)}")
+    }
+    if !c.scopes.is_empty() {
+        let joined = std.text.join(c.scopes, " ")
+        parts.push("scope=${url_encode_component(joined)}")
+    }
+    std.text.join(parts, "&")
+}
+
+/// Redacts `client_secret` from an error body and caps length at 512 bytes on a UTF-8 boundary.
+pub fn redact_oauth_error_body(raw_body: view str, secret: Option<str>) -> str {
+    let owned_raw = raw_body.to_owned()
+    let body = match secret {
+        .Some(s) => if s.is_empty() { owned_raw } else { owned_raw.replace(s, "[REDACTED]") }
+        .None => owned_raw
+    }
+    if body.len() <= 512 {
+        return body
+    }
+    let cut = body.floor_char_boundary(512)
+    let slice: view str = body[0..cut]
+    slice.to_owned()
+}
+
+/// Parses an OAuth2 JSON token response into a `CachedToken`.
+pub fn parse_oauth_token_response(raw_json: view str, now_ms: u64) -> CachedToken fails { AuthError } {
+    let jv = try { badk_core.JsonValue.parse(raw_json)? } catch {
+        _ => fail .TokenParse { message: "invalid JSON in OAuth2 token response" }
+    }
+    let access_token = match jv.get_cloned("access_token") {
+        .Some(v) => v.as_str() ?? fail .TokenParse { message: "OAuth2 access_token must be a string" }
+        .None => fail .TokenParse { message: "OAuth2 token response missing access_token" }
+    }
+    let expires_in: Option<u64> = match jv.get_cloned("expires_in") {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+    let refresh_token: Option<str> = match jv.get_cloned("refresh_token") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    CachedToken.from_expires_in(access_token, expires_in, refresh_token, now_ms)
+}
+
+/// Fetches or returns the cached OAuth2 access token using `http.Client` at monotonic time `now_ms`.
+pub fn OAuth2Config.get_or_refresh_token_at(
+    mut c: OAuth2Config,
+    now_ms: u64,
+) -> str needs { http.Client } fails { AuthError } {
+    if c.cached is .Some(tok) {
+        if !tok.is_expired(now_ms) {
+            return tok.access_token.clone()
+        }
+    }
+    validate_oauth_token_url(c.token_url)?
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("Content-Type", "application/x-www-form-urlencoded") catch {
+        _ => fail .TokenFetch { message: "invalid Content-Type header" }
+    }
+    let body_text = c.form_body()
+    let req = http.ClientRequest {
+        method: .Post
+        url: c.token_url.clone()
+        headers: hdrs
+        body: .Bytes { data: std.bytes.of_str(body_text) }
+        timeout: http.ClientTimeout.default()
+        max_response_bytes: http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        _ => fail .TokenFetch { message: "HTTP token request failed for ${c.token_url}" }
+    }
+    let resp_text = try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .TokenParse { message: "OAuth2 response body is not valid UTF-8" }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let safe_body = redact_oauth_error_body(resp_text, c.client_secret)
+        fail .TokenFetch { message: "Token request failed: ${resp.status} - ${safe_body}" }
+    }
+    let parsed = parse_oauth_token_response(resp_text, now_ms)?
+    let out = parsed.access_token.clone()
+    c.cached = .Some(parsed)
+    out
+}
+
+/// Fetches or returns the cached OAuth2 access token using `std.sys.Clock` + `http.Client`.
+pub fn OAuth2Config.get_or_refresh_token(
+    mut c: OAuth2Config,
+) -> str needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let now_ms = std.sys.Clock.now() / 1000000
+    c.get_or_refresh_token_at(now_ms)?
+}
+
+/// Swappable service seam for external/custom MCP authentication providers (PKCE, mTLS, KMS, etc.).
+pub service McpAuthProvider {
+    fn headers_for(endpoint: str) -> Map<str, str> fails { AuthError }
+    fn on_unauthorized(endpoint: str, rejected_header: str)
+}
+
+/// Authentication configuration for MCP connections.
+@derive(Eq)
+pub enum McpAuth {
+    None
+    Bearer { token: str }
+    ApiKey { header: str, key: str }
+    OAuth2 { config: OAuth2Config }
+    ExternalProvider { name: str }
+}
+
+/// Creates `McpAuth.None`.
+pub fn McpAuth.default() -> McpAuth { .None }
+
+/// Creates static bearer token authentication.
+pub fn McpAuth.bearer(token: view str) -> McpAuth {
+    .Bearer { token: token.to_owned() }
+}
+
+/// Creates API key header authentication.
+pub fn McpAuth.api_key(header: view str, key: view str) -> McpAuth {
+    .ApiKey { header: header.to_owned(), key: key.to_owned() }
+}
+
+/// Creates OAuth2 client-credentials authentication.
+pub fn McpAuth.oauth2(move config: OAuth2Config) -> McpAuth {
+    .OAuth2 { config }
+}
+
+/// Creates a handle referencing a custom `McpAuthProvider` layer.
+pub fn McpAuth.external(name: view str) -> McpAuth {
+    .ExternalProvider { name: name.to_owned() }
+}
+
+/// Returns true when authentication is configured (not `McpAuth.None`).
+pub fn McpAuth.is_configured(a: McpAuth) -> bool {
+    !(a is .None)
+}
+
+/// Redacted debug representation (never exposes bearer tokens or secrets).
+pub fn McpAuth.debug_str(a: McpAuth) -> str {
+    match a {
+        .None => "McpAuth::None"
+        .Bearer { .. } => "McpAuth::Bearer([REDACTED])"
+        .ApiKey { header, .. } => "McpAuth::ApiKey { header: ${header} }"
+        .OAuth2 { .. } => "McpAuth::OAuth2([CONFIG])"
+        .ExternalProvider { name } => "McpAuth::ExternalProvider(${name})"
+    }
+}
+
+/// Resolves static/OAuth2 authorization headers at monotonic timestamp `now_ms`.
+pub fn McpAuth.get_headers_at(
+    mut a: McpAuth,
+    now_ms: u64,
+) -> Map<str, str> needs { http.Client } fails { AuthError } {
+    let headers: Map<str, str> = Map.new()
+    match a.clone() {
+        .None => {}
+        .Bearer { token } => {
+            headers.insert("Authorization", "Bearer ${token}")
+        }
+        .ApiKey { header, key } => {
+            headers.insert(header, key)
+        }
+        .OAuth2 { config } => {
+            let cfg = config
+            let tok = cfg.get_or_refresh_token_at(now_ms)?
+            a = .OAuth2 { config: cfg }
+            headers.insert("Authorization", "Bearer ${tok}")
+        }
+        .ExternalProvider { name } => {
+            fail .NotSupported { message: "use McpAuth.get_headers_via_provider for external provider '${name}'" }
+        }
+    }
+    headers
+}
+
+/// Resolves headers for static `None`, `Bearer`, or `ApiKey` auth without needing `http.Client`.
+pub fn McpAuth.get_static_headers(a: McpAuth) -> Map<str, str> fails { AuthError } {
+    let headers: Map<str, str> = Map.new()
+    match a {
+        .None => {}
+        .Bearer { token } => { headers.insert("Authorization", "Bearer ${token}") }
+        .ApiKey { header, key } => { headers.insert(header.clone(), key.clone()) }
+        .OAuth2 { .. } => fail .NotSupported { message: "OAuth2 requires http.Client; call get_headers_at" }
+        .ExternalProvider { .. } => fail .NotSupported { message: "ExternalProvider requires McpAuthProvider" }
+    }
+    headers
+}
+
+/// Resolves authorization headers delegating `ExternalProvider` to the active `McpAuthProvider` seam.
+pub fn McpAuth.get_headers_via_provider(
+    mut a: McpAuth,
+    endpoint: view str,
+    now_ms: u64,
+) -> Map<str, str> needs { http.Client, McpAuthProvider } fails { AuthError } {
+    if a is .ExternalProvider { .. } {
+        return McpAuthProvider.headers_for(endpoint.to_owned())?
+    }
+    a.get_headers_at(now_ms)?
+}

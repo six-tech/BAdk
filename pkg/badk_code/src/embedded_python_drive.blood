@@ -1,0 +1,1919 @@
+/// Segmented Monty drive loop, `CappedStdout`, snapshot codec, and pure Blood Python-subset VM.
+namespace badk_code
+
+/// Error message raised when a script attempts `await` on an external future.
+pub const AWAIT_DENIED_MESSAGE: str = "asynchronous external calls are not supported; call host functions synchronously, without `await`"
+
+/// Hard-capped UTF-8 stdout collector enforcing `SandboxPolicy.max_stdout_bytes` during execution.
+@derive(Eq)
+pub struct CappedStdout {
+    priv buf: str
+    priv cap: u64
+    priv truncated: bool
+}
+
+/// Creates a new `CappedStdout` with byte limit `cap`.
+pub fn CappedStdout.new(cap: u64) -> CappedStdout {
+    CappedStdout { buf: "", cap, truncated: false }
+}
+
+/// Appends `text`, cutting on a UTF-8 char boundary and discarding excess bytes once capped.
+pub fn CappedStdout.write_str(mut me: CappedStdout, text: view str) {
+    if me.truncated {
+        return
+    }
+    let remaining: u64 = if me.buf.len() >= me.cap { 0 } else { me.cap - me.buf.len() }
+    if text.len() <= remaining {
+        me.buf.push(text)
+        return
+    }
+    let cut = text.floor_char_boundary(remaining)
+    let prefix: view str = text[0..cut]
+    me.buf.push(prefix)
+    me.truncated = true
+}
+
+/// Appends a single ASCII byte / newline character subject to `cap`.
+pub fn CappedStdout.push_byte(mut me: CappedStdout, b: u8) {
+    if b < 128 {
+        let buf = std.bytes.Bytes.with_capacity(1)
+        buf.push_byte(b)
+        let s = buf.to_str() ?? "?"
+        me.write_str(s)
+    } else {
+        me.write_str("?")
+    }
+}
+
+/// Consumes `me` and returns `(collected_stdout, was_truncated)`.
+pub fn CappedStdout.into_parts(move me: CappedStdout) -> (str, bool) {
+    (me.buf, me.truncated)
+}
+
+/// A drive segment paused at a registered host-function or `call_tool` call.
+@derive(Eq)
+pub struct PausedCall {
+    pub name: str
+    pub args: Vec<badk_core.JsonValue>
+    pub kwargs: Map<str, badk_core.JsonValue>
+    pub raw_args: Vec<MontyObject>
+    pub raw_kwargs: Vec<(MontyObject, MontyObject)>
+    pub call_id: u64
+    pub progress_bytes: Vec<u8>
+}
+
+/// A finished (non-paused) drive: script completed or raised an exception.
+@derive(Eq)
+pub struct DriveEnd {
+    pub value: Option<badk_core.JsonValue>
+    pub error: Option<str>
+    pub timed_out: bool
+}
+
+/// Builds a successful `DriveEnd` from a `MontyObject`.
+pub fn DriveEnd.complete(value: MontyObject) -> DriveEnd {
+    DriveEnd { value: .Some(monty_to_json(value)), error: .None, timed_out: false }
+}
+
+/// Builds a raised `DriveEnd`, classifying `TimeoutError` as `timed_out = true`.
+pub fn DriveEnd.raised(exc: MontyException) -> DriveEnd {
+    DriveEnd {
+        value: .None
+        error: .Some(exc.display())
+        timed_out: exc.exc_type == .TimeoutError
+    }
+}
+
+/// Outcome of one one-shot drive segment.
+@derive(Eq)
+pub enum RunSegment {
+    Finished { end: DriveEnd }
+    Paused { call: PausedCall }
+}
+
+/// Outcome of one REPL drive segment (always preserves serialized session state).
+@derive(Eq)
+pub enum ReplSegment {
+    Finished { end: DriveEnd, repl_bytes: Vec<u8> }
+    Paused { call: PausedCall }
+}
+
+/// Resolves a `NameLookup` against `registry`.
+pub fn lookup_result(registry: FunctionRegistry, name: view str) -> NameLookupResult {
+    match registry.get(name) {
+        .Some(spec) => .Value {
+            value: .Function { name: spec.name, docstring: .Some(spec.description) }
+        }
+        .None => .Undefined
+    }
+}
+
+/// Projects Monty keyword-argument pairs to a JSON object map.
+pub fn kwargs_to_json(kwargs: Vec<(MontyObject, MontyObject)>) -> Map<str, badk_core.JsonValue> {
+    let out: Map<str, badk_core.JsonValue> = Map.new()
+    for pair in kwargs {
+        out.insert(monty_key_string(pair.0), monty_to_json(pair.1))
+    }
+    out
+}
+
+/// Builds a Python `RuntimeError` carrying `message`.
+pub fn monty_runtime_error(message: view str) -> MontyException {
+    MontyException.new(.RuntimeError, .Some(message.to_owned()))
+}
+
+// ---------------------------------------------------------------------------
+// Pure Blood Python-subset VM + Snapshot Serialization
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct PyFuncDef {
+    priv name: str
+    priv params: Vec<str>
+    priv body: Vec<str>
+}
+
+@derive(Eq)
+priv struct TryHandler {
+    priv exc_var: Option<str>
+    priv exc_type: Option<str>
+    priv body: Vec<str>
+    priv after_idx: u64
+}
+
+@derive(Eq)
+priv struct VmState {
+    priv kind: str
+    priv script_name: str
+    priv vars: Map<str, MontyObject>
+    priv funcs: Vec<PyFuncDef>
+    priv imports: Vec<str>
+    priv stmts: Vec<str>
+    priv pc: u64
+    priv next_call_id: u64
+    priv pending_target: Option<str>
+    priv pending_is_expr_await: bool
+    priv pending_after_expr: Option<str>
+    priv active_try: Option<TryHandler>
+    priv limits: MontyResourceLimits
+    priv used_memory: u64
+    priv last_val: MontyObject
+    priv codeact_mode: bool
+}
+
+priv fn vm_default(script_name: view str, limits: MontyResourceLimits, codeact_mode: bool) -> VmState {
+    VmState {
+        kind: "run"
+        script_name: script_name.to_owned()
+        vars: Map.new()
+        funcs: []
+        imports: []
+        stmts: []
+        pc: 0
+        next_call_id: 1
+        pending_target: .None
+        pending_is_expr_await: false
+        pending_after_expr: .None
+        active_try: .None
+        limits
+        used_memory: 0
+        last_val: .None
+        codeact_mode
+    }
+}
+
+// ── Snapshot JSON codec for MontyObject & VmState ───────────────────────
+
+priv fn encode_monty_obj(obj: MontyObject) -> badk_core.JsonValue {
+    match obj {
+        .None => badk_core.JsonValue.from_entries(["t"], [badk_core.JsonValue.from_str("none")])
+        .Bool { value } => badk_core.JsonValue.from_entries(["t", "v"], [badk_core.JsonValue.from_str("bool"), badk_core.JsonValue.from_bool(value)])
+        .Int { value } => badk_core.JsonValue.from_entries(["t", "v"], [badk_core.JsonValue.from_str("int"), badk_core.JsonValue.from_i64(value)])
+        .Float { value } => badk_core.JsonValue.from_entries(["t", "v"], [badk_core.JsonValue.from_str("float"), badk_core.JsonValue.from_f64(value)])
+        .String { value } => badk_core.JsonValue.from_entries(["t", "v"], [badk_core.JsonValue.from_str("str"), badk_core.JsonValue.from_str(value)])
+        .Path { value } => badk_core.JsonValue.from_entries(["t", "v"], [badk_core.JsonValue.from_str("path"), badk_core.JsonValue.from_str(value)])
+        .List { items } => {
+            let arr: Vec<badk_core.JsonValue> = []
+            for it in items { arr.push(encode_monty_obj(it)) }
+            badk_core.JsonValue.from_entries(["t", "v"], [badk_core.JsonValue.from_str("list"), badk_core.JsonValue.from_list(move arr)])
+        }
+        .Tuple { items } => {
+            let arr: Vec<badk_core.JsonValue> = []
+            for it in items { arr.push(encode_monty_obj(it)) }
+            badk_core.JsonValue.from_entries(["t", "v"], [badk_core.JsonValue.from_str("tuple"), badk_core.JsonValue.from_list(move arr)])
+        }
+        .Dict { pairs } => {
+            let arr: Vec<badk_core.JsonValue> = []
+            for p in pairs {
+                arr.push(badk_core.JsonValue.from_list([encode_monty_obj(p.0), encode_monty_obj(p.1)]))
+            }
+            badk_core.JsonValue.from_entries(["t", "v"], [badk_core.JsonValue.from_str("dict"), badk_core.JsonValue.from_list(move arr)])
+        }
+        other => badk_core.JsonValue.from_entries(["t", "v"], [badk_core.JsonValue.from_str("repr"), badk_core.JsonValue.from_str(py_repr(other))])
+    }
+}
+
+priv fn decode_monty_obj(v: badk_core.JsonValue) -> MontyObject {
+    let tag = match v.get_cloned("t") {
+        .Some(tv) => tv.as_str() ?? "none"
+        .None => "none"
+    }
+    match tag {
+        "none" => .None
+        "bool" => .Bool { value: match v.get_cloned("v") { .Some(x) => x.as_bool() ?? false, .None => false } }
+        "int" => .Int { value: match v.get_cloned("v") { .Some(x) => x.as_i64() ?? 0, .None => 0 } }
+        "float" => .Float { value: match v.get_cloned("v") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 } }
+        "str" => .String { value: match v.get_cloned("v") { .Some(x) => x.as_str() ?? "", .None => "" } }
+        "path" => .Path { value: match v.get_cloned("v") { .Some(x) => x.as_str() ?? "", .None => "" } }
+        "list" => {
+            let items: Vec<MontyObject> = []
+            if v.get_cloned("v") is .Some(arr) {
+                let i: u64 = 0
+                while i < arr.len() {
+                    if arr.at_cloned(i) is .Some(el) { items.push(decode_monty_obj(el)) }
+                    i += 1
+                }
+            }
+            .List { items }
+        }
+        "tuple" => {
+            let items: Vec<MontyObject> = []
+            if v.get_cloned("v") is .Some(arr) {
+                let i: u64 = 0
+                while i < arr.len() {
+                    if arr.at_cloned(i) is .Some(el) { items.push(decode_monty_obj(el)) }
+                    i += 1
+                }
+            }
+            .Tuple { items }
+        }
+        "dict" => {
+            let pairs: Vec<(MontyObject, MontyObject)> = []
+            if v.get_cloned("v") is .Some(arr) {
+                let i: u64 = 0
+                while i < arr.len() {
+                    if arr.at_cloned(i) is .Some(pair) {
+                        if pair.at_cloned(0) is .Some(k) {
+                            if pair.at_cloned(1) is .Some(val) {
+                                pairs.push((decode_monty_obj(k), decode_monty_obj(val)))
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+            .Dict { pairs }
+        }
+        _ => .String { value: match v.get_cloned("v") { .Some(x) => x.as_str() ?? "", .None => "" } }
+    }
+}
+
+priv fn encode_str_vec(xs: Vec<str>) -> badk_core.JsonValue {
+    let out: Vec<badk_core.JsonValue> = []
+    for x in xs { out.push(badk_core.JsonValue.from_str(x)) }
+    badk_core.JsonValue.from_list(move out)
+}
+
+priv fn decode_str_vec(v: badk_core.JsonValue) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v.at_cloned(i) is .Some(el) {
+            if el.as_str() is .Some(s) { out.push(s) }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn serialize_vm(st: VmState) -> Vec<u8> {
+    let vkeys: Vec<str> = []
+    let vvals: Vec<badk_core.JsonValue> = []
+    for k in st.vars.keys_view() {
+        if st.vars.get_view(k) is .Some(val) {
+            vkeys.push(k.clone())
+            vvals.push(encode_monty_obj(val.to_owned()))
+        }
+    }
+    let funcs_arr: Vec<badk_core.JsonValue> = []
+    for f in st.funcs {
+        funcs_arr.push(badk_core.JsonValue.from_entries(
+            ["name", "params", "body"],
+            [badk_core.JsonValue.from_str(f.name), encode_str_vec(f.params), encode_str_vec(f.body)],
+        ))
+    }
+    let target_v = match st.pending_target {
+        .Some(t) => badk_core.JsonValue.from_str(t)
+        .None => badk_core.JsonValue.null()
+    }
+    let after_v = match st.pending_after_expr {
+        .Some(a) => badk_core.JsonValue.from_str(a)
+        .None => badk_core.JsonValue.null()
+    }
+    let try_v = match st.active_try {
+        .Some(th) => {
+            let ev = match th.exc_var { .Some(s) => badk_core.JsonValue.from_str(s), .None => badk_core.JsonValue.null() }
+            let et = match th.exc_type { .Some(s) => badk_core.JsonValue.from_str(s), .None => badk_core.JsonValue.null() }
+            badk_core.JsonValue.from_entries(
+                ["excVar", "excType", "body", "afterIdx"],
+                [move ev, move et, encode_str_vec(th.body), badk_core.JsonValue.from_u64(th.after_idx)],
+            )
+        }
+        .None => badk_core.JsonValue.null()
+    }
+    let dur_v = match st.limits.max_duration_ms {
+        .Some(d) => badk_core.JsonValue.from_u64(d)
+        .None => badk_core.JsonValue.null()
+    }
+    let mem_v = match st.limits.max_memory_bytes {
+        .Some(m) => badk_core.JsonValue.from_u64(m)
+        .None => badk_core.JsonValue.null()
+    }
+    let doc = badk_core.JsonValue.from_entries(
+        [
+            "magic", "kind", "scriptName", "vars", "funcs", "imports", "stmts",
+            "pc", "nextCallId", "pendingTarget", "pendingAwait", "pendingAfter",
+            "activeTry", "maxDurationMs", "maxMemoryBytes", "usedMemory", "codeactMode",
+        ],
+        [
+            badk_core.JsonValue.from_str("MONTY_VM_V1"),
+            badk_core.JsonValue.from_str(st.kind),
+            badk_core.JsonValue.from_str(st.script_name),
+            badk_core.JsonValue.from_entries(move vkeys, move vvals),
+            badk_core.JsonValue.from_list(move funcs_arr),
+            encode_str_vec(st.imports),
+            encode_str_vec(st.stmts),
+            badk_core.JsonValue.from_u64(st.pc),
+            badk_core.JsonValue.from_u64(st.next_call_id),
+            move target_v,
+            badk_core.JsonValue.from_bool(st.pending_is_expr_await),
+            move after_v,
+            move try_v,
+            move dur_v,
+            move mem_v,
+            badk_core.JsonValue.from_u64(st.used_memory),
+            badk_core.JsonValue.from_bool(st.codeact_mode),
+        ],
+    )
+    std.bytes.of_str(doc.encode())
+}
+
+priv fn deserialize_vm(bytes: [u8]) -> VmState fails { ExecutionError } {
+    let parsed = try {
+        badk_core.JsonValue.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail ExecutionError.InternalError {
+                message: "failed to deserialize Monty snapshot: invalid JSON payload"
+            }
+        }
+    }
+    let magic = match parsed.get_cloned("magic") {
+        .Some(mv) => mv.as_str() ?? ""
+        .None => ""
+    }
+    if magic != "MONTY_VM_V1" {
+        fail ExecutionError.InternalError {
+            message: "failed to deserialize Monty snapshot: unrecognized header"
+        }
+    }
+    let kind = match parsed.get_cloned("kind") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let script_name = match parsed.get_cloned("scriptName") { .Some(x) => x.as_str() ?? "script", .None => "script" }
+    let vars: Map<str, MontyObject> = Map.new()
+    if parsed.get_cloned("vars") is .Some(vv) {
+        match vv.inner {
+            .Object { keys, values } => {
+                let i: u64 = 0
+                let n = std.buf.len(keys)
+                while i < n {
+                    let k = std.buf.get(keys, i).clone()
+                    let val = decode_monty_obj(badk_core.JsonValue.from_raw(std.buf.get(values, i).clone()))
+                    vars.insert(k, move val)
+                    i += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    let funcs: Vec<PyFuncDef> = []
+    if parsed.get_cloned("funcs") is .Some(fa) {
+        let i: u64 = 0
+        while i < fa.len() {
+            if fa.at_cloned(i) is .Some(fj) {
+                let fname = match fj.get_cloned("name") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let params = match fj.get_cloned("params") { .Some(x) => decode_str_vec(x), .None => [] }
+                let body = match fj.get_cloned("body") { .Some(x) => decode_str_vec(x), .None => [] }
+                funcs.push(PyFuncDef { name: fname, params, body })
+            }
+            i += 1
+        }
+    }
+    let imports = match parsed.get_cloned("imports") { .Some(x) => decode_str_vec(x), .None => [] }
+    let stmts = match parsed.get_cloned("stmts") { .Some(x) => decode_str_vec(x), .None => [] }
+    let pc = match parsed.get_cloned("pc") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+    let next_call_id = match parsed.get_cloned("nextCallId") { .Some(x) => x.as_u64() ?? 1, .None => 1 }
+    let pending_target: Option<str> = match parsed.get_cloned("pendingTarget") {
+        .Some(x) => if x.is_null() { .None } else { x.as_str() }
+        .None => .None
+    }
+    let pending_is_expr_await = match parsed.get_cloned("pendingAwait") { .Some(x) => x.as_bool() ?? false, .None => false }
+    let pending_after_expr: Option<str> = match parsed.get_cloned("pendingAfter") {
+        .Some(x) => if x.is_null() { .None } else { x.as_str() }
+        .None => .None
+    }
+    let active_try: Option<TryHandler> = match parsed.get_cloned("activeTry") {
+        .Some(tv) => {
+            if tv.is_null() || !tv.is_object() {
+                .None
+            } else {
+                let ev: Option<str> = match tv.get_cloned("excVar") { .Some(x) => if x.is_null() { .None } else { x.as_str() }, .None => .None }
+                let et: Option<str> = match tv.get_cloned("excType") { .Some(x) => if x.is_null() { .None } else { x.as_str() }, .None => .None }
+                let body = match tv.get_cloned("body") { .Some(x) => decode_str_vec(x), .None => [] }
+                let after_idx = match tv.get_cloned("afterIdx") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+                .Some(TryHandler { exc_var: ev, exc_type: et, body, after_idx })
+            }
+        }
+        .None => .None
+    }
+    let max_duration_ms: Option<u64> = match parsed.get_cloned("maxDurationMs") {
+        .Some(x) => if x.is_null() { .None } else { x.as_u64() }
+        .None => .None
+    }
+    let max_memory_bytes: Option<u64> = match parsed.get_cloned("maxMemoryBytes") {
+        .Some(x) => if x.is_null() { .None } else { x.as_u64() }
+        .None => .None
+    }
+    let used_memory = match parsed.get_cloned("usedMemory") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+    let codeact_mode = match parsed.get_cloned("codeactMode") { .Some(x) => x.as_bool() ?? false, .None => false }
+
+    VmState {
+        kind
+        script_name
+        vars
+        funcs
+        imports
+        stmts
+        pc
+        next_call_id
+        pending_target
+        pending_is_expr_await
+        pending_after_expr
+        active_try
+        limits: MontyResourceLimits { max_duration_ms, max_memory_bytes, max_recursion_depth: 1000 }
+        used_memory
+        last_val: .None
+        codeact_mode
+    }
+}
+
+// ── Python Expression & Statement Evaluator ─────────────────────────────
+
+@derive(Eq)
+priv enum EvalOutcome {
+    Value { val: MontyObject }
+    Raised { exc: MontyException }
+    Pause {
+        name: str
+        args: Vec<MontyObject>
+        kwargs: Vec<(MontyObject, MontyObject)>
+        is_await: bool
+        after_expr: Option<str>
+    }
+}
+
+priv fn is_py_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_py_ident_char(b: u8) -> bool {
+    is_py_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_py_ident(s: view str) -> bool {
+    if s.is_empty() || !is_py_ident_start(s.byte(0)) { return false }
+    let i: u64 = 1
+    while i < s.len() {
+        if !is_py_ident_char(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn split_top_level(s: view str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth_p: i32 = 0
+    let depth_b: i32 = 0
+    let depth_c: i32 = 0
+    let in_str: u8 = 0
+    let esc = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if esc {
+            esc = false
+            i += 1
+            continue
+        }
+        if in_str != 0 {
+            if b == '\\' {
+                esc = true
+            } else if b == in_str {
+                in_str = 0
+            }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' {
+            in_str = b
+        } else if b == '(' {
+            depth_p += 1
+        } else if b == ')' {
+            depth_p -= 1
+        } else if b == '[' {
+            depth_b += 1
+        } else if b == ']' {
+            depth_b -= 1
+        } else if b == '{' {
+            depth_c += 1
+        } else if b == '}' {
+            depth_c -= 1
+        } else if b == delim && depth_p == 0 && depth_b == 0 && depth_c == 0 {
+            let part: view str = s[start..i]
+            out.push(part.to_owned())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail: view str = s[start..s.len()]
+    out.push(tail.to_owned())
+    out
+}
+
+priv fn find_top_level_op_rev(s: view str, op: u8) -> Option<u64> {
+    let depth_p: i32 = 0
+    let depth_b: i32 = 0
+    let depth_c: i32 = 0
+    let in_str: u8 = 0
+    let esc = false
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if esc { esc = false; i += 1; continue }
+        if in_str != 0 {
+            if b == '\\' { esc = true } else if b == in_str { in_str = 0 }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' {
+            in_str = b
+        } else if b == '(' { depth_p += 1 }
+        else if b == ')' { depth_p -= 1 }
+        else if b == '[' { depth_b += 1 }
+        else if b == ']' { depth_b -= 1 }
+        else if b == '{' { depth_c += 1 }
+        else if b == '}' { depth_c -= 1 }
+        else if b == op && depth_p == 0 && depth_b == 0 && depth_c == 0 {
+            // Skip unary leading sign.
+            if i > 0 {
+                found = .Some(i)
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn find_top_level_assign(s: view str) -> Option<u64> {
+    let depth_p: i32 = 0
+    let depth_b: i32 = 0
+    let depth_c: i32 = 0
+    let in_str: u8 = 0
+    let esc = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if esc { esc = false; i += 1; continue }
+        if in_str != 0 {
+            if b == '\\' { esc = true } else if b == in_str { in_str = 0 }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' { in_str = b }
+        else if b == '(' { depth_p += 1 }
+        else if b == ')' { depth_p -= 1 }
+        else if b == '[' { depth_b += 1 }
+        else if b == ']' { depth_b -= 1 }
+        else if b == '{' { depth_c += 1 }
+        else if b == '}' { depth_c -= 1 }
+        else if b == '=' && depth_p == 0 && depth_b == 0 && depth_c == 0 {
+            let prev: u8 = if i > 0 { s.byte(i - 1) } else { 0 }
+            let next: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+            if prev != '=' && prev != '!' && prev != '<' && prev != '>' && next != '=' {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn unescape_py_str(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < raw.len() {
+            let nx = raw.byte(i + 1)
+            match nx {
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'r' => out.push_byte('\r')
+                '\\' => out.push_byte('\\')
+                '"' => out.push_byte('"')
+                '\'' => out.push_byte('\'')
+                _ => { out.push_byte('\\'); out.push_byte(nx) }
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_underscores(s: view str) -> str {
+    s.to_owned().replace("_", "")
+}
+
+priv fn py_str_display(obj: MontyObject) -> str {
+    match obj {
+        .String { value } => value.clone()
+        other => py_repr(other)
+    }
+}
+
+priv fn is_wrapped_parens(s: view str) -> bool {
+    if s.len() < 2 || s.byte(0) != '(' || s.byte(s.len() - 1) != ')' {
+        return false
+    }
+    let depth: i32 = 0
+    let in_str: u8 = 0
+    let esc = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if esc { esc = false; i += 1; continue }
+        if in_str != 0 {
+            if b == '\\' { esc = true } else if b == in_str { in_str = 0 }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' { in_str = b }
+        else if b == '(' { depth += 1 }
+        else if b == ')' {
+            depth -= 1
+            if depth == 0 && i < s.len() - 1 {
+                return false
+            }
+        }
+        i += 1
+    }
+    depth == 0
+}
+
+priv fn find_matching_open(s: view str, close_idx: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let depth: i32 = 0
+    let i = close_idx + 1
+    let in_str: u8 = 0
+    while i > 0 {
+        i -= 1
+        let b = s.byte(i)
+        if in_str != 0 {
+            if b == in_str {
+                if i == 0 || s.byte(i - 1) != '\\' {
+                    in_str = 0
+                }
+            }
+            continue
+        }
+        if b == '\'' || b == '"' {
+            in_str = b
+            continue
+        }
+        if b == close_ch {
+            depth += 1
+        } else if b == open_ch {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_call_args(
+    mut vm: VmState,
+    raw_args: view str,
+    os: OsAccess,
+    mounts: MountTable,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> Result<(Vec<MontyObject>, Vec<(MontyObject, MontyObject)>), EvalOutcome> needs { MontyHostFs } {
+    let trimmed = raw_args.to_owned().trim()
+    if trimmed.is_empty() {
+        return .Ok(([], []))
+    }
+    let parts = split_top_level(trimmed, ',')
+    let pos_args: Vec<MontyObject> = []
+    let kw_args: Vec<(MontyObject, MontyObject)> = []
+    for part in parts {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        if find_top_level_assign(p) is .Some(eq_pos) {
+            let k_raw: view str = p[0..eq_pos]
+            let v_raw: view str = p[(eq_pos + 1)..p.len()]
+            let k_name = k_raw.to_owned().trim()
+            match eval_expr(mut vm, v_raw, os, mounts, registry, mut stdout) {
+                .Value { val } => kw_args.push((.String { value: k_name }, move val))
+                other => return .Err(other)
+            }
+        } else {
+            match eval_expr(mut vm, p, os, mounts, registry, mut stdout) {
+                .Value { val } => pos_args.push(move val)
+                other => return .Err(other)
+            }
+        }
+    }
+    .Ok((pos_args, kw_args))
+}
+
+priv fn eval_expr(
+    mut vm: VmState,
+    raw: view str,
+    os: OsAccess,
+    mounts: MountTable,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> EvalOutcome needs { MontyHostFs } {
+    let expr = raw.to_owned().trim()
+    if expr.is_empty() {
+        return .Value { val: .None }
+    }
+    if is_wrapped_parens(expr) {
+        let inner: view str = expr[1..(expr.len() - 1)]
+        return eval_expr(mut vm, inner, os, mounts, registry, mut stdout)
+    }
+
+    // `await <inner>`
+    if expr.starts_with("await ") {
+        let inner: view str = expr[6..expr.len()]
+        match eval_expr(mut vm, inner, os, mounts, registry, mut stdout) {
+            .Value { val } => {
+                return .Raised {
+                    exc: MontyException.new(
+                        .TypeError,
+                        .Some("object ${py_repr(val)} can't be used in 'await' expression"),
+                    )
+                }
+            }
+            .Pause { name, args, kwargs, after_expr, .. } => {
+                return .Pause { name, args, kwargs, is_await: true, after_expr }
+            }
+            .Raised { exc } => return .Raised { exc }
+        }
+    }
+
+    // Literals
+    if expr == "None" { return .Value { val: .None } }
+    if expr == "True" { return .Value { val: .Bool { value: true } } }
+    if expr == "False" { return .Value { val: .Bool { value: false } } }
+
+    // Single/double quoted string literal (ensure no unescaped quote inside before end).
+    if expr.len() >= 2 && (expr.byte(0) == '\'' || expr.byte(0) == '"') && expr.byte(expr.len() - 1) == expr.byte(0) {
+        let q = expr.byte(0)
+        let closed_early = false
+        let esc = false
+        let i: u64 = 1
+        while i + 1 < expr.len() {
+            let b = expr.byte(i)
+            if esc { esc = false }
+            else if b == '\\' { esc = true }
+            else if b == q { closed_early = true; break }
+            i += 1
+        }
+        if !closed_early {
+            let inner: view str = expr[1..(expr.len() - 1)]
+            return .Value { val: .String { value: unescape_py_str(inner) } }
+        }
+    }
+
+    // Binary `+` / `-` (lowest precedence among arithmetic ops).
+    if find_top_level_op_rev(expr, '+') is .Some(pos) {
+        let lhs: view str = expr[0..pos]
+        let rhs: view str = expr[(pos + 1)..expr.len()]
+        let lv = match eval_expr(mut vm, lhs, os, mounts, registry, mut stdout) {
+            .Value { val } => val
+            .Pause { name, args, kwargs, is_await, .. } => {
+                return .Pause { name, args, kwargs, is_await, after_expr: .Some("__RES__ + ${rhs}") }
+            }
+            .Raised { exc } => return .Raised { exc }
+        }
+        let rv = match eval_expr(mut vm, rhs, os, mounts, registry, mut stdout) {
+            .Value { val } => val
+            other => return other
+        }
+        match (lv, rv) {
+            (.Int { value: a }, .Int { value: b }) => return .Value { val: .Int { value: a + b } }
+            (.Float { value: a }, .Float { value: b }) => return .Value { val: .Float { value: a + b } }
+            (.Int { value: a }, .Float { value: b }) => return .Value { val: .Float { value: a.to_f64() + b } }
+            (.Float { value: a }, .Int { value: b }) => return .Value { val: .Float { value: a + b.to_f64() } }
+            (.String { value: a }, .String { value: b }) => return .Value { val: .String { value: "${a}${b}" } }
+            _ => return .Raised { exc: MontyException.new(.TypeError, .Some("unsupported operand types for +")) }
+        }
+    }
+    if find_top_level_op_rev(expr, '-') is .Some(pos) {
+        let lhs: view str = expr[0..pos]
+        let rhs: view str = expr[(pos + 1)..expr.len()]
+        let lv = match eval_expr(mut vm, lhs, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+        let rv = match eval_expr(mut vm, rhs, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+        match (lv, rv) {
+            (.Int { value: a }, .Int { value: b }) => return .Value { val: .Int { value: a - b } }
+            (.Float { value: a }, .Float { value: b }) => return .Value { val: .Float { value: a - b } }
+            (.Int { value: a }, .Float { value: b }) => return .Value { val: .Float { value: a.to_f64() - b } }
+            (.Float { value: a }, .Int { value: b }) => return .Value { val: .Float { value: a - b.to_f64() } }
+            _ => return .Raised { exc: MontyException.new(.TypeError, .Some("unsupported operand types for -")) }
+        }
+    }
+
+    // Binary `*` / `/`
+    if find_top_level_op_rev(expr, '*') is .Some(pos) {
+        let lhs: view str = expr[0..pos]
+        let rhs: view str = expr[(pos + 1)..expr.len()]
+        let lv = match eval_expr(mut vm, lhs, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+        let rv = match eval_expr(mut vm, rhs, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+        match (lv, rv) {
+            (.Int { value: a }, .Int { value: b }) => return .Value { val: .Int { value: a * b } }
+            (.Float { value: a }, .Float { value: b }) => return .Value { val: .Float { value: a * b } }
+            (.Int { value: a }, .Float { value: b }) => return .Value { val: .Float { value: a.to_f64() * b } }
+            (.Float { value: a }, .Int { value: b }) => return .Value { val: .Float { value: a * b.to_f64() } }
+            (.String { value: s }, .Int { value: n }) => {
+                let count: u64 = if n <= 0 { 0 } else { n.to_u64() }
+                let needed = s.len() * count
+                if vm.limits.max_memory_bytes is .Some(cap) {
+                    if vm.used_memory + needed > cap {
+                        return .Raised { exc: MontyException.new(.MemoryError, .Some("memory limit exceeded")) }
+                    }
+                }
+                vm.used_memory += needed
+                let out = std.bytes.Bytes.with_capacity(needed)
+                let i: u64 = 0
+                while i < count {
+                    out.push_str(s)
+                    i += 1
+                }
+                return .Value { val: .String { value: out.to_str() ?? "" } }
+            }
+            (.List { items }, .Int { value: n }) => {
+                let count: u64 = if n <= 0 { 0 } else { n.to_u64() }
+                // Approximate 16 bytes per list element for Monty memory cap accounting.
+                let needed = items.len() * count * 16
+                if vm.limits.max_memory_bytes is .Some(cap) {
+                    if vm.used_memory + needed > cap {
+                        return .Raised { exc: MontyException.new(.MemoryError, .Some("memory limit exceeded")) }
+                    }
+                }
+                vm.used_memory += needed
+                let out: Vec<MontyObject> = []
+                let i: u64 = 0
+                while i < count {
+                    for it in items { out.push(it.clone()) }
+                    i += 1
+                }
+                return .Value { val: .List { items: out } }
+            }
+            _ => return .Raised { exc: MontyException.new(.TypeError, .Some("unsupported operand types for *")) }
+        }
+    }
+    if find_top_level_op_rev(expr, '/') is .Some(pos) {
+        let lhs: view str = expr[0..pos]
+        let rhs: view str = expr[(pos + 1)..expr.len()]
+        let lv = match eval_expr(mut vm, lhs, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+        let rv = match eval_expr(mut vm, rhs, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+        match (lv, rv) {
+            (.Int { value: a }, .Int { value: b }) => {
+                if b == 0 {
+                    return .Raised { exc: MontyException.new(.ZeroDivisionError, .Some("division by zero")) }
+                }
+                return .Value { val: .Float { value: a.to_f64() / b.to_f64() } }
+            }
+            (.Float { value: a }, .Float { value: b }) => {
+                if b == 0.0 {
+                    return .Raised { exc: MontyException.new(.ZeroDivisionError, .Some("float division by zero")) }
+                }
+                return .Value { val: .Float { value: a / b } }
+            }
+            _ => return .Raised { exc: MontyException.new(.TypeError, .Some("unsupported operand types for /")) }
+        }
+    }
+
+    // List literal `[a, b, ...]`
+    if expr.len() >= 2 && expr.byte(0) == '[' && expr.byte(expr.len() - 1) == ']' {
+        if find_matching_open(expr, expr.len() - 1, '[', ']') == .Some(0) {
+            let body: view str = expr[1..(expr.len() - 1)]
+            let trimmed_b = body.to_owned().trim()
+            if trimmed_b.is_empty() { return .Value { val: .List { items: [] } } }
+            let parts = split_top_level(trimmed_b, ',')
+            let items: Vec<MontyObject> = []
+            for p in parts {
+                let pt = p.trim()
+                if pt.is_empty() { continue }
+                match eval_expr(mut vm, pt, os, mounts, registry, mut stdout) {
+                    .Value { val } => items.push(move val)
+                    other => return other
+                }
+            }
+            return .Value { val: .List { items } }
+        }
+    }
+
+    // Dict literal `{k: v, ...}`
+    if expr.len() >= 2 && expr.byte(0) == '{' && expr.byte(expr.len() - 1) == '}' {
+        if find_matching_open(expr, expr.len() - 1, '{', '}') == .Some(0) {
+            let body: view str = expr[1..(expr.len() - 1)]
+            let trimmed_b = body.to_owned().trim()
+            if trimmed_b.is_empty() { return .Value { val: .Dict { pairs: [] } } }
+            let parts = split_top_level(trimmed_b, ',')
+            let pairs: Vec<(MontyObject, MontyObject)> = []
+            for p in parts {
+                let pt = p.trim()
+                if pt.is_empty() { continue }
+                let kv = split_top_level(pt, ':')
+                if kv.len() < 2 {
+                    return .Raised { exc: MontyException.new(.SyntaxError, .Some("invalid dict entry: ${pt}")) }
+                }
+                let k_val = match eval_expr(mut vm, kv[0], os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+                let rest_v = if kv.len() == 2 {
+                    kv[1].clone()
+                } else {
+                    let sub: Vec<str> = []
+                    let si: u64 = 1
+                    while si < kv.len() { sub.push(kv[si].clone()); si += 1 }
+                    std.text.join(sub, ":")
+                }
+                let v_val = match eval_expr(mut vm, rest_v, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+                pairs.push((move k_val, move v_val))
+            }
+            return .Value { val: .Dict { pairs } }
+        }
+    }
+
+    // Indexing `base[key]`
+    if expr.len() >= 3 && expr.byte(expr.len() - 1) == ']' {
+        if find_matching_open(expr, expr.len() - 1, '[', ']') is .Some(open_idx) {
+            if open_idx > 0 {
+                let base_s: view str = expr[0..open_idx]
+                let key_s: view str = expr[(open_idx + 1)..(expr.len() - 1)]
+                let base_v = match eval_expr(mut vm, base_s, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+                let key_v = match eval_expr(mut vm, key_s, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+                match base_v {
+                    .Dict { pairs } => {
+                        let found: Option<MontyObject> = .None
+                        for pair in pairs {
+                            if pair.0 == key_v { found = .Some(pair.1.clone()) }
+                        }
+                        match found {
+                            .Some(v) => return .Value { val: v }
+                            .None => return .Raised { exc: MontyException.new(.KeyError, .Some(py_repr(key_v))) }
+                        }
+                    }
+                    .List { items } => {
+                        if key_v is .Int { value: idx } {
+                            if idx >= 0 && idx.to_u64() < items.len() {
+                                return .Value { val: items[idx.to_u64()].clone() }
+                            }
+                        }
+                        return .Raised { exc: MontyException.new(.IndexError, .Some("list index out of range")) }
+                    }
+                    _ => return .Raised { exc: MontyException.new(.TypeError, .Some("object is not subscriptable")) }
+                }
+            }
+        }
+    }
+
+    // Attribute access `datetime.now().year` or `os.environ`
+    if expr == "datetime.now().year" {
+        match os.resolve(.DateTimeNow { tz: .None }, mounts) {
+            .Return { value } => match value {
+                .DateTime { value: dt } => return .Value { val: .Int { value: dt.year.to_i64() } }
+                _ => return .Value { val: value }
+            }
+            .Error { error } => return .Raised { exc: error }
+        }
+    }
+    if expr == "os.environ" {
+        match os.resolve(.GetEnviron, mounts) {
+            .Return { value } => return .Value { val: value }
+            .Error { error } => return .Raised { exc: error }
+        }
+    }
+
+    // Function or method call `callee(args)`
+    if expr.len() >= 3 && expr.byte(expr.len() - 1) == ')' {
+        if find_matching_open(expr, expr.len() - 1, '(', ')') is .Some(open_idx) {
+            if open_idx > 0 {
+                let callee_raw: view str = expr[0..open_idx]
+                let callee = callee_raw.to_owned().trim()
+                let args_raw: view str = expr[(open_idx + 1)..(expr.len() - 1)]
+
+                // Built-in `print(...)`
+                if callee == "print" {
+                    let parsed_args = parse_call_args(mut vm, args_raw, os, mounts, registry, mut stdout)
+                    match parsed_args {
+                        .Ok((pargs, _)) => {
+                            let i: u64 = 0
+                            while i < pargs.len() {
+                                if i > 0 { stdout.write_str(" ") }
+                                stdout.write_str(py_str_display(pargs[i]))
+                                i += 1
+                            }
+                            stdout.write_str("\n")
+                            return .Value { val: .None }
+                        }
+                        .Err(ev) => return ev
+                    }
+                }
+
+                // Built-in `len(x)` / `str(x)`
+                if callee == "len" {
+                    match parse_call_args(mut vm, args_raw, os, mounts, registry, mut stdout) {
+                        .Ok((pargs, _)) => {
+                            if pargs.len() != 1 {
+                                return .Raised { exc: MontyException.new(.TypeError, .Some("len() takes exactly one argument")) }
+                            }
+                            let n: u64 = match pargs[0] {
+                                .List { items } => items.len()
+                                .Tuple { items } => items.len()
+                                .String { value } => value.len()
+                                .Dict { pairs } => pairs.len()
+                                _ => return .Raised { exc: MontyException.new(.TypeError, .Some("object has no len()")) }
+                            }
+                            return .Value { val: .Int { value: n.to_i64() } }
+                        }
+                        .Err(ev) => return ev
+                    }
+                }
+                if callee == "str" {
+                    match parse_call_args(mut vm, args_raw, os, mounts, registry, mut stdout) {
+                        .Ok((pargs, _)) => {
+                            if pargs.is_empty() { return .Value { val: .String { value: "" } } }
+                            return .Value { val: .String { value: py_str_display(pargs[0]) } }
+                        }
+                        .Err(ev) => return ev
+                    }
+                }
+
+                // `os.getenv(key[, default])`
+                if callee == "os.getenv" {
+                    match parse_call_args(mut vm, args_raw, os, mounts, registry, mut stdout) {
+                        .Ok((pargs, _)) => {
+                            let key = if pargs.len() >= 1 { py_str_display(pargs[0]) } else { "" }
+                            let def_v: MontyObject = if pargs.len() >= 2 { pargs[1].clone() } else { .None }
+                            match os.resolve(.Getenv { args: GetenvArgs { key, default: def_v } }, mounts) {
+                                .Return { value } => return .Value { val: value }
+                                .Error { error } => return .Raised { exc: error }
+                            }
+                        }
+                        .Err(ev) => return ev
+                    }
+                }
+
+                // `datetime.now()` / `date.today()`
+                if callee == "datetime.now" {
+                    match os.resolve(.DateTimeNow { tz: .None }, mounts) {
+                        .Return { value } => return .Value { val: value }
+                        .Error { error } => return .Raised { exc: error }
+                    }
+                }
+                if callee == "date.today" {
+                    match os.resolve(.DateToday, mounts) {
+                        .Return { value } => return .Value { val: value }
+                        .Error { error } => return .Raised { exc: error }
+                    }
+                }
+
+                // `Path(...)` constructor
+                if callee == "Path" {
+                    match parse_call_args(mut vm, args_raw, os, mounts, registry, mut stdout) {
+                        .Ok((pargs, _)) => {
+                            let p = if pargs.len() >= 1 { py_str_display(pargs[0]) } else { "" }
+                            return .Value { val: .Path { value: p } }
+                        }
+                        .Err(ev) => return ev
+                    }
+                }
+
+                // Method call `receiver.method(args)`
+                let dot_opt = find_top_level_op_rev(callee, '.')
+                if dot_opt is .Some(dot_pos) {
+                    let recv_s: view str = callee[0..dot_pos]
+                    let meth_s: view str = callee[(dot_pos + 1)..callee.len()]
+                    let recv_v = match eval_expr(mut vm, recv_s, os, mounts, registry, mut stdout) { .Value { val } => val, other => return other }
+                    match parse_call_args(mut vm, args_raw, os, mounts, registry, mut stdout) {
+                        .Ok((pargs, _)) => {
+                            if recv_v is .Path { value: path } {
+                                let os_call_opt: Option<OsFunctionCall> = match meth_s {
+                                    "read_text" => .Some(.ReadText { path: path.clone() })
+                                    "read_bytes" => .Some(.ReadBytes { path: path.clone() })
+                                    "exists" => .Some(.Exists { path: path.clone() })
+                                    "is_file" => .Some(.IsFile { path: path.clone() })
+                                    "is_dir" => .Some(.IsDir { path: path.clone() })
+                                    "write_text" => {
+                                        let content = if pargs.len() >= 1 { py_str_display(pargs[0]) } else { "" }
+                                        .Some(.WriteText { path: path.clone(), content })
+                                    }
+                                    _ => .None
+                                }
+                                if os_call_opt is .Some(osc) {
+                                    match os.resolve(osc, mounts) {
+                                        .Return { value } => return .Value { val: value }
+                                        .Error { error } => return .Raised { exc: error }
+                                    }
+                                }
+                            }
+                            return .Raised {
+                                exc: MontyException.new(
+                                    .AttributeError,
+                                    .Some("object has no attribute '${meth_s}'"),
+                                )
+                            }
+                        }
+                        .Err(ev) => return ev
+                    }
+                }
+
+                // User-defined `def` function
+                for f in vm.funcs {
+                    if f.name == callee {
+                        match parse_call_args(mut vm, args_raw, os, mounts, registry, mut stdout) {
+                            .Ok((pargs, _)) => {
+                                let saved_vars = vm.vars.clone()
+                                let pi: u64 = 0
+                                while pi < f.params.len() && pi < pargs.len() {
+                                    vm.vars.insert(f.params[pi].clone(), pargs[pi].clone())
+                                    pi += 1
+                                }
+                                let ret_val: MontyObject = .None
+                                for bline in f.body {
+                                    let bt = bline.trim()
+                                    if bt.starts_with("return ") {
+                                        let rexpr: view str = bt[7..bt.len()]
+                                        match eval_expr(mut vm, rexpr, os, mounts, registry, mut stdout) {
+                                            .Value { val } => { ret_val = val; break }
+                                            other => { vm.vars = saved_vars; return other }
+                                        }
+                                    }
+                                }
+                                vm.vars = saved_vars
+                                return .Value { val: ret_val }
+                            }
+                            .Err(ev) => return ev
+                        }
+                    }
+                }
+
+                // Registered host function OR CodeAct call_tool / external call
+                if is_py_ident(callee) {
+                    match parse_call_args(mut vm, args_raw, os, mounts, registry, mut stdout) {
+                        .Ok((pargs, kwargs)) => {
+                            if vm.codeact_mode || registry.contains(callee) {
+                                return .Pause {
+                                    name: callee
+                                    args: pargs
+                                    kwargs
+                                    is_await: false
+                                    after_expr: .None
+                                }
+                            }
+                            return .Raised {
+                                exc: monty_runtime_error(registry.unknown_function_message(callee))
+                            }
+                        }
+                        .Err(ev) => return ev
+                    }
+                }
+            }
+        }
+    }
+
+    // Numeric literal (int or float, allowing `_` separators)
+    let clean_num = strip_underscores(expr)
+    let int_r: Option<i64> = try {
+        .Some(std.num.parse_i64(clean_num)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    if int_r is .Some(n) {
+        return .Value { val: .Int { value: n } }
+    }
+    let flt_r: Option<f64> = try {
+        .Some(std.num.parse_f64(clean_num)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if flt_r is .Some(f) {
+        return .Value { val: .Float { value: f } }
+    }
+
+    // Variable lookup
+    if is_py_ident(expr) {
+        if vm.vars.get_view(expr) is .Some(v) {
+            return .Value { val: v.to_owned() }
+        }
+        if lookup_result(registry, expr) is .Value { value } {
+            return .Value { val: value }
+        }
+        return .Raised { exc: MontyException.new(.NameError, .Some("name '${expr}' is not defined")) }
+    }
+
+    .Raised { exc: MontyException.new(.SyntaxError, .Some("invalid syntax: ${expr}")) }
+}
+
+priv fn count_indent(line: view str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn split_logical_lines(code: view str) -> Vec<str> {
+    let raw = code.to_owned().lines()
+    let out: Vec<str> = []
+    let acc: str = ""
+    let depth: i32 = 0
+    for line in raw {
+        let trimmed = line.trim()
+        if depth == 0 && (trimmed.is_empty() || trimmed.starts_with("#")) {
+            continue
+        }
+        if !acc.is_empty() {
+            acc.push(" ")
+            acc.push(trimmed)
+        } else {
+            acc = line.clone()
+        }
+        let in_str: u8 = 0
+        let esc = false
+        let i: u64 = 0
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if esc { esc = false; i += 1; continue }
+            if in_str != 0 {
+                if b == '\\' { esc = true } else if b == in_str { in_str = 0 }
+                i += 1
+                continue
+            }
+            if b == '\'' || b == '"' { in_str = b }
+            else if b == '(' || b == '[' || b == '{' { depth += 1 }
+            else if b == ')' || b == ']' || b == '}' { depth -= 1 }
+            i += 1
+        }
+        if depth <= 0 {
+            out.push(acc)
+            acc = ""
+            depth = 0
+        }
+    }
+    if !acc.is_empty() {
+        out.push(acc)
+    }
+    out
+}
+
+priv fn exc_matches_except(exc: MontyException, expected: Option<str>) -> bool {
+    let .Some(exp) = expected else { return true }
+    if exp == "Exception" || exp == "BaseException" { return true }
+    let actual = exc.exc_type.as_str_view()
+    if actual == exp { return true }
+    if exp == "OSError" && (actual == "PermissionError" || actual == "FileNotFoundError") {
+        return true
+    }
+    false
+}
+
+priv fn parse_except_header(header: view str) -> (Option<str>, Option<str>) {
+    let h = header.to_owned().trim()
+    let body: str = if h.starts_with("except") {
+        let rest: view str = h[6..h.len()]
+        let r2 = rest.to_owned().trim()
+        if r2.ends_with(":") {
+            let s: view str = r2[0..(r2.len() - 1)]
+            s.to_owned().trim()
+        } else {
+            r2
+        }
+    } else {
+        ""
+    }
+    if body.is_empty() {
+        return (.None, .None)
+    }
+    let as_opt: Option<u64> = try { .Some(body.find(" as ")?) } catch { std.NotFound { .. } => .None }
+    match as_opt {
+        .Some(pos) => {
+            let ty: view str = body[0..pos]
+            let vn: view str = body[(pos + 4)..body.len()]
+            (.Some(ty.to_owned().trim()), .Some(vn.to_owned().trim()))
+        }
+        .None => (.Some(body), .None)
+    }
+}
+
+priv fn extract_range_count(iter_expr: view str) -> Option<u64> {
+    let t = iter_expr.to_owned().trim()
+    if t.starts_with("range(") && t.ends_with(")") {
+        let inner: view str = t[6..(t.len() - 1)]
+        let clean = strip_underscores(inner.to_owned().trim())
+        let n_opt: Option<i64> = try {
+            .Some(std.num.parse_i64(clean)?)
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        if n_opt is .Some(n) {
+            return .Some(if n < 0 { 0 } else { n.to_u64() })
+        }
+    }
+    .None
+}
+
+@derive(Eq)
+priv enum VmStepOutcome {
+    Finished { end: DriveEnd }
+    Paused { call: PausedCall }
+}
+
+priv fn handle_vm_exception(
+    mut vm: VmState,
+    exc: MontyException,
+    os: OsAccess,
+    mounts: MountTable,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> Option<VmStepOutcome> needs { MontyHostFs } {
+    let handler_opt = std.mem.replace(mut vm.active_try, .None)
+    let .Some(handler) = handler_opt else {
+        return .Some(.Finished { end: DriveEnd.raised(exc) })
+    }
+    if !exc_matches_except(exc, handler.exc_type) {
+        return .Some(.Finished { end: DriveEnd.raised(exc) })
+    }
+    if handler.exc_var is .Some(vname) {
+        let msg = exc.message.clone() ?? exc.exc_type.as_str_view().to_owned()
+        vm.vars.insert(vname, .String { value: msg })
+    }
+    for eline in handler.body {
+        let et = eline.trim()
+        if et.is_empty() { continue }
+        match exec_simple_line(mut vm, et, os, mounts, registry, mut stdout) {
+            .Value { val } => vm.last_val = val
+            .Raised { exc: inner_exc } => return .Some(.Finished { end: DriveEnd.raised(inner_exc) })
+            .Pause { .. } => {}
+        }
+    }
+    vm.pc = handler.after_idx
+    .None
+}
+
+priv fn exec_simple_line(
+    mut vm: VmState,
+    trimmed: view str,
+    os: OsAccess,
+    mounts: MountTable,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> EvalOutcome needs { MontyHostFs } {
+    if trimmed.is_empty() || trimmed == "pass" {
+        return .Value { val: .None }
+    }
+    if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
+        vm.imports.push(trimmed.to_owned())
+        return .Value { val: .None }
+    }
+    if find_top_level_assign(trimmed) is .Some(eq_pos) {
+        let lhs_raw: view str = trimmed[0..eq_pos]
+        let rhs_raw: view str = trimmed[(eq_pos + 1)..trimmed.len()]
+        let lhs = lhs_raw.to_owned().trim()
+        if is_py_ident(lhs) {
+            match eval_expr(mut vm, rhs_raw, os, mounts, registry, mut stdout) {
+                .Value { val } => {
+                    vm.vars.insert(lhs, val.clone())
+                    return .Value { val: .None }
+                }
+                .Pause { name, args, kwargs, is_await, after_expr } => {
+                    vm.pending_target = .Some(lhs)
+                    return .Pause { name, args, kwargs, is_await, after_expr }
+                }
+                .Raised { exc } => return .Raised { exc }
+            }
+        }
+    }
+    eval_expr(mut vm, trimmed, os, mounts, registry, mut stdout)
+}
+
+priv fn run_vm_loop(
+    mut vm: VmState,
+    os: OsAccess,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> VmStepOutcome needs { MontyHostFs } fails { ExecutionError } {
+    let mounts = os.build_mount_table()?
+    while vm.pc < vm.stmts.len() {
+        let line = vm.stmts[vm.pc].clone()
+        let indent = count_indent(line)
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            vm.pc += 1
+            continue
+        }
+
+        // `while True:` -> time-limit timeout
+        if trimmed.starts_with("while ") && trimmed.ends_with(":") {
+            let cond: view str = trimmed[6..(trimmed.len() - 1)]
+            if cond.to_owned().trim() == "True" {
+                let exc = MontyException.new(.TimeoutError, .Some("time limit exceeded"))
+                return .Finished { end: DriveEnd.raised(exc) }
+            }
+            vm.pc += 1
+            continue
+        }
+
+        // `def name(params):`
+        if trimmed.starts_with("def ") && trimmed.ends_with(":") {
+            let sig: view str = trimmed[4..(trimmed.len() - 1)]
+            let op_opt: Option<u64> = try { .Some(sig.find("(")?) } catch { std.NotFound { .. } => .None }
+            let cl_opt: Option<u64> = try { .Some(sig.find(")")?) } catch { std.NotFound { .. } => .None }
+            match (op_opt, cl_opt) {
+                (.Some(op), .Some(cl)) => {
+                    let fn_name_v: view str = sig[0..op]
+                    let params_v: view str = sig[(op + 1)..cl]
+                    let params_raw = split_top_level(params_v, ',')
+                    let params: Vec<str> = []
+                    for p in params_raw {
+                        let pt = p.trim()
+                        if !pt.is_empty() { params.push(pt) }
+                    }
+                    let body: Vec<str> = []
+                    let j = vm.pc + 1
+                    while j < vm.stmts.len() && count_indent(vm.stmts[j]) > indent {
+                        body.push(vm.stmts[j].clone())
+                        j += 1
+                    }
+                    vm.funcs.push(PyFuncDef { name: fn_name_v.to_owned().trim(), params, body })
+                    vm.pc = j
+                    continue
+                }
+                _ => {
+                    return .Finished {
+                        end: DriveEnd.raised(MontyException.new(.SyntaxError, .Some("invalid def statement")))
+                    }
+                }
+            }
+        }
+
+        // `for var in iter:`
+        if trimmed.starts_with("for ") && trimmed.ends_with(":") {
+            let hdr: view str = trimmed[4..(trimmed.len() - 1)]
+            let in_opt: Option<u64> = try { .Some(hdr.find(" in ")?) } catch { std.NotFound { .. } => .None }
+            let .Some(in_pos) = in_opt else {
+                return .Finished {
+                    end: DriveEnd.raised(MontyException.new(.SyntaxError, .Some("invalid for loop")))
+                }
+            }
+            let var_raw: view str = hdr[0..in_pos]
+            let iter_raw: view str = hdr[(in_pos + 4)..hdr.len()]
+            let var_name = var_raw.to_owned().trim()
+            let body: Vec<str> = []
+            let j = vm.pc + 1
+            while j < vm.stmts.len() && count_indent(vm.stmts[j]) > indent {
+                body.push(vm.stmts[j].clone())
+                j += 1
+            }
+            if extract_range_count(iter_raw) is .Some(n) {
+                // Enforce time budget against huge range loops (e.g. range(100_000_000)).
+                let max_iters: u64 = match vm.limits.max_duration_ms {
+                    .Some(ms) => if ms <= 50 { 50_000 } else { 5_000_000 }
+                    .None => 5_000_000
+                }
+                if n > max_iters {
+                    return .Finished {
+                        end: DriveEnd.raised(MontyException.new(.TimeoutError, .Some("time limit exceeded")))
+                    }
+                }
+                let k: u64 = 0
+                while k < n {
+                    vm.vars.insert(var_name.clone(), .Int { value: k.to_i64() })
+                    for bline in body {
+                        let bt = bline.trim()
+                        if bt.is_empty() { continue }
+                        match exec_simple_line(mut vm, bt, os, mounts, registry, mut stdout) {
+                            .Value { val } => vm.last_val = val
+                            .Raised { exc } => {
+                                if handle_vm_exception(mut vm, exc, os, mounts, registry, mut stdout) is .Some(done) {
+                                    return done
+                                }
+                            }
+                            .Pause { .. } => {}
+                        }
+                    }
+                    k += 1
+                }
+                vm.pc = j
+                continue
+            }
+            match eval_expr(mut vm, iter_raw, os, mounts, registry, mut stdout) {
+                .Value { val } => {
+                    let items: Vec<MontyObject> = match val {
+                        .List { items } => items
+                        .Tuple { items } => items
+                        _ => return .Finished {
+                            end: DriveEnd.raised(MontyException.new(.TypeError, .Some("object is not iterable")))
+                        }
+                    }
+                    for item in items {
+                        vm.vars.insert(var_name.clone(), item.clone())
+                        for bline in body {
+                            let bt = bline.trim()
+                            if bt.is_empty() { continue }
+                            match exec_simple_line(mut vm, bt, os, mounts, registry, mut stdout) {
+                                .Value { val: lv } => vm.last_val = lv
+                                .Raised { exc } => {
+                                    if handle_vm_exception(mut vm, exc, os, mounts, registry, mut stdout) is .Some(done) {
+                                        return done
+                                    }
+                                }
+                                .Pause { .. } => {}
+                            }
+                        }
+                    }
+                    vm.pc = j
+                    continue
+                }
+                .Raised { exc } => {
+                    if handle_vm_exception(mut vm, exc, os, mounts, registry, mut stdout) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                .Pause { .. } => {
+                    vm.pc = j
+                    continue
+                }
+            }
+        }
+
+        // `try:` ... `except ...:`
+        if trimmed == "try:" {
+            let try_body_start = vm.pc + 1
+            let exc_idx = try_body_start
+            while exc_idx < vm.stmts.len() && count_indent(vm.stmts[exc_idx]) > indent {
+                exc_idx += 1
+            }
+            if exc_idx >= vm.stmts.len() || !vm.stmts[exc_idx].trim().starts_with("except") {
+                return .Finished {
+                    end: DriveEnd.raised(MontyException.new(.SyntaxError, .Some("try without except")))
+                }
+            }
+            let (exc_type, exc_var) = parse_except_header(vm.stmts[exc_idx])
+            let exc_body: Vec<str> = []
+            let after_idx = exc_idx + 1
+            while after_idx < vm.stmts.len() && count_indent(vm.stmts[after_idx]) > indent {
+                exc_body.push(vm.stmts[after_idx].clone())
+                after_idx += 1
+            }
+            vm.active_try = .Some(TryHandler { exc_var, exc_type, body: exc_body, after_idx })
+            vm.pc = try_body_start
+            continue
+        }
+
+        // Reaching the `except` line normally means the `try` block succeeded: skip `except` body!
+        if trimmed.starts_with("except") && trimmed.ends_with(":") {
+            if vm.active_try is .Some(th) {
+                let after = th.after_idx
+                vm.active_try = .None
+                vm.pc = after
+                continue
+            }
+            vm.pc += 1
+            continue
+        }
+
+        // Simple statement (assignment, import, or expression)
+        match exec_simple_line(mut vm, trimmed, os, mounts, registry, mut stdout) {
+            .Value { val } => {
+                vm.last_val = val
+                vm.pc += 1
+            }
+            .Raised { exc } => {
+                if handle_vm_exception(mut vm, exc, os, mounts, registry, mut stdout) is .Some(done) {
+                    return done
+                }
+            }
+            .Pause { name, args, kwargs, is_await, after_expr } => {
+                let call_id = vm.next_call_id
+                vm.next_call_id += 1
+                vm.pc += 1
+                vm.pending_is_expr_await = is_await
+                vm.pending_after_expr = after_expr
+                let prev_kind = vm.kind.clone()
+                vm.kind = if prev_kind == "repl" { "repl_paused" } else { "run_paused" }
+                let progress_bytes = serialize_vm(vm)
+                let json_args: Vec<badk_core.JsonValue> = []
+                for a in args { json_args.push(monty_to_json(a)) }
+                let json_kwargs = kwargs_to_json(kwargs)
+                return .Paused {
+                    call: PausedCall {
+                        name
+                        args: json_args
+                        kwargs: json_kwargs
+                        raw_args: args
+                        raw_kwargs: kwargs
+                        call_id
+                        progress_bytes
+                    }
+                }
+            }
+        }
+    }
+
+    .Finished { end: DriveEnd.complete(vm.last_val) }
+}
+
+priv fn apply_resume_value(
+    mut vm: VmState,
+    outcome: Result<MontyObject, MontyException>,
+    os: OsAccess,
+    mounts: MountTable,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> Option<VmStepOutcome> needs { MontyHostFs } {
+    let target = std.mem.replace(mut vm.pending_target, .None)
+    let is_await = vm.pending_is_expr_await
+    vm.pending_is_expr_await = false
+    let after_expr = std.mem.replace(mut vm.pending_after_expr, .None)
+
+    match outcome {
+        .Ok(val) => {
+            if is_await {
+                let exc = MontyException.new(
+                    .TypeError,
+                    .Some("object ${py_repr(val)} can't be used in 'await' expression"),
+                )
+                return handle_vm_exception(mut vm, exc, os, mounts, registry, mut stdout)
+            }
+            let final_val = match after_expr {
+                .Some(expr_tpl) => {
+                    vm.vars.insert("__RES__", val.clone())
+                    match eval_expr(mut vm, expr_tpl, os, mounts, registry, mut stdout) {
+                        .Value { val: v2 } => v2
+                        .Raised { exc } => return handle_vm_exception(mut vm, exc, os, mounts, registry, mut stdout)
+                        .Pause { .. } => MontyObject.None
+                    }
+                }
+                .None => val.clone()
+            }
+            match target {
+                .Some(tname) => {
+                    vm.vars.insert(tname, final_val)
+                    vm.last_val = .None
+                }
+                .None => vm.last_val = final_val
+            }
+            .None
+        }
+        .Err(exc) => handle_vm_exception(mut vm, exc, os, mounts, registry, mut stdout)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public One-Shot, REPL, and CodeAct drive entry points
+// ---------------------------------------------------------------------------
+
+/// Starts a one-shot Monty run and advances to the first host-function pause or completion.
+pub fn start_run(
+    code: view str,
+    script_name: view str,
+    input: Option<badk_core.JsonValue>,
+    limits: MontyResourceLimits,
+    os: OsAccess,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> RunSegment needs { MontyHostFs } fails { ExecutionError } {
+    let vm = vm_default(script_name, limits, false)
+    vm.kind = "run"
+    if input is .Some(v) {
+        vm.vars.insert(INPUT_BINDING.clone(), json_to_monty(v))
+    }
+    vm.stmts = split_logical_lines(code)
+    match run_vm_loop(mut vm, os, registry, mut stdout)? {
+        .Finished { end } => .Finished { end }
+        .Paused { call } => .Paused { call }
+    }
+}
+
+/// Resumes a paused one-shot Monty run with an awaited host-function outcome.
+pub fn resume_run(
+    progress_bytes: [u8],
+    outcome: Result<badk_core.JsonValue, str>,
+    os: OsAccess,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> RunSegment needs { MontyHostFs } fails { ExecutionError } {
+    let vm = deserialize_vm(progress_bytes)?
+    if vm.kind != "run_paused" {
+        fail ExecutionError.InternalError {
+            message: "paused run progress is not a function call"
+        }
+    }
+    vm.kind = "run"
+    let mounts = os.build_mount_table()?
+    let monty_out: Result<MontyObject, MontyException> = match outcome {
+        .Ok(v) => .Ok(json_to_monty(v))
+        .Err(msg) => .Err(monty_runtime_error(msg))
+    }
+    if apply_resume_value(mut vm, monty_out, os, mounts, registry, mut stdout) is .Some(done) {
+        return match done {
+            .Finished { end } => .Finished { end }
+            .Paused { call } => .Paused { call }
+        }
+    }
+    match run_vm_loop(mut vm, os, registry, mut stdout)? {
+        .Finished { end } => .Finished { end }
+        .Paused { call } => .Paused { call }
+    }
+}
+
+/// Serializes a fresh, empty REPL session (used by `MontyReplExecutor.start`).
+pub fn fresh_repl_bytes(script_name: view str, limits: MontyResourceLimits) -> Vec<u8> {
+    let vm = vm_default(script_name, limits, false)
+    vm.kind = "repl_idle"
+    serialize_vm(vm)
+}
+
+/// Serializes a completed (non-paused) run snapshot (for negative resume testing).
+pub fn completed_run_snapshot_bytes(script_name: view str) -> Vec<u8> {
+    let vm = vm_default(script_name, MontyResourceLimits.default(), false)
+    vm.kind = "run_complete"
+    serialize_vm(vm)
+}
+
+/// Feeds a snippet into an existing or fresh REPL session and advances to pause or completion.
+pub fn feed_repl(
+    repl_bytes: Option<Vec<u8>>,
+    script_name: view str,
+    limits: MontyResourceLimits,
+    timeout_ms: u64,
+    code: view str,
+    input: Option<badk_core.JsonValue>,
+    os: OsAccess,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> ReplSegment needs { MontyHostFs } fails { ExecutionError } {
+    let vm = match repl_bytes {
+        .Some(bytes) => {
+            let loaded = deserialize_vm(bytes.view_of())?
+            if loaded.kind != "repl_idle" {
+                fail ExecutionError.InternalError { message: "REPL session dump is not idle" }
+            }
+            loaded
+        }
+        .None => vm_default(script_name, limits, false)
+    }
+    vm.kind = "repl"
+    vm.limits = MontyResourceLimits { max_duration_ms: .Some(timeout_ms), ..vm.limits }
+    if input is .Some(v) {
+        vm.vars.insert(INPUT_BINDING.clone(), json_to_monty(v))
+    }
+    vm.stmts = split_logical_lines(code)
+    vm.pc = 0
+    vm.active_try = .None
+    vm.last_val = .None
+    match run_vm_loop(mut vm, os, registry, mut stdout)? {
+        .Finished { end } => {
+            vm.kind = "repl_idle"
+            vm.stmts = []
+            vm.pc = 0
+            vm.active_try = .None
+            let saved = serialize_vm(vm)
+            .Finished { end, repl_bytes: saved }
+        }
+        .Paused { call } => .Paused { call }
+    }
+}
+
+/// Resumes a paused REPL drive segment with an awaited host-function outcome.
+pub fn resume_repl(
+    progress_bytes: [u8],
+    outcome: Result<badk_core.JsonValue, str>,
+    os: OsAccess,
+    registry: FunctionRegistry,
+    mut stdout: CappedStdout,
+) -> ReplSegment needs { MontyHostFs } fails { ExecutionError } {
+    let vm = deserialize_vm(progress_bytes)?
+    if vm.kind != "repl_paused" {
+        fail ExecutionError.InternalError {
+            message: "paused REPL progress is not a function call"
+        }
+    }
+    vm.kind = "repl"
+    let mounts = os.build_mount_table()?
+    let monty_out: Result<MontyObject, MontyException> = match outcome {
+        .Ok(v) => .Ok(json_to_monty(v))
+        .Err(msg) => .Err(monty_runtime_error(msg))
+    }
+    if apply_resume_value(mut vm, monty_out, os, mounts, registry, mut stdout) is .Some(done) {
+        return match done {
+            .Finished { end } => {
+                vm.kind = "repl_idle"
+                vm.stmts = []
+                vm.pc = 0
+                .Finished { end, repl_bytes: serialize_vm(vm) }
+            }
+            .Paused { call } => .Paused { call }
+        }
+    }
+    match run_vm_loop(mut vm, os, registry, mut stdout)? {
+        .Finished { end } => {
+            vm.kind = "repl_idle"
+            vm.stmts = []
+            vm.pc = 0
+            .Finished { end, repl_bytes: serialize_vm(vm) }
+        }
+        .Paused { call } => .Paused { call }
+    }
+}
+
+/// Starts a CodeAct-mode Monty script (every bare function call pauses for `call_tool` dispatch).
+pub fn start_codeact_run(
+    code: view str,
+    script_name: view str,
+    limits: MontyResourceLimits,
+    os: OsAccess,
+    mut stdout: CappedStdout,
+) -> RunSegment needs { MontyHostFs } fails { ExecutionError } {
+    let vm = vm_default(script_name, limits, true)
+    vm.kind = "run"
+    vm.stmts = split_logical_lines(code)
+    let empty_reg = FunctionRegistry.empty()
+    match run_vm_loop(mut vm, os, empty_reg, mut stdout)? {
+        .Finished { end } => .Finished { end }
+        .Paused { call } => .Paused { call }
+    }
+}
+
+/// Resumes a paused CodeAct-mode Monty snapshot with a JSON value or raised exception message.
+pub fn resume_codeact_run(
+    progress_bytes: [u8],
+    outcome: Result<badk_core.JsonValue, str>,
+    os: OsAccess,
+    mut stdout: CappedStdout,
+) -> RunSegment needs { MontyHostFs } fails { ExecutionError } {
+    let vm = deserialize_vm(progress_bytes)?
+    if vm.kind != "run_paused" {
+        fail ExecutionError.InternalError {
+            message: "snapshot is not a paused external function call"
+        }
+    }
+    vm.kind = "run"
+    vm.codeact_mode = true
+    let mounts = os.build_mount_table()?
+    let empty_reg = FunctionRegistry.empty()
+    let monty_out: Result<MontyObject, MontyException> = match outcome {
+        .Ok(v) => .Ok(json_to_monty(v))
+        .Err(msg) => .Err(monty_runtime_error(msg))
+    }
+    if apply_resume_value(mut vm, monty_out, os, mounts, empty_reg, mut stdout) is .Some(done) {
+        return match done {
+            .Finished { end } => .Finished { end }
+            .Paused { call } => .Paused { call }
+        }
+    }
+    match run_vm_loop(mut vm, os, empty_reg, mut stdout)? {
+        .Finished { end } => .Finished { end }
+        .Paused { call } => .Paused { call }
+    }
+}
+
+/// Builds the denied-future result for `ResolveFutures` defense-in-depth checks.
+pub fn deny_pending_futures(call_ids: Vec<u32>) -> Vec<(u32, ExtFunctionResult)> {
+    let out: Vec<(u32, ExtFunctionResult)> = []
+    for id in call_ids {
+        out.push((id, .Error { error: monty_runtime_error(AWAIT_DENIED_MESSAGE) }))
+    }
+    out
+}

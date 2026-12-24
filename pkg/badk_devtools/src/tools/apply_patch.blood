@@ -1,0 +1,390 @@
+/// `apply_patch` — multi-file patch checked whole and applied atomically with rollback.
+namespace badk_devtools
+
+/// Applies a `*** Begin Patch` envelope to several files at once, all or nothing.
+@derive(Eq)
+pub struct ApplyPatchTool {
+    priv workspace: Workspace
+}
+
+/// Creates an `ApplyPatchTool` bound to `workspace`.
+pub fn ApplyPatchTool.new(workspace: Workspace) -> ApplyPatchTool {
+    ApplyPatchTool { workspace: workspace.clone() }
+}
+
+/// Tool name (`"apply_patch"`).
+pub fn ApplyPatchTool.name(_t: ApplyPatchTool) -> str { "apply_patch" }
+/// Returns `ToolEffect.NonIdempotent`.
+pub fn ApplyPatchTool.effect(_t: ApplyPatchTool) -> badk_core.ToolEffect { .NonIdempotent }
+/// Returns `ToolEgress.None`.
+pub fn ApplyPatchTool.egress(_t: ApplyPatchTool) -> badk_core.ToolEgress { .None }
+
+/// Tool description shown to the model.
+pub fn ApplyPatchTool.description(_t: ApplyPatchTool) -> str {
+    "Apply a patch that adds, deletes, updates or moves several files at once, all or nothing. The patch starts with '*** Begin Patch' and ends with '*** End Patch'; each file is a section: '*** Add File: <path>' followed by lines starting with '+'; '*** Delete File: <path>'; or '*** Update File: <path>', optionally '*** Move to: <path>', then hunks. A hunk starts with '@@' (optionally followed by a line of the file, such as a function signature, that precedes the change) and lists context lines starting with ' ', removed lines starting with '-' and added lines starting with '+'. Use no line numbers; give about three lines of context so each hunk matches exactly one place."
+}
+
+/// JSON Schema for `apply_patch` parameters.
+pub fn ApplyPatchTool.parameters_schema(_t: ApplyPatchTool) -> badk_core.JsonValue {
+    let expect_schema = badk_core.JsonValue.from_entries(
+        ["type", "description", "additionalProperties"],
+        [
+            badk_core.JsonValue.from_str("object"),
+            badk_core.JsonValue.from_str("Optional: per path, the sha256 the file must have, or \"absent\" for a file that must not exist yet."),
+            badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("string")]),
+        ],
+    )
+    let props = badk_core.JsonValue.from_entries(
+        ["patch", "expect_sha256"],
+        [
+            badk_core.JsonValue.from_entries(["type", "description"], [badk_core.JsonValue.from_str("string"), badk_core.JsonValue.from_str("The patch text, from '*** Begin Patch' to '*** End Patch'.")]),
+            expect_schema,
+        ],
+    )
+    badk_core.JsonValue.from_entries(
+        ["type", "properties", "required"],
+        [
+            badk_core.JsonValue.from_str("object"),
+            props,
+            badk_core.JsonValue.from_list([badk_core.JsonValue.from_str("patch")]),
+        ],
+    )
+}
+
+/// Builds a `badk_core.ToolDescriptor` for registration in a `BasicToolset`.
+pub fn ApplyPatchTool.descriptor(t: ApplyPatchTool) -> badk_core.ToolDescriptor {
+    badk_tool.FunctionTool.mutating(t.name(), t.description(), t.parameters_schema()).descriptor
+}
+
+priv struct PlannedPatchFile {
+    priv op: str
+    priv path: str
+    priv target: str
+    priv from_path: Option<str>
+    priv from_target: Option<str>
+    priv before: Option<Vec<u8>>
+    priv after: Option<Vec<u8>>
+}
+
+priv struct PatchUndoStep {
+    priv target: str
+    priv original: Option<Vec<u8>>
+    priv now: Option<Vec<u8>>
+}
+
+priv fn patch_target_exists(target: view str) -> bool needs { std.sys.Fs } fails { DevToolError } {
+    let st = try std.sys.Fs.stat(target.to_owned())
+    match st {
+        .Ok(_) => true
+        .Err(io) => {
+            if io.kind == .NotFound || io.kind == .NotDir {
+                false
+            } else {
+                fail DevToolError.from_io(io)
+            }
+        }
+    }
+}
+
+priv fn patch_check_existing(
+    ws: Workspace,
+    ctx: badk_core.ExecutionContext,
+    expects: Map<str, Precondition>,
+    resolved: view str,
+    current: [u8],
+) -> () needs { ReadLedgerService } fails { DevToolError } {
+    let key = ws.record_path(resolved)
+    let expected: Precondition = match expects.lookup(key.clone()) {
+        .Some(p) => p
+        .None => match ws.read_digest(ctx, resolved)? {
+            .Some(d) => .Sha256 { digest: d }
+            .None => .Sha256 { digest: sha256_hex(current) }
+        }
+    }
+    expected.check(.Some(current)) catch { stale => fail .Stale { path: key, detail: stale.message() } }
+}
+
+priv fn patch_check_absent(
+    ws: Workspace,
+    expects: Map<str, Precondition>,
+    resolved: view str,
+) -> () fails { DevToolError } {
+    let key = ws.record_path(resolved)
+    if expects.lookup(key.clone()) is .Some(.Sha256 { .. }) {
+        fail .Stale { path: key, detail: "the call expected a file there, and there is none" }
+    }
+}
+
+priv fn plan_patch(
+    ws: Workspace,
+    ctx: badk_core.ExecutionContext,
+    patch: Patch,
+    expects: Map<str, Precondition>,
+) -> Vec<PlannedPatchFile> needs { std.sys.Fs, ContainmentProbe, ReadLedgerService } fails { DevToolError } {
+    let seen: Set<str> = Set.new()
+    for p in patch.paths() {
+        let pair = ws.resolve_target(p)?
+        let key = ws.record_path(pair.0)
+        if !seen.insert(key) {
+            fail .InvalidArgument { message: "'${p}' appears twice in the patch; put every change to a file in one 'Update File' section" }
+        }
+    }
+    let planned: Vec<PlannedPatchFile> = []
+    for op in patch.ops {
+        match op {
+            .Add { path, contents } => {
+                let pair = ws.resolve_target(path)?
+                let resolved = pair.0
+                let target = pair.1
+                if patch_target_exists(target)? {
+                    fail .InvalidArgument { message: "'${path}' already exists; change it with '*** Update File: ${path}'" }
+                }
+                patch_check_absent(ws, expects, resolved)?
+                planned.push(PlannedPatchFile {
+                    op: "add"
+                    path: resolved
+                    target
+                    from_path: .None
+                    from_target: .None
+                    before: .None
+                    after: .Some(std.bytes.of_str(contents))
+                })
+            }
+            .Delete { path } => {
+                let pair = ws.resolve_target(path)?
+                let resolved = pair.0
+                let target = pair.1
+                let current = ws.read_contained_bytes(target)?
+                patch_check_existing(ws, ctx, expects, resolved, current.view_of())?
+                planned.push(PlannedPatchFile {
+                    op: "delete"
+                    path: resolved
+                    target
+                    from_path: .None
+                    from_target: .None
+                    before: .Some(current)
+                    after: .None
+                })
+            }
+            .Update { path, move_to, hunks } => {
+                let pair = ws.resolve_target(path)?
+                let resolved = pair.0
+                let target = pair.1
+                if ws.is_excluded(resolved) || ws.is_excluded(target) {
+                    fail .Excluded { path: ws.record_path(resolved) }
+                }
+                let current = ws.read_contained(target)?
+                let current_bytes = std.bytes.of_str(current)
+                patch_check_existing(ws, ctx, expects, resolved, current_bytes.view_of())?
+                let display = ws.record_path(resolved)
+                let updated = if hunks.is_empty() {
+                    current.clone()
+                } else {
+                    try { apply_hunks(display, current, hunks.view_of())? } catch { pe => fail .InvalidArgument { message: pe.message } }
+                }
+                match move_to {
+                    .Some(to) => {
+                        let to_pair = ws.resolve_target(to)?
+                        let to_resolved = to_pair.0
+                        let to_target = to_pair.1
+                        if patch_target_exists(to_target)? {
+                            fail .InvalidArgument { message: "'${to}' already exists; a move does not replace a file" }
+                        }
+                        patch_check_absent(ws, expects, to_resolved)?
+                        planned.push(PlannedPatchFile {
+                            op: "move"
+                            path: to_resolved
+                            target: to_target
+                            from_path: .Some(resolved)
+                            from_target: .Some(target)
+                            before: .Some(current_bytes)
+                            after: .Some(std.bytes.of_str(updated))
+                        })
+                    }
+                    .None => {
+                        planned.push(PlannedPatchFile {
+                            op: "update"
+                            path: resolved
+                            target
+                            from_path: .None
+                            from_target: .None
+                            before: .Some(current_bytes)
+                            after: .Some(std.bytes.of_str(updated))
+                        })
+                    }
+                }
+            }
+        }
+    }
+    planned
+}
+
+priv fn write_planned_file(
+    ws: Workspace,
+    file: PlannedPatchFile,
+    mut undo: Vec<PatchUndoStep>,
+) -> () needs { std.sys.Fs, ContainmentProbe } fails { DevToolError } {
+    match file.from_target {
+        .None => match file.before {
+            .None => match file.after {
+                .Some(after) => {
+                    ws.replace_contained(file.target, after.view_of(), .Absent)?
+                    undo.push(PatchUndoStep { target: file.target.clone(), original: .None, now: .Some(after.clone()) })
+                }
+                .None => fail .InvalidArgument { message: "the patch planned an impossible step" }
+            }
+            .Some(before) => match file.after {
+                .None => {
+                    ws.remove_contained(file.target, .Sha256 { digest: sha256_hex(before.view_of()) })?
+                    undo.push(PatchUndoStep { target: file.target.clone(), original: .Some(before.clone()), now: .None })
+                }
+                .Some(after) => {
+                    ws.replace_contained(file.target, after.view_of(), .Sha256 { digest: sha256_hex(before.view_of()) })?
+                    undo.push(PatchUndoStep { target: file.target.clone(), original: .Some(before.clone()), now: .Some(after.clone()) })
+                }
+            }
+        }
+        .Some(source) => match file.before {
+            .Some(before) => match file.after {
+                .Some(after) => {
+                    ws.replace_contained(file.target, after.view_of(), .Absent)?
+                    undo.push(PatchUndoStep { target: file.target.clone(), original: .None, now: .Some(after.clone()) })
+                    ws.remove_contained(source, .Sha256 { digest: sha256_hex(before.view_of()) })?
+                    undo.push(PatchUndoStep { target: source.clone(), original: .Some(before.clone()), now: .None })
+                }
+                .None => fail .InvalidArgument { message: "the patch planned an impossible step" }
+            }
+            .None => fail .InvalidArgument { message: "the patch planned an impossible step" }
+        }
+    }
+}
+
+priv fn restore_patch_undo(
+    ws: Workspace,
+    undo: Vec<PatchUndoStep>,
+) -> Vec<str> needs { std.sys.Fs, ContainmentProbe } {
+    let failed: Vec<str> = []
+    let i = undo.len()
+    while i > 0 {
+        i -= 1
+        let step = undo[i]
+        let now_pre: Precondition = match step.now {
+            .Some(bytes) => .Sha256 { digest: sha256_hex(bytes.view_of()) }
+            .None => .Absent
+        }
+        let res = match step.original {
+            .Some(bytes) => try ws.replace_contained(step.target, bytes.view_of(), now_pre)
+            .None => try ws.remove_contained(step.target, now_pre)
+        }
+        if res is .Err(_) {
+            failed.push(ws.record_path(step.target))
+        }
+    }
+    failed
+}
+
+/// Executes `apply_patch` with `ctx` and JSON `args`.
+pub fn ApplyPatchTool.execute(
+    t: ApplyPatchTool,
+    ctx: badk_core.ExecutionContext,
+    args: badk_core.JsonValue,
+) -> badk_core.JsonValue needs { std.sys.Fs, ContainmentProbe, ReadLedgerService } fails { badk_core.AdkError } {
+    if !t.workspace.is_writable() {
+        fail DevToolError.ReadOnly { op: "apply_patch" }.to_adk_error()
+    }
+    let text = require_str(args, "patch")?
+    let patch = try { parse_patch(text)? } catch { pe => fail DevToolError.InvalidArgument { message: pe.message }.to_adk_error() }
+
+    let expects: Map<str, Precondition> = Map.new()
+    if args.get_cloned("expect_sha256") is .Some(val) && !val.is_null() {
+        match val.inner {
+            .Object { keys, values } => {
+                let i: u64 = 0
+                while i < keys.len() {
+                    let k = keys.get(i)
+                    let v_raw = values.get(i)
+                    let expect_s = v_raw.as_str() ?? fail DevToolError.InvalidArgument {
+                        message: "expect_sha256['${k}'] must be a string"
+                    }.to_adk_error()
+                    let resolved = try { t.workspace.resolve_target(k)? } catch { e => fail e.to_adk_error() }
+                    let pre = try { Precondition.from_expect(expect_s)? } catch { e => fail e.to_adk_error() }
+                    expects.insert(t.workspace.record_path(resolved.0), pre)
+                    i += 1
+                }
+            }
+            _ => fail DevToolError.InvalidArgument { message: "expect_sha256 maps each path to a sha256 or \"absent\"" }.to_adk_error()
+        }
+    }
+
+    let planned = try { plan_patch(t.workspace, ctx, patch, expects)? } catch { e => fail e.to_adk_error() }
+    let undo: Vec<PatchUndoStep> = []
+    for file in planned {
+        let write_res = try write_planned_file(t.workspace, file, mut undo)
+        if write_res is .Err(err) {
+            let failed = restore_patch_undo(t.workspace, undo)
+            if failed.is_empty() {
+                fail err.to_adk_error()
+            }
+            let joined = std.text.join(failed, ", ")
+            fail DevToolError.InvalidArgument {
+                message: "${err.message()}; the patch was not applied, and these files could not be restored to their content before it: ${joined}"
+            }.to_adk_error()
+        }
+    }
+
+    let files_json: Vec<badk_core.JsonValue> = []
+    let summary_parts: Vec<str> = []
+    for file in planned {
+        let before_json: badk_core.JsonValue = match file.before {
+            .Some(b) => badk_core.JsonValue.from_str(sha256_hex(b.view_of()))
+            .None => badk_core.JsonValue.null()
+        }
+        let after_json: badk_core.JsonValue = match file.after {
+            .Some(a) => {
+                let dig = sha256_hex(a.view_of())
+                t.workspace.record_digest(ctx, file.path, dig)
+                badk_core.JsonValue.from_str(dig)
+            }
+            .None => {
+                t.workspace.forget_read(ctx, file.path)
+                badk_core.JsonValue.null()
+            }
+        }
+        let rel_path = t.workspace.record_path(file.path)
+        summary_parts.push("${file.op} ${rel_path}")
+        match file.from_path {
+            .Some(fp) => {
+                t.workspace.forget_read(ctx, fp)
+                files_json.push(badk_core.JsonValue.from_entries(
+                    ["path", "op", "beforeSha256", "afterSha256", "from"],
+                    [
+                        badk_core.JsonValue.from_str(rel_path),
+                        badk_core.JsonValue.from_str(file.op),
+                        before_json,
+                        after_json,
+                        badk_core.JsonValue.from_str(t.workspace.record_path(fp)),
+                    ],
+                ))
+            }
+            .None => {
+                files_json.push(badk_core.JsonValue.from_entries(
+                    ["path", "op", "beforeSha256", "afterSha256"],
+                    [
+                        badk_core.JsonValue.from_str(rel_path),
+                        badk_core.JsonValue.from_str(file.op),
+                        before_json,
+                        after_json,
+                    ],
+                ))
+            }
+        }
+    }
+    let summary = std.text.join(summary_parts, ", ")
+    badk_core.JsonValue.from_entries(
+        ["files", "message"],
+        [
+            badk_core.JsonValue.from_list(move files_json),
+            badk_core.JsonValue.from_str("Applied the patch: ${summary}"),
+        ],
+    )
+}

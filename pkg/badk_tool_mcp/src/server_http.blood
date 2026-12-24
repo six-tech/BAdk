@@ -1,0 +1,1070 @@
+/// MCP Streamable HTTP router (`McpSessions`, `McpRouterBuilder`, `McpHttpRouter`) and
+/// Windows-safe loopback TCP/HTTP server (`bind_mcp_http_listener`, `serve_mcp_http_until_stop`).
+/// Port of `adk-tool/src/mcp/server/http.rs`.
+namespace badk_tool_mcp
+
+/// Default maximum POST request body size in bytes (1 MiB).
+pub const MCP_DEFAULT_MAX_BODY_BYTES: u64 = 1048576
+/// Default idle lifetime of a stateful MCP session (300 seconds, in milliseconds).
+pub const MCP_DEFAULT_IDLE_TIMEOUT_MS: u64 = 300000
+/// Default limit on concurrent live stateful MCP sessions.
+pub const MCP_DEFAULT_MAX_SESSIONS: u64 = 1024
+
+priv const SRV_HTTP_SESSION_HEADER: str = "mcp-session-id"
+
+/// How the Streamable HTTP endpoint keeps sessions.
+@derive(Copy, Eq, Hash)
+pub enum McpSessions {
+    /// Sessions kept in memory, closed after `idle_timeout_ms` without a request; at most
+    /// `max_sessions` live at once, after which `initialize` answers `503`.
+    Stateful {
+        idle_timeout_ms: u64
+        max_sessions: u64
+    }
+    /// No sessions: each request stands alone.
+    Stateless
+}
+
+/// Stateful sessions with the given idle timeout (ms) and concurrent session cap.
+pub fn McpSessions.stateful(idle_timeout_ms: u64, max_sessions: u64) -> McpSessions {
+    .Stateful { idle_timeout_ms, max_sessions }
+}
+
+/// Default `McpSessions` (`Stateful { idle_timeout_ms: 300000, max_sessions: 1024 }`).
+pub fn McpSessions.default() -> McpSessions {
+    .Stateful {
+        idle_timeout_ms: MCP_DEFAULT_IDLE_TIMEOUT_MS
+        max_sessions: MCP_DEFAULT_MAX_SESSIONS
+    }
+}
+
+/// HTTP response produced by `McpHttpRouter`.
+@derive(Eq)
+pub struct McpHttpResponse {
+    pub status: u16
+    pub headers: Vec<McpHttpHeader>
+    pub body: str
+}
+
+priv fn srv_http_ascii_eq_ci(a: view str, b: view str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        let al = if ab >= 'A' && ab <= 'Z' { ab + 32 } else { ab }
+        let bl = if bb >= 'A' && bb <= 'Z' { bb + 32 } else { bb }
+        if al != bl { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn srv_http_ascii_lower(s: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        b.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch })
+        i += 1
+    }
+    b.to_str() ?? s.to_owned()
+}
+
+/// Returns the first response header matching `name` (ASCII case-insensitive).
+pub fn McpHttpResponse.header(resp: McpHttpResponse, name: view str) -> Option<str> {
+    let i: u64 = 0
+    while i < resp.headers.len() {
+        if srv_http_ascii_eq_ci(resp.headers[i].name, name) {
+            return .Some(resp.headers[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses `resp.body` as a `badk_core.JsonValue`.
+pub fn McpHttpResponse.body_json(resp: McpHttpResponse) -> badk_core.JsonValue fails { std.json.Bad } {
+    badk_core.JsonValue.parse(resp.body)?
+}
+
+priv fn srv_http_b64url_char(idx: u8) -> u8 {
+    if idx < 26 { 'A' + idx }
+    else if idx < 52 { 'a' + (idx - 26) }
+    else if idx < 62 { '0' + (idx - 52) }
+    else if idx == 62 { '-' }
+    else { '_' }
+}
+
+/// Encodes `data` using RFC 4648 URL-safe base64 without padding.
+priv fn srv_http_base64url_no_pad(data: [u8]) -> str {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity((n * 4 + 2) / 3)
+    let i: u64 = 0
+    while i + 3 <= n {
+        let b0 = data[i].to_u32()
+        let b1 = data[i + 1].to_u32()
+        let b2 = data[i + 2].to_u32()
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(srv_http_b64url_char(((triple >> 18) & 63).to_u8()))
+        out.push_byte(srv_http_b64url_char(((triple >> 12) & 63).to_u8()))
+        out.push_byte(srv_http_b64url_char(((triple >> 6) & 63).to_u8()))
+        out.push_byte(srv_http_b64url_char((triple & 63).to_u8()))
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let b0 = data[i].to_u32()
+        out.push_byte(srv_http_b64url_char(((b0 >> 2) & 63).to_u8()))
+        out.push_byte(srv_http_b64url_char(((b0 & 3) << 4).to_u8()))
+    } else if rem == 2 {
+        let b0 = data[i].to_u32()
+        let b1 = data[i + 1].to_u32()
+        out.push_byte(srv_http_b64url_char(((b0 >> 2) & 63).to_u8()))
+        out.push_byte(srv_http_b64url_char((((b0 & 3) << 4) | (b1 >> 4)).to_u8()))
+        out.push_byte(srv_http_b64url_char(((b1 & 15) << 2).to_u8()))
+    }
+    out.to_str() ?? "invalid-etag"
+}
+
+/// Pre-encoded discovery document with media type and SHA-256 ETag (`"<base64url(sha256[..16])>"`).
+@derive(Eq)
+pub struct McpDiscoveryDocument {
+    pub body: str
+    pub media_type: str
+    pub etag: str
+}
+
+/// Computes a `McpDiscoveryDocument` with quoted SHA-256 ETag over `body`.
+pub fn McpDiscoveryDocument.new(media_type: view str, body: view str) -> McpDiscoveryDocument {
+    let raw = std.bytes.of_str(body.to_owned())
+    let digest = std.crypto.sha256(raw.view_of())
+    let prefix: Vec<u8> = Vec.with_capacity(16)
+    let i: u64 = 0
+    while i < 16 {
+        prefix.push(digest[i])
+        i += 1
+    }
+    let encoded = srv_http_base64url_no_pad(prefix.view_of())
+    McpDiscoveryDocument {
+        body: body.to_owned()
+        media_type: media_type.to_owned()
+        etag: "\"${encoded}\""
+    }
+}
+
+priv fn srv_http_discovery_headers(doc: McpDiscoveryDocument) -> Vec<McpHttpHeader> {
+    [
+        McpHttpHeader { name: "Access-Control-Allow-Origin", value: "*" },
+        McpHttpHeader { name: "Access-Control-Allow-Methods", value: "GET" },
+        McpHttpHeader { name: "Access-Control-Allow-Headers", value: "Content-Type, If-None-Match" },
+        McpHttpHeader { name: "Access-Control-Expose-Headers", value: "ETag" },
+        McpHttpHeader { name: "Cache-Control", value: "public, max-age=3600" },
+        McpHttpHeader { name: "ETag", value: doc.etag.clone() },
+    ]
+}
+
+priv fn srv_http_etag_matches(req: McpHttpRequest, expected_etag: view str) -> bool {
+    let vals = req.header_all("if-none-match")
+    for raw in vals {
+        let parts = raw.split(",")
+        for part in parts {
+            let trimmed = part.trim()
+            if trimmed == "*" { return true }
+            let tag = if trimmed.starts_with("W/") {
+                let tail: view str = trimmed[2..trimmed.len()]
+                tail.to_owned()
+            } else {
+                trimmed
+            }
+            if tag == expected_etag { return true }
+        }
+    }
+    false
+}
+
+priv fn srv_http_serve_document(doc: McpDiscoveryDocument, req: McpHttpRequest) -> McpHttpResponse {
+    let hdrs = srv_http_discovery_headers(doc)
+    if req.method == "OPTIONS" {
+        return McpHttpResponse { status: 204, headers: hdrs, body: "" }
+    }
+    if srv_http_etag_matches(req, doc.etag) {
+        return McpHttpResponse { status: 304, headers: hdrs, body: "" }
+    }
+    hdrs.push(McpHttpHeader { name: "Content-Type", value: doc.media_type.clone() })
+    McpHttpResponse { status: 200, headers: hdrs, body: doc.body.clone() }
+}
+
+priv fn srv_http_trim_trailing_slashes(s: view str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let slice: view str = s[0..end]
+    slice.to_owned()
+}
+
+priv fn srv_http_origin_of(url: view str) -> Option<str> {
+    let scheme_end = try { url.find("://")? } catch { std.NotFound { .. } => return .None }
+    let after = scheme_end + 3
+    if after >= url.len() { return .None }
+    let slash_res = try url.find_from("/", after)
+    match slash_res {
+        .Ok(pos) => {
+            let slice: view str = url[0..pos]
+            .Some(slice.to_owned())
+        }
+        .Err(_) => .Some(url.to_owned())
+    }
+}
+
+priv fn srv_http_is_valid_public_url(url: view str) -> bool {
+    let scheme_ok = url.starts_with("http://") || url.starts_with("https://")
+    if !scheme_ok { return false }
+    if url.contains("?") || url.contains("#") { return false }
+    let after = if url.starts_with("https://") { 8 } else { 7 }
+    after < url.len()
+}
+
+/// Builds an `McpHttpRouter` serving an `McpServer` over Streamable HTTP with discovery routes.
+pub struct McpRouterBuilder {
+    priv server: McpServer
+    priv path_val: str
+    priv public_url_val: Option<str>
+    priv caller_policy: McpCallerPolicy
+    priv sessions_val: McpSessions
+    priv max_body_bytes_val: u64
+    priv allowed_hosts_val: Option<Vec<str>>
+    priv allowed_origins_val: Vec<str>
+    priv card_headers_val: Vec<ServerCardHeader>
+    priv catalog_host_val: Option<AiCatalogHost>
+    priv serve_catalog_val: bool
+}
+
+/// Starts a router for `server` at `/mcp`, resolving every caller as anonymous.
+pub fn McpRouterBuilder.new(move server: McpServer) -> McpRouterBuilder {
+    McpRouterBuilder {
+        server
+        path_val: "/mcp"
+        public_url_val: .None
+        caller_policy: .Anonymous
+        sessions_val: McpSessions.default()
+        max_body_bytes_val: MCP_DEFAULT_MAX_BODY_BYTES
+        allowed_hosts_val: .None
+        allowed_origins_val: []
+        card_headers_val: []
+        catalog_host_val: .None
+        serve_catalog_val: true
+    }
+}
+
+/// Sets the MCP endpoint path within the router (`/mcp` by default).
+pub fn McpRouterBuilder.path(move b: McpRouterBuilder, path: view str) -> McpRouterBuilder {
+    b.path_val = path.to_owned()
+    b
+}
+
+/// Sets the endpoint's public URL, enabling Server Card and AI Catalog routes.
+pub fn McpRouterBuilder.public_url(move b: McpRouterBuilder, url: view str) -> McpRouterBuilder {
+    b.public_url_val = .Some(url.to_owned())
+    b
+}
+
+/// Configures caller resolution via an `McpCallerPolicy`.
+pub fn McpRouterBuilder.caller_policy(move b: McpRouterBuilder, move policy: McpCallerPolicy) -> McpRouterBuilder {
+    b.caller_policy = move policy
+    b
+}
+
+/// Sets how sessions are managed (`Stateful` or `Stateless`).
+pub fn McpRouterBuilder.sessions(move b: McpRouterBuilder, sessions: McpSessions) -> McpRouterBuilder {
+    b.sessions_val = sessions
+    b
+}
+
+/// Sets the maximum POST request body size in bytes (1 MiB by default).
+pub fn McpRouterBuilder.max_body_bytes(move b: McpRouterBuilder, bytes: u64) -> McpRouterBuilder {
+    b.max_body_bytes_val = bytes
+    b
+}
+
+/// Sets allowed `Host` header values. Empty list disables the check; `None` (default) allows loopback only.
+pub fn McpRouterBuilder.allowed_hosts(move b: McpRouterBuilder, move hosts: Vec<str>) -> McpRouterBuilder {
+    b.allowed_hosts_val = .Some(move hosts)
+    b
+}
+
+/// Sets allowed `Origin` header values (no check when empty).
+pub fn McpRouterBuilder.allowed_origins(move b: McpRouterBuilder, move origins: Vec<str>) -> McpRouterBuilder {
+    b.allowed_origins_val = move origins
+    b
+}
+
+/// Adds a header descriptor to the generated Server Card.
+pub fn McpRouterBuilder.card_header(move b: McpRouterBuilder, move header: ServerCardHeader) -> McpRouterBuilder {
+    b.card_headers_val.push(move header)
+    b
+}
+
+/// Names `host` as the operator of the AI Catalog at `/.well-known/ai-catalog.json`.
+pub fn McpRouterBuilder.ai_catalog(move b: McpRouterBuilder, move host: AiCatalogHost) -> McpRouterBuilder {
+    b.catalog_host_val = .Some(move host)
+    b.serve_catalog_val = true
+    b
+}
+
+/// Leaves `/.well-known/ai-catalog.json` to the host application.
+pub fn McpRouterBuilder.without_ai_catalog(move b: McpRouterBuilder) -> McpRouterBuilder {
+    b.catalog_host_val = .None
+    b.serve_catalog_val = false
+    b
+}
+
+/// Returns the card's primary URL `{public_url}/server-card`, when `public_url` is set.
+pub fn McpRouterBuilder.server_card_url(b: McpRouterBuilder) -> Option<str> {
+    let pub_url = b.public_url_val ?? return .None
+    let base = srv_http_trim_trailing_slashes(pub_url)
+    .Some("${base}${SERVER_CARD_ENDPOINT_SUFFIX}")
+}
+
+/// Returns the card's well-known alias URL `{origin}/.well-known/mcp/server-card.json`.
+pub fn McpRouterBuilder.well_known_card_url(b: McpRouterBuilder) -> Option<str> {
+    let pub_url = b.public_url_val ?? return .None
+    let origin = srv_http_origin_of(pub_url) ?? return .None
+    .Some("${origin}${SERVER_CARD_WELL_KNOWN_PATH}")
+}
+
+/// State tracked for one active stateful MCP session.
+@derive(Eq)
+pub struct McpSessionState {
+    pub owner_id: str
+    pub protocol_version: ProtocolVersion
+    pub client_capabilities: McpClientCapabilities
+}
+
+/// Stateful or stateless MCP Streamable HTTP router with discovery documents and security guards.
+pub struct McpHttpRouter {
+    pub server: McpServer
+    pub path: str
+    pub caller_policy: McpCallerPolicy
+    pub sessions: McpSessions
+    pub max_body_bytes: u64
+    pub allowed_hosts: Option<Vec<str>>
+    pub allowed_origins: Vec<str>
+    pub card_path: str
+    pub card_doc: Option<McpDiscoveryDocument>
+    pub catalog_doc: Option<McpDiscoveryDocument>
+    priv live_sessions: Map<str, McpSessionState>
+    priv next_session_seq: u64
+}
+
+/// Builds an `McpHttpRouter`, validating path, public URL, and catalog requirements.
+pub fn McpRouterBuilder.build(move b: McpRouterBuilder) -> McpHttpRouter fails { badk_core.AdkError } {
+    if !b.path_val.starts_with("/") || b.path_val.len() < 2 {
+        fail badk_core.AdkError.invalid_input(
+            .Tool,
+            "mcp.server.path",
+            "the MCP path must start with '/', such as '/mcp'",
+        )
+    }
+    if b.public_url_val is .Some(url) {
+        if !srv_http_is_valid_public_url(url) {
+            fail badk_core.AdkError.invalid_input(
+                .Tool,
+                "mcp.server.public_url",
+                "the public URL must be an http or https URL without a query or fragment",
+            )
+        }
+    }
+    if b.catalog_host_val.is_some() && b.public_url_val.is_none() {
+        fail badk_core.AdkError.invalid_input(
+            .Tool,
+            "mcp.server.ai_catalog",
+            "an AI Catalog lists the card's URL; set the public URL with `public_url(..)`",
+        )
+    }
+
+    let card_path = "${srv_http_trim_trailing_slashes(b.path_val)}${SERVER_CARD_ENDPOINT_SUFFIX}"
+    let card_doc: Option<McpDiscoveryDocument> = .None
+    let catalog_doc: Option<McpDiscoveryDocument> = .None
+    if b.public_url_val is .Some(pub_url) {
+        let card = b.server.server_card(pub_url, b.card_headers_val.view_of())
+        card_doc = .Some(McpDiscoveryDocument.new(SERVER_CARD_MEDIA_TYPE, card.to_json()))
+        if b.serve_catalog_val {
+            let base = srv_http_trim_trailing_slashes(pub_url)
+            let card_url = "${base}${SERVER_CARD_ENDPOINT_SUFFIX}"
+            let catalog = AiCatalog.new([b.server.ai_catalog_entry(card_url)])
+            if b.catalog_host_val is .Some(host) {
+                catalog = catalog.with_host(move host)
+            }
+            catalog_doc = .Some(McpDiscoveryDocument.new(AI_CATALOG_MEDIA_TYPE, catalog.to_json()))
+        }
+    }
+
+    McpHttpRouter {
+        server: b.server
+        path: b.path_val
+        caller_policy: b.caller_policy
+        sessions: b.sessions_val
+        max_body_bytes: b.max_body_bytes_val
+        allowed_hosts: b.allowed_hosts_val
+        allowed_origins: b.allowed_origins_val
+        card_path
+        card_doc
+        catalog_doc
+        live_sessions: Map.new()
+        next_session_seq: 1
+    }
+}
+
+/// Returns the number of currently active stateful sessions.
+pub fn McpHttpRouter.live_session_count(r: McpHttpRouter) -> u64 {
+    r.live_sessions.len()
+}
+
+priv fn srv_http_jsonrpc_error_response(
+    status: u16,
+    id: badk_core.JsonValue,
+    code: i32,
+    message: view str,
+) -> McpHttpResponse {
+    let err_obj = badk_core.JsonValue.from_entries(
+        ["code", "message"],
+        [badk_core.JsonValue.from_i64(code.to_i64()), badk_core.JsonValue.from_str(message)],
+    )
+    let body = badk_core.JsonValue.from_entries(
+        ["jsonrpc", "id", "error"],
+        [badk_core.JsonValue.from_str("2.0"), id.clone(), move err_obj],
+    ).encode()
+    McpHttpResponse {
+        status
+        headers: [McpHttpHeader { name: "Content-Type", value: "application/json" }]
+        body
+    }
+}
+
+priv fn srv_http_refused_response(err: badk_core.AdkError) -> McpHttpResponse {
+    let status = err.http_status_code()
+    let data = refusal_error_data(err)
+    let body = badk_core.JsonValue.from_entries(
+        ["jsonrpc", "id", "error"],
+        [
+            badk_core.JsonValue.from_str("2.0"),
+            badk_core.JsonValue.null(),
+            mcp_error_data_to_json_value(data),
+        ],
+    ).encode()
+    let hdrs: Vec<McpHttpHeader> = [McpHttpHeader { name: "Content-Type", value: "application/json" }]
+    if err.category == .Unauthorized {
+        hdrs.push(McpHttpHeader { name: "WWW-Authenticate", value: "Bearer" })
+    }
+    McpHttpResponse { status, headers: hdrs, body }
+}
+
+priv fn srv_http_is_loopback_host(host: view str) -> bool {
+    let low = srv_http_ascii_lower(host.to_owned().trim())
+    if low == "localhost" || low.starts_with("localhost:") { return true }
+    if low == "127.0.0.1" || low.starts_with("127.0.0.1:") { return true }
+    if low == "[::1]" || low.starts_with("[::1]:") { return true }
+    false
+}
+
+priv fn srv_http_host_allowed(allowed_hosts: Option<Vec<str>>, host_opt: Option<str>) -> bool {
+    match allowed_hosts {
+        .None => match host_opt {
+            .Some(h) => srv_http_is_loopback_host(h)
+            .None => true
+        }
+        .Some(list) => {
+            if list.is_empty() { return true }
+            let h = host_opt ?? return false
+            let low = srv_http_ascii_lower(h.trim())
+            for a in list {
+                let alow = srv_http_ascii_lower(a.trim())
+                if low == alow { return true }
+                // Also match bare hostname without port if configured without port
+                if !alow.contains(":") && low.starts_with("${alow}:") { return true }
+            }
+            false
+        }
+    }
+}
+
+priv fn srv_http_origin_allowed(allowed_origins: [str], origin_opt: Option<str>) -> bool {
+    if allowed_origins.is_empty() { return true }
+    let origin = origin_opt ?? return true
+    let low = srv_http_ascii_lower(origin.trim())
+    let i: u64 = 0
+    while i < allowed_origins.len() {
+        if srv_http_ascii_lower(allowed_origins[i].trim()) == low { return true }
+        i += 1
+    }
+    false
+}
+
+/// Checks whether a parsed JSON-RPC message is valid for MCP Streamable HTTP.
+/// Returns `.Ok(parsed_value)` or `.Err(http_response)` with `-32700`, `-32600`, or `-32602`.
+pub fn parse_mcp_jsonrpc_message(body: view str) -> Result<badk_core.JsonValue, McpHttpResponse> {
+    let parsed = try { badk_core.JsonValue.parse(body)? } catch {
+        std.json.Bad { .. } => return .Err(srv_http_jsonrpc_error_response(
+            400,
+            badk_core.JsonValue.null(),
+            JSONRPC_PARSE_ERROR,
+            "parse error: the body is not JSON",
+        ))
+    }
+    if !parsed.is_object() {
+        return .Err(srv_http_jsonrpc_error_response(
+            400,
+            badk_core.JsonValue.null(),
+            JSONRPC_INVALID_REQUEST,
+            "invalid request: the body is not one JSON-RPC 2.0 message",
+        ))
+    }
+    let id = match parsed.get_cloned("id") {
+        .Some(iv) if iv.is_str() || iv.is_number() => iv
+        _ => badk_core.JsonValue.null()
+    }
+    let ver_ok = match parsed.get_cloned("jsonrpc") {
+        .Some(vv) => vv.as_str_view() == .Some("2.0")
+        .None => false
+    }
+    let method_opt: Option<str> = match parsed.get_cloned("method") {
+        .Some(mv) => mv.as_str()
+        .None => .None
+    }
+    if !ver_ok || method_opt.is_none() {
+        return .Err(srv_http_jsonrpc_error_response(
+            400,
+            id,
+            JSONRPC_INVALID_REQUEST,
+            "invalid request: the body is not one JSON-RPC 2.0 message",
+        ))
+    }
+    let method = method_opt ?? ""
+    if method == "tools/call" {
+        let valid_params = match parsed.get_cloned("params") {
+            .Some(pv) if pv.is_object() => {
+                let name_ok = match pv.get_cloned("name") {
+                    .Some(nv) => nv.is_str()
+                    .None => false
+                }
+                let args_ok = match pv.get_cloned("arguments") {
+                    .Some(av) => av.is_object()
+                    .None => true
+                }
+                name_ok && args_ok
+            }
+            _ => false
+        }
+        if !valid_params {
+            return .Err(srv_http_jsonrpc_error_response(
+                400,
+                id,
+                JSONRPC_INVALID_PARAMS,
+                "invalid params for 'tools/call'",
+            ))
+        }
+    } else if method == "initialize" {
+        let valid_params = match parsed.get_cloned("params") {
+            .Some(pv) if pv.is_object() => true
+            _ => false
+        }
+        if !valid_params {
+            return .Err(srv_http_jsonrpc_error_response(
+                400,
+                id,
+                JSONRPC_INVALID_PARAMS,
+                "invalid params for 'initialize'",
+            ))
+        }
+    }
+    .Ok(parsed)
+}
+
+priv fn srv_http_path_without_query(uri: view str) -> str {
+    let q_res = try uri.find("?")
+    match q_res {
+        .Ok(pos) => {
+            let s: view str = uri[0..pos]
+            s.to_owned()
+        }
+        .Err(_) => uri.to_owned()
+    }
+}
+
+priv fn srv_http_parse_client_caps(params: badk_core.JsonValue) -> McpClientCapabilities {
+    let caps = McpClientCapabilities.empty()
+    if params.get_cloned("capabilities") is .Some(cv) {
+        if cv.get_cloned("sampling").is_some() { caps.sampling = true }
+        if cv.get_cloned("roots").is_some() { caps.roots = true }
+        if cv.get_cloned("elicitation") is .Some(ev) {
+            if ev.get_cloned("form").is_some() || ev.get_cloned("url").is_none() {
+                caps.elicitation_form = true
+            }
+            if ev.get_cloned("url").is_some() {
+                caps.elicitation_url = true
+            }
+        }
+        if cv.get_cloned("extensions") is .Some(ext) {
+            if ext.get_cloned(TASKS_EXTENSION_ID).is_some() {
+                caps.extensions.insert(TASKS_EXTENSION_ID.clone(), badk_core.JsonValue.empty_object())
+            }
+        }
+    }
+    caps
+}
+
+/// Dispatches one HTTP request against `router` using caller-supplied tool visibility and execution hooks.
+pub fn McpHttpRouter.handle_request_with(
+    mut r: McpHttpRouter,
+    req: McpHttpRequest,
+    body: view str,
+    is_visible: |McpPublishedTool, McpCaller| -> bool from { is_visible },
+    run_tool: |McpToolCall, badk_tool.SimpleToolContext, badk_core.JsonValue| -> Result<McpToolOutcome, badk_core.AdkError> from { run_tool },
+) -> McpHttpResponse {
+    let path = srv_http_path_without_query(req.uri)
+
+    // 1. Discovery document routes (unauthenticated, open CORS, ETag + 304).
+    if path == r.card_path || path == SERVER_CARD_WELL_KNOWN_PATH {
+        if req.method == "GET" || req.method == "OPTIONS" {
+            if r.card_doc is .Some(doc) {
+                return srv_http_serve_document(doc, req)
+            }
+        }
+        return McpHttpResponse { status: 404, headers: [], body: "Not Found" }
+    }
+    if path == AI_CATALOG_WELL_KNOWN_PATH {
+        if req.method == "GET" || req.method == "OPTIONS" {
+            if r.catalog_doc is .Some(doc) {
+                return srv_http_serve_document(doc, req)
+            }
+        }
+        return McpHttpResponse { status: 404, headers: [], body: "Not Found" }
+    }
+
+    if path != r.path {
+        return McpHttpResponse { status: 404, headers: [], body: "Not Found" }
+    }
+
+    // 2. Caller resolution (runs before reading body, guards all methods).
+    let caller = match (try r.caller_policy.resolve(req)) {
+        .Ok(c) => c
+        .Err(err) => return srv_http_refused_response(err)
+    }
+
+    // 3. Host and Origin checks (DNS rebinding & browser CSRF protection).
+    if !srv_http_host_allowed(r.allowed_hosts, req.header("host")) {
+        return McpHttpResponse { status: 403, headers: [], body: "Forbidden: Host not allowed" }
+    }
+    if !srv_http_origin_allowed(r.allowed_origins.view_of(), req.header("origin")) {
+        return McpHttpResponse { status: 403, headers: [], body: "Forbidden: Origin not allowed" }
+    }
+
+    // 4. Session owner binding check for stateful sessions.
+    let session_hdr = req.header(SRV_HTTP_SESSION_HEADER)
+    if r.sessions is .Stateful { .. } {
+        if session_hdr is .Some(sid) {
+            match r.live_sessions.lookup(sid) {
+                .Some(st) => {
+                    if st.owner_id != caller.id() {
+                        return McpHttpResponse {
+                            status: 404
+                            headers: []
+                            body: "Not Found: Session not found"
+                        }
+                    }
+                }
+                .None => {
+                    return McpHttpResponse {
+                        status: 404
+                        headers: []
+                        body: "Not Found: Session not found"
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. GET / DELETE handling.
+    if req.method == "GET" {
+        return match r.sessions {
+            .Stateless => McpHttpResponse { status: 405, headers: [], body: "Method Not Allowed" }
+            .Stateful { .. } => McpHttpResponse {
+                status: 200
+                headers: [McpHttpHeader { name: "Content-Type", value: "text/event-stream" }]
+                body: ""
+            }
+        }
+    }
+    if req.method == "DELETE" {
+        return match r.sessions {
+            .Stateless => McpHttpResponse { status: 405, headers: [], body: "Method Not Allowed" }
+            .Stateful { .. } => {
+                if session_hdr is .Some(sid) {
+                    let _ = r.live_sessions.remove(sid)
+                    return McpHttpResponse { status: 200, headers: [], body: "" }
+                }
+                McpHttpResponse { status: 400, headers: [], body: "Bad Request: missing session id" }
+            }
+        }
+    }
+    if req.method != "POST" {
+        return McpHttpResponse { status: 405, headers: [], body: "Method Not Allowed" }
+    }
+
+    // 6. Body size guard (declared Content-Length AND actual length).
+    if req.header("content-length") is .Some(cl) {
+        let parsed_len: Option<u64> = try std.num.parse_u64(cl.trim())
+        if parsed_len is .Some(n) {
+            if n > r.max_body_bytes {
+                return srv_http_jsonrpc_error_response(
+                    413,
+                    badk_core.JsonValue.null(),
+                    JSONRPC_INVALID_REQUEST,
+                    "the request body exceeds ${r.max_body_bytes} bytes",
+                )
+            }
+        }
+    }
+    if body.len() > r.max_body_bytes {
+        return srv_http_jsonrpc_error_response(
+            413,
+            badk_core.JsonValue.null(),
+            JSONRPC_INVALID_REQUEST,
+            "the request body exceeds ${r.max_body_bytes} bytes",
+        )
+    }
+
+    // 7. Parse and validate JSON-RPC 2.0 message.
+    let msg = match parse_mcp_jsonrpc_message(body) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let method = match msg.get_cloned("method") {
+        .Some(mv) => mv.as_str() ?? ""
+        .None => ""
+    }
+    let has_id = msg.get_cloned("id").is_some()
+
+    // 8. Notification (e.g. `notifications/initialized`) -> 202 Accepted.
+    if !has_id {
+        return McpHttpResponse { status: 202, headers: [], body: "" }
+    }
+
+    // 9. Session creation / lookup for stateful mode.
+    let issued_session: Option<str> = .None
+    let active_session_id: Option<str> = session_hdr.clone()
+    let negotiated_ver: Option<ProtocolVersion> = .Some(.V20251125)
+    let client_caps: Option<McpClientCapabilities> = .None
+
+    if r.sessions is .Stateful { max_sessions, .. } {
+        if method == "initialize" && session_hdr.is_none() {
+            if r.live_sessions.len() >= max_sessions {
+                return srv_http_jsonrpc_error_response(
+                    503,
+                    badk_core.JsonValue.null(),
+                    JSONRPC_INTERNAL_ERROR,
+                    "the server has reached its session limit; retry later",
+                )
+            }
+            let seq = r.next_session_seq
+            r.next_session_seq += 1
+            let new_sid = "mcp-sess-${seq}-${std.sync.next_unique_id()}"
+            let params = msg.get_cloned("params") ?? badk_core.JsonValue.empty_object()
+            let req_ver: Option<str> = match params.get_cloned("protocolVersion") {
+                .Some(v) => v.as_str()
+                .None => .None
+            }
+            let ver: ProtocolVersion = match req_ver {
+                .Some(vs) => ProtocolVersion.parse(vs)
+                .None => .V20251125
+            }
+            let caps = srv_http_parse_client_caps(params)
+            r.live_sessions.insert(new_sid.clone(), McpSessionState {
+                owner_id: caller.id().to_owned()
+                protocol_version: ver.clone()
+                client_capabilities: caps.clone()
+            })
+            issued_session = .Some(new_sid.clone())
+            active_session_id = .Some(new_sid)
+            negotiated_ver = .Some(ver)
+            client_caps = .Some(caps)
+        } else if session_hdr is .Some(sid) {
+            if r.live_sessions.lookup(sid) is .Some(st) {
+                negotiated_ver = .Some(st.protocol_version)
+                client_caps = .Some(st.client_capabilities)
+            }
+        }
+    }
+
+    let id_str = match msg.get_cloned("id") {
+        .Some(iv) => match iv.as_str() {
+            .Some(s) => s
+            .None => iv.encode()
+        }
+        .None => ""
+    }
+    let progress_token: Option<str> = match msg.get_cloned("params") {
+        .Some(p) => match p.get_cloned("_meta") {
+            .Some(m) => match m.get_cloned("progressToken") {
+                .Some(pt) => match pt.as_str() {
+                    .Some(s) => .Some(s)
+                    .None => .Some(pt.encode())
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let req_ctx = McpRequestContext {
+        caller
+        request_id: id_str
+        session_id: active_session_id
+        protocol_version: negotiated_ver
+        client_capabilities: client_caps
+        progress_token
+        cancelled: false
+    }
+
+    let reply_val = r.server.handle_jsonrpc_with(
+        msg,
+        req_ctx,
+        { tool, c => is_visible(tool, c) },
+        { call, tctx, args => run_tool(call, tctx, args) },
+    )
+    let hdrs: Vec<McpHttpHeader> = [McpHttpHeader { name: "Content-Type", value: "application/json" }]
+    if issued_session is .Some(sid) {
+        hdrs.push(McpHttpHeader { name: "Mcp-Session-Id", value: sid })
+    }
+    McpHttpResponse { status: 200, headers: hdrs, body: reply_val.encode() }
+}
+
+// --- Real Loopback TCP/HTTP Reactor Server (`pkg/http`) ---
+
+/// Monomorphized tool dispatcher trait for driving `serve_mcp_http_until_stop` with zero
+/// stored closures and zero `unsafe`.
+pub trait McpHttpToolDispatcher {
+    fn is_visible(d: Self, tool: McpPublishedTool, caller: McpCaller) -> bool
+    fn execute(
+        d: Self,
+        call: McpToolCall,
+        ctx: badk_tool.SimpleToolContext,
+        args: badk_core.JsonValue,
+    ) -> Result<McpToolOutcome, badk_core.AdkError>
+}
+
+/// Simple built-in dispatcher that exposes all tools and answers with static JSON per tool name.
+@derive(Eq)
+pub struct StaticMcpToolDispatcher {
+    pub responses: Map<str, badk_core.JsonValue>
+}
+
+/// Creates a `StaticMcpToolDispatcher` with `responses` keyed by tool name.
+pub fn StaticMcpToolDispatcher.new(move responses: Map<str, badk_core.JsonValue>) -> StaticMcpToolDispatcher {
+    StaticMcpToolDispatcher { responses }
+}
+
+impl McpHttpToolDispatcher for StaticMcpToolDispatcher {
+    fn is_visible(_d: StaticMcpToolDispatcher, _tool: McpPublishedTool, _caller: McpCaller) -> bool {
+        true
+    }
+
+    fn execute(
+        d: StaticMcpToolDispatcher,
+        call: McpToolCall,
+        _ctx: badk_tool.SimpleToolContext,
+        args: badk_core.JsonValue,
+    ) -> Result<McpToolOutcome, badk_core.AdkError> {
+        match d.responses.lookup(call.tool.name.clone()) {
+            .Some(v) => .Ok(.Completed { value: v })
+            .None => .Ok(.Completed { value: args.clone() })
+        }
+    }
+}
+
+priv struct McpReactorHandler<D: McpHttpToolDispatcher> {
+    priv router: Option<McpHttpRouter>
+    priv dispatcher: D
+    priv detached_fds: Vec<i32>
+}
+
+priv fn srv_http_status_reason(status: u16) -> view str {
+    match status {
+        200 => "OK"
+        202 => "Accepted"
+        204 => "No Content"
+        304 => "Not Modified"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        413 => "Payload Too Large"
+        503 => "Service Unavailable"
+        _ => "Internal Server Error"
+    }
+}
+
+priv fn srv_http_parse_raw_headers(rx: [u8]) -> Vec<McpHttpHeader> {
+    let raw = std.bytes.to_str(rx) ?? ""
+    let end = try { raw.find("\r\n\r\n")? } catch { std.NotFound { .. } => raw.len() }
+    let head_slice: view str = raw[0..end]
+    let lines = head_slice.to_owned().split("\r\n")
+    let out: Vec<McpHttpHeader> = []
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if (try line.find(":")) is .Ok(colon) {
+            let k: view str = line[0..colon]
+            let v: view str = line[(colon + 1)..line.len()]
+            out.push(McpHttpHeader { name: k.to_owned().trim(), value: v.to_owned().trim() })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn srv_http_write_wire_response(mut tx: std.bytes.Bytes, resp: McpHttpResponse) {
+    let reason = srv_http_status_reason(resp.status)
+    tx.push_str("HTTP/1.1 ${resp.status} ${reason}\r\n")
+    for h in resp.headers {
+        tx.push_str("${h.name}: ${h.value}\r\n")
+    }
+    if resp.status != 204 && resp.status != 304 {
+        tx.push_str("Content-Length: ${resp.body.len()}\r\n")
+    }
+    tx.push_str("Connection: close\r\n\r\n")
+    if resp.status != 204 && resp.status != 304 {
+        tx.push_str(resp.body)
+    }
+}
+
+impl<D: McpHttpToolDispatcher> http.StreamHandler for McpReactorHandler<D> {
+    fn check_head(
+        mut _h: McpReactorHandler<D>,
+        _head: http.RequestHead,
+        _rx: [u8],
+        _date: [u8],
+        mut _tx: std.bytes.Bytes,
+    ) -> bool {
+        true
+    }
+
+    fn handle(
+        mut h: McpReactorHandler<D>,
+        _id: http.ConnId,
+        req: http.WireRequest,
+        rx: [u8],
+        _date: [u8],
+        _close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        let method = http.method_name(req.head.method)
+        let t_off = req.head.target.off.to_u64()
+        let t_end = t_off + req.head.path_len.to_u64()
+        let path_bytes: [u8] = if t_end <= rx.len() { rx[t_off..t_end] } else { [] }
+        let path = try { std.bytes.to_str(path_bytes)? } catch { std.Malformed { .. } => "/" }
+        let b_off = req.body.off.to_u64()
+        let b_end = b_off + req.body.len.to_u64()
+        let body_bytes: [u8] = if b_end <= rx.len() { rx[b_off..b_end] } else { [] }
+        let body = std.bytes.to_str(body_bytes) ?? ""
+        let headers = srv_http_parse_raw_headers(rx)
+        let mcp_req = McpHttpRequest {
+            method
+            uri: path
+            headers
+            peer_addr: .Some("127.0.0.1")
+            attrs: Map.new()
+        }
+        let router_opt = std.mem.replace(mut h.router, .None)
+        let resp = match move router_opt {
+            .Some(router) => {
+                let r = router.handle_request_with(
+                    mcp_req,
+                    body,
+                    { tool, caller => D.is_visible(h.dispatcher, tool, caller) },
+                    { call, tctx, args => D.execute(h.dispatcher, call, tctx, args) },
+                )
+                h.router = .Some(move router)
+                r
+            }
+            .None => McpHttpResponse { status: 500, headers: [], body: "Internal Server Error" }
+        }
+        srv_http_write_wire_response(mut tx, resp)
+        .Respond
+    }
+
+    fn on_stream_close(mut _h: McpReactorHandler<D>, _id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(mut h: McpReactorHandler<D>, move detached: http.DetachedConn) {
+        let (_cid, raw_fd, _buf) = detached.into_raw()
+        h.detached_fds.push(raw_fd)
+    }
+}
+
+/// Binds an IPv4 TCP listener (`127.0.0.1:0` for loopback tests) with `ListenOptions.reuse_port: false`.
+pub fn bind_mcp_http_listener(
+    ipv4_bits: u32,
+    port: u16,
+) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ipv4_bits), port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let listener = std.sys.Net.listen(addr, opts)?
+    let nb_res = try std.sys.Net.set_nonblocking(listener, true)
+    let _ = nb_res.is_ok()
+    let port_res = try std.sys.Net.local_port(listener)
+    match port_res {
+        .Ok(p) => (move listener, p)
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+}
+
+/// Serves an `McpHttpRouter` on `lraw` via `http.Reactor.open` + `dispatch_stream_sockets`
+/// until `stop_flag` becomes `true`.
+pub fn serve_mcp_http_until_stop<D: McpHttpToolDispatcher>(
+    lraw: i32,
+    move router: McpHttpRouter,
+    move dispatcher: D,
+    max_conns: u64,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = try http.Reactor.open(http.Config {}, lraw, max_conns)
+    let reactor = match move rx {
+        .Ok(r) => move r
+        .Err(err) => {
+            std.sync.Shared.release_atomic(move stop_flag)
+            fail err
+        }
+    }
+    let handler = McpReactorHandler { router: .Some(move router), dispatcher, detached_fds: [] }
+    let transport = http.SocketTransport { listener: lraw }
+    loop {
+        let ns = std.sys.Clock.now()
+        let now_ms = ns / 1000000
+        let now = http.Now { ms: now_ms, date: http.date_header(std.time.Timestamp { ns: ns.to_i64() }) }
+        let disp_res = try reactor.dispatch_stream_sockets(transport, mut handler, now)
+        let _ = disp_res.is_ok()
+        let should_stop = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop_flag) { a => a.load(.Acquire) }
+        if should_stop {
+            if !reactor.is_draining() {
+                reactor.begin_drain_sockets(transport, now_ms, 200)
+            }
+            if reactor.is_drained() {
+                break
+            }
+        }
+        let wait_res = try reactor.wait_until(now_ms, .Some(20))
+        let _ = wait_res.is_ok()
+    }
+    reactor.close_sockets(transport)
+    for dfd in handler.detached_fds {
+        let tmp = std.os.from_raw(dfd)
+        std.sys.Net.close_quiet(move tmp)
+    }
+    std.sync.Shared.release_atomic(move stop_flag)
+}

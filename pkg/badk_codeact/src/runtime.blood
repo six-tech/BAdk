@@ -1,0 +1,623 @@
+/// `MontyRuntime` — CodeAct Python runtime with `call_tool` dispatch, suspend/resume snapshots,
+/// OS-access servicing, and `ActionLedger` idempotent checkpoint replay.
+namespace badk_codeact
+
+/// Session state key storing a held CodeAct checkpoint awaiting confirmation or completion.
+pub const PENDING_STATE_KEY: str = "codeact:pending"
+
+/// Capabilities reported by a CodeAct runtime.
+@derive(Eq)
+pub struct RuntimeCapabilities {
+    pub supports_suspend_resume: bool
+    pub prompt: str
+}
+
+/// Creates a `RuntimeCapabilities`.
+pub fn RuntimeCapabilities.new(supports_suspend_resume: bool, prompt: view str) -> RuntimeCapabilities {
+    RuntimeCapabilities { supports_suspend_resume, prompt: prompt.to_owned() }
+}
+
+/// How the host resumes a paused tool call.
+@derive(Eq)
+pub enum ResumeWith {
+    Value { value: badk_core.JsonValue }
+    Raise { message: str }
+}
+
+/// A paused `call_tool("name", {...})` call awaiting tool execution or snapshot persistence.
+@derive(Eq)
+pub struct MontyPendingCall {
+    pub function_name: str
+    pub positional_args: Vec<badk_core.JsonValue>
+    pub keyword_args: Vec<(str, badk_core.JsonValue)>
+    pub call_id: u64
+    priv snapshot_bytes: Vec<u8>
+    priv script_name: str
+    priv os: CodeActOsAccess
+}
+
+/// Serializes the paused continuation to bytes for durable session checkpointing.
+pub fn MontyPendingCall.dump(me: MontyPendingCall) -> Vec<u8> {
+    me.snapshot_bytes.clone()
+}
+
+/// Collapses `me.keyword_args` into a JSON object for tool execution or assertions.
+pub fn MontyPendingCall.args_object(me: MontyPendingCall) -> badk_core.JsonValue {
+    let keys: Vec<str> = []
+    let vals: Vec<badk_core.JsonValue> = []
+    for pair in me.keyword_args {
+        keys.push(pair.0.clone())
+        vals.push(pair.1.clone())
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+/// Resumes `me` in-process with `with`.
+pub fn MontyPendingCall.resume(
+    move me: MontyPendingCall,
+    with: ResumeWith,
+) -> RunStep needs { badk_code.MontyHostFs } fails { RuntimeError } {
+    resume_snapshot_bytes(me.snapshot_bytes.view_of(), with, me.script_name, me.os)?
+}
+
+/// One agent-relevant stop from `MontyRuntime.start` or `resume`.
+@derive(Eq)
+pub enum RunStep {
+    Complete { value: badk_core.JsonValue, stdout: str }
+    Call { call: MontyPendingCall, stdout: str }
+    Raised { message: str, stdout: str }
+}
+
+/// Conservative default per-advance resource limits (5s duration, 256 MiB memory).
+pub fn default_codeact_resource_limits() -> badk_code.MontyResourceLimits {
+    badk_code.MontyResourceLimits.default()
+        .with_max_duration_ms(5_000)
+        .with_max_memory(256 * 1024 * 1024)
+}
+
+/// Validates and unpacks a `call_tool("<name>", {...})` dispatch call.
+/// Rejects bare calls, missing/non-string tool names, kwargs on `call_tool` itself,
+/// extra positional args, non-dict args, and non-string dict keys.
+pub fn resolve_dispatch(
+    fn_name: view str,
+    raw_args: Vec<badk_code.MontyObject>,
+    raw_kwargs: Vec<(badk_code.MontyObject, badk_code.MontyObject)>,
+) -> Result<(str, Vec<(str, badk_core.JsonValue)>), str> {
+    if fn_name != TOOL_DISPATCH_FN {
+        return .Err("'${fn_name}' is not defined. Call tools only via ${TOOL_DISPATCH_FN}(\"<tool-name>\", {...}).")
+    }
+    if raw_args.is_empty() {
+        return .Err("${TOOL_DISPATCH_FN}(...) needs the tool name as the first positional string argument, e.g. ${TOOL_DISPATCH_FN}(\"my_tool\", {\"arg\": value}).")
+    }
+    let tool_name = match raw_args[0] {
+        .String { value } => value.clone()
+        _ => {
+            return .Err("${TOOL_DISPATCH_FN}(...) needs the tool name as the first positional string argument, e.g. ${TOOL_DISPATCH_FN}(\"my_tool\", {\"arg\": value}).")
+        }
+    }
+    if !raw_kwargs.is_empty() {
+        return .Err("${TOOL_DISPATCH_FN}(...) takes the tool name and a single arguments dict; put tool arguments inside the dict, not as keyword arguments: ${TOOL_DISPATCH_FN}(\"${tool_name}\", {\"arg\": value}).")
+    }
+    if raw_args.len() > 2 {
+        return .Err("${TOOL_DISPATCH_FN}(...) takes exactly the tool name and one arguments dict: ${TOOL_DISPATCH_FN}(\"${tool_name}\", {\"arg\": value}).")
+    }
+
+    let keyword: Vec<(str, badk_core.JsonValue)> = []
+    if raw_args.len() == 2 {
+        match raw_args[1] {
+            .Dict { pairs } => {
+                for pair in pairs {
+                    match pair.0 {
+                        .String { value: k } => {
+                            keyword.push((k.clone(), badk_code.monty_to_json(pair.1)))
+                        }
+                        _ => {
+                            return .Err("${TOOL_DISPATCH_FN}(\"${tool_name}\", ...) argument keys must be strings; pass arguments as {\"arg\": value}.")
+                        }
+                    }
+                }
+            }
+            _ => {
+                return .Err("${TOOL_DISPATCH_FN}(\"${tool_name}\", ...) needs a single arguments dict, e.g. ${TOOL_DISPATCH_FN}(\"${tool_name}\", {\"arg\": value}).")
+            }
+        }
+    }
+    .Ok((tool_name, keyword))
+}
+
+priv fn drive_segment(
+    mut seg: badk_code.RunSegment,
+    script_name: view str,
+    os: CodeActOsAccess,
+    move stdout: badk_code.CappedStdout,
+) -> RunStep needs { badk_code.MontyHostFs } fails { RuntimeError } {
+    let badk_os = os.to_badk_os_access()
+    loop {
+        match seg {
+            .Finished { end } => {
+                let (out_s, _) = stdout.into_parts()
+                match end.error {
+                    .Some(msg) => return .Raised { message: msg.clone(), stdout: out_s }
+                    .None => return .Complete {
+                        value: end.value.clone() ?? badk_core.JsonValue.null()
+                        stdout: out_s
+                    }
+                }
+            }
+            .Paused { call } => {
+                match resolve_dispatch(call.name, call.raw_args, call.raw_kwargs) {
+                    .Ok((tool_name, keyword)) => {
+                        let (out_s, _) = stdout.into_parts()
+                        let pending = MontyPendingCall {
+                            function_name: tool_name
+                            positional_args: []
+                            keyword_args: keyword
+                            call_id: call.call_id
+                            snapshot_bytes: call.progress_bytes.clone()
+                            script_name: script_name.to_owned()
+                            os: os.clone()
+                        }
+                        return .Call { call: pending, stdout: out_s }
+                    }
+                    .Err(msg) => {
+                        let bytes = call.progress_bytes.clone()
+                        seg = try {
+                            badk_code.resume_codeact_run(bytes.view_of(), .Err(msg), badk_os, mut stdout)?
+                        } catch {
+                            err => fail RuntimeError.Snapshot { message: err.message() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn resume_snapshot_bytes(
+    snapshot: [u8],
+    with: ResumeWith,
+    script_name: view str,
+    os: CodeActOsAccess,
+) -> RunStep needs { badk_code.MontyHostFs } fails { RuntimeError } {
+    let outcome: Result<badk_core.JsonValue, str> = match with {
+        .Value { value } => .Ok(value.clone())
+        .Raise { message } => .Err(message.clone())
+    }
+    let stdout = badk_code.CappedStdout.new(badk_code.ONE_MB)
+    let seg = try {
+        badk_code.resume_codeact_run(snapshot, outcome, os.to_badk_os_access(), mut stdout)?
+    } catch {
+        err => fail RuntimeError.Snapshot { message: err.message() }
+    }
+    drive_segment(mut seg, script_name, os, move stdout)?
+}
+
+/// Python CodeAct runtime backed by the pure Blood Monty interpreter seam.
+@derive(Eq)
+pub struct MontyRuntime {
+    pub limits: badk_code.MontyResourceLimits
+    pub extra_prompt: Option<str>
+    pub os: CodeActOsAccess
+}
+
+/// Creates a `MontyRuntime` with conservative defaults (5s/advance, 256 MiB, sandboxed OS).
+pub fn MontyRuntime.new() -> MontyRuntime {
+    MontyRuntimeBuilder.new().build()
+}
+
+/// Default `MontyRuntime`.
+pub fn MontyRuntime.default() -> MontyRuntime {
+    MontyRuntime.new()
+}
+
+/// Starts building a `MontyRuntime` with custom limits, OS grants, or extra prompt text.
+pub fn MontyRuntime.builder() -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder.new()
+}
+
+/// Starts executing `script` under `script_name` until the first tool call, completion, or raise.
+pub fn MontyRuntime.start(
+    me: MontyRuntime,
+    script: view str,
+    script_name: view str,
+) -> RunStep needs { badk_code.MontyHostFs } fails { RuntimeError } {
+    let stdout = badk_code.CappedStdout.new(badk_code.ONE_MB)
+    let seg = try {
+        badk_code.start_codeact_run(script, script_name, me.limits, me.os.to_badk_os_access(), mut stdout)?
+    } catch {
+        err => fail RuntimeError.Internal { message: err.message() }
+    }
+    drive_segment(mut seg, script_name, me.os, move stdout)?
+}
+
+/// Resumes a previously dumped continuation `snapshot` with `with`.
+pub fn MontyRuntime.resume(
+    me: MontyRuntime,
+    snapshot: [u8],
+    with: ResumeWith,
+) -> RunStep needs { badk_code.MontyHostFs } fails { RuntimeError } {
+    resume_snapshot_bytes(snapshot, with, "resumed", me.os)?
+}
+
+/// Reports suspend/resume capability and full system-prompt briefing (language + OS + extra).
+pub fn MontyRuntime.capabilities(me: MontyRuntime) -> RuntimeCapabilities {
+    let prompt: str = MONTY_PROMPT.clone()
+    prompt.push("\n\n")
+    prompt.push(me.os.prompt_section())
+    if me.extra_prompt is .Some(extra) {
+        prompt.push("\n\n")
+        prompt.push(extra)
+    }
+    RuntimeCapabilities.new(true, prompt)
+}
+
+/// Renders the tool catalog for all non-builtin tools as `call_tool(...)` lines.
+pub fn MontyRuntime.render_tools(_me: MontyRuntime, tools: Vec<badk_core.ToolMetadata>) -> str {
+    let entries: str = ""
+    for tool in tools {
+        if tool.is_builtin {
+            continue
+        }
+        entries.push(tool_entry_meta(tool))
+    }
+    if entries.trim().is_empty() {
+        return ""
+    }
+    "The following tools are available. Invoke each one with the built-in `${TOOL_DISPATCH_FN}` function — the first argument is the tool name and the rest are passed by keyword; a tool is never callable as a bare name. Each returns a JSON-compatible value.\n\n```python\n${entries}```"
+}
+
+/// Builder for `MontyRuntime`.
+@derive(Eq)
+pub struct MontyRuntimeBuilder {
+    priv limits: badk_code.MontyResourceLimits
+    priv extra_prompt: Option<str>
+    priv os: CodeActOsAccessBuilder
+}
+
+/// Creates a `MontyRuntimeBuilder` seeded with default limits and sandboxed OS policy.
+pub fn MontyRuntimeBuilder.new() -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder {
+        limits: default_codeact_resource_limits()
+        extra_prompt: .None
+        os: CodeActOsAccessBuilder.new()
+    }
+}
+
+/// Replaces all resource limits.
+pub fn MontyRuntimeBuilder.resource_limits(
+    move me: MontyRuntimeBuilder,
+    limits: badk_code.MontyResourceLimits,
+) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { limits, ..me }
+}
+
+/// Removes time and memory caps (retains Monty's recursion guard).
+pub fn MontyRuntimeBuilder.unlimited(move me: MontyRuntimeBuilder) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { limits: badk_code.MontyResourceLimits.default(), ..me }
+}
+
+/// Caps wall-clock duration per interpreter advance in milliseconds.
+pub fn MontyRuntimeBuilder.max_duration_ms(
+    move me: MontyRuntimeBuilder,
+    ms: u64,
+) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { limits: me.limits.with_max_duration_ms(ms), ..me }
+}
+
+/// Caps approximate heap memory per script in bytes.
+pub fn MontyRuntimeBuilder.max_memory(
+    move me: MontyRuntimeBuilder,
+    bytes: u64,
+) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { limits: me.limits.with_max_memory(bytes), ..me }
+}
+
+/// Appends extra text to the system-prompt language briefing.
+pub fn MontyRuntimeBuilder.additional_prompt(
+    move me: MontyRuntimeBuilder,
+    text: view str,
+) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { extra_prompt: .Some(text.to_owned()), ..me }
+}
+
+/// Replaces the entire OS-access policy.
+pub fn MontyRuntimeBuilder.os_access(
+    move me: MontyRuntimeBuilder,
+    move access: CodeActOsAccess,
+) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { os: access.into_builder(), ..me }
+}
+
+/// Grants a virtual directory mount backed by `host_path` with `access`.
+pub fn MontyRuntimeBuilder.allow_path(
+    move me: MontyRuntimeBuilder,
+    virtual_path: view str,
+    host_path: view str,
+    access: badk_code.PathAccess,
+) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { os: me.os.allow_path(virtual_path, host_path, access), ..me }
+}
+
+/// Replaces the environment map visible via `os.getenv` / `os.environ`.
+pub fn MontyRuntimeBuilder.environ(
+    move me: MontyRuntimeBuilder,
+    move vars: Map<str, str>,
+) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { os: me.os.environ(move vars), ..me }
+}
+
+/// Adds or overwrites a single environment variable.
+pub fn MontyRuntimeBuilder.environ_var(
+    move me: MontyRuntimeBuilder,
+    key: view str,
+    value: view str,
+) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { os: me.os.environ_var(key, value), ..me }
+}
+
+/// Enables or disables host-clock access.
+pub fn MontyRuntimeBuilder.system_clock(
+    move me: MontyRuntimeBuilder,
+    enabled: bool,
+) -> MontyRuntimeBuilder {
+    MontyRuntimeBuilder { os: me.os.system_clock(enabled), ..me }
+}
+
+/// Finishes building `MontyRuntime`.
+pub fn MontyRuntimeBuilder.build(move me: MontyRuntimeBuilder) -> MontyRuntime {
+    MontyRuntime {
+        limits: me.limits
+        extra_prompt: me.extra_prompt
+        os: me.os.build()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Action Ledger + Confirmation Checkpoint Driver (`tests/action_ledger.rs` parity)
+// ---------------------------------------------------------------------------
+
+/// Disposition explaining why a CodeAct execution paused at a durable checkpoint.
+@derive(Copy, Eq, Hash)
+pub enum CodeActDisposition {
+    AwaitingConfirmation
+    LongRunning
+}
+
+/// Serializable checkpoint holding a paused Python continuation and tool call metadata.
+@derive(Eq)
+pub struct CodeActCheckpoint {
+    pub invocation_id: str
+    pub call_id: u64
+    pub tool_name: str
+    pub args: badk_core.JsonValue
+    pub snapshot: Vec<u8>
+    pub disposition: CodeActDisposition
+}
+
+/// Computes the deterministic action-ledger idempotency key for a CodeAct tool call:
+/// `"{app}/{user}/{session}/{invocation}/codeact:{call_id}"`.
+/// Scoping metadata identifying a CodeAct action-ledger invocation.
+@derive(Eq)
+pub struct CodeActLedgerScope {
+    pub app_name: str
+    pub user_id: str
+    pub session_id: str
+    pub invocation_id: str
+}
+
+/// Computes the deterministic per-call idempotency key for a CodeAct tool call.
+pub fn codeact_idempotency_key(
+    scope: CodeActLedgerScope,
+    call_id: u64,
+) -> str {
+    "${scope.app_name}/${scope.user_id}/${scope.session_id}/${scope.invocation_id}/codeact:${call_id}"
+}
+
+/// Outcome of driving a CodeAct script turn with action-ledger & confirmation support.
+@derive(Eq)
+pub enum CodeActTurnOutcome {
+    Finished { value: badk_core.JsonValue, stdout: str }
+    Held { checkpoint: CodeActCheckpoint }
+    Raised { message: str, stdout: str }
+}
+
+priv fn extract_final_tagged_value(val: badk_core.JsonValue) -> badk_core.JsonValue {
+    if val.get_cloned("type") is .Some(tv) {
+        if tv.as_str_view() == .Some("final_result") {
+            if val.get_cloned("value") is .Some(inner) {
+                return inner
+            }
+        }
+    }
+    val.clone()
+}
+
+/// Drives a Python CodeAct script with `badk_core.InMemoryActionLedger` deduplication and
+/// optional tool confirmation holds (producing a resumable `CodeActCheckpoint`).
+pub fn drive_codeact_with_ledger(
+    runtime: MontyRuntime,
+    script: view str,
+    scope: CodeActLedgerScope,
+    require_confirmation: Set<str>,
+    approved_call_ids: Set<u64>,
+    mut ledger: badk_core.InMemoryActionLedger,
+    now_ms: i64,
+    tool_effect_of: |view str| -> badk_core.ToolEffect from { tool_effect_of },
+    execute_tool: |view str, view str, badk_core.JsonValue| -> Result<badk_core.JsonValue, str> from { execute_tool },
+) -> CodeActTurnOutcome needs { badk_code.MontyHostFs } fails { RuntimeError } {
+    let step = runtime.start(script, "codeact")?
+    drive_step_with_ledger(
+        mut step,
+        scope,
+        require_confirmation,
+        approved_call_ids,
+        mut ledger,
+        now_ms,
+        tool_effect_of,
+        execute_tool,
+    )?
+}
+
+/// Resumes a previously held `CodeActCheckpoint` under `badk_core.InMemoryActionLedger`.
+/// Replaying the same checkpoint after completion hits the ledger and skips re-execution.
+pub fn resume_codeact_checkpoint_with_ledger(
+    runtime: MontyRuntime,
+    checkpoint: CodeActCheckpoint,
+    scope: CodeActLedgerScope,
+    require_confirmation: Set<str>,
+    approved_call_ids: Set<u64>,
+    mut ledger: badk_core.InMemoryActionLedger,
+    now_ms: i64,
+    tool_effect_of: |view str| -> badk_core.ToolEffect from { tool_effect_of },
+    execute_tool: |view str, view str, badk_core.JsonValue| -> Result<badk_core.JsonValue, str> from { execute_tool },
+) -> CodeActTurnOutcome needs { badk_code.MontyHostFs } fails { RuntimeError } {
+    if !approved_call_ids.contains(checkpoint.call_id) {
+        return .Held { checkpoint: checkpoint.clone() }
+    }
+    let cp_scope = CodeActLedgerScope {
+        app_name: scope.app_name.clone()
+        user_id: scope.user_id.clone()
+        session_id: scope.session_id.clone()
+        invocation_id: checkpoint.invocation_id.clone()
+    }
+    let key = codeact_idempotency_key(cp_scope, checkpoint.call_id)
+    let effect = tool_effect_of(checkpoint.tool_name)
+    let actor = badk_core.AuditActor {
+        agent: .None, tenant: .None, instance: .None,
+        on_behalf_of: .None, delegation_chain: [], invocation_id: .None,
+    }
+    let audit: Option<badk_core.AuditTrail> = .None
+
+    let begin_r = try {
+        badk_core.begin_ledgered_call(
+            mut ledger,
+            mut audit,
+            actor,
+            cp_scope.session_id,
+            effect,
+            key,
+            checkpoint.tool_name,
+            checkpoint.args,
+            now_ms,
+        )?
+    } catch {
+        err => fail RuntimeError.Internal { message: err.message }
+    }
+
+    let resume_with: ResumeWith = match begin_r {
+        .Err(answer) => {
+            // Replay hit the ledger — raise the ledger answer into the script so it cannot re-run!
+            .Raise { message: answer.response.encode() }
+        }
+        .Ok(maybe_call) => {
+            match execute_tool(checkpoint.tool_name, key, checkpoint.args.clone()) {
+                .Ok(val) => {
+                    if maybe_call is .Some(lc) {
+                        let _ = lc.complete_in_memory(mut ledger, .Some(val.clone()), "", now_ms + 1)
+                    }
+                    .Value { value: val }
+                }
+                .Err(msg) => {
+                    if maybe_call is .Some(lc) {
+                        let _ = lc.complete_in_memory(mut ledger, .None, msg, now_ms + 1)
+                    }
+                    .Raise { message: msg }
+                }
+            }
+        }
+    }
+
+    let next_step = runtime.resume(checkpoint.snapshot.view_of(), resume_with)?
+    drive_step_with_ledger(
+        mut next_step,
+        cp_scope,
+        require_confirmation,
+        approved_call_ids,
+        mut ledger,
+        now_ms + 2,
+        tool_effect_of,
+        execute_tool,
+    )?
+}
+
+priv fn drive_step_with_ledger(
+    mut step: RunStep,
+    scope: CodeActLedgerScope,
+    require_confirmation: Set<str>,
+    approved_call_ids: Set<u64>,
+    mut ledger: badk_core.InMemoryActionLedger,
+    now_ms: i64,
+    tool_effect_of: |view str| -> badk_core.ToolEffect from { tool_effect_of },
+    execute_tool: |view str, view str, badk_core.JsonValue| -> Result<badk_core.JsonValue, str> from { execute_tool },
+) -> CodeActTurnOutcome needs { badk_code.MontyHostFs } fails { RuntimeError } {
+    loop {
+        match step {
+            .Complete { value, stdout } => {
+                return .Finished { value: extract_final_tagged_value(value), stdout: stdout.clone() }
+            }
+            .Raised { message, stdout } => {
+                return .Raised { message: message.clone(), stdout: stdout.clone() }
+            }
+            .Call { call, .. } => {
+                let call_owned = call.clone()
+                let args_obj = call_owned.args_object()
+                if require_confirmation.contains(call_owned.function_name) && !approved_call_ids.contains(call_owned.call_id) {
+                    let cp = CodeActCheckpoint {
+                        invocation_id: scope.invocation_id.clone()
+                        call_id: call_owned.call_id
+                        tool_name: call_owned.function_name.clone()
+                        args: args_obj
+                        snapshot: call_owned.dump()
+                        disposition: .AwaitingConfirmation
+                    }
+                    return .Held { checkpoint: cp }
+                }
+
+                let key = codeact_idempotency_key(scope, call_owned.call_id)
+                let effect = tool_effect_of(call_owned.function_name)
+                let actor = badk_core.AuditActor {
+                    agent: .None, tenant: .None, instance: .None,
+                    on_behalf_of: .None, delegation_chain: [], invocation_id: .None,
+                }
+                let audit: Option<badk_core.AuditTrail> = .None
+
+                let begin_r = try {
+                    badk_core.begin_ledgered_call(
+                        mut ledger,
+                        mut audit,
+                        actor,
+                        scope.session_id,
+                        effect,
+                        key,
+                        call_owned.function_name,
+                        args_obj,
+                        now_ms,
+                    )?
+                } catch {
+                    err => fail RuntimeError.Internal { message: err.message }
+                }
+
+                let resume_with: ResumeWith = match begin_r {
+                    .Err(answer) => .Raise { message: answer.response.encode() }
+                    .Ok(maybe_call) => {
+                        match execute_tool(call_owned.function_name, key, args_obj) {
+                            .Ok(val) => {
+                                if maybe_call is .Some(lc) {
+                                    let _ = lc.complete_in_memory(mut ledger, .Some(val.clone()), "", now_ms + 1)
+                                }
+                                .Value { value: val }
+                            }
+                            .Err(msg) => {
+                                if maybe_call is .Some(lc) {
+                                    let _ = lc.complete_in_memory(mut ledger, .None, msg, now_ms + 1)
+                                }
+                                .Raise { message: msg }
+                            }
+                        }
+                    }
+                }
+                step = call_owned.resume(resume_with)?
+            }
+        }
+    }
+}

@@ -1,0 +1,863 @@
+/// In-process sandboxed Python execution preset (`MontyPythonCodeTool` and `MontyPythonCodeToolBuilder`)
+/// with composed environment prompt snippets, fixed 7-field camelCase response envelope, and
+/// LRU-bounded per-(app, user, session) REPL isolation.
+namespace badk_tool
+
+/// Default `timeout_secs` when omitted by the model.
+pub const MONTY_DEFAULT_TIMEOUT_SECS: u64 = 30
+/// Minimum allowed `timeout_secs` after clamping.
+pub const MONTY_MIN_TIMEOUT_SECS: u64 = 1
+/// Maximum allowed `timeout_secs` after clamping.
+pub const MONTY_MAX_TIMEOUT_SECS: u64 = 300
+/// Default cap on concurrently retained REPL sessions.
+pub const MONTY_DEFAULT_MAX_SESSIONS: u64 = 100
+/// Base contract prepended to the composed environment prompt snippet.
+pub const MONTY_BASE_DESCRIPTION: str = "Execute Python code in a sandboxed interpreter."
+
+/// Metadata for a host function registered in `MontyPythonCodeToolBuilder`.
+@derive(Eq)
+pub struct MontyHostFunctionSpec {
+    pub name: str
+    pub description: str
+}
+
+/// Full ADK session identity `(app, user, session)` isolating REPL state across users and apps.
+@derive(Eq, Hash)
+pub struct MontySessionKey {
+    pub app: str
+    pub user: str
+    pub session: str
+}
+
+/// Extracts the canonical `MontySessionKey` from a `ToolInvocation`.
+pub fn MontySessionKey.from_invocation(inv: badk_core.ToolInvocation) -> MontySessionKey {
+    MontySessionKey {
+        app: inv.ctx.identity.adk.app_name.as_str_view().to_owned()
+        user: inv.ctx.identity.adk.user_id.as_str_view().to_owned()
+        session: inv.ctx.identity.adk.session_id.as_str_view().to_owned()
+    }
+}
+
+/// String form `"{app}/{user}/{session}"` forwarded in `CodeExecRequest.session_key`.
+pub fn MontySessionKey.to_key_str(me: MontySessionKey) -> str {
+    "${me.app}/${me.user}/${me.session}"
+}
+
+@derive(Eq)
+priv struct MontyReplSession {
+    priv vars: Map<str, badk_core.JsonValue>
+    priv last_used: u64
+}
+
+/// LRU-bounded session map storing per-(app, user, session) REPL variable bindings.
+@derive(Eq)
+pub struct MontySessionLru {
+    priv capacity: u64
+    priv clock: u64
+    priv entries: Map<MontySessionKey, MontyReplSession>
+}
+
+/// Creates a new `MontySessionLru` with capacity clamped to at least 1.
+pub fn MontySessionLru.new(capacity: u64) -> MontySessionLru {
+    let cap: u64 = if capacity < 1 { 1 } else { capacity }
+    MontySessionLru { capacity: cap, clock: 0, entries: Map.new() }
+}
+
+/// Returns true if a live REPL session currently exists for `key`.
+pub fn MontySessionLru.contains(me: MontySessionLru, key: MontySessionKey) -> bool {
+    me.entries.contains(key)
+}
+
+/// Returns the number of active REPL sessions.
+pub fn MontySessionLru.len(me: MontySessionLru) -> u64 {
+    me.entries.len()
+}
+
+/// Removes any existing session for `key`.
+pub fn MontySessionLru.remove(mut me: MontySessionLru, key: MontySessionKey) {
+    let _ = me.entries.remove(key)
+}
+
+priv fn monty_lru_touch_or_create(
+    mut lru: MontySessionLru,
+    key: MontySessionKey,
+) -> MontyReplSession {
+    lru.clock += 1
+    let now = lru.clock
+    if lru.entries.remove(key.clone()) is .Some(sess) {
+        let updated = MontyReplSession { vars: sess.vars, last_used: now }
+        lru.entries.insert(key.clone(), updated.clone())
+        return updated
+    }
+    if lru.entries.len() >= lru.capacity {
+        let has_evict = false
+        let evict_key = MontySessionKey { app: "", user: "", session: "" }
+        let min_used: u64 = std.u64.MAX
+        lru.entries.for_each { k, s =>
+            if !has_evict || s.last_used < min_used {
+                min_used = s.last_used
+                evict_key = k.clone()
+                has_evict = true
+            }
+        }
+        if has_evict {
+            let _ = lru.entries.remove(evict_key)
+        }
+    }
+    let fresh = MontyReplSession { vars: Map.new(), last_used: now }
+    lru.entries.insert(key.clone(), fresh.clone())
+    fresh
+}
+
+priv fn monty_lru_save(
+    mut lru: MontySessionLru,
+    move key: MontySessionKey,
+    move sess: MontyReplSession,
+) {
+    lru.clock += 1
+    let updated = MontyReplSession { vars: sess.vars, last_used: lru.clock }
+    lru.entries.insert(move key, move updated)
+}
+
+/// Builder configuring OS-access grants, host functions, limits, and session capacity for
+/// `MontyPythonCodeTool`.
+@derive(Eq)
+pub struct MontyPythonCodeToolBuilder {
+    priv mounts: Vec<CodeExecMount>
+    priv environ: Map<str, str>
+    priv allow_clock: bool
+    priv functions: Vec<MontyHostFunctionSpec>
+    priv max_memory_bytes: Option<u64>
+    priv host_function_timeout_ms: Option<u64>
+    priv max_sessions: u64
+}
+
+/// Creates a fully sandboxed `MontyPythonCodeToolBuilder` (no mounts, no env, no clock, no functions).
+pub fn MontyPythonCodeToolBuilder.new() -> MontyPythonCodeToolBuilder {
+    MontyPythonCodeToolBuilder {
+        mounts: []
+        environ: Map.new()
+        allow_clock: false
+        functions: []
+        max_memory_bytes: .None
+        host_function_timeout_ms: .None
+        max_sessions: MONTY_DEFAULT_MAX_SESSIONS
+    }
+}
+
+/// Returns the default `MontyPythonCodeToolBuilder`.
+pub fn MontyPythonCodeToolBuilder.default() -> MontyPythonCodeToolBuilder {
+    MontyPythonCodeToolBuilder.new()
+}
+
+/// Grants a virtual directory mount at `virtual_path` backed by `host_path`.
+pub fn MontyPythonCodeToolBuilder.allow_path(
+    move me: MontyPythonCodeToolBuilder,
+    virtual_path: view str,
+    host_path: view str,
+    access: CodeExecPathAccess,
+) -> MontyPythonCodeToolBuilder {
+    let mounts = me.mounts
+    mounts.push(CodeExecMount {
+        virtual_path: virtual_path.to_owned()
+        host_path: host_path.to_owned()
+        access
+    })
+    MontyPythonCodeToolBuilder { mounts, ..me }
+}
+
+/// Replaces the environment map exposed to scripts.
+pub fn MontyPythonCodeToolBuilder.environ(
+    move me: MontyPythonCodeToolBuilder,
+    move vars: Map<str, str>,
+) -> MontyPythonCodeToolBuilder {
+    MontyPythonCodeToolBuilder { environ: vars, ..me }
+}
+
+/// Adds or overwrites a single environment variable exposed to scripts.
+pub fn MontyPythonCodeToolBuilder.environ_var(
+    move me: MontyPythonCodeToolBuilder,
+    key: view str,
+    value: view str,
+) -> MontyPythonCodeToolBuilder {
+    let env = me.environ
+    env.insert(key.to_owned(), value.to_owned())
+    MontyPythonCodeToolBuilder { environ: env, ..me }
+}
+
+/// Grants host-clock access (`date.today()` / `datetime.now()`).
+pub fn MontyPythonCodeToolBuilder.system_clock(
+    move me: MontyPythonCodeToolBuilder,
+) -> MontyPythonCodeToolBuilder {
+    MontyPythonCodeToolBuilder { allow_clock: true, ..me }
+}
+
+/// Registers a host function descriptor surfaced in the composed prompt snippet.
+pub fn MontyPythonCodeToolBuilder.function_spec(
+    move me: MontyPythonCodeToolBuilder,
+    name: view str,
+    description: view str,
+) -> MontyPythonCodeToolBuilder {
+    let funcs = me.functions
+    funcs.push(MontyHostFunctionSpec {
+        name: name.to_owned()
+        description: description.to_owned()
+    })
+    MontyPythonCodeToolBuilder { functions: funcs, ..me }
+}
+
+/// Caps interpreter memory usage in bytes.
+pub fn MontyPythonCodeToolBuilder.max_memory(
+    move me: MontyPythonCodeToolBuilder,
+    bytes: u64,
+) -> MontyPythonCodeToolBuilder {
+    MontyPythonCodeToolBuilder { max_memory_bytes: .Some(bytes), ..me }
+}
+
+/// Caps wall-clock duration for a single host-function call in milliseconds.
+pub fn MontyPythonCodeToolBuilder.host_function_timeout_ms(
+    move me: MontyPythonCodeToolBuilder,
+    timeout_ms: u64,
+) -> MontyPythonCodeToolBuilder {
+    MontyPythonCodeToolBuilder { host_function_timeout_ms: .Some(timeout_ms), ..me }
+}
+
+/// Caps concurrently retained REPL sessions (0 is clamped to 1).
+pub fn MontyPythonCodeToolBuilder.max_sessions(
+    move me: MontyPythonCodeToolBuilder,
+    max_sessions: u64,
+) -> MontyPythonCodeToolBuilder {
+    MontyPythonCodeToolBuilder { max_sessions, ..me }
+}
+
+priv fn monty_validate_functions(funcs: [MontyHostFunctionSpec]) -> () fails { badk_core.AdkError } {
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < funcs.len {
+        let name = funcs[i].name.trim()
+        if name.is_empty() {
+            fail badk_core.AdkError.invalid_input(.Tool, "tool.monty.invalid_function", "host function name must not be empty")
+        }
+        if seen.contains(name.clone()) {
+            fail badk_core.AdkError.invalid_input(.Tool, "tool.monty.duplicate_function", "duplicate host function '${name}'")
+        }
+        let _ = seen.insert(move name)
+        i += 1
+    }
+}
+
+priv fn monty_compose_description(
+    repl: bool,
+    mounts: [CodeExecMount],
+    environ: Map<str, str>,
+    allow_clock: bool,
+    functions: [MontyHostFunctionSpec],
+) -> str {
+    let out: str = "${MONTY_BASE_DESCRIPTION}\n\n## Python execution environment\n"
+    if repl {
+        out.push("- Mode: persistent REPL session (state persists across calls per session).\n")
+    } else {
+        out.push("- Mode: one-shot (each call runs in a fresh interpreter).\n")
+    }
+    out.push("- Sandbox: no network access and no subprocess execution.\n")
+    if mounts.len > 0 {
+        out.push("- Filesystem mounts:\n")
+        let i: u64 = 0
+        while i < mounts.len {
+            out.push("  - ${mounts[i].virtual_path} (${mounts[i].access.as_str_view()})\n")
+            i += 1
+        }
+    }
+    if environ.len() > 0 {
+        let env_keys: Vec<str> = []
+        environ.for_each { k, _ => env_keys.push(k.clone()) }
+        env_keys.sort()
+        let joined = std.text.join(env_keys, ", ")
+        out.push("- Environment variables (names only): ${joined}\n")
+    }
+    if allow_clock {
+        out.push("- Clock: host system clock enabled.\n")
+    }
+    if functions.len > 0 {
+        out.push("- Host functions:\n")
+        let i: u64 = 0
+        while i < functions.len {
+            out.push("  - def ${functions[i].name}(...): ${functions[i].description}\n")
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn monty_build_tool(
+    move builder: MontyPythonCodeToolBuilder,
+    repl: bool,
+) -> MontyPythonCodeTool fails { badk_core.AdkError } {
+    monty_validate_functions(builder.functions.view_of())?
+    let desc = monty_compose_description(
+        repl,
+        builder.mounts.view_of(),
+        builder.environ,
+        builder.allow_clock,
+        builder.functions.view_of(),
+    )
+    let granted = CodeExecSandboxPolicy {
+        timeout_ms: MONTY_DEFAULT_TIMEOUT_SECS * 1000
+        max_memory_bytes: builder.max_memory_bytes
+        allow_network: false
+        allow_clock: builder.allow_clock
+        mounts: builder.mounts
+        environ: builder.environ
+    }
+    MontyPythonCodeTool {
+        repl
+        description: desc
+        granted
+        functions: builder.functions
+        sessions: MontySessionLru.new(builder.max_sessions)
+    }
+}
+
+/// Builds a one-shot `MontyPythonCodeTool` (fresh interpreter per call).
+pub fn MontyPythonCodeToolBuilder.build_one_shot(
+    move me: MontyPythonCodeToolBuilder,
+) -> MontyPythonCodeTool fails { badk_core.AdkError } {
+    monty_build_tool(move me, false)?
+}
+
+/// Builds a REPL-mode `MontyPythonCodeTool` (state persists per ADK session with LRU cap).
+pub fn MontyPythonCodeToolBuilder.build_repl(
+    move me: MontyPythonCodeToolBuilder,
+) -> MontyPythonCodeTool fails { badk_core.AdkError } {
+    monty_build_tool(move me, true)?
+}
+
+/// In-process sandboxed Python execution tool (`monty_python_code`).
+///
+/// Requires `["code:execute"]` and classifies as `EffectClass.Execute`.
+@derive(Eq)
+pub struct MontyPythonCodeTool {
+    priv repl: bool
+    priv description: str
+    priv granted: CodeExecSandboxPolicy
+    priv functions: Vec<MontyHostFunctionSpec>
+    priv sessions: MontySessionLru
+}
+
+/// Creates a fully sandboxed one-shot `MontyPythonCodeTool`.
+pub fn MontyPythonCodeTool.new() -> MontyPythonCodeTool {
+    let desc = monty_compose_description(false, [], Map.new(), false, [])
+    MontyPythonCodeTool {
+        repl: false
+        description: desc
+        granted: CodeExecSandboxPolicy.strict_rust()
+        functions: []
+        sessions: MontySessionLru.new(MONTY_DEFAULT_MAX_SESSIONS)
+    }
+}
+
+/// Creates a fully sandboxed REPL-mode `MontyPythonCodeTool`.
+pub fn MontyPythonCodeTool.repl() -> MontyPythonCodeTool {
+    let desc = monty_compose_description(true, [], Map.new(), false, [])
+    MontyPythonCodeTool {
+        repl: true
+        description: desc
+        granted: CodeExecSandboxPolicy.strict_rust()
+        functions: []
+        sessions: MontySessionLru.new(MONTY_DEFAULT_MAX_SESSIONS)
+    }
+}
+
+/// Starts a `MontyPythonCodeToolBuilder` for configuring grants, limits, and host functions.
+pub fn MontyPythonCodeTool.builder() -> MontyPythonCodeToolBuilder {
+    MontyPythonCodeToolBuilder.new()
+}
+
+/// Returns the tool name (`"monty_python_code"`).
+pub fn MontyPythonCodeTool.name(me: MontyPythonCodeTool) -> str {
+    let _ = me
+    "monty_python_code"
+}
+
+/// Returns the composed tool description (`MONTY_BASE_DESCRIPTION` + environment prompt snippet).
+pub fn MontyPythonCodeTool.description(me: MontyPythonCodeTool) -> str {
+    me.description.clone()
+}
+
+/// Returns the required authorization scopes (`["code:execute"]`).
+pub fn MontyPythonCodeTool.required_scopes(me: MontyPythonCodeTool) -> Vec<str> {
+    let _ = me
+    ["code:execute"]
+}
+
+/// Returns `EffectClass.Execute`.
+pub fn MontyPythonCodeTool.effect_class(me: MontyPythonCodeTool) -> badk_core.EffectClass {
+    let _ = me
+    .Execute
+}
+
+/// Returns false (scripts may write to granted mounts or call side-effecting host functions).
+pub fn MontyPythonCodeTool.is_read_only(me: MontyPythonCodeTool) -> bool {
+    let _ = me
+    false
+}
+
+/// Returns true in one-shot mode, false in REPL mode (sequential snippet ordering matters).
+pub fn MontyPythonCodeTool.is_concurrency_safe(me: MontyPythonCodeTool) -> bool {
+    !me.repl
+}
+
+/// Returns true if a REPL session is currently cached for `inv`'s `(app, user, session)` identity.
+pub fn MontyPythonCodeTool.has_session(
+    me: MontyPythonCodeTool,
+    inv: badk_core.ToolInvocation,
+) -> bool {
+    me.sessions.contains(MontySessionKey.from_invocation(inv))
+}
+
+/// Returns the parameter JSON Schema (`reset` property is included only in REPL mode).
+pub fn MontyPythonCodeTool.parameters_schema(me: MontyPythonCodeTool) -> Option<badk_core.JsonValue> {
+    let code_prop = badk_core.JsonValue.from_entries(
+        ["type", "description"],
+        [
+            badk_core.JsonValue.from_str("string"),
+            badk_core.JsonValue.from_str("Python source to execute."),
+        ],
+    )
+    let input_prop = badk_core.JsonValue.from_entries(
+        ["description"],
+        [badk_core.JsonValue.from_str("Optional JSON value bound to the `input` variable.")],
+    )
+    let timeout_prop = badk_core.JsonValue.from_entries(
+        ["type", "default", "minimum", "maximum", "description"],
+        [
+            badk_core.JsonValue.from_str("integer"),
+            badk_core.JsonValue.from_u64(MONTY_DEFAULT_TIMEOUT_SECS),
+            badk_core.JsonValue.from_u64(MONTY_MIN_TIMEOUT_SECS),
+            badk_core.JsonValue.from_u64(MONTY_MAX_TIMEOUT_SECS),
+            badk_core.JsonValue.from_str("Time budget in seconds (default 30; values outside 1-300 are clamped)."),
+        ],
+    )
+    let pkeys: Vec<str> = ["code", "input", "timeout_secs"]
+    let pvals: Vec<badk_core.JsonValue> = [move code_prop, move input_prop, move timeout_prop]
+    if me.repl {
+        let reset_prop = badk_core.JsonValue.from_entries(
+            ["type", "default", "description"],
+            [
+                badk_core.JsonValue.from_str("boolean"),
+                badk_core.JsonValue.from_bool(false),
+                badk_core.JsonValue.from_str("REPL mode only: discard the persistent session before executing."),
+            ],
+        )
+        pkeys.push("reset")
+        pvals.push(move reset_prop)
+    }
+    let props = badk_core.JsonValue.from_entries(move pkeys, move pvals)
+    let req = badk_core.JsonValue.from_list([badk_core.JsonValue.from_str("code")])
+    .Some(badk_core.JsonValue.from_entries(
+        ["type", "properties", "required"],
+        [badk_core.JsonValue.from_str("object"), move props, move req],
+    ))
+}
+
+/// Returns the fixed 7-field camelCase response envelope schema.
+pub fn MontyPythonCodeTool.response_schema(me: MontyPythonCodeTool) -> Option<badk_core.JsonValue> {
+    let _ = me
+    let status_enum = badk_core.JsonValue.from_list([
+        badk_core.JsonValue.from_str("success"),
+        badk_core.JsonValue.from_str("failed"),
+        badk_core.JsonValue.from_str("timeout"),
+        badk_core.JsonValue.from_str("rejected"),
+    ])
+    let status_prop = badk_core.JsonValue.from_entries(
+        ["type", "enum", "description"],
+        [
+            badk_core.JsonValue.from_str("string"),
+            move status_enum,
+            badk_core.JsonValue.from_str("'success', 'failed', 'timeout', or 'rejected'."),
+        ],
+    )
+    let stdout_prop = badk_core.JsonValue.from_entries(
+        ["type", "description"],
+        [badk_core.JsonValue.from_str("string"), badk_core.JsonValue.from_str("Captured print() output.")],
+    )
+    let stderr_prop = badk_core.JsonValue.from_entries(
+        ["type", "description"],
+        [badk_core.JsonValue.from_str("string"), badk_core.JsonValue.from_str("Python traceback or rejection reason; empty on success.")],
+    )
+    let output_prop = badk_core.JsonValue.from_entries(
+        ["description"],
+        [badk_core.JsonValue.from_str("JSON value of the script's final expression; null unless status is 'success'.")],
+    )
+    let stdout_trunc_prop = badk_core.JsonValue.from_entries(
+        ["type", "description"],
+        [badk_core.JsonValue.from_str("boolean"), badk_core.JsonValue.from_str("True when stdout was cut at the policy limit.")],
+    )
+    let stderr_trunc_prop = badk_core.JsonValue.from_entries(
+        ["type", "description"],
+        [badk_core.JsonValue.from_str("boolean"), badk_core.JsonValue.from_str("True when stderr was cut at the policy limit.")],
+    )
+    let duration_prop = badk_core.JsonValue.from_entries(
+        ["type", "description"],
+        [badk_core.JsonValue.from_str("integer"), badk_core.JsonValue.from_str("Wall-clock execution time in milliseconds.")],
+    )
+    let props = badk_core.JsonValue.from_entries(
+        ["status", "stdout", "stderr", "output", "stdoutTruncated", "stderrTruncated", "durationMs"],
+        [
+            move status_prop,
+            move stdout_prop,
+            move stderr_prop,
+            move output_prop,
+            move stdout_trunc_prop,
+            move stderr_trunc_prop,
+            move duration_prop,
+        ],
+    )
+    let req = badk_core.JsonValue.from_list([
+        badk_core.JsonValue.from_str("status"),
+        badk_core.JsonValue.from_str("stdout"),
+        badk_core.JsonValue.from_str("stderr"),
+        badk_core.JsonValue.from_str("output"),
+        badk_core.JsonValue.from_str("stdoutTruncated"),
+        badk_core.JsonValue.from_str("stderrTruncated"),
+        badk_core.JsonValue.from_str("durationMs"),
+    ])
+    .Some(badk_core.JsonValue.from_entries(
+        ["type", "properties", "required"],
+        [badk_core.JsonValue.from_str("object"), move props, move req],
+    ))
+}
+
+/// Returns the tool declaration carrying both `parameters` and `response` schemas.
+pub fn MontyPythonCodeTool.declaration(me: MontyPythonCodeTool) -> badk_core.JsonValue {
+    badk_core.build_tool_declaration(
+        me.name(),
+        me.description(),
+        me.parameters_schema(),
+        me.response_schema(),
+    )
+}
+
+priv fn monty_render_envelope(
+    status: CodeExecStatus,
+    stdout: view str,
+    stderr: view str,
+    move output: badk_core.JsonValue,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    duration_ms: u64,
+) -> badk_core.JsonValue {
+    badk_core.JsonValue.from_entries(
+        ["status", "stdout", "stderr", "output", "stdoutTruncated", "stderrTruncated", "durationMs"],
+        [
+            badk_core.JsonValue.from_str(status.as_str_view()),
+            badk_core.JsonValue.from_str(stdout),
+            badk_core.JsonValue.from_str(stderr),
+            output,
+            badk_core.JsonValue.from_bool(stdout_truncated),
+            badk_core.JsonValue.from_bool(stderr_truncated),
+            badk_core.JsonValue.from_u64(duration_ms),
+        ],
+    )
+}
+
+priv fn monty_rejected(message: view str) -> badk_core.JsonValue {
+    monty_render_envelope(.Rejected, "", message, badk_core.JsonValue.null(), false, false, 0)
+}
+
+priv fn monty_is_ident(s: view str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let digit = b >= '0' && b <= '9'
+        if i == 0 && !alpha {
+            return false
+        }
+        if !alpha && !digit {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn monty_eval_atom(
+    expr: view str,
+    vars: Map<str, badk_core.JsonValue>,
+) -> Result<badk_core.JsonValue, str> {
+    let t = expr.to_owned().trim()
+    if t.is_empty() {
+        return .Ok(badk_core.JsonValue.null())
+    }
+    if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+        if t.len() >= 2 {
+            let inner: view str = t[1..(t.len() - 1)]
+            return .Ok(badk_core.JsonValue.from_str(inner))
+        }
+    }
+    if t == "None" {
+        return .Ok(badk_core.JsonValue.null())
+    }
+    if t == "True" {
+        return .Ok(badk_core.JsonValue.from_bool(true))
+    }
+    if t == "False" {
+        return .Ok(badk_core.JsonValue.from_bool(false))
+    }
+    let parsed_int: Option<i64> = try std.num.parse_i64(t)
+    if parsed_int is .Some(n) {
+        return .Ok(badk_core.JsonValue.from_i64(n))
+    }
+    if monty_is_ident(t) {
+        match vars.get_cloned(t.clone()) {
+            .Some(v) => return .Ok(v)
+            .None => return .Err("NameError: name '${t}' is not defined")
+        }
+    }
+    .Err("SyntaxError: unsupported expression '${t}'")
+}
+
+priv fn monty_eval_expr(
+    expr: view str,
+    vars: Map<str, badk_core.JsonValue>,
+) -> Result<badk_core.JsonValue, str> {
+    let t = expr.to_owned().trim()
+    let mul_pos = try t.find(" * ")
+    if mul_pos is .Ok(idx) {
+        let lhs: view str = t[0..idx]
+        let rhs: view str = t[(idx + 3)..t.len()]
+        let lv = match monty_eval_atom(lhs, vars) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let rv = match monty_eval_atom(rhs, vars) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(a) = lv.as_i64() else { return .Err("TypeError: unsupported operand for *") }
+        let .Some(b) = rv.as_i64() else { return .Err("TypeError: unsupported operand for *") }
+        return .Ok(badk_core.JsonValue.from_i64(a * b))
+    }
+    let add_pos = try t.find(" + ")
+    if add_pos is .Ok(idx) {
+        let lhs: view str = t[0..idx]
+        let rhs: view str = t[(idx + 3)..t.len()]
+        let lv = match monty_eval_atom(lhs, vars) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let rv = match monty_eval_atom(rhs, vars) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(a) = lv.as_i64() else { return .Err("TypeError: unsupported operand for +") }
+        let .Some(b) = rv.as_i64() else { return .Err("TypeError: unsupported operand for +") }
+        return .Ok(badk_core.JsonValue.from_i64(a + b))
+    }
+    let sub_pos = try t.find(" - ")
+    if sub_pos is .Ok(idx) {
+        let lhs: view str = t[0..idx]
+        let rhs: view str = t[(idx + 3)..t.len()]
+        let lv = match monty_eval_atom(lhs, vars) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let rv = match monty_eval_atom(rhs, vars) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(a) = lv.as_i64() else { return .Err("TypeError: unsupported operand for -") }
+        let .Some(b) = rv.as_i64() else { return .Err("TypeError: unsupported operand for -") }
+        return .Ok(badk_core.JsonValue.from_i64(a - b))
+    }
+    let div_pos = try t.find(" / ")
+    if div_pos is .Ok(idx) {
+        let lhs: view str = t[0..idx]
+        let rhs: view str = t[(idx + 3)..t.len()]
+        let lv = match monty_eval_atom(lhs, vars) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let rv = match monty_eval_atom(rhs, vars) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(a) = lv.as_i64() else { return .Err("TypeError: unsupported operand for /") }
+        let .Some(b) = rv.as_i64() else { return .Err("TypeError: unsupported operand for /") }
+        if b == 0 {
+            return .Err("ZeroDivisionError: division by zero")
+        }
+        return .Ok(badk_core.JsonValue.from_i64(a / b))
+    }
+    monty_eval_atom(t, vars)
+}
+
+priv fn monty_eval_in_process(
+    code: view str,
+    input: Option<badk_core.JsonValue>,
+    mut vars: Map<str, badk_core.JsonValue>,
+) -> badk_core.JsonValue {
+    if input is .Some(iv) {
+        vars.insert("input", iv.clone())
+    }
+    let stdout: str = ""
+    let last_val = badk_core.JsonValue.null()
+    let lines = code.to_owned().lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("print(") && line.ends_with(")") {
+            let inner: view str = line[6..(line.len() - 1)]
+            match monty_eval_expr(inner, vars) {
+                .Ok(v) => {
+                    match v.as_str_view() {
+                        .Some(sv) => stdout.push(sv)
+                        .None => stdout.push(v.encode())
+                    }
+                    stdout.push("\n")
+                    last_val = badk_core.JsonValue.null()
+                }
+                .Err(err_msg) => {
+                    return monty_render_envelope(.Failed, stdout, err_msg, badk_core.JsonValue.null(), false, false, 0)
+                }
+            }
+            continue
+        }
+        let eq_pos = try line.find(" = ")
+        if eq_pos is .Ok(eq_idx) {
+            let lhs: view str = line[0..eq_idx]
+            let rhs: view str = line[(eq_idx + 3)..line.len()]
+            let var_name = lhs.to_owned().trim()
+            if monty_is_ident(var_name) {
+                match monty_eval_expr(rhs, vars) {
+                    .Ok(v) => {
+                        vars.insert(move var_name, move v)
+                        last_val = badk_core.JsonValue.null()
+                    }
+                    .Err(err_msg) => {
+                        return monty_render_envelope(.Failed, stdout, err_msg, badk_core.JsonValue.null(), false, false, 0)
+                    }
+                }
+                continue
+            }
+        }
+        match monty_eval_expr(line, vars) {
+            .Ok(v) => {
+                last_val = v
+            }
+            .Err(err_msg) => {
+                return monty_render_envelope(.Failed, stdout, err_msg, badk_core.JsonValue.null(), false, false, 0)
+            }
+        }
+    }
+    monty_render_envelope(.Success, stdout, "", move last_val, false, false, 0)
+}
+
+/// Executes a Python snippet in-process (updating per-session LRU REPL state when `repl` is true).
+pub fn MontyPythonCodeTool.execute_mut(
+    mut me: MontyPythonCodeTool,
+    inv: badk_core.ToolInvocation,
+) -> badk_core.JsonValue {
+    let code_opt: Option<str> = match inv.args.get_cloned("code") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let .Some(code) = code_opt else {
+        return monty_rejected("missing required field: code")
+    }
+    let input = inv.args.get_cloned("input")
+    let reset = match inv.args.get_cloned("reset") {
+        .Some(rv) => rv.as_bool() ?? false
+        .None => false
+    }
+    if !me.repl {
+        let vars: Map<str, badk_core.JsonValue> = Map.new()
+        return monty_eval_in_process(code, input, mut vars)
+    }
+    let key = MontySessionKey.from_invocation(inv)
+    if reset {
+        me.sessions.remove(key)
+    }
+    let sess = monty_lru_touch_or_create(mut me.sessions, key)
+    let vars = sess.vars
+    let result = monty_eval_in_process(code, input, mut vars)
+    let next_sess = MontyReplSession { vars, last_used: sess.last_used }
+    monty_lru_save(mut me.sessions, move key, move next_sess)
+    result
+}
+
+/// Executes a Python snippet via the ambient `CodeExecBackend` service seam (clamping `timeout_secs`
+/// to `1..=300` and forwarding per-session identity in REPL mode).
+pub fn MontyPythonCodeTool.execute_with_backend(
+    me: MontyPythonCodeTool,
+    inv: badk_core.ToolInvocation,
+) -> badk_core.JsonValue needs { CodeExecBackend } {
+    let code_opt: Option<str> = match inv.args.get_cloned("code") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let .Some(code) = code_opt else {
+        return monty_rejected("missing required field: code")
+    }
+    let input = inv.args.get_cloned("input")
+    let raw_timeout = match inv.args.get_cloned("timeout_secs") {
+        .Some(tv) => tv.as_u64() ?? MONTY_DEFAULT_TIMEOUT_SECS
+        .None => MONTY_DEFAULT_TIMEOUT_SECS
+    }
+    let timeout_secs = std.num.clamp(raw_timeout, MONTY_MIN_TIMEOUT_SECS, MONTY_MAX_TIMEOUT_SECS)
+    let reset = match inv.args.get_cloned("reset") {
+        .Some(rv) => rv.as_bool() ?? false
+        .None => false
+    }
+    let sandbox = me.granted.clone()
+    sandbox.timeout_ms = timeout_secs * 1000
+    let skey: Option<str> = if me.repl {
+        .Some(MontySessionKey.from_invocation(inv).to_key_str())
+    } else {
+        .None
+    }
+    let req = CodeExecRequest {
+        language: .Python
+        code
+        input
+        sandbox
+        container_image: .None
+        session_key: skey
+        reset_session: reset
+    }
+    let res = try CodeExecBackend.execute_code(req)
+    match res {
+        .Ok(r) => monty_render_envelope(
+            r.status,
+            r.stdout,
+            r.stderr,
+            r.output,
+            r.stdout_truncated,
+            r.stderr_truncated,
+            r.duration_ms,
+        )
+        .Err(err) => {
+            let st: CodeExecStatus = match err.category {
+                .InvalidInput => .Rejected
+                .Timeout => .Timeout
+                _ => .Failed
+            }
+            monty_render_envelope(st, "", err.message, badk_core.JsonValue.null(), false, false, 0)
+        }
+    }
+}
+
+impl badk_core.Tool for MontyPythonCodeTool {
+    fn metadata(me: MontyPythonCodeTool) -> badk_core.ToolMetadata {
+        let schema = me.parameters_schema() ?? badk_core.JsonValue.empty_object()
+        let resp = me.response_schema() ?? badk_core.JsonValue.empty_object()
+        badk_core.ToolMetadata.new(me.name(), me.description())
+            .with_effect_class(.Execute)
+            .with_concurrency_safe(me.is_concurrency_safe())
+            .with_required_scopes(me.required_scopes())
+            .with_parameters_schema(move schema)
+            .with_response_schema(move resp)
+    }
+
+    fn call_intent(me: MontyPythonCodeTool, args: badk_core.JsonValue) -> badk_core.CallIntent {
+        let _ = me
+        let _ = args
+        badk_core.CallIntent.default()
+    }
+
+    fn requires_confirmation(me: MontyPythonCodeTool, args: badk_core.JsonValue) -> bool {
+        let _ = me
+        let _ = args
+        false
+    }
+
+    fn execute(
+        me: MontyPythonCodeTool,
+        inv: badk_core.ToolInvocation,
+    ) -> badk_core.JsonValue fails { badk_core.AdkError } {
+        let copy = me.clone()
+        copy.execute_mut(inv)
+    }
+}

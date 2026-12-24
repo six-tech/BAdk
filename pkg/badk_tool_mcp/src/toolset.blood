@@ -1,0 +1,1161 @@
+/// Full MCP Toolset: discovery bounds, schema limits, tool list caching, tool origin tagging,
+/// MCP Apps visibility/bindings, SEP-2663 tasks, SEP-2322 MRTR resumable/reissue calls,
+/// resource subscriptions, prompts/completions, and clean close lifecycle.
+namespace badk_tool_mcp
+
+/// Default `tools/list` cache TTL in milliseconds (60 seconds).
+pub const DEFAULT_TOOL_LIST_CACHE_TTL_MS: u64 = 60000
+/// Default close timeout in milliseconds (5 seconds).
+pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 5000
+/// Error code returned when a toolset has been closed.
+pub const CLOSED_CODE: str = "tool.mcp.closed"
+/// Error code returned when a legacy parked call is not retry-safe and was not run.
+pub const NOT_RUN_CODE: str = "tool.mcp.not_run"
+/// Longest server-issued task id retained in the pending-task set (16 KiB).
+pub const MAX_TASK_ID_BYTES: u64 = 16384
+/// Most input requests answered in one MRTR or in-task input round.
+pub const MAX_INPUT_REQUESTS_PER_ROUND: u64 = 64
+/// Most UTF-8 bytes of an `isError` result's text passed to the model (8 KiB).
+pub const MAX_SERVER_ERROR_BYTES: u64 = 8192
+
+/// Error returned when a toolset is closed.
+pub fn mcp_closed_error(toolset_name: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(.Tool, .Cancelled, CLOSED_CODE, "MCP toolset '${toolset_name}' is closed")
+}
+
+/// Derives `badk_core.ToolEffect` from MCP tool annotations.
+/// `readOnlyHint: true` -> `ReadOnly`; `idempotentHint: true` -> `Idempotent`; else `NonIdempotent`.
+pub fn mcp_tool_effect(annotations: Option<McpToolAnnotations>) -> badk_core.ToolEffect {
+    match annotations {
+        .Some(hints) => {
+            if hints.read_only_hint == .Some(true) {
+                return .ReadOnly
+            }
+            if hints.idempotent_hint == .Some(true) {
+                return .Idempotent
+            }
+            .NonIdempotent
+        }
+        .None => .NonIdempotent
+    }
+}
+
+/// Derives `badk_core.EffectClass` from MCP tool annotations.
+/// `readOnlyHint: true` -> `Read`; `destructiveHint: true` -> `Delete`; else `Other`.
+pub fn mcp_tool_effect_class(annotations: Option<McpToolAnnotations>) -> badk_core.EffectClass {
+    match annotations {
+        .Some(hints) => {
+            if hints.read_only_hint == .Some(true) {
+                return .Read
+            }
+            if hints.destructive_hint == .Some(true) {
+                return .Delete
+            }
+            .Other
+        }
+        .None => .Other
+    }
+}
+
+/// Returns true when an MCP tool's annotations declare it read-only (safe for concurrent execution).
+pub fn mcp_tool_is_read_only(annotations: Option<McpToolAnnotations>) -> bool {
+    match annotations {
+        .Some(hints) => hints.read_only_hint == .Some(true)
+        .None => false
+    }
+}
+
+/// Returns true when a `McpServiceError` indicates an unknown or already-finished task
+/// (`-32602` INVALID_PARAMS or `-32002` RESOURCE_NOT_FOUND).
+pub fn is_unknown_or_finished_task(error: McpServiceError) -> bool {
+    match error {
+        .McpError { error: e } => e.code == JSONRPC_INVALID_PARAMS || e.code == -32002
+        _ => false
+    }
+}
+
+/// Returns true when `McpServiceError` is JSON-RPC `METHOD_NOT_FOUND` (`-32601`).
+pub fn is_method_not_found(error: McpServiceError) -> bool {
+    match error {
+        .McpError { error: e } => e.code == JSONRPC_METHOD_NOT_FOUND
+        _ => false
+    }
+}
+
+/// Returns true when `TaskStatus` is terminal (`Completed`, `Failed`, or `Cancelled`).
+pub fn task_status_is_terminal(status: TaskStatus) -> bool {
+    match status {
+        .Completed => true
+        .Failed => true
+        .Cancelled => true
+        _ => false
+    }
+}
+
+/// Converts a server `isError: true` result into `{"error": detail}`, capped at 8 KiB on a UTF-8 boundary.
+pub fn server_error_response(tool_name: view str, result: CallToolResult) -> badk_core.JsonValue {
+    let text_parts: Vec<str> = []
+    for c in result.content {
+        if c is .Text { text } {
+            text_parts.push(text.clone())
+        }
+    }
+    let detail = if !text_parts.is_empty() {
+        std.text.join(text_parts, "\n")
+    } else if result.structured_content is .Some(sc) {
+        sc.encode()
+    } else {
+        "MCP tool '${tool_name}' reported an error without a message"
+    }
+    if detail.len() > MAX_SERVER_ERROR_BYTES {
+        let cut = detail.floor_char_boundary(MAX_SERVER_ERROR_BYTES)
+        let prefix: view str = detail[0..cut]
+        detail = "${prefix} [truncated]"
+    }
+    let keys: Vec<str> = ["error"]
+    let vals: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str(detail)]
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+priv fn decode_base64_bytes(input: view str) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    let buf: u32 = 0
+    let bits: u32 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let ch = input.byte(i)
+        if ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t' {
+            i += 1
+            continue
+        }
+        if ch == '=' {
+            break
+        }
+        let val: u32 = if ch >= 'A' && ch <= 'Z' {
+            (ch - 'A').to_u32()
+        } else if ch >= 'a' && ch <= 'z' {
+            (ch - 'a' + 26).to_u32()
+        } else if ch >= '0' && ch <= '9' {
+            (ch - '0' + 52).to_u32()
+        } else if ch == '+' {
+            62
+        } else if ch == '/' {
+            63
+        } else {
+            return .Err("invalid base64 byte")
+        }
+        buf = (buf << 6) | val
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((buf >> bits) & 255).to_u8())
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn bytes_to_json_array(bytes: Vec<u8>) -> badk_core.JsonValue {
+    let items: Vec<badk_core.JsonValue> = []
+    for b in bytes {
+        items.push(badk_core.JsonValue.from_u64(b.to_u64()))
+    }
+    badk_core.JsonValue.from_list(move items)
+}
+
+/// Converts an MCP `CallToolResult` into ADK's multimodal JSON value envelope.
+pub fn call_tool_result_to_adk_value(result: CallToolResult) -> Result<badk_core.JsonValue, str> {
+    let text_parts: Vec<str> = []
+    let inline_data: Vec<badk_core.JsonValue> = []
+    let file_data: Vec<badk_core.JsonValue> = []
+
+    for c in result.content {
+        match c {
+            .Text { text } => text_parts.push(text.clone())
+            .Image { data, mime_type } => {
+                let decoded = match decode_base64_bytes(data) {
+                    .Ok(b) => b
+                    .Err(e) => return .Err("invalid MCP image base64: ${e}")
+                }
+                let ks: Vec<str> = ["mime_type", "data"]
+                let vs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str(mime_type), bytes_to_json_array(decoded)]
+                inline_data.push(badk_core.JsonValue.from_entries(move ks, move vs))
+            }
+            .Audio { data, mime_type } => {
+                let decoded = match decode_base64_bytes(data) {
+                    .Ok(b) => b
+                    .Err(e) => return .Err("invalid MCP audio base64: ${e}")
+                }
+                let ks: Vec<str> = ["mime_type", "data"]
+                let vs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str(mime_type), bytes_to_json_array(decoded)]
+                inline_data.push(badk_core.JsonValue.from_entries(move ks, move vs))
+            }
+            .Resource { resource } => match resource {
+                .Text { uri, mime_type, text, .. } => {
+                    text_parts.push(text.clone())
+                    let mt = mime_type.clone() ?? "text/plain"
+                    let ks: Vec<str> = ["mime_type", "file_uri"]
+                    let vs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str(mt), badk_core.JsonValue.from_str(uri)]
+                    file_data.push(badk_core.JsonValue.from_entries(move ks, move vs))
+                }
+                .Blob { uri, mime_type, blob, .. } => {
+                    let decoded = match decode_base64_bytes(blob) {
+                        .Ok(b) => b
+                        .Err(e) => return .Err("invalid MCP resource base64: ${e}")
+                    }
+                    let mt = mime_type.clone() ?? "application/octet-stream"
+                    let iks: Vec<str> = ["mime_type", "data"]
+                    let ivs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str(mt), bytes_to_json_array(decoded)]
+                    inline_data.push(badk_core.JsonValue.from_entries(move iks, move ivs))
+                    let fks: Vec<str> = ["mime_type", "file_uri"]
+                    let fvs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str(mt), badk_core.JsonValue.from_str(uri)]
+                    file_data.push(badk_core.JsonValue.from_entries(move fks, move fvs))
+                }
+            }
+        }
+    }
+
+    let output: badk_core.JsonValue = match (result.structured_content.clone(), text_parts.is_empty()) {
+        (.Some(structured), true) => {
+            let ks: Vec<str> = ["output"]
+            let vs: Vec<badk_core.JsonValue> = [structured]
+            badk_core.JsonValue.from_entries(move ks, move vs)
+        }
+        (.Some(structured), false) => {
+            let tvals: Vec<badk_core.JsonValue> = []
+            for t in text_parts { tvals.push(badk_core.JsonValue.from_str(t)) }
+            let ks: Vec<str> = ["output", "text"]
+            let vs: Vec<badk_core.JsonValue> = [structured, badk_core.JsonValue.from_list(move tvals)]
+            badk_core.JsonValue.from_entries(move ks, move vs)
+        }
+        (.None, false) => {
+            let ks: Vec<str> = ["output"]
+            let vs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str(std.text.join(text_parts, "\n"))]
+            badk_core.JsonValue.from_entries(move ks, move vs)
+        }
+        (.None, true) => {
+            if !inline_data.is_empty() || !file_data.is_empty() {
+                badk_core.JsonValue.null()
+            } else {
+                let ks: Vec<str> = ["output"]
+                let vs: Vec<badk_core.JsonValue> = [badk_core.JsonValue.from_str("")]
+                badk_core.JsonValue.from_entries(move ks, move vs)
+            }
+        }
+    }
+
+    if inline_data.is_empty() && file_data.is_empty() {
+        return .Ok(output)
+    }
+    let ks: Vec<str> = ["response", "inline_data", "file_data"]
+    let vs: Vec<badk_core.JsonValue> = [
+        output,
+        badk_core.JsonValue.from_list(move inline_data),
+        badk_core.JsonValue.from_list(move file_data),
+    ]
+    .Ok(badk_core.JsonValue.from_entries(move ks, move vs))
+}
+
+/// Defunctionalized tool filter (idiomatic Blood: no stored closures).
+@derive(Eq)
+pub enum ToolFilter {
+    All
+    AllowList { names: Vec<str> }
+    DenyList { names: Vec<str> }
+    Prefix { prefix: str }
+}
+
+/// Evaluates whether `tool_name` passes `filter`.
+pub fn ToolFilter.matches(filter: ToolFilter, tool_name: view str) -> bool {
+    match filter {
+        .All => true
+        .AllowList { names } => {
+            for n in names {
+                if n == tool_name { return true }
+            }
+            false
+        }
+        .DenyList { names } => {
+            for n in names {
+                if n == tool_name { return false }
+            }
+            true
+        }
+        .Prefix { prefix } => tool_name.starts_with(prefix)
+    }
+}
+
+/// Cached `tools/list` entry bound to connection generation, invalidation counter, and server list-change version.
+@derive(Eq)
+pub struct CachedToolList {
+    pub tools: Vec<McpTool>
+    pub fetched_at_ms: u64
+    pub connection_generation: u64
+    pub tool_list_changes: u64
+    pub invalidation_version: u64
+}
+
+/// Discovered MCP tool descriptor paired with origin, annotations, UI binding, and long-running flag.
+@derive(Eq)
+pub struct DiscoveredMcpTool {
+    pub descriptor: badk_core.ToolDescriptor
+    pub raw_tool: McpTool
+    pub ui_binding: Option<McpUiBinding>
+    pub is_long_running: bool
+}
+
+/// Converts a raw `McpTool` from `server_name` into a `badk_core.ToolDescriptor` with
+/// origin tagging (`mcp:{server_name}`), effect/effect_class, and concurrency safety.
+pub fn mcp_tool_to_descriptor(
+    tool: McpTool,
+    server_name: view str,
+    schema_limits: McpSchemaLimits,
+) -> badk_core.ToolDescriptor {
+    let desc = match schema_limits.truncate_description(tool.description) {
+        .Some(cut) => cut
+        .None => tool.description.clone()
+    }
+    let effect = mcp_tool_effect(tool.annotations)
+    let effect_class = mcp_tool_effect_class(tool.annotations)
+    let ro = mcp_tool_is_read_only(tool.annotations)
+    let decl_keys: Vec<str> = ["name", "description", "parameters"]
+    let decl_vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(tool.name),
+        badk_core.JsonValue.from_str(desc),
+        tool.input_schema.clone(),
+    ]
+    if tool.annotations is .Some(ann) {
+        decl_keys.push("annotations")
+        decl_vals.push(ann.to_json_value())
+    }
+    let decl_json = badk_core.JsonValue.from_entries(move decl_keys, move decl_vals)
+    let origin = badk_core.ToolOrigin {
+        source: "mcp:${server_name}"
+        declaration_digest: badk_core.json_digest(decl_json)
+    }
+    badk_core.ToolDescriptor {
+        name: tool.name.clone()
+        description: desc
+        parameters_schema: tool.input_schema.clone()
+        effect
+        effect_class
+        concurrency_safe: ro
+        batch_group: .None
+        origin: .Some(origin)
+    }
+}
+
+/// Full-featured MCP toolset managing discovery, caching, schema/name filtering, apps, tasks,
+/// MRTR resumable calls, resource subscriptions, and clean close lifecycle.
+pub struct McpToolset {
+    pub name: str
+    pub server_supports_tasks: bool
+    pub client_supports_tasks: bool
+    pub protocol_version: ProtocolVersion
+    pub tool_filter: ToolFilter
+    pub task_config: McpTaskConfig
+    pub schema_limits: McpSchemaLimits
+    pub discovery_limits: McpDiscoveryLimits
+    pub tool_list_ttl_ms: u64
+    pub close_timeout_ms: u64
+    pub refresh_config: RefreshConfig
+    pub retry_tool_calls: bool
+    pub closed: bool
+    pub connection_generation: u64
+    pub invalidations: u64
+    pub cached_tools: Option<CachedToolList>
+    pub active_tasks: Vec<str>
+    pub resource_subscriptions: Vec<str>
+    pub handler: AdkClientHandler
+    pub last_app_state: Map<str, badk_core.JsonValue>
+}
+
+/// Creates a new `McpToolset` with default settings (`name = "mcp_toolset"`, 60s cache TTL, 5s close timeout).
+pub fn McpToolset.new() -> McpToolset {
+    McpToolset {
+        name: "mcp_toolset"
+        server_supports_tasks: false
+        client_supports_tasks: false
+        protocol_version: .V20251125
+        tool_filter: .All
+        task_config: McpTaskConfig.default()
+        schema_limits: McpSchemaLimits.default()
+        discovery_limits: McpDiscoveryLimits.default()
+        tool_list_ttl_ms: DEFAULT_TOOL_LIST_CACHE_TTL_MS
+        close_timeout_ms: DEFAULT_CLOSE_TIMEOUT_MS
+        refresh_config: RefreshConfig.default()
+        retry_tool_calls: DEFAULT_RETRY_TOOL_CALLS
+        closed: false
+        connection_generation: 1
+        invalidations: 0
+        cached_tools: .None
+        active_tasks: []
+        resource_subscriptions: []
+        handler: AdkClientHandler.new()
+        last_app_state: Map.new()
+    }
+}
+
+/// Sets the toolset name (used in `mcp:{name}` tool origin and `ParkedMcpCall.server_id`).
+pub fn McpToolset.with_name(move ts: McpToolset, name: view str) -> McpToolset {
+    let out = ts
+    out.name = name.to_owned()
+    out
+}
+
+/// Configures the `AdkClientHandler` (apps, tasks, sampling, elicitation scopes).
+pub fn McpToolset.with_handler(move ts: McpToolset, move handler: AdkClientHandler) -> McpToolset {
+    let out = ts
+    out.client_supports_tasks = handler.tasks_enabled
+    out.handler = handler
+    out
+}
+
+/// Marks whether the connected server advertised SEP-2663 task capability.
+pub fn McpToolset.with_server_tasks(move ts: McpToolset, supported: bool) -> McpToolset {
+    let out = ts
+    out.server_supports_tasks = supported
+    out
+}
+
+/// Sets the negotiated MCP protocol version.
+pub fn McpToolset.with_protocol_version(move ts: McpToolset, move version: ProtocolVersion) -> McpToolset {
+    let out = ts
+    out.protocol_version = version
+    out
+}
+
+/// Configures MCP task and MRTR input-round limits.
+pub fn McpToolset.with_task_support(move ts: McpToolset, config: McpTaskConfig) -> McpToolset {
+    let out = ts
+    out.task_config = config
+    out
+}
+
+/// Configures schema byte/node/description limits.
+pub fn McpToolset.with_schema_limits(move ts: McpToolset, limits: McpSchemaLimits) -> McpToolset {
+    let out = ts
+    out.schema_limits = limits
+    out
+}
+
+/// Configures pagination and timeout discovery bounds.
+pub fn McpToolset.with_discovery_limits(move ts: McpToolset, limits: McpDiscoveryLimits) -> McpToolset {
+    let out = ts
+    out.discovery_limits = limits
+    out
+}
+
+/// Configures `tools/list` cache TTL in milliseconds (`0` disables caching).
+pub fn McpToolset.with_tool_list_cache_ttl_ms(move ts: McpToolset, ttl_ms: u64) -> McpToolset {
+    let out = ts
+    out.tool_list_ttl_ms = ttl_ms
+    out
+}
+
+/// Configures close timeout in milliseconds.
+pub fn McpToolset.with_close_timeout_ms(move ts: McpToolset, timeout_ms: u64) -> McpToolset {
+    let out = ts
+    out.close_timeout_ms = timeout_ms
+    out
+}
+
+/// Sets a defunctionalized `ToolFilter`.
+pub fn McpToolset.with_filter(move ts: McpToolset, move filter: ToolFilter) -> McpToolset {
+    let out = ts
+    out.tool_filter = filter
+    out
+}
+
+/// Restricts the toolset to the specified tool names.
+pub fn McpToolset.with_tools(move ts: McpToolset, move tool_names: Vec<str>) -> McpToolset {
+    ts.with_filter(.AllowList { names: tool_names })
+}
+
+/// Configures reconnect retry settings.
+pub fn McpToolset.with_refresh_config(move ts: McpToolset, config: RefreshConfig) -> McpToolset {
+    let out = ts
+    out.refresh_config = config
+    out
+}
+
+/// Opts into replaying `tools/call` after ambiguous connection failures.
+pub fn McpToolset.with_tool_call_retries(move ts: McpToolset) -> McpToolset {
+    let out = ts
+    out.retry_tool_calls = true
+    out
+}
+
+/// Sets the fallback elicitation scope.
+pub fn McpToolset.with_elicitation_scope(move ts: McpToolset, move scope: ElicitationScope) -> McpToolset {
+    let out = ts
+    out.handler.elicitation_scopes.set_fallback(.Some(move scope))
+    out
+}
+
+/// Sets the fallback sampling scope.
+pub fn McpToolset.with_sampling_scope(move ts: McpToolset, move scope: badk_core.ModelCallScope) -> McpToolset {
+    let out = ts
+    out.handler.sampling_scopes.set_fallback(.Some(move scope))
+    out
+}
+
+/// Invalidates the cached `tools/list` result immediately.
+pub fn McpToolset.invalidate_tool_list_cache(mut ts: McpToolset) {
+    ts.invalidations += 1
+    ts.cached_tools = .None
+}
+
+/// Advances the connection generation (e.g., after reconnect), dropping stale cached tool lists.
+pub fn McpToolset.on_reconnected(mut ts: McpToolset) {
+    ts.connection_generation += 1
+    ts.cached_tools = .None
+}
+
+/// Returns whether the toolset has been closed.
+pub fn McpToolset.is_closed(ts: McpToolset) -> bool {
+    ts.closed
+}
+
+/// Returns true when tasks are enabled and negotiated on both client and server.
+pub fn McpToolset.tasks_negotiated(ts: McpToolset) -> bool {
+    ts.task_config.enable_tasks && ts.client_supports_tasks && ts.server_supports_tasks
+}
+
+/// Adds a resource URI to the tracked subscriptions list (idempotent).
+pub fn McpToolset.subscribe_resource(mut ts: McpToolset, uri: view str) -> () fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    for existing in ts.resource_subscriptions {
+        if existing == uri { return () }
+    }
+    ts.resource_subscriptions.push(uri.to_owned())
+}
+
+/// Removes a resource URI from tracked subscriptions.
+pub fn McpToolset.unsubscribe_resource(mut ts: McpToolset, uri: view str) -> () fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    let kept: Vec<str> = []
+    for existing in std.mem.take(mut ts.resource_subscriptions) {
+        if existing != uri { kept.push(existing.clone()) }
+    }
+    ts.resource_subscriptions = kept
+}
+
+/// Restores all tracked resource subscriptions on a reconnected session via `send_subscribe`.
+pub fn McpToolset.restore_subscriptions(
+    ts: McpToolset,
+    send_subscribe: |str| -> Result<(), str> from { send_subscribe },
+) -> () fails { badk_core.AdkError } {
+    for uri in ts.resource_subscriptions {
+        match send_subscribe(uri.clone()) {
+            .Ok(()) => {}
+            .Err(err) => fail badk_core.AdkError.tool("Failed to restore MCP resource subscription '${uri}': ${err}")
+        }
+    }
+}
+
+/// Tracks a remote task ID in `active_tasks` if within `MAX_TASK_ID_BYTES`.
+pub fn McpToolset.track_task(mut ts: McpToolset, task_id: view str) {
+    if task_id.len() > MAX_TASK_ID_BYTES { return }
+    for id in ts.active_tasks {
+        if id == task_id { return }
+    }
+    ts.active_tasks.push(task_id.to_owned())
+}
+
+/// Removes a confirmed-terminal task ID from `active_tasks`.
+pub fn McpToolset.release_task(mut ts: McpToolset, task_id: view str) {
+    let kept: Vec<str> = []
+    for id in std.mem.take(mut ts.active_tasks) {
+        if id != task_id { kept.push(id.clone()) }
+    }
+    ts.active_tasks = kept
+}
+
+/// Cancels every pending remote task via `get_task` and `cancel_task`, keeping unconfirmed
+/// tasks tracked so a subsequent call can re-check them.
+pub fn McpToolset.cancel_pending_tasks(
+    mut ts: McpToolset,
+    get_task: |str| -> Result<DetailedTask, McpServiceError> from { get_task },
+    cancel_task: |str| -> Result<(), McpServiceError> from { cancel_task },
+) -> () fails { badk_core.AdkError } {
+    let ids = ts.active_tasks.clone()
+    if ids.is_empty() { return () }
+    let first_err: Option<badk_core.AdkError> = .None
+    for id in ids {
+        let initial_settled: bool = match get_task(id.clone()) {
+            .Ok(dt) => {
+                if dt.task.task_id != id {
+                    if first_err.is_none() {
+                        first_err = .Some(badk_core.AdkError.tool("MCP server answered tasks/get for task '${id}' with task '${dt.task.task_id}'"))
+                    }
+                    continue
+                }
+                task_status_is_terminal(dt.task.status)
+            }
+            .Err(e) => {
+                if is_unknown_or_finished_task(e.clone()) {
+                    true
+                } else {
+                    if first_err.is_none() {
+                        first_err = .Some(badk_core.AdkError.tool("MCP task '${id}' status is unavailable: ${e.to_message()}"))
+                    }
+                    continue
+                }
+            }
+        }
+        if !initial_settled {
+            match cancel_task(id.clone()) {
+                .Ok(()) => {}
+                .Err(e) => {
+                    if !is_unknown_or_finished_task(e.clone()) {
+                        if first_err.is_none() {
+                            first_err = .Some(badk_core.AdkError.tool("MCP task '${id}' cancellation outcome is unknown: ${e.to_message()}"))
+                        }
+                        continue
+                    }
+                }
+            }
+            let after_settled: bool = match get_task(id.clone()) {
+                .Ok(dt) => {
+                    if dt.task.task_id != id {
+                        if first_err.is_none() {
+                            first_err = .Some(badk_core.AdkError.tool("MCP server answered tasks/get for task '${id}' with task '${dt.task.task_id}'"))
+                        }
+                        continue
+                    }
+                    task_status_is_terminal(dt.task.status)
+                }
+                .Err(e) => {
+                    if is_unknown_or_finished_task(e.clone()) {
+                        true
+                    } else {
+                        if first_err.is_none() {
+                            first_err = .Some(badk_core.AdkError.tool("MCP task '${id}' status is unavailable: ${e.to_message()}"))
+                        }
+                        continue
+                    }
+                }
+            }
+            if !after_settled {
+                if first_err.is_none() {
+                    first_err = .Some(badk_core.AdkError.tool("MCP task '${id}' has not confirmed termination after tasks/cancel; call cancel_pending_tasks again to re-check it"))
+                }
+                continue
+            }
+        }
+        ts.release_task(id)
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Closes the toolset idempotently: marks closed first, cancels pending remote tasks, and invokes `close_transport`.
+/// Returns true if all pending tasks confirmed cancellation cleanly (or none were pending).
+pub fn McpToolset.close(
+    mut ts: McpToolset,
+    get_task: |str| -> Result<DetailedTask, McpServiceError> from { get_task },
+    cancel_task: |str| -> Result<(), McpServiceError> from { cancel_task },
+    close_transport: || -> () from { close_transport },
+) -> bool {
+    let was_closed = ts.closed
+    ts.closed = true
+    if !was_closed {
+        let cancel_res = try ts.cancel_pending_tasks({ id => get_task(id) }) { id => cancel_task(id) }
+        close_transport()
+        return cancel_res.is_ok()
+    }
+    true
+}
+
+/// Discovers tools from paginated `fetch_page`, applying cache TTL, `notifications/tools/list_changed`,
+/// `ToolFilter`, `unroutable_name`, `McpSchemaLimits`, and MCP Apps model visibility (`visibility.model`).
+pub fn McpToolset.discover_tools(
+    mut ts: McpToolset,
+    now_ms: u64,
+    fetch_page: |Option<str>| -> Result<(Vec<McpTool>, Option<str>), McpServiceError> from { fetch_page },
+) -> Vec<DiscoveredMcpTool> fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+
+    let raw_tools: Vec<McpTool> = []
+    let cache_hit = false
+    if ts.tool_list_ttl_ms > 0 {
+        if ts.cached_tools is .Some(c) {
+            let fresh = now_ms >= c.fetched_at_ms && (now_ms - c.fetched_at_ms) < ts.tool_list_ttl_ms
+            if fresh
+                && c.connection_generation == ts.connection_generation
+                && c.tool_list_changes == ts.handler.tool_list_changes
+                && c.invalidation_version == ts.invalidations
+            {
+                raw_tools = c.tools.clone()
+                cache_hit = true
+            }
+        }
+    }
+
+    if !cache_hit {
+        let start_inv = ts.invalidations
+        let start_gen = ts.connection_generation
+        let start_changes = ts.handler.tool_list_changes
+        let listed_res = list_pages("tools/list", ts.discovery_limits.max_pages) { cursor => fetch_page(cursor) }
+        let listed = match listed_res {
+            .Ok(items) => items
+            .Err(err) => fail err.to_adk_error()
+        }
+        raw_tools = listed.clone()
+        if ts.tool_list_ttl_ms > 0
+            && ts.invalidations == start_inv
+            && ts.connection_generation == start_gen
+            && ts.handler.tool_list_changes == start_changes
+        {
+            ts.cached_tools = .Some(CachedToolList {
+                tools: listed
+                fetched_at_ms: now_ms
+                connection_generation: start_gen
+                tool_list_changes: start_changes
+                invalidation_version: start_inv
+            })
+        }
+    }
+
+    let out: Vec<DiscoveredMcpTool> = []
+    let long_running = ts.tasks_negotiated()
+    for t in raw_tools {
+        if !ts.tool_filter.matches(t.name) {
+            continue
+        }
+        if unroutable_name(t.name).is_some() {
+            continue
+        }
+        // App-only tools (`visibility: ["app"]`) are hidden from the model
+        let vis = McpUiVisibility.from_tool(t)
+        if !vis.model {
+            continue
+        }
+        // Check input schema limits
+        if ts.schema_limits.measure(t.input_schema).is_err() {
+            continue
+        }
+        // Check optional output schema limits
+        if t.output_schema is .Some(os) {
+            if ts.schema_limits.measure(os).is_err() {
+                continue
+            }
+        }
+        let ui_binding = McpUiBinding.from_tool(t)
+        let desc = mcp_tool_to_descriptor(t, ts.name, ts.schema_limits)
+        out.push(DiscoveredMcpTool { descriptor: desc, raw_tool: t.clone(), ui_binding, is_long_running: long_running })
+    }
+    out
+}
+
+/// Lists all MCP Apps UI bindings (`_meta.ui`) across every published tool, including app-only tools.
+pub fn McpToolset.ui_bindings(
+    ts: McpToolset,
+    fetch_page: |Option<str>| -> Result<(Vec<McpTool>, Option<str>), McpServiceError> from { fetch_page },
+) -> Vec<McpUiBinding> fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    let listed_res = list_pages("tools/list", ts.discovery_limits.max_pages) { cursor => fetch_page(cursor) }
+    let listed = match listed_res {
+        .Ok(items) => items
+        .Err(err) => fail err.to_adk_error()
+    }
+    let out: Vec<McpUiBinding> = []
+    for t in listed {
+        if McpUiBinding.from_tool(t) is .Some(b) {
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// Lists `(tool_name, McpUiVisibility)` for every published tool in server order.
+pub fn McpToolset.tool_visibility(
+    ts: McpToolset,
+    fetch_page: |Option<str>| -> Result<(Vec<McpTool>, Option<str>), McpServiceError> from { fetch_page },
+) -> Vec<(str, McpUiVisibility)> fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    let listed_res = list_pages("tools/list", ts.discovery_limits.max_pages) { cursor => fetch_page(cursor) }
+    let listed = match listed_res {
+        .Ok(items) => items
+        .Err(err) => fail err.to_adk_error()
+    }
+    let out: Vec<(str, McpUiVisibility)> = []
+    for t in listed {
+        let name = t.name.clone()
+        let vis = McpUiVisibility.from_tool(t)
+        out.push((name, vis))
+    }
+    out
+}
+
+/// Reads an MCP App `ui://` resource and parses its HTML, CSP, and permissions.
+pub fn McpToolset.read_app(
+    ts: McpToolset,
+    uri: view str,
+    read_resource_fn: |str| -> Result<Vec<ResourceContents>, McpServiceError> from { read_resource_fn },
+) -> McpAppResource fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    if !uri.starts_with("ui://") {
+        fail badk_core.AdkError.tool("'${escape_for_display(uri)}' is not an MCP App resource: apps are ui:// resources")
+    }
+    let contents = ts.read_resource(uri, { u => read_resource_fn(u) })?
+    McpAppResource.from_contents(uri, contents)?
+}
+
+/// Lists static resources via paginated `resources/list` (returns empty on `MethodNotFound`).
+pub fn McpToolset.list_resources(
+    ts: McpToolset,
+    fetch_page: |Option<str>| -> Result<(Vec<Resource>, Option<str>), McpServiceError> from { fetch_page },
+) -> Vec<Resource> fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    let res = list_pages("resources/list", ts.discovery_limits.max_pages) { cursor => fetch_page(cursor) }
+    match res {
+        .Ok(items) => items
+        .Err(.Service { error }) => {
+            if is_method_not_found(error.clone()) { return [] }
+            fail badk_core.AdkError.tool("Failed to list MCP resources from '${ts.name}': ${error.to_message()}")
+        }
+        .Err(err) => fail err.to_adk_error()
+    }
+}
+
+/// Lists resource templates via paginated `resources/templates/list` (returns empty on `MethodNotFound`).
+pub fn McpToolset.list_resource_templates(
+    ts: McpToolset,
+    fetch_page: |Option<str>| -> Result<(Vec<ResourceTemplate>, Option<str>), McpServiceError> from { fetch_page },
+) -> Vec<ResourceTemplate> fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    let res = list_pages("resources/templates/list", ts.discovery_limits.max_pages) { cursor => fetch_page(cursor) }
+    match res {
+        .Ok(items) => items
+        .Err(.Service { error }) => {
+            if is_method_not_found(error.clone()) { return [] }
+            fail badk_core.AdkError.tool("Failed to list MCP resource templates from '${ts.name}': ${error.to_message()}")
+        }
+        .Err(err) => fail err.to_adk_error()
+    }
+}
+
+/// Reads a resource by URI (`MethodNotFound` maps to `"resource not found: {uri}"`).
+pub fn McpToolset.read_resource(
+    ts: McpToolset,
+    uri: view str,
+    read_fn: |str| -> Result<Vec<ResourceContents>, McpServiceError> from { read_fn },
+) -> Vec<ResourceContents> fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    match read_fn(uri.to_owned()) {
+        .Ok(contents) => contents
+        .Err(e) => {
+            if is_method_not_found(e.clone()) {
+                fail badk_core.AdkError.tool("resource not found: ${uri}")
+            }
+            fail badk_core.AdkError.tool("Failed to read MCP resource '${uri}': ${e.to_message()}")
+        }
+    }
+}
+
+/// Lists prompt templates via paginated `prompts/list` (returns empty on `MethodNotFound`).
+pub fn McpToolset.list_prompts(
+    ts: McpToolset,
+    fetch_page: |Option<str>| -> Result<(Vec<Prompt>, Option<str>), McpServiceError> from { fetch_page },
+) -> Vec<Prompt> fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    let res = list_pages("prompts/list", ts.discovery_limits.max_pages) { cursor => fetch_page(cursor) }
+    match res {
+        .Ok(items) => items
+        .Err(.Service { error }) => {
+            if is_method_not_found(error.clone()) { return [] }
+            fail badk_core.AdkError.tool("failed to list MCP prompts from '${ts.name}': ${error.to_message()}")
+        }
+        .Err(err) => fail err.to_adk_error()
+    }
+}
+
+priv fn finalize_call_result(tool_name: view str, res: CallToolResult) -> badk_core.JsonValue fails { badk_core.AdkError } {
+    if res.is_error {
+        return server_error_response(tool_name, res)
+    }
+    match call_tool_result_to_adk_value(res) {
+        .Ok(v) => v
+        .Err(msg) => fail badk_core.AdkError.tool(msg)
+    }
+}
+
+/// Executes a resumable MCP tool call that parks on `InputRequired` (with requests) or a task
+/// reporting `InputRequired`. State-only `InputRequired` retries in place up to `max_input_rounds`.
+pub fn McpToolset.call_tool_resumable(
+    mut ts: McpToolset,
+    call_id: Option<str>,
+    name: view str,
+    arguments: badk_core.JsonValue,
+    send_call: |CallToolRequestParams| -> Result<CallToolResponse, McpServiceError> from { send_call },
+    get_task: |str| -> Result<DetailedTask, McpServiceError> from { get_task },
+    cancel_task: |str| -> Result<(), McpServiceError> from { cancel_task },
+) -> McpCallOutcome fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    if !ts.tool_filter.matches(name) {
+        fail badk_core.AdkError.tool("MCP tool '${escape_for_display(name)}' is excluded by the tool filter of toolset '${ts.name}'")
+    }
+    if !arguments.is_object() {
+        fail badk_core.AdkError.invalid_input(.Tool, "mcp.bad_arguments", "MCP tool '${name}' arguments must be a JSON object")
+    }
+    let params = CallToolRequestParams.new(name).with_arguments(arguments.clone())
+    ts.run_resumable(params, call_id, 0, { p => send_call(p) }, { id => get_task(id) }) { id => cancel_task(id) }?
+}
+
+priv fn McpToolset.run_resumable(
+    mut ts: McpToolset,
+    initial_params: CallToolRequestParams,
+    call_id: Option<str>,
+    initial_rounds: u64,
+    send_call: |CallToolRequestParams| -> Result<CallToolResponse, McpServiceError> from { send_call },
+    get_task: |str| -> Result<DetailedTask, McpServiceError> from { get_task },
+    cancel_task: |str| -> Result<(), McpServiceError> from { cancel_task },
+) -> McpCallOutcome fails { badk_core.AdkError } {
+    let params = initial_params
+    let rounds = initial_rounds
+    let max_rounds = ts.task_config.max_input_rounds
+
+    loop {
+        let resp = match send_call(params.clone()) {
+            .Ok(r) => r
+            .Err(err) => fail badk_core.AdkError.tool("Failed to call MCP tool '${params.name}': ${err.to_message()}")
+        }
+        match move resp {
+            .Complete { result } => {
+                let val = finalize_call_result(params.name, result)?
+                return .Completed { value: val }
+            }
+            .InputRequired { required } => {
+                rounds += 1
+                if rounds > max_rounds {
+                    fail badk_core.AdkError.tool("MCP tool '${params.name}' exceeded maximum MRTR input rounds (${max_rounds})")
+                }
+                match required.input_requests {
+                    .Some(reqs) => {
+                        if reqs.is_empty() {
+                            // State-only continuation: echo requestState and retry in place
+                            params.request_state = required.request_state
+                            params.input_responses = .None
+                            continue
+                        }
+                        if reqs.len() > MAX_INPUT_REQUESTS_PER_ROUND {
+                            fail badk_core.AdkError.tool("MCP tool '${params.name}' sent ${reqs.len()} input requests (max ${MAX_INPUT_REQUESTS_PER_ROUND})")
+                        }
+                        let parked = ParkedMcpCall.from_call(ts.name, params, call_id).waiting(.Mrtr, required.request_state, move reqs, rounds)
+                        return .Parked { call: parked }
+                    }
+                    .None => {
+                        // State-only continuation
+                        if required.request_state.is_none() {
+                            fail badk_core.AdkError.tool("MCP server returned input_required with neither inputRequests nor requestState")
+                        }
+                        params.request_state = required.request_state
+                        params.input_responses = .None
+                        continue
+                    }
+                }
+            }
+            .Task { created } => {
+                let tid = created.task.task_id.clone()
+                if !ts.tasks_negotiated() {
+                    let _ = cancel_task(tid.clone())
+                    fail badk_core.AdkError.tool("MCP server returned task '${escape_for_display(tid)}' but task support is not enabled and negotiated")
+                }
+                ts.track_task(tid)
+                return ts.poll_task_resumable(tid, params, call_id, rounds, { id => get_task(id) }) { id => cancel_task(id) }?
+            }
+        }
+    }
+}
+
+priv fn McpToolset.poll_task_resumable(
+    mut ts: McpToolset,
+    task_id: str,
+    params: CallToolRequestParams,
+    call_id: Option<str>,
+    initial_rounds: u64,
+    get_task: |str| -> Result<DetailedTask, McpServiceError> from { get_task },
+    cancel_task: |str| -> Result<(), McpServiceError> from { cancel_task },
+) -> McpCallOutcome fails { badk_core.AdkError } {
+    let attempts: u32 = 0
+    let rounds = initial_rounds
+    loop {
+        if ts.task_config.max_poll_attempts is .Some(max_a) {
+            if attempts >= max_a {
+                let _ = cancel_task(task_id)
+                ts.release_task(task_id)
+                fail badk_core.AdkError.tool(TaskError.MaxAttemptsExceeded { task_id: task_id.clone(), attempts }.to_message())
+            }
+        }
+        attempts += 1
+        let dt = match get_task(task_id) {
+            .Ok(d) => d
+            .Err(e) => fail badk_core.AdkError.tool(TaskError.PollFailed { message: e.to_message() }.to_message())
+        }
+        if dt.task.task_id != task_id {
+            fail badk_core.AdkError.tool("MCP server answered tasks/get for '${task_id}' with '${dt.task.task_id}'")
+        }
+        match dt.payload {
+            .Working => continue
+            .Completed { result } => {
+                ts.release_task(task_id)
+                let val = finalize_call_result(params.name, result)?
+                return .Completed { value: val }
+            }
+            .Failed { error } => {
+                ts.release_task(task_id)
+                fail badk_core.AdkError.tool(TaskError.TaskFailed { task_id: task_id.clone(), error }.to_message())
+            }
+            .Cancelled { .. } => {
+                ts.release_task(task_id)
+                fail badk_core.AdkError.tool(TaskError.Cancelled { task_id: task_id.clone() }.to_message())
+            }
+            .InputRequired { input_requests, .. } => {
+                rounds += 1
+                if rounds > ts.task_config.max_input_rounds {
+                    let _ = cancel_task(task_id)
+                    ts.release_task(task_id)
+                    fail badk_core.AdkError.tool("MCP task exceeded maximum input rounds (${ts.task_config.max_input_rounds})")
+                }
+                // Parked task keeps waiting on server; release from pending cancel set
+                ts.release_task(task_id)
+                let parked = ParkedMcpCall.from_call(ts.name, params, call_id)
+                    .waiting(.Task { task_id: task_id.clone() }, .None, move input_requests, rounds)
+                return .Parked { call: parked }
+            }
+        }
+    }
+}
+
+priv fn reissue_refused(tool_name: view str, reason: view str) -> badk_core.AdkError {
+    badk_core.AdkError.new(
+        .Tool,
+        .InvalidInput,
+        "tool.mcp.reissue_refused",
+        "parked call of MCP tool '${escape_for_display(tool_name)}' was not re-issued: ${reason}",
+    )
+}
+
+/// Re-issues a `ParkedMcpCall` (`Mrtr`, `Task`, or retry-safe `Legacy`) with caller-supplied `responses`.
+pub fn McpToolset.reissue(
+    mut ts: McpToolset,
+    parked: ParkedMcpCall,
+    responses: InputResponses,
+    send_call: |CallToolRequestParams| -> Result<CallToolResponse, McpServiceError> from { send_call },
+    list_tools_fn: |Option<str>| -> Result<(Vec<McpTool>, Option<str>), McpServiceError> from { list_tools_fn },
+    get_task: |str| -> Result<DetailedTask, McpServiceError> from { get_task },
+    update_task: |str, InputResponses| -> Result<(), McpServiceError> from { update_task },
+    cancel_task: |str| -> Result<(), McpServiceError> from { cancel_task },
+) -> McpCallOutcome fails { badk_core.AdkError } {
+    if ts.closed { fail mcp_closed_error(ts.name) }
+    if parked.server_id != ts.name {
+        fail reissue_refused(parked.tool_name, "it was made through toolset '${parked.server_id}', not '${ts.name}'; re-issue it on that server's toolset")
+    }
+    if !parked.is_intact() {
+        fail reissue_refused(parked.tool_name, "its input requests do not match their digest, so the answers cannot be bound to them")
+    }
+    for key in responses.items.keys_view() {
+        if !parked.input_requests.items.contains(key.clone()) {
+            fail reissue_refused(parked.tool_name, "the answer '${escape_for_display(key)}' has no input request of that key")
+        }
+    }
+    if !ts.tool_filter.matches(parked.tool_name) {
+        fail badk_core.AdkError.tool("MCP tool '${escape_for_display(parked.tool_name)}' is excluded by the tool filter of toolset '${ts.name}'")
+    }
+
+    let args = parked.arguments.clone() ?? badk_core.JsonValue.empty_object()
+    let params = CallToolRequestParams.new(parked.tool_name).with_arguments(args)
+
+    match parked.kind {
+        .Mrtr => {
+            if !responses.is_empty() {
+                params.input_responses = .Some(responses.clone())
+            }
+            params.request_state = parked.request_state.clone()
+            ts.run_resumable(params, parked.call_id.clone(), parked.input_rounds, { p => send_call(p) }, { id => get_task(id) }) { id => cancel_task(id) }?
+        }
+        .Task { task_id } => {
+            if !ts.task_config.enable_tasks || !ts.server_supports_tasks {
+                fail reissue_refused(parked.tool_name, "task '${escape_for_display(task_id)}' needs task support on toolset '${ts.name}' and its server")
+            }
+            // Poll task first and bind answers only to unchanged input requests
+            let dt = match get_task(task_id.clone()) {
+                .Ok(d) => d
+                .Err(e) => fail badk_core.AdkError.tool("Task execution failed: ${e.to_message()}")
+            }
+            if dt.payload is .InputRequired { input_requests: current_reqs, .. } {
+                let bound = InputResponses.new()
+                let changed_or_new = InputRequests.new()
+                for k in current_reqs.items.keys_view() {
+                    if current_reqs.items.lookup(k) is .Some(cur_req) {
+                        let matched = match (parked.input_requests.items.lookup(k), responses.items.lookup(k)) {
+                            (.Some(old_req), .Some(ans)) => if old_req == cur_req {
+                                bound.insert(k, ans)
+                                true
+                            } else { false }
+                            _ => false
+                        }
+                        if !matched {
+                            changed_or_new.insert(k, cur_req)
+                        }
+                    }
+                }
+                if !changed_or_new.is_empty() {
+                    let next_rounds = parked.input_rounds + 1
+                    if next_rounds > ts.task_config.max_input_rounds {
+                        fail badk_core.AdkError.tool("MCP task exceeded maximum input rounds (${ts.task_config.max_input_rounds})")
+                    }
+                    let re_parked = ParkedMcpCall.from_call(ts.name, params, parked.call_id)
+                        .waiting(.Task { task_id: task_id.clone() }, .None, move changed_or_new, next_rounds)
+                    return .Parked { call: re_parked }
+                }
+                if !bound.is_empty() {
+                    match update_task(task_id.clone(), bound) {
+                        .Ok(()) => {}
+                        .Err(e) => fail badk_core.AdkError.tool("Task update failed: ${e.to_message()}")
+                    }
+                }
+            }
+            ts.track_task(task_id)
+            ts.poll_task_resumable(task_id, params, parked.call_id.clone(), parked.input_rounds, { id => get_task(id) }) { id => cancel_task(id) }?
+        }
+        .Legacy => {
+            let listed_res = list_pages("tools/list", ts.discovery_limits.max_pages) { cursor => list_tools_fn(cursor) }
+            let listed = match listed_res {
+                .Ok(items) => items
+                .Err(err) => fail badk_core.AdkError.tool("Failed to list MCP tools from '${ts.name}': ${err.to_message()}")
+            }
+            let found_ann: Option<McpToolAnnotations> = .None
+            for t in listed {
+                if t.name == parked.tool_name {
+                    found_ann = t.annotations.clone()
+                    break
+                }
+            }
+            if !mcp_tool_effect(found_ann).is_retry_safe() {
+                fail badk_core.AdkError.new(
+                    .Tool,
+                    .Cancelled,
+                    NOT_RUN_CODE,
+                    "MCP tool '${escape_for_display(parked.tool_name)}' was not run: its call to server '${ts.name}' was lost with the connection, and the tool declares neither readOnlyHint nor idempotentHint, so running it again could repeat its effect",
+                )
+            }
+            ts.run_resumable(params, parked.call_id.clone(), parked.input_rounds, { p => send_call(p) }, { id => get_task(id) }) { id => cancel_task(id) }?
+        }
+    }
+}
+
+/// Records an `McpAppRecord` into `ts.last_app_state` under `MCP_APP_STATE_KEY` when a tool
+/// with a `ui://` binding completes successfully.
+pub fn McpToolset.record_app_state(mut ts: McpToolset, binding: McpUiBinding, call_id: view str) {
+    let rec = McpAppRecord {
+        server: ts.name.clone()
+        tool: binding.tool.clone()
+        resource_uri: binding.resource_uri.clone()
+        call_id: call_id.to_owned()
+    }
+    ts.last_app_state.insert(MCP_APP_STATE_KEY.clone(), rec.to_json_value())
+}

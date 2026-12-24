@@ -1,0 +1,797 @@
+/// pgvector (PostgreSQL) vector store backend with SQL DDL/DML/filter compiler and `PgVectorSql` seam (`adk-rag/src/pgvector.rs` parity).
+namespace badk_rag
+
+/// Distance metric supported by pgvector SQL operators.
+@derive(Copy, Eq, Hash)
+pub enum PgDistanceMetric {
+    /// Cosine distance (`<=>`), score = `1 - (embedding <=> $1::vector)`.
+    Cosine
+    /// Euclidean L2 distance (`<->`), score = `1 / (1 + (embedding <-> $1::vector))`.
+    L2
+    /// Negative inner product (`<#>`), score = `-(embedding <#> $1::vector)`.
+    InnerProduct
+}
+
+/// Returns the pgvector SQL operator for `me`.
+pub fn PgDistanceMetric.operator(me: PgDistanceMetric) -> view str {
+    match me {
+        .Cosine => "<=>"
+        .L2 => "<->"
+        .InnerProduct => "<#>"
+    }
+}
+
+/// Maps a collection name to its PostgreSQL table name `rag_<name>`, rejecting names outside the rule
+/// (1 to 59 ASCII lowercase letters, digits, or underscores).
+pub fn pgvector_table_name(name: view str) -> str fails { RagError } {
+    let prefix = "rag_"
+    if name.is_empty() || prefix.len() + name.len() > 63 {
+        fail RagError.VectorStoreError {
+            backend: "pgvector"
+            message: "invalid collection name `${name}`: use 1 to 59 ASCII lowercase letters, digits or underscores"
+        }
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            fail RagError.VectorStoreError {
+                backend: "pgvector"
+                message: "invalid collection name `${name}`: use 1 to 59 ASCII lowercase letters, digits or underscores"
+            }
+        }
+        i += 1
+    }
+    "${prefix}${name}"
+}
+
+/// Formats an embedding vector as pgvector text literal `"[1,2,3]"`.
+pub fn pgvector_format_vector(embedding: [f32]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < embedding.len {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.text.show(embedding[i]))
+        i += 1
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// A bound parameter of a compiled `PgSqlFilter`.
+@derive(Eq)
+pub enum PgSqlBind {
+    Text { value: str }
+    TextArray { values: Vec<str> }
+}
+
+/// A `Filter` compiled to a two-valued SQL condition whose every key and value is a bound parameter.
+@derive(Eq)
+pub struct PgSqlFilter {
+    pub condition: str
+    pub binds: Vec<PgSqlBind>
+}
+
+priv fn pg_push_param(mut binds: Vec<PgSqlBind>, move bind: PgSqlBind, first_param: u64) -> str {
+    binds.push(move bind)
+    let idx = first_param + binds.len() - 1
+    let out: str = "$"
+    out.push("${idx}")
+    out
+}
+
+priv fn pg_field_sql(field: Field, mut binds: Vec<PgSqlBind>, first_param: u64) -> str {
+    match field {
+        .Metadata { key } => {
+            let p = pg_push_param(mut binds, .Text { value: key.clone() }, first_param)
+            "(metadata->>${p}::text)"
+        }
+        .DocumentId => "document_id"
+        .SourceUri => "source_uri"
+        .ChunkId => "id"
+    }
+}
+
+priv fn pg_compile_node(filter: Filter, mut binds: Vec<PgSqlBind>, first_param: u64) -> str {
+    match filter {
+        .Eq { field, value } => {
+            let col = pg_field_sql(field, mut binds, first_param)
+            let p = pg_push_param(mut binds, .Text { value: value.clone() }, first_param)
+            "COALESCE(${col} = ${p}::text, false)"
+        }
+        .In { field, values } => {
+            let col = pg_field_sql(field, mut binds, first_param)
+            let p = pg_push_param(mut binds, .TextArray { values: values.clone() }, first_param)
+            "COALESCE(${col} = ANY(${p}::text[]), false)"
+        }
+        .Exists { field } => {
+            let col = pg_field_sql(field, mut binds, first_param)
+            "(${col} IS NOT NULL)"
+        }
+        .And { filters } => {
+            let parts: Vec<str> = Vec.with_capacity(filters.len())
+            let i: u64 = 0
+            while i < filters.len() {
+                parts.push(pg_compile_node(filters[i], mut binds, first_param))
+                i += 1
+            }
+            let joined = std.text.join(parts, " AND ")
+            "(${joined})"
+        }
+        .Or { filters } => {
+            let parts: Vec<str> = Vec.with_capacity(filters.len())
+            let i: u64 = 0
+            while i < filters.len() {
+                parts.push(pg_compile_node(filters[i], mut binds, first_param))
+                i += 1
+            }
+            let joined = std.text.join(parts, " OR ")
+            "(${joined})"
+        }
+        .Not { filter: sub } => {
+            let inner = pg_compile_node(sub.get(), mut binds, first_param)
+            "(NOT ${inner})"
+        }
+    }
+}
+
+/// Compiles `filter` into parameterized PostgreSQL SQL starting at `$first_param`.
+pub fn PgSqlFilter.compile(filter: Filter, first_param: u64) -> PgSqlFilter fails { RagError } {
+    filter.validate()?
+    let binds: Vec<PgSqlBind> = []
+    let condition = pg_compile_node(filter, mut binds, first_param)
+    PgSqlFilter { condition, binds }
+}
+
+/// Builds the `CREATE TABLE IF NOT EXISTS` DDL for `table_name` with `dimensions`.
+pub fn pgvector_create_table_sql(table_name: view str, dimensions: u64) -> str {
+    "CREATE TABLE IF NOT EXISTS ${table_name} (scope TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, embedding vector(${dimensions}), metadata JSONB NOT NULL DEFAULT '{}'::jsonb, document_id TEXT NOT NULL, source_uri TEXT, title TEXT, PRIMARY KEY (scope, id))"
+}
+
+/// Builds the in-place `ALTER TABLE` migration SQL for legacy tables.
+pub fn pgvector_migrate_table_sql(table_name: view str) -> str {
+    "ALTER TABLE ${table_name} ADD COLUMN IF NOT EXISTS source_uri TEXT, ADD COLUMN IF NOT EXISTS title TEXT, ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT '${SCOPE_SINGLE_TENANT_KEY}', ALTER COLUMN scope DROP DEFAULT"
+}
+
+/// Builds the `DROP TABLE IF EXISTS` DDL.
+pub fn pgvector_drop_table_sql(table_name: view str) -> str {
+    "DROP TABLE IF EXISTS ${table_name}"
+}
+
+/// Builds the `INSERT ... ON CONFLICT (scope, id) DO UPDATE` upsert SQL.
+pub fn pgvector_upsert_sql(table_name: view str) -> str {
+    "INSERT INTO ${table_name} (scope, id, text, embedding, metadata, document_id, source_uri, title) VALUES ($1, $2, $3, $4::vector, $5::jsonb, $6, $7, $8) ON CONFLICT (scope, id) DO UPDATE SET text = EXCLUDED.text, embedding = EXCLUDED.embedding, metadata = EXCLUDED.metadata, document_id = EXCLUDED.document_id, source_uri = EXCLUDED.source_uri, title = EXCLUDED.title"
+}
+
+/// Builds the `DELETE FROM ... WHERE scope = $1 AND id = ANY($2)` SQL.
+pub fn pgvector_delete_sql(table_name: view str) -> str {
+    "DELETE FROM ${table_name} WHERE scope = $1 AND id = ANY($2)"
+}
+
+/// Builds the parameterized vector search SQL for `metric`.
+pub fn pgvector_search_sql(table_name: view str, condition: view str, metric: PgDistanceMetric) -> str {
+    let op = metric.operator()
+    let score_expr = match metric {
+        .Cosine => "1 - (embedding <=> $1::vector)"
+        .L2 => "1.0 / (1.0 + (embedding <-> $1::vector))"
+        .InnerProduct => "-(embedding <#> $1::vector)"
+    }
+    "SELECT id, text, metadata, document_id, source_uri, title, ${score_expr} AS score FROM ${table_name} WHERE scope = $3 AND ${condition} ORDER BY embedding ${op} $1::vector LIMIT $2"
+}
+
+/// Builds the parameterized `SELECT count(*)` SQL.
+pub fn pgvector_count_sql(table_name: view str, condition: view str) -> str {
+    "SELECT count(*) FROM ${table_name} WHERE scope = $1 AND ${condition}"
+}
+
+/// Builds the parameterized `DELETE FROM ... WHERE scope = $1 AND <condition>` SQL.
+pub fn pgvector_delete_where_sql(table_name: view str, condition: view str) -> str {
+    "DELETE FROM ${table_name} WHERE scope = $1 AND ${condition}"
+}
+
+/// Builds the parameterized `DELETE FROM ... WHERE scope = $1` SQL.
+pub fn pgvector_purge_scope_sql(table_name: view str) -> str {
+    "DELETE FROM ${table_name} WHERE scope = $1"
+}
+
+/// Row stored inside a pgvector table.
+@derive(Eq)
+pub struct PgVectorRow {
+    pub scope: str
+    pub id: str
+    pub text: str
+    pub embedding: Vec<f32>
+    pub metadata_json: str
+    pub document_id: str
+    pub source_uri: Option<str>
+    pub title: Option<str>
+}
+
+/// Swappable PostgreSQL/pgvector execution seam.
+pub shareable service PgVectorSql {
+    fn execute_create_table(table_name: str, dimensions: u64, create_sql: str, migrate_sql: str) -> () fails { RagError }
+    fn execute_drop_table(table_name: str, drop_sql: str) -> () fails { RagError }
+    fn execute_upsert(table_name: str, upsert_sql: str, rows: Vec<PgVectorRow>) -> () fails { RagError }
+    fn execute_delete_ids(table_name: str, delete_sql: str, scope: str, ids: Vec<str>) -> () fails { RagError }
+    fn query_search(
+        table_name: str,
+        search_sql: str,
+        embedding: Vec<f32>,
+        top_k: u64,
+        scope: str,
+        filter: Option<PgSqlFilter>,
+        metric: PgDistanceMetric,
+    ) -> Vec<SearchResult> fails { RagError }
+    fn query_count(table_name: str, count_sql: str, scope: str, filter: Option<PgSqlFilter>) -> u64 fails { RagError }
+    fn execute_delete_where(table_name: str, delete_sql: str, scope: str, filter: PgSqlFilter) -> u64 fails { RagError }
+    fn execute_purge_scope(table_name: str, purge_sql: str, scope: str) -> u64 fails { RagError }
+}
+
+/// Concrete `PgVectorStore` wrapper exposing `PgVectorSql`-backed operations.
+@derive(Copy, Eq)
+pub struct PgVectorStore {
+    pub metric: PgDistanceMetric
+}
+
+/// Creates a `PgVectorStore` using cosine distance (`<=>`), matching upstream `adk-rag`.
+pub fn PgVectorStore.default() -> PgVectorStore {
+    PgVectorStore { metric: .Cosine }
+}
+
+/// Creates a `PgVectorStore` with an explicit distance metric.
+pub fn PgVectorStore.with_metric(metric: PgDistanceMetric) -> PgVectorStore {
+    PgVectorStore { metric }
+}
+
+/// Creates a collection table in PostgreSQL with pgvector.
+pub fn PgVectorStore.create_collection(me: PgVectorStore, name: view str, spec: CollectionSpec) -> () needs { PgVectorSql } fails { RagError } {
+    let _ = me
+    spec.validate()?
+    let table_name = pgvector_table_name(name)?
+    let create_sql = pgvector_create_table_sql(table_name, spec.dimensions)
+    let migrate_sql = pgvector_migrate_table_sql(table_name)
+    PgVectorSql.execute_create_table(table_name, spec.dimensions, create_sql, migrate_sql)?
+}
+
+/// Drops a collection table.
+pub fn PgVectorStore.delete_collection(me: PgVectorStore, name: view str) -> () needs { PgVectorSql } fails { RagError } {
+    let _ = me
+    let table_name = pgvector_table_name(name)?
+    PgVectorSql.execute_drop_table(table_name.clone(), pgvector_drop_table_sql(table_name))?
+}
+
+/// Upserts chunks into a scope of `collection`.
+pub fn PgVectorStore.upsert(me: PgVectorStore, collection: view str, scope: Scope, chunks: [Chunk]) -> () needs { PgVectorSql } fails { RagError } {
+    let _ = me
+    if chunks.len == 0 { return }
+    let table_name = pgvector_table_name(collection)?
+    let sql = pgvector_upsert_sql(table_name)
+    let rows: Vec<PgVectorRow> = Vec.with_capacity(chunks.len)
+    let i: u64 = 0
+    while i < chunks.len {
+        let c = chunks[i]
+        rows.push(PgVectorRow {
+            scope: scope.to_str()
+            id: c.id.clone()
+            text: c.text.clone()
+            embedding: c.embedding.clone()
+            metadata_json: metadata_map_to_json(c.metadata).encode()
+            document_id: c.effective_document_id().to_owned()
+            source_uri: c.source_uri.clone()
+            title: c.title.clone()
+        })
+        i += 1
+    }
+    PgVectorSql.execute_upsert(table_name, sql, rows)?
+}
+
+/// Deletes chunks by ID within `scope`.
+pub fn PgVectorStore.delete(me: PgVectorStore, collection: view str, scope: Scope, ids: [str]) -> () needs { PgVectorSql } fails { RagError } {
+    let _ = me
+    if ids.len == 0 { return }
+    let table_name = pgvector_table_name(collection)?
+    let sql = pgvector_delete_sql(table_name)
+    let id_vec: Vec<str> = Vec.with_capacity(ids.len)
+    let i: u64 = 0
+    while i < ids.len { id_vec.push(ids[i].clone()); i += 1 }
+    PgVectorSql.execute_delete_ids(table_name, sql, scope.to_str(), id_vec)?
+}
+
+/// Searches `collection` within `scope` using parameterized SQL.
+pub fn PgVectorStore.search(me: PgVectorStore, collection: view str, scope: Scope, query: VectorQuery) -> Vec<SearchResult> needs { PgVectorSql } fails { RagError } {
+    let table_name = pgvector_table_name(collection)?
+    let compiled: Option<PgSqlFilter> = match query.filter {
+        .Some(f) => .Some(PgSqlFilter.compile(f, 4)?)
+        .None => .None
+    }
+    let cond = match compiled {
+        .Some(cf) => cf.condition.clone()
+        .None => "TRUE"
+    }
+    let sql = pgvector_search_sql(table_name, cond, me.metric)
+    PgVectorSql.query_search(table_name, sql, query.embedding, query.top_k, scope.to_str(), compiled, me.metric)?
+}
+
+/// Counts rows in `collection` within `scope` matching `filter`.
+pub fn PgVectorStore.count(me: PgVectorStore, collection: view str, scope: Scope, filter: Option<Filter>) -> u64 needs { PgVectorSql } fails { RagError } {
+    let _ = me
+    let table_name = pgvector_table_name(collection)?
+    let compiled: Option<PgSqlFilter> = match filter {
+        .Some(f) => .Some(PgSqlFilter.compile(f, 2)?)
+        .None => .None
+    }
+    let cond = match compiled {
+        .Some(cf) => cf.condition.clone()
+        .None => "TRUE"
+    }
+    let sql = pgvector_count_sql(table_name, cond)
+    PgVectorSql.query_count(table_name, sql, scope.to_str(), compiled)?
+}
+
+/// Deletes rows matching `filter` within `scope`, returning rows affected.
+pub fn PgVectorStore.delete_where(me: PgVectorStore, collection: view str, scope: Scope, filter: Filter) -> u64 needs { PgVectorSql } fails { RagError } {
+    let _ = me
+    let table_name = pgvector_table_name(collection)?
+    let compiled = PgSqlFilter.compile(filter, 2)?
+    let sql = pgvector_delete_where_sql(table_name, compiled.condition)
+    PgVectorSql.execute_delete_where(table_name, sql, scope.to_str(), compiled)?
+}
+
+/// Deletes every row in `scope`, returning rows affected.
+pub fn PgVectorStore.purge_scope(me: PgVectorStore, collection: view str, scope: Scope) -> u64 needs { PgVectorSql } fails { RagError } {
+    let _ = me
+    let table_name = pgvector_table_name(collection)?
+    let sql = pgvector_purge_scope_sql(table_name)
+    PgVectorSql.execute_purge_scope(table_name, sql, scope.to_str())?
+}
+
+/// `RagVectorStore` layer delegating to `PgVectorStore` over `PgVectorSql`.
+pub layer PgVectorStoreLayer: RagVectorStore needs { PgVectorSql } {
+    fn create_collection(name: str, spec: CollectionSpec) -> () fails { RagError } {
+        PgVectorStore.default().create_collection(name, spec)?
+    }
+    fn delete_collection(name: str) -> () fails { RagError } {
+        PgVectorStore.default().delete_collection(name)?
+    }
+    fn upsert(collection: str, scope: Scope, chunks: Vec<Chunk>) -> () fails { RagError } {
+        PgVectorStore.default().upsert(collection, scope, chunks.view_of())?
+    }
+    fn delete(collection: str, scope: Scope, ids: Vec<str>) -> () fails { RagError } {
+        PgVectorStore.default().delete(collection, scope, ids.view_of())?
+    }
+    fn search(collection: str, scope: Scope, query: VectorQuery) -> Vec<SearchResult> fails { RagError } {
+        PgVectorStore.default().search(collection, scope, query)?
+    }
+    fn count(collection: str, scope: Scope, filter: Option<Filter>) -> u64 fails { RagError } {
+        PgVectorStore.default().count(collection, scope, filter)?
+    }
+    fn delete_where(collection: str, scope: Scope, filter: Filter) -> u64 fails { RagError } {
+        PgVectorStore.default().delete_where(collection, scope, filter)?
+    }
+    fn purge_scope(collection: str, scope: Scope) -> u64 fails { RagError } {
+        PgVectorStore.default().purge_scope(collection, scope)?
+    }
+}
+
+// ── In-memory PgVectorSql fake that parses & executes the compiled SQL condition + binds ──
+
+priv fn pg_parse_param_index(s: str, mut pos: u64) -> u64 {
+    if pos < s.len() && s.byte(pos) == '$' { pos += 1 }
+    let acc: u64 = 0
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b >= '0' && b <= '9' {
+            acc = acc * 10 + (b - '0').to_u64()
+            pos += 1
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn pg_skip_ws(s: str, mut pos: u64) {
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { pos += 1 } else { break }
+    }
+}
+
+priv fn pg_starts_at(s: str, pos: u64, lit: view str) -> bool {
+    if pos + lit.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < lit.len() {
+        if s.byte(pos + i) != lit.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn pg_read_col_value(
+    s: str,
+    mut pos: u64,
+    row: PgVectorRow,
+    meta: Map<str, str>,
+    binds: [PgSqlBind],
+    first_param: u64,
+) -> Option<str> {
+    pg_skip_ws(s, mut pos)
+    if pg_starts_at(s, pos, "(metadata->>") {
+        pos += 12
+        let p_idx = pg_parse_param_index(s, mut pos)
+        while pos < s.len() && s.byte(pos) != ')' { pos += 1 }
+        if pos < s.len() { pos += 1 }
+        let bind_i = if p_idx >= first_param { p_idx - first_param } else { 0 }
+        if bind_i < binds.len {
+            if binds[bind_i] is .Text { value } {
+                return meta.get_cloned(value.clone())
+            }
+        }
+        return .None
+    }
+    if pg_starts_at(s, pos, "document_id") {
+        pos += 11
+        return .Some(row.document_id.clone())
+    }
+    if pg_starts_at(s, pos, "source_uri") {
+        pos += 10
+        return row.source_uri.clone()
+    }
+    if pg_starts_at(s, pos, "id") {
+        pos += 2
+        return .Some(row.id.clone())
+    }
+    .None
+}
+
+priv fn pg_eval_sql_expr(
+    s: str,
+    mut pos: u64,
+    row: PgVectorRow,
+    meta: Map<str, str>,
+    binds: [PgSqlBind],
+    first_param: u64,
+) -> bool {
+    pg_skip_ws(s, mut pos)
+    if pg_starts_at(s, pos, "TRUE") {
+        pos += 4
+        return true
+    }
+    if pg_starts_at(s, pos, "COALESCE(") {
+        pos += 9
+        let col_val = pg_read_col_value(s, mut pos, row, meta, binds, first_param)
+        pg_skip_ws(s, mut pos)
+        let matched = false
+        if pg_starts_at(s, pos, "= ANY(") {
+            pos += 6
+            let p_idx = pg_parse_param_index(s, mut pos)
+            while pos < s.len() && s.byte(pos) != ')' { pos += 1 }
+            if pos < s.len() { pos += 1 }
+            let bind_i = if p_idx >= first_param { p_idx - first_param } else { 0 }
+            if col_val is .Some(actual) && bind_i < binds.len {
+                if binds[bind_i] is .TextArray { values } {
+                    matched = values.contains(actual)
+                }
+            }
+        } else if pg_starts_at(s, pos, "= ") {
+            pos += 2
+            let p_idx = pg_parse_param_index(s, mut pos)
+            while pos < s.len() && s.byte(pos) != ',' { pos += 1 }
+            let bind_i = if p_idx >= first_param { p_idx - first_param } else { 0 }
+            if col_val is .Some(actual) && bind_i < binds.len {
+                if binds[bind_i] is .Text { value } {
+                    matched = actual == value
+                }
+            }
+        }
+        // Skip `, false)`
+        while pos < s.len() && s.byte(pos) != ')' { pos += 1 }
+        if pos < s.len() { pos += 1 }
+        return matched
+    }
+    if pos < s.len() && s.byte(pos) == '(' {
+        pos += 1
+        pg_skip_ws(s, mut pos)
+        if pg_starts_at(s, pos, "NOT ") {
+            pos += 4
+            let inner = pg_eval_sql_expr(s, mut pos, row, meta, binds, first_param)
+            pg_skip_ws(s, mut pos)
+            if pos < s.len() && s.byte(pos) == ')' { pos += 1 }
+            return !inner
+        }
+        // Check for `(<col> IS NOT NULL)`
+        let save = pos
+        if pg_starts_at(s, pos, "(metadata->>") || pg_starts_at(s, pos, "document_id") || pg_starts_at(s, pos, "source_uri") || pg_starts_at(s, pos, "id ") {
+            let col_val = pg_read_col_value(s, mut pos, row, meta, binds, first_param)
+            pg_skip_ws(s, mut pos)
+            if pg_starts_at(s, pos, "IS NOT NULL") {
+                pos += 11
+                pg_skip_ws(s, mut pos)
+                if pos < s.len() && s.byte(pos) == ')' { pos += 1 }
+                return col_val.is_some()
+            }
+            pos = save
+        }
+        let acc = pg_eval_sql_expr(s, mut pos, row, meta, binds, first_param)
+        loop () {
+            pg_skip_ws(s, mut pos)
+            if pg_starts_at(s, pos, "AND ") {
+                pos += 4
+                let rhs = pg_eval_sql_expr(s, mut pos, row, meta, binds, first_param)
+                acc = acc && rhs
+            } else if pg_starts_at(s, pos, "OR ") {
+                pos += 3
+                let rhs = pg_eval_sql_expr(s, mut pos, row, meta, binds, first_param)
+                acc = acc || rhs
+            } else {
+                if pos < s.len() && s.byte(pos) == ')' { pos += 1 }
+                break
+            }
+        }
+        return acc
+    }
+    false
+}
+
+priv fn pg_eval_filter(filter: PgSqlFilter, row: PgVectorRow, first_param: u64) -> bool {
+    let meta = try { metadata_map_from_json(badk_core.JsonValue.parse(row.metadata_json)?) } catch { std.json.Bad { .. } => Map.new() }
+    let pos: u64 = 0
+    pg_eval_sql_expr(filter.condition, mut pos, row, meta, filter.binds.view_of(), first_param)
+}
+
+@derive(Eq)
+priv struct PgTableState {
+    priv dimensions: u64
+    priv rows: Vec<PgVectorRow>
+}
+
+@derive(Eq)
+priv struct PgDbState {
+    priv tables: Map<str, PgTableState>
+}
+
+priv fn pg_missing_table(table_name: view str) -> RagError {
+    .VectorStoreError { backend: "pgvector", message: "relation \"${table_name}\" does not exist" }
+}
+
+priv fn pg_row_to_chunk(r: PgVectorRow) -> Chunk {
+    let meta = try { metadata_map_from_json(badk_core.JsonValue.parse(r.metadata_json)?) } catch { std.json.Bad { .. } => Map.new() }
+    let c = Chunk.new(r.id, r.document_id, r.text)
+    Chunk {
+        id: c.id
+        doc_id: c.doc_id
+        index: 0
+        text: c.text
+        heading: .None
+        metadata: meta
+        embedding: []
+        document_id: c.document_id
+        source_uri: r.source_uri.clone()
+        title: r.title.clone()
+    }
+}
+
+priv fn pg_score_metric(a: [f32], b: [f32], metric: PgDistanceMetric) -> f32 {
+    match metric {
+        .Cosine => cosine_similarity_f32(a, b)
+        .L2 => {
+            let n = std.num.min(a.len, b.len)
+            let sum: f64 = 0.0
+            let i: u64 = 0
+            while i < n {
+                let d = a[i].to_f64() - b[i].to_f64()
+                sum += d * d
+                i += 1
+            }
+            (1.0 / (1.0 + std.f64.sqrt(sum))).to_f32()
+        }
+        .InnerProduct => {
+            let n = std.num.min(a.len, b.len)
+            let dot: f64 = 0.0
+            let i: u64 = 0
+            while i < n { dot += a[i].to_f64() * b[i].to_f64(); i += 1 }
+            dot.to_f32()
+        }
+    }
+}
+
+priv fn pg_create_h(sh: std.sync.Shared<std.sync.Mutex<PgDbState>>, table: str, dims: u64) {
+    std.sync.Shared.with_mutex(sh, |mut db: PgDbState| {
+        if !db.tables.contains(table.clone()) {
+            db.tables.insert(table.clone(), PgTableState { dimensions: dims, rows: [] })
+        }
+    })
+}
+
+priv fn pg_drop_h(sh: std.sync.Shared<std.sync.Mutex<PgDbState>>, table: str) {
+    std.sync.Shared.with_mutex(sh, |mut db: PgDbState| {
+        let _ = db.tables.remove(table.clone())
+    })
+}
+
+priv fn pg_upsert_h(sh: std.sync.Shared<std.sync.Mutex<PgDbState>>, table: str, rows: Vec<PgVectorRow>) -> Result<(), RagError> {
+    std.sync.Shared.with_mutex(sh, |mut db: PgDbState| {
+        let .Some(tbl) = db.tables.remove(table.clone()) else {
+            return .Err(pg_missing_table(table))
+        }
+        for r in rows {
+            if r.embedding.len() != tbl.dimensions {
+                let expected_dims = tbl.dimensions
+                db.tables.insert(table.clone(), move tbl)
+                return .Err(RagError.VectorStoreError {
+                    backend: "pgvector"
+                    message: "expected ${expected_dims} dimensions, not ${r.embedding.len()}"
+                })
+            }
+            let replaced = false
+            let i: u64 = 0
+            while i < tbl.rows.len() {
+                if tbl.rows[i].scope == r.scope && tbl.rows[i].id == r.id {
+                    let _ = std.mem.replace(mut tbl.rows[i], r.clone())
+                    replaced = true
+                    break
+                }
+                i += 1
+            }
+            if !replaced { tbl.rows.push(r.clone()) }
+        }
+        db.tables.insert(table.clone(), move tbl)
+        .Ok(())
+    })
+}
+
+priv fn pg_delete_ids_h(sh: std.sync.Shared<std.sync.Mutex<PgDbState>>, table: str, scope: str, ids: Vec<str>) -> Result<(), RagError> {
+    std.sync.Shared.with_mutex(sh, |mut db: PgDbState| {
+        let .Some(tbl) = db.tables.remove(table.clone()) else {
+            return .Err(pg_missing_table(table))
+        }
+        let kept: Vec<PgVectorRow> = []
+        for r in tbl.rows {
+            if !(r.scope == scope && ids.contains(r.id.clone())) {
+                kept.push(r.clone())
+            }
+        }
+        db.tables.insert(table.clone(), PgTableState { dimensions: tbl.dimensions, rows: kept })
+        .Ok(())
+    })
+}
+
+priv fn pg_search_h(
+    sh: std.sync.Shared<std.sync.Mutex<PgDbState>>,
+    table: str,
+    embedding: Vec<f32>,
+    top_k: u64,
+    scope: str,
+    filter: Option<PgSqlFilter>,
+    metric: PgDistanceMetric,
+) -> Result<Vec<SearchResult>, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut db: PgDbState| {
+        let .Some(tbl) = db.tables.get_cloned(table.clone()) else {
+            return .Err(pg_missing_table(table))
+        }
+        let scored: Vec<SearchResult> = []
+        for r in tbl.rows {
+            if r.scope != scope { continue }
+            let ok = match filter {
+                .Some(f) => pg_eval_filter(f, r, 4)
+                .None => true
+            }
+            if ok {
+                let sc = pg_score_metric(r.embedding.view_of(), embedding.view_of(), metric)
+                scored.push(SearchResult { chunk: pg_row_to_chunk(r), score: sc })
+            }
+        }
+        sort_search_results_desc(mut scored)
+        .Ok(scored.slice(0, std.num.min(top_k, scored.len())))
+    })
+}
+
+priv fn pg_count_h(
+    sh: std.sync.Shared<std.sync.Mutex<PgDbState>>,
+    table: str,
+    scope: str,
+    filter: Option<PgSqlFilter>,
+) -> Result<u64, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut db: PgDbState| {
+        let .Some(tbl) = db.tables.get_cloned(table.clone()) else {
+            return .Err(pg_missing_table(table))
+        }
+        let n: u64 = 0
+        for r in tbl.rows {
+            if r.scope != scope { continue }
+            let ok = match filter {
+                .Some(f) => pg_eval_filter(f, r, 2)
+                .None => true
+            }
+            if ok { n += 1 }
+        }
+        .Ok(n)
+    })
+}
+
+priv fn pg_delete_where_h(
+    sh: std.sync.Shared<std.sync.Mutex<PgDbState>>,
+    table: str,
+    scope: str,
+    filter: PgSqlFilter,
+) -> Result<u64, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut db: PgDbState| {
+        let .Some(tbl) = db.tables.remove(table.clone()) else {
+            return .Err(pg_missing_table(table))
+        }
+        let kept: Vec<PgVectorRow> = []
+        let deleted: u64 = 0
+        for r in tbl.rows {
+            if r.scope == scope && pg_eval_filter(filter, r, 2) {
+                deleted += 1
+            } else {
+                kept.push(r.clone())
+            }
+        }
+        db.tables.insert(table.clone(), PgTableState { dimensions: tbl.dimensions, rows: kept })
+        .Ok(deleted)
+    })
+}
+
+priv fn pg_purge_h(sh: std.sync.Shared<std.sync.Mutex<PgDbState>>, table: str, scope: str) -> Result<u64, RagError> {
+    std.sync.Shared.with_mutex(sh, |mut db: PgDbState| {
+        let .Some(tbl) = db.tables.remove(table.clone()) else {
+            return .Err(pg_missing_table(table))
+        }
+        let kept: Vec<PgVectorRow> = []
+        let purged: u64 = 0
+        for r in tbl.rows {
+            if r.scope == scope { purged += 1 } else { kept.push(r.clone()) }
+        }
+        db.tables.insert(table.clone(), PgTableState { dimensions: tbl.dimensions, rows: kept })
+        .Ok(purged)
+    })
+}
+
+/// Pure in-memory `PgVectorSql` layer evaluating compiled `PgSqlFilter` SQL and pgvector distances.
+pub layer InMemoryPgVectorSqlLayer: PgVectorSql {
+    let db: std.sync.Shared<std.sync.Mutex<PgDbState>> = std.sync.Shared.new_mutex(PgDbState { tables: Map.new() })
+    fn execute_create_table(table_name: str, dimensions: u64, create_sql: str, migrate_sql: str) -> () fails { RagError } {
+        let _ = create_sql
+        let _ = migrate_sql
+        pg_create_h(db, table_name, dimensions)
+    }
+    fn execute_drop_table(table_name: str, drop_sql: str) -> () fails { RagError } {
+        let _ = drop_sql
+        pg_drop_h(db, table_name)
+    }
+    fn execute_upsert(table_name: str, upsert_sql: str, rows: Vec<PgVectorRow>) -> () fails { RagError } {
+        let _ = upsert_sql
+        match pg_upsert_h(db, table_name, rows) { .Ok(_) => (), .Err(e) => fail e }
+    }
+    fn execute_delete_ids(table_name: str, delete_sql: str, scope: str, ids: Vec<str>) -> () fails { RagError } {
+        let _ = delete_sql
+        match pg_delete_ids_h(db, table_name, scope, ids) { .Ok(_) => (), .Err(e) => fail e }
+    }
+    fn query_search(
+        table_name: str,
+        search_sql: str,
+        embedding: Vec<f32>,
+        top_k: u64,
+        scope: str,
+        filter: Option<PgSqlFilter>,
+        metric: PgDistanceMetric,
+    ) -> Vec<SearchResult> fails { RagError } {
+        let _ = search_sql
+        match pg_search_h(db, table_name, embedding, top_k, scope, filter, metric) { .Ok(r) => r, .Err(e) => fail e }
+    }
+    fn query_count(table_name: str, count_sql: str, scope: str, filter: Option<PgSqlFilter>) -> u64 fails { RagError } {
+        let _ = count_sql
+        match pg_count_h(db, table_name, scope, filter) { .Ok(n) => n, .Err(e) => fail e }
+    }
+    fn execute_delete_where(table_name: str, delete_sql: str, scope: str, filter: PgSqlFilter) -> u64 fails { RagError } {
+        let _ = delete_sql
+        match pg_delete_where_h(db, table_name, scope, filter) { .Ok(n) => n, .Err(e) => fail e }
+    }
+    fn execute_purge_scope(table_name: str, purge_sql: str, scope: str) -> u64 fails { RagError } {
+        let _ = purge_sql
+        match pg_purge_h(db, table_name, scope) { .Ok(n) => n, .Err(e) => fail e }
+    }
+}

@@ -1,0 +1,392 @@
+/// Tests for `SessionBackend`, `LocalUnixClient`, `LocalUnixSession`, workspace types,
+/// `SandboxConfigSpec`, `path_safety`, and `workspace_remote_common` helpers.
+namespace badk_sandbox
+
+// ── SessionBackend tests ──────────────────────────────────────────────────────
+
+test "session_backend serves every request in one environment until closed" {
+    provide { LocalUnixWorkspaceLayer } {
+        let backend = SessionBackend.new()
+        assert backend.backend_name() == "local"
+        let caps = backend.capabilities()
+        assert caps.isolation_class == "session"
+        assert caps.enforced_limits.timeout
+        assert !caps.enforced_limits.filesystem_write_isolation
+
+        let py_req = ExecRequest.new(
+            .Python,
+            "import os, sys\nprint(sys.stdin.read().upper(), os.environ['MARK'])",
+            20000,
+        ).with_stdin("piped").with_env("MARK", "m1")
+        let py_res = backend.execute(py_req)?
+        assert py_res.stdout == "PIPED m1\n"
+        assert py_res.exit_code == 0
+
+        // State persists between requests in the same environment.
+        let _ = backend.execute(ExecRequest.new(.Command, "echo kept > state.txt", 5000))?
+        let check = backend.execute(ExecRequest.new(.Command, "cat state.txt; ls -A .adk-exec | wc -l", 5000))?
+        assert check.stdout.contains("kept")
+        assert check.stdout.contains("1")
+
+        let failed = backend.execute(ExecRequest.new(.Command, "echo oops >&2; exit 4", 5000))?
+        assert failed.stderr == "oops\n"
+        assert failed.exit_code == 4
+
+        let wasm_res = try backend.execute(ExecRequest.new(.Wasm, "", 5000))
+        assert wasm_res is .Err(.InvalidRequest { .. })
+
+        let ts_res = try backend.execute(ExecRequest.new(.TypeScript, "", 5000))
+        assert ts_res is .Err(.InvalidRequest { .. })
+
+        let .Some(handle) = backend.handle() else { assert false; return () }
+        backend.close()?
+        assert backend.handle() == .None
+        let after_stop = try WorkspaceClientService.start(handle)
+        assert after_stop is .Err(.SessionNotFound { .. })
+    }
+}
+
+test "session_backend timeout maps to Timeout error" {
+    provide { LocalUnixWorkspaceLayer } {
+        let backend = SessionBackend.new()
+        let res = try backend.execute(ExecRequest.new(.Command, "sleep 30", 300))
+        assert res is .Err(.Timeout { timeout_ms: 300 })
+        backend.close()?
+    }
+}
+
+test "session_backend cancel_and_release destroys environment and next call provisions fresh handle" {
+    provide { LocalUnixWorkspaceLayer } {
+        let backend = SessionBackend.new()
+        let _ = backend.execute(ExecRequest.new(.Command, "true", 5000))?
+        let .Some(first_handle) = backend.handle() else { assert false; return () }
+
+        let rec = backend.cancel_and_release("request cancelled mid-command")
+        assert rec is .Some(r) && r.succeeded && r.handle == first_handle.id
+        assert backend.handle() == .None
+        assert (try WorkspaceClientService.start(first_handle)) is .Err(.SessionNotFound { .. })
+
+        let _ = backend.execute(ExecRequest.new(.Command, "true", 5000))?
+        let .Some(second_handle) = backend.handle() else { assert false; return () }
+        assert second_handle != first_handle
+        backend.close()?
+    }
+}
+
+test "build_exported_shell_command quotes env and validates names" {
+    let req = CommandRequest.new("run").env("A", "it's").env("B_2", "x y")
+    let built = build_exported_shell_command(req)?
+    assert built == "export A='it'\\''s'; export B_2='x y'; run"
+
+    let bad = try build_exported_shell_command(CommandRequest.new("run").env("BAD;rm", "x"))
+    assert bad is .Err(.InvalidRequest { .. })
+}
+
+test "interpreter_for_language maps supported and unsupported languages" {
+    assert interpreter_for_language(.Python) == .Some(("py", "python3"))
+    assert interpreter_for_language(.JavaScript) == .Some(("js", "node"))
+    assert interpreter_for_language(.Command) == .Some(("sh", "sh"))
+    assert interpreter_for_language(.Rust) == .Some(("rs", "rustc"))
+    assert interpreter_for_language(.TypeScript) == .None
+    assert interpreter_for_language(.Wasm) == .None
+}
+
+// ── LocalUnixClient & LocalUnixSession unit tests ─────────────────────────────
+
+test "local_unix provision, base_dir, stop, and unknown session errors" {
+    let client = LocalUnixClient.new(.None, "snapshots")
+    assert client.provider() == "local"
+    assert client.capabilities().snapshot
+    assert !client.capabilities().remote
+
+    let h = client.provision(Manifest.empty())?
+    assert h.as_str_view().starts_with("session-")
+    assert client.has_session(h.id)
+
+    let pause_res = try client.pause(h)
+    assert pause_res is .Err(.Unsupported { provider, .. }) && provider == "local"
+
+    client.stop(h)?
+    assert !client.has_session(h.id)
+
+    let unknown = try client.stop(SessionHandle.new("nonexistent-session"))
+    assert unknown is .Err(.SessionNotFound { handle }) && handle == "nonexistent-session"
+
+    let with_base = LocalUnixClient.new(.Some("custom/base"), "snapshots")
+    let hb = with_base.provision(Manifest.new([
+        .File { path: "hello.txt", content: std.bytes.of_str("world") },
+        .Directory { path: "src/utils" },
+    ]))?
+    let .Some(wpath) = with_base.workspace_path(hb.id) else { assert false; return () }
+    assert wpath.starts_with("custom/base")
+    let sess = with_base.start(hb)?
+    assert lossy_utf8(sess.read_file("hello.txt")?.view_of()) == "world"
+    assert sess.list_dir("src")?.len() == 1
+
+    let trav = try client.provision(Manifest.new([
+        .File { path: "../escape.txt", content: [98, 97, 100] },
+    ]))
+    assert trav is .Err(.PathTraversal { path }) && path == "../escape.txt"
+
+    let abs = try client.provision(Manifest.new([
+        .Directory { path: "/etc/bad" },
+    ]))
+    assert abs is .Err(.PathTraversal { path }) && path == "/etc/bad"
+}
+
+test "local_unix snapshot and resume roundtrip preserves modified files" {
+    let client = LocalUnixClient.new(.None, "snapshots")
+    let h = client.provision(Manifest.new([
+        .File { path: "config.toml", content: std.bytes.of_str("version = 1") },
+        .File { path: "src/main.rs", content: std.bytes.of_str("fn main() {}") },
+        .Directory { path: "tests" },
+    ]))?
+
+    client.write_file_in_session(h, "config.toml", std.bytes.of_str("version = 2").view_of())?
+    client.write_file_in_session(h, "new_file.txt", std.bytes.of_str("added after provision").view_of())?
+
+    let snap_id = client.snapshot(h)?
+    assert snap_id.as_str_view().starts_with("snap-")
+    assert client.has_snapshot(snap_id.id)
+
+    let resumed = client.resume(snap_id)?
+    assert resumed != h
+    assert resumed.as_str_view().starts_with("session-")
+
+    let rsess = client.start(resumed)?
+    assert lossy_utf8(rsess.read_file("config.toml")?.view_of()) == "version = 2"
+    assert lossy_utf8(rsess.read_file("new_file.txt")?.view_of()) == "added after provision"
+    assert lossy_utf8(rsess.read_file("src/main.rs")?.view_of()) == "fn main() {}"
+    assert rsess.list_dir("tests")?.is_empty()
+
+    let bad_snap = try client.snapshot(SessionHandle.new("nonexistent-session"))
+    assert bad_snap is .Err(.SessionNotFound { handle }) && handle == "nonexistent-session"
+
+    let bad_res = try client.resume(SnapshotId.new("snap-nonexistent"))
+    assert bad_res is .Err(.SnapshotNotFound { id }) && id == "snap-nonexistent"
+}
+
+test "local_unix session exec, env allowlist, large output cap, file ops, and patching" {
+    let host_env: Map<str, str> = Map.new()
+    host_env.insert("PATH", "/usr/bin")
+    host_env.insert("HOME", "/home/user")
+    host_env.insert("SECRET_API_KEY", "sk-do-not-leak")
+    host_env.insert("CARGO_MANIFEST_DIR", "/secret/repo")
+
+    let sess = LocalUnixSession.new("/ws/run-1", 10000).with_host_env(move host_env)
+    sess.write_file("hello.txt", std.bytes.of_str("Hello, world!").view_of())?
+    sess.write_file("src/main.rs", std.bytes.of_str("fn main() {}").view_of())?
+    sess.workspace.create_dir_all("empty_dir")?
+
+    // Basic exec, working dir, stderr, nonzero exit, per-command env, timeout
+    let out1 = sess.exec_command("echo hello", .None)?
+    assert out1.stdout.trim() == "hello" && out1.exit_code == 0 && !out1.timed_out
+
+    let out_wd = sess.exec_command("ls main.rs", .Some("src"))?
+    assert out_wd.exit_code == 0 && out_wd.stdout.contains("main.rs")
+
+    let out_err = sess.exec_command("echo error >&2", .None)?
+    assert out_err.stderr.trim() == "error" && out_err.exit_code == 0
+
+    let out_nz = sess.exec_command("exit 42", .None)?
+    assert out_nz.exit_code == 42 && !out_nz.timed_out
+
+    let out_env = sess.exec_command("env", .None)?
+    assert out_env.stdout.contains("PATH=/usr/bin")
+    assert out_env.stdout.contains("HOME=/home/user")
+    assert !out_env.stdout.contains("SECRET_API_KEY")
+    assert !out_env.stdout.contains("CARGO_MANIFEST_DIR")
+
+    let out_greet = sess.exec(CommandRequest.new("printf %s \"$$GREETING\"").env("GREETING", "hello there"))?
+    assert out_greet.stdout == "hello there"
+
+    let out_to = sess.exec(CommandRequest.new("sleep 30").timeout_ms(200))?
+    assert out_to.timed_out && out_to.exit_code == -1
+
+    let out_large = sess.exec_command("head -c 2097152 /dev/zero | tr '\\0' x", .None)?
+    assert !out_large.timed_out && out_large.exit_code == 0
+    assert out_large.stdout.starts_with("xxxx")
+    assert out_large.stdout.contains("truncated")
+    assert out_large.stdout.len() <= DEFAULT_MAX_OUTPUT_BYTES + 128
+
+    // Invalid working dir & file operations
+    assert (try sess.exec_command("ls", .Some("../escape"))) is .Err(.PathTraversal { .. })
+    assert (try sess.read_file("nonexistent.txt")) is .Err(.ExecutionFailed { .. })
+    assert (try sess.read_file("../etc/passwd")) is .Err(.PathTraversal { .. })
+    assert (try sess.write_file("../../escape.txt", [1])) is .Err(.PathTraversal { .. })
+    assert (try sess.list_dir("nonexistent")) is .Err(.ExecutionFailed { .. })
+    assert (try sess.list_dir("../..")) is .Err(.PathTraversal { .. })
+
+    // Binary roundtrip
+    let bin: Vec<u8> = [0, 1, 2, 255]
+    sess.write_file("binary.dat", bin.view_of())?
+    assert sess.read_file("binary.dat")? == bin
+
+    // list_dir entry types
+    let root_entries = sess.list_dir(".")?
+    let saw_src_dir = false
+    let saw_hello_file = false
+    for e in root_entries {
+        if e.name == "src" && e.entry_type == .Directory { saw_src_dir = true }
+        if e.name == "hello.txt" && e.entry_type == .File { saw_hello_file = true }
+    }
+    assert saw_src_dir && saw_hello_file
+
+    // Patch application success & failure
+    sess.write_file("target.txt", std.bytes.of_str("line1\nline2\nline3\n").view_of())?
+    let good_patch = "--- target.txt\n+++ target.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+modified_line2\n line3\n"
+    sess.apply_patch(good_patch)?
+    let patched = lossy_utf8(sess.read_file("target.txt")?.view_of())
+    assert patched.contains("modified_line2")
+    assert !patched.contains("\nline2\n")
+
+    let bad_patch = "--- nonexistent.txt\n+++ nonexistent.txt\n@@ -1,3 +1,3 @@\n foo\n-bar\n+baz\n qux\n"
+    assert (try sess.apply_patch(bad_patch)) is .Err(.ExecutionFailed { message }) && message.contains("patch failed")
+}
+
+test "local_unix symlink confinement and hardlink replacement" {
+    let sess = LocalUnixSession.new("/base/workspace", 10000)
+    sess.workspace.create_dir_all("real")?
+    sess.workspace.add_symlink("alias", "/base/workspace/real")?
+    sess.workspace.add_symlink("escape_dir", "/base/outside")?
+    sess.workspace.add_symlink("escape_file", "/base/outside/victim.txt")?
+    sess.workspace.add_hardlink("linked.txt", "/base/outside/victim.txt", std.bytes.of_str("original\n").view_of(), 416)?
+
+    // Symlink inside workspace is followed.
+    sess.write_file("alias/file.txt", std.bytes.of_str("through the link").view_of())?
+    assert lossy_utf8(sess.read_file("real/file.txt")?.view_of()) == "through the link"
+    assert lossy_utf8(sess.read_file("alias/file.txt")?.view_of()) == "through the link"
+
+    // Symlinks escaping workspace are rejected for all operations + patch.
+    assert (try sess.write_file("escape_dir/x.txt", [1])) is .Err(.PathTraversal { .. })
+    assert (try sess.write_file("escape_file", [1])) is .Err(.PathTraversal { .. })
+    assert (try sess.read_file("escape_file")) is .Err(.PathTraversal { .. })
+    assert (try sess.list_dir("escape_dir")) is .Err(.PathTraversal { .. })
+    assert (try sess.exec_command("pwd", .Some("escape_dir"))) is .Err(.PathTraversal { .. })
+    let sym_patch = "--- escape_dir/victim.txt\n+++ escape_dir/victim.txt\n@@ -1 +1 @@\n-original\n+ESCAPED\n"
+    assert (try sess.apply_patch(sym_patch)) is .Err(.PathTraversal { .. })
+    let out_patch = "--- ../outside/victim.txt\n+++ ../outside/victim.txt\n@@ -1 +1 @@\n-original\n+ESCAPED\n"
+    assert (try sess.apply_patch(out_patch)) is .Err(.PathTraversal { .. })
+
+    // Writing a hard-linked file breaks the external link while preserving mode 0o640 (416).
+    sess.write_file("linked.txt", std.bytes.of_str("rewritten\n").view_of())?
+    assert lossy_utf8(sess.read_file("linked.txt")?.view_of()) == "rewritten\n"
+    assert !sess.workspace.hardlink_external.contains("linked.txt")
+    assert sess.workspace.permissions.get_cloned("linked.txt") == .Some(416)
+}
+
+// ── Workspace types, config, path_safety, and remote_common unit tests ────────
+
+test "workspace types equality, hashing, and JSON roundtrips" {
+    let h1 = SessionHandle.new("session-1")
+    let h2 = SessionHandle.new("session-1")
+    let h3 = SessionHandle.new("session-2")
+    assert h1 == h2 && h1 != h3
+    let hset: Set<SessionHandle> = Set.new()
+    let _ = hset.insert(h1.clone())
+    let _ = hset.insert(h3)
+    let _ = hset.insert(h2)
+    assert hset.len() == 2
+    assert SessionHandle.from_json_value(h1.to_json_value())? == h1
+
+    let s1 = SnapshotId.new("snap-1")
+    let s2 = SnapshotId.new("snap-2")
+    let sset: Set<SnapshotId> = Set.new()
+    let _ = sset.insert(s1.clone())
+    let _ = sset.insert(s2)
+    let _ = sset.insert(SnapshotId.new("snap-1"))
+    assert sset.len() == 2
+    assert SnapshotId.from_json_value(s1.to_json_value())? == s1
+
+    let out = ExecOutput.new("hello", "warn", 1, 500, false)
+    assert ExecOutput.from_json_value(out.to_json_value())? == out
+
+    let entry = DirEntry.new("main.rs", .File)
+    let entry_json = entry.to_json_value().encode()
+    assert entry_json.contains("\"type\":\"file\"")
+    assert DirEntry.from_json_value(entry.to_json_value())? == entry
+    assert EntryType.from_str("file") == .Some(.File)
+    assert EntryType.from_str("directory") == .Some(.Directory)
+
+    let caps: Set<Capability> = Set.new()
+    let _ = caps.insert(.Shell)
+    let _ = caps.insert(.Filesystem)
+    let _ = caps.insert(.Shell)
+    assert caps.len() == 2
+    let spec = SandboxConfigSpec.new(Manifest.empty(), move caps)
+        .with_snapshot_on_stop(true)
+        .with_session_timeout_secs(600)
+        .with_command_timeout_secs(120)
+    assert SandboxConfigSpec.from_json_value(spec.to_json_value())? == spec
+
+    let empty_spec = SandboxConfigSpec.new(Manifest.empty(), Set.new())
+        .with_session_timeout_secs(300)
+        .with_command_timeout_secs(60)
+    assert SandboxConfigSpec.from_json_value(empty_spec.to_json_value())? == empty_spec
+}
+
+test "path_safety validate_relative_path and patch_target_paths" {
+    assert (try validate_relative_path("file.txt")) is .Ok(_)
+    assert (try validate_relative_path("src/main.rs")) is .Ok(_)
+    assert (try validate_relative_path("a/b/../c/file.txt")) is .Ok(_)
+    assert (try validate_relative_path("./file.txt")) is .Ok(_)
+    assert (try validate_relative_path("./src/./main.rs")) is .Ok(_)
+    assert (try validate_relative_path("a/b/c/d/e/f.txt")) is .Ok(_)
+    assert (try validate_relative_path("a/b/..")) is .Ok(_)
+    assert (try validate_relative_path("a/b/c/../../d")) is .Ok(_)
+
+    assert (try validate_relative_path("")) is .Err(.PathTraversal { path }) && path == ""
+    assert (try validate_relative_path("/etc/passwd")) is .Err(.PathTraversal { path }) && path == "/etc/passwd"
+    assert (try validate_relative_path("../escape")) is .Err(.PathTraversal { .. })
+    assert (try validate_relative_path("a/../../escape")) is .Err(.PathTraversal { .. })
+    assert (try validate_relative_path("a/b/../../../escape")) is .Err(.PathTraversal { .. })
+    assert (try validate_relative_path("\\Windows\\System32")) is .Err(.PathTraversal { .. })
+    assert (try validate_relative_path("C:\\Users\\file.txt")) is .Err(.PathTraversal { .. })
+    assert (try validate_relative_path("..")) is .Err(.PathTraversal { .. })
+
+    let patch = "diff --git a/src/lib.rs b/src/lib.rs\nrename from old/name.rs\nrename to new/name.rs\nIndex: index/file.c\n--- before.txt\t2026-10-15 10:00:00\n+++ after.txt\n*** context.txt\n--- /dev/null\n@@ -1 +1 @@\n-gone\n+kept\n"
+    let paths = patch_target_paths(patch)
+    assert paths == [
+        "a/src/lib.rs",
+        "b/src/lib.rs",
+        "old/name.rs",
+        "new/name.rs",
+        "index/file.c",
+        "before.txt",
+        "after.txt",
+        "context.txt",
+    ]
+}
+
+test "remote_common absolute, redacted Secret, capped_text, and service helpers" {
+    assert remote_absolute("/home/user", "src/main.rs")? == "/home/user/src/main.rs"
+    assert remote_absolute("/home/user/", "./a.txt")? == "/home/user/a.txt"
+    assert remote_absolute("/home/user", ".")? == "/home/user"
+    assert (try remote_absolute("/home/user", "../etc")) is .Err(.PathTraversal { .. })
+    assert (try remote_absolute("/home/user", "/etc/passwd")) is .Err(.PathTraversal { .. })
+
+    let sec = Secret.new("e2b_live_key")
+    assert std.text.show(sec) == "<redacted>"
+    assert !std.text.show(sec).contains("e2b_live_key")
+
+    assert capped_text(std.bytes.of_str("ok"), false) == "ok"
+    let big: Vec<u8> = Vec.with_capacity(REMOTE_MAX_OUTPUT_BYTES + 10)
+    let i: u64 = 0
+    while i < REMOTE_MAX_OUTPUT_BYTES + 10 {
+        big.push(97)
+        i += 1
+    }
+    let cut = capped_text(move big, false)
+    assert cut.ends_with("(truncated: output exceeded the configured limit)")
+
+    provide { LocalUnixWorkspaceLayer } {
+        let h = WorkspaceClientService.provision(Manifest.empty())?
+        populate_manifest_service(h, Manifest.new([
+            .Directory { path: "sub" },
+            .File { path: "sub/a.txt", content: std.bytes.of_str("hi") },
+        ]))?
+        let listed = list_dir_via_exec_service(h, "sub")?
+        assert listed.len() == 1 && listed[0].name == "a.txt" && listed[0].entry_type == .File
+        WorkspaceClientService.stop(h)?
+    }
+}

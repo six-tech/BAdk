@@ -1,0 +1,848 @@
+/// Egress proxy admitting a sandboxed call's connections by a `badk_core.EgressPolicy`.
+///
+/// Supports:
+/// - `CONNECT host:port` with DNS resolution + IP/CIDR/metadata/loopback checks + TLS
+///   `ClientHello` SNI verification & ECH rejection (fragmented record reassembly included).
+/// - Plain HTTP absolute-form requests (`GET http://host[:port]/path`) when policy allows plain HTTP,
+///   rewriting `Host` to the checked authority and stripping RFC 9110 hop-by-hop headers.
+/// - Per-direction byte caps and connection lifetime caps (`EgressOutcome.Capped`).
+/// - Structured audit records (`EgressRecord`, `InMemoryEgressAudit`).
+/// - Namespace port reservation/delivery for bubblewrap `SandboxLoopback` listeners.
+namespace badk_sandbox
+
+/// Maximum HTTP request head size accepted by the egress proxy (16 KiB).
+pub const EGRESS_MAX_HEAD: u64 = 16384
+
+/// Maximum TLS `ClientHello` size across records (64 KiB).
+pub const EGRESS_MAX_CLIENT_HELLO: u64 = 65536
+
+/// Hop-by-hop headers stripped before forwarding plain HTTP (RFC 9110 §7.6.1).
+pub const EGRESS_HOP_BY_HOP: [str; 9] = [
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+    "upgrade",
+    "host",
+]
+
+/// How a client asked the egress proxy for a connection.
+@derive(Copy, Eq, Hash)
+pub enum ProxyProtocol {
+    Connect
+    Http
+}
+
+/// What became of one connection through the egress proxy.
+@derive(Eq)
+pub enum EgressOutcome {
+    Allowed
+    Denied { code: str, reason: str }
+    Failed { reason: str }
+    Capped { reason: str }
+}
+
+/// One audited connection record emitted by the egress proxy.
+@derive(Eq)
+pub struct EgressRecord {
+    pub call: Option<str>
+    pub started_at_ms: u64
+    pub protocol: ProxyProtocol
+    pub host: str
+    pub port: u16
+    pub address: Option<badk_core.SocketAddr>
+    pub sni: Option<str>
+    pub outcome: EgressOutcome
+    pub bytes_sent: u64
+    pub bytes_received: u64
+}
+
+/// Per-connection caps enforced on admitted tunnels and HTTP relays.
+@derive(Copy, Eq)
+pub struct ConnectionLimits {
+    pub max_bytes_per_direction: Option<u64>
+    pub max_lifetime_ms: Option<u64>
+}
+
+/// Default unset connection limits.
+pub fn ConnectionLimits.default() -> ConnectionLimits {
+    ConnectionLimits { max_bytes_per_direction: .None, max_lifetime_ms: .None }
+}
+
+/// Configuration of an `EgressProxy`.
+@derive(Eq)
+pub struct EgressProxyConfig {
+    pub policy: badk_core.EgressPolicy
+    pub call_id: Option<str>
+    pub handshake_timeout_ms: u64
+    pub limits: ConnectionLimits
+}
+
+/// Creates a default `EgressProxyConfig` enforcing `policy` (10s handshake timeout).
+pub fn EgressProxyConfig.new(move policy: badk_core.EgressPolicy) -> EgressProxyConfig {
+    EgressProxyConfig {
+        policy,
+        call_id: .None,
+        handshake_timeout_ms: 10000,
+        limits: ConnectionLimits.default(),
+    }
+}
+
+/// Sets `call_id`.
+pub fn EgressProxyConfig.with_call_id(move me: EgressProxyConfig, call: view str) -> EgressProxyConfig {
+    let c = me
+    c.call_id = .Some(call.to_owned())
+    c
+}
+
+/// Sets `handshake_timeout_ms`.
+pub fn EgressProxyConfig.with_handshake_timeout_ms(move me: EgressProxyConfig, ms: u64) -> EgressProxyConfig {
+    let c = me
+    c.handshake_timeout_ms = ms
+    c
+}
+
+/// Sets `max_bytes_per_direction`.
+pub fn EgressProxyConfig.with_max_bytes_per_direction(move me: EgressProxyConfig, bytes: u64) -> EgressProxyConfig {
+    let c = me
+    c.limits.max_bytes_per_direction = .Some(bytes)
+    c
+}
+
+/// Sets `max_lifetime_ms`.
+pub fn EgressProxyConfig.with_max_connection_lifetime_ms(move me: EgressProxyConfig, ms: u64) -> EgressProxyConfig {
+    let c = me
+    c.limits.max_lifetime_ms = .Some(ms)
+    c
+}
+
+/// Result of parsing a TLS `ClientHello` record sequence.
+@derive(Eq)
+pub enum ClientHello {
+    Sni { name: str }
+    NoSni
+    Ech
+    NotTls
+}
+
+/// Upstream exchange result for a simulated/transport-injected destination.
+@derive(Eq)
+pub struct UpstreamReply {
+    pub response_bytes: Vec<u8>
+    pub elapsed_ms: u64
+}
+
+/// Pure service seam for connecting to an admitted upstream address and exchanging bytes.
+pub shareable service EgressUpstreamService {
+    fn connect_and_exchange(
+        address: badk_core.SocketAddr,
+        payload: [u8],
+    ) -> UpstreamReply fails { SandboxError }
+}
+
+/// Pure service seam for recording `EgressRecord` audit entries.
+pub shareable service EgressAuditService {
+    fn record(rec: EgressRecord)
+    fn records() -> Vec<EgressRecord>
+}
+
+@derive(Eq)
+priv struct AuditStore {
+    priv items: Vec<EgressRecord>
+}
+
+priv fn audit_push(sh: std.sync.Shared<std.sync.Mutex<AuditStore>>, rec: EgressRecord) {
+    std.sync.Shared.with_mutex(sh, |mut st: AuditStore| {
+        st.items.push(rec.clone())
+    })
+}
+
+priv fn audit_list(sh: std.sync.Shared<std.sync.Mutex<AuditStore>>) -> Vec<EgressRecord> {
+    std.sync.Shared.with_mutex(sh, |mut st: AuditStore| {
+        st.items.clone()
+    })
+}
+
+/// Pure in-memory `EgressAuditService` layer.
+pub layer InMemoryEgressAuditLayer: EgressAuditService {
+    let st: std.sync.Shared<std.sync.Mutex<AuditStore>> = std.sync.Shared.new_mutex(AuditStore { items: [] })
+    fn record(rec: EgressRecord) { audit_push(st, rec) }
+    fn records() -> Vec<EgressRecord> { audit_list(st) }
+}
+
+/// Result of handling one proxy request (`HTTP/1.1 ...` head + any tunneled/relayed body bytes).
+@derive(Eq)
+pub struct ProxyExchangeResult {
+    pub head: str
+    pub body: Vec<u8>
+    pub record: EgressRecord
+}
+
+/// Normalizes a hostname for SNI comparison (strips trailing `.`, lowercases ASCII).
+pub fn normalize_egress_host(host: view str) -> str {
+    let trimmed = if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host.to_owned() }
+    egress_ascii_lower(trimmed)
+}
+
+priv fn egress_ascii_lower(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.to_owned() }
+}
+
+/// Parses an IP address literal, unwrapping optional IPv6 `[...]` brackets.
+pub fn parse_ip_literal(host: view str) -> Option<badk_core.IpAddr> {
+    let bare = if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.to_owned()
+    }
+    badk_core.IpAddr.parse(bare)
+}
+
+/// Splits `host:port` or `[v6]:port`, applying `default_port` when port is omitted.
+/// Rejects userinfo (`@`), empty host, missing port without default, and port 0.
+pub fn split_authority(authority: view str, default_port: Option<u16>) -> (str, u16) fails { SandboxError } {
+    if authority.contains("@") {
+        fail .InvalidRequest { message: "a proxy target carries no credentials" }
+    }
+    let colon_pos: Option<u64> = .None
+    let i = authority.len()
+    while i > 0 {
+        i -= 1
+        if authority.byte(i) == 58 {
+            colon_pos = .Some(i)
+            break
+        }
+    }
+    let host = authority.to_owned()
+    let port_str: Option<str> = .None
+    if colon_pos is .Some(idx) {
+        let left = authority[0..idx].clone()
+        let right = authority[idx + 1..authority.len()].clone()
+        if !left.contains(":") || left.ends_with("]") {
+            host = left
+            port_str = .Some(right)
+        }
+    }
+    let port: u16 = match port_str {
+        .Some(ps) => {
+            let parsed: Option<u64> = try std.num.parse_u64(ps)
+            match parsed {
+                .Some(n) if n > 0 && n <= 65535 => n.to_u16()
+                _ => fail .InvalidRequest { message: "'${authority}' is not host:port" }
+            }
+        }
+        .None => match default_port {
+            .Some(d) => d
+            .None => fail .InvalidRequest { message: "'${authority}' is not host:port" }
+        }
+    }
+    if host.is_empty() {
+        fail .InvalidRequest { message: "'${authority}' is not host:port" }
+    }
+    (host, port)
+}
+
+/// Copies `source` to `dest` under a strict byte cap, given `already_sent` bytes already carried.
+/// Returns `(total_sent, capped)`. A stream ending exactly at `cap` is NOT capped.
+pub fn relay_capped_bytes(
+    source: [u8],
+    cap: u64,
+    already_sent: u64,
+) -> (Vec<u8>, u64, bool) {
+    let room = if cap > already_sent { cap - already_sent } else { 0 }
+    if source.len() > room {
+        let out: Vec<u8> = Vec.with_capacity(room)
+        let i: u64 = 0
+        while i < room {
+            out.push(source[i])
+            i += 1
+        }
+        return (out, already_sent + room, true)
+    }
+    let out: Vec<u8> = Vec.with_capacity(source.len())
+    let i: u64 = 0
+    while i < source.len() {
+        out.push(source[i])
+        i += 1
+    }
+    (out, already_sent + source.len(), false)
+}
+
+/// Builds a synthetic TLS 1.3 `ClientHello` record with optional SNI and ECH extension.
+pub fn build_client_hello(sni: Option<str>, ech: bool) -> Vec<u8> {
+    let exts = std.bytes.Bytes.new()
+    if sni is .Some(name) {
+        let name_bytes = std.bytes.of_str(name)
+        let entry_len = (3 + name_bytes.len()).to_u16()
+        exts.push_u16_be(0)
+        exts.push_u16_be(2 + entry_len)
+        exts.push_u16_be(entry_len)
+        exts.push_byte(0)
+        exts.push_u16_be(name_bytes.len().to_u16())
+        exts.push_bytes(name_bytes.view_of())
+    }
+    if ech {
+        exts.push_u16_be(65037)
+        exts.push_u16_be(4)
+        exts.push_u32_be(0)
+    }
+    let ext_vec = std.bytes.Bytes.into_vec(move exts)
+
+    let body = std.bytes.Bytes.new()
+    body.push_byte(3)
+    body.push_byte(3)
+    let r: u64 = 0
+    while r < 32 {
+        body.push_byte(7)
+        r += 1
+    }
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(2)
+    body.push_byte(19)
+    body.push_byte(1)
+    body.push_byte(1)
+    body.push_byte(0)
+    body.push_u16_be(ext_vec.len().to_u16())
+    body.push_bytes(ext_vec.view_of())
+    let body_vec = std.bytes.Bytes.into_vec(move body)
+
+    let hs = std.bytes.Bytes.new()
+    hs.push_byte(1)
+    hs.push_u24_be(body_vec.len().to_u32())
+    hs.push_bytes(body_vec.view_of())
+    let hs_vec = std.bytes.Bytes.into_vec(move hs)
+
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22)
+    rec.push_byte(3)
+    rec.push_byte(1)
+    rec.push_u16_be(hs_vec.len().to_u16())
+    rec.push_bytes(hs_vec.view_of())
+    std.bytes.Bytes.into_vec(move rec)
+}
+
+priv fn egress_read_u16_be(data: [u8], at: u64) -> Option<u64> {
+    if at + 2 > data.len() { return .None }
+    .Some((data[at].to_u64() << 8) | data[at + 1].to_u64())
+}
+
+priv fn egress_read_u24_be(data: [u8], at: u64) -> Option<u64> {
+    if at + 3 > data.len() { return .None }
+    .Some((data[at].to_u64() << 16) | (data[at + 1].to_u64() << 8) | data[at + 2].to_u64())
+}
+
+/// Parses a TLS `ClientHello` across one or more TLS records; returns `.None` if incomplete.
+pub fn parse_client_hello(data: [u8]) -> Option<ClientHello> {
+    let handshake: Vec<u8> = []
+    let pos: u64 = 0
+    loop {
+        if handshake.len() >= 4 {
+            let need = 4 + (egress_read_u24_be(handshake.view_of(), 1) ?? return .None)
+            if handshake.len() >= need { break }
+        }
+        if pos + 5 > data.len() { return .None }
+        if data[pos] != 22 { return .Some(.NotTls) }
+        let rec_len = egress_read_u16_be(data, pos + 3) ?? return .None
+        if pos + 5 + rec_len > data.len() { return .None }
+        let i: u64 = 0
+        while i < rec_len {
+            handshake.push(data[pos + 5 + i])
+            i += 1
+        }
+        pos = pos + 5 + rec_len
+        if !handshake.is_empty() && handshake[0] != 1 {
+            return .Some(.NotTls)
+        }
+    }
+    let body_len = egress_read_u24_be(handshake.view_of(), 1) ?? return .Some(.NotTls)
+    if 4 + body_len > handshake.len() { return .None }
+    let body: Vec<u8> = Vec.with_capacity(body_len)
+    let j: u64 = 0
+    while j < body_len {
+        body.push(handshake[4 + j])
+        j += 1
+    }
+    .Some(parse_client_hello_body(body.view_of()) ?? .NotTls)
+}
+
+priv fn parse_client_hello_body(body: [u8]) -> Option<ClientHello> {
+    let at: u64 = 34
+    if at >= body.len() { return .None }
+    let sess_len = body[at].to_u64()
+    at = at + 1 + sess_len
+    let suites_len = egress_read_u16_be(body, at) ?? return .None
+    at = at + 2 + suites_len
+    if at >= body.len() { return .None }
+    let comp_len = body[at].to_u64()
+    at = at + 1 + comp_len
+    if at == body.len() {
+        return .Some(.NoSni)
+    }
+    let ext_total = egress_read_u16_be(body, at) ?? return .None
+    at += 2
+    if at + ext_total > body.len() { return .None }
+    let end = at + ext_total
+    let sni: Option<str> = .None
+    let ech = false
+    while at < end {
+        let kind = egress_read_u16_be(body, at) ?? return .None
+        let len = egress_read_u16_be(body, at + 2) ?? return .None
+        let data_start = at + 4
+        if data_start + len > end { return .None }
+        if kind == 0 {
+            // server_name_list: u16 list_len, then entries (u8 type, u16 name_len, bytes)
+            if len >= 5 && body[data_start + 2] == 0 {
+                let name_len = egress_read_u16_be(body, data_start + 3) ?? return .None
+                if 5 + name_len <= len {
+                    let nb: Vec<u8> = Vec.with_capacity(name_len)
+                    let k: u64 = 0
+                    while k < name_len {
+                        nb.push(body[data_start + 5 + k])
+                        k += 1
+                    }
+                    let decoded = try std.text.from_utf8(nb)
+                    match decoded {
+                        .Ok(name) => { sni = .Some(name) }
+                        .Err(_) => return .None
+                    }
+                }
+            }
+        } else if kind == 65037 {
+            ech = true
+        }
+        at = data_start + len
+    }
+    if ech {
+        return .Some(.Ech)
+    }
+    match sni {
+        .Some(name) => .Some(.Sni { name })
+        .None => .Some(.NoSni)
+    }
+}
+
+priv fn is_hop_by_hop(lower_name: view str) -> bool {
+    let i: u64 = 0
+    while i < 9 {
+        if lower_name == EGRESS_HOP_BY_HOP[i] { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn error_http_head(status: view str, code: view str, reason: view str) -> str {
+    "HTTP/1.1 ${status}\r\nX-Adk-Egress-Denied: ${code}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${reason.len()}\r\nConnection: close\r\n\r\n${reason}"
+}
+
+/// Checks policy admission for `host:port`, resolves names via `badk_core.HostResolverService`,
+/// rejects loopback/unspecified addresses unconditionally, and checks every resolved IP.
+pub fn admit_egress_destination(
+    policy: badk_core.EgressPolicy,
+    host: view str,
+    port: u16,
+) -> Result<Vec<badk_core.SocketAddr>, (str, str)> needs { badk_core.HostResolverService } {
+    let name_check = try policy.decide(badk_core.EgressTarget.name(host, port))
+    if name_check is .Err(denial) {
+        return .Err((denial.code().to_owned(), denial.message()))
+    }
+    let addresses: Vec<badk_core.IpAddr> = match parse_ip_literal(host) {
+        .Some(ip) => [ip]
+        .None => {
+            let host_owned = host.to_owned()
+            let resolved = try badk_core.HostResolverService.resolve(host_owned)
+            match resolved {
+                .Ok(addrs) => addrs
+                .Err(e) => return .Err(("egress.upstream_failed", "${host} did not resolve: ${e.message}"))
+            }
+        }
+    }
+    if addresses.is_empty() {
+        return .Err(("egress.upstream_failed", "${host} resolves to no address"))
+    }
+    let out: Vec<badk_core.SocketAddr> = Vec.with_capacity(addresses.len())
+    let i: u64 = 0
+    while i < addresses.len() {
+        let ip = addresses[i]
+        let cls = badk_core.classify(ip)
+        if cls == .Loopback || cls == .Unspecified {
+            return .Err((
+                "egress.loopback",
+                "${host} reaches ${ip.to_str()}, a loopback or unspecified address, which the egress proxy never connects to",
+            ))
+        }
+        let ip_check = try policy.decide(badk_core.EgressTarget.address(host, ip))
+        if ip_check is .Err(denial) {
+            return .Err((denial.code().to_owned(), denial.message()))
+        }
+        out.push(badk_core.SocketAddr.new(ip, port))
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Executes a full egress proxy exchange (`CONNECT` tunnel + TLS `ClientHello` + payload, or
+/// plain HTTP absolute-form request), enforcing `config.policy`, SNI/ECH, byte caps, and
+/// lifetime caps, and recording the resulting `EgressRecord` to `EgressAuditService`.
+pub fn handle_proxy_exchange(
+    config: EgressProxyConfig,
+    request_head: view str,
+    tunnel_payload: [u8],
+    extra_outbound: [u8],
+) -> ProxyExchangeResult needs { badk_core.HostResolverService, EgressUpstreamService, EgressAuditService } {
+    let record = EgressRecord {
+        call: config.call_id.clone(),
+        started_at_ms: 0,
+        protocol: .Connect,
+        host: "",
+        port: 0,
+        address: .None,
+        sni: .None,
+        outcome: .Allowed,
+        bytes_sent: 0,
+        bytes_received: 0,
+    }
+    if request_head.len() > EGRESS_MAX_HEAD {
+        let reason = "the request head exceeds ${EGRESS_MAX_HEAD} bytes"
+        record.outcome = .Denied { code: "egress.bad_request", reason: reason.clone() }
+        EgressAuditService.record(record.clone())
+        return ProxyExchangeResult { head: error_http_head("400 Bad Request", "egress.bad_request", reason), body: [], record }
+    }
+    let end_pos = try request_head.find("\r\n\r\n")
+    let head_only = match end_pos {
+        .Ok(end) => request_head[0..end].clone()
+        .Err(_) => request_head.to_owned()
+    }
+    let raw_lines = head_only.split("\r\n")
+    let request_line = if raw_lines.is_empty() { "" } else { raw_lines[0].clone() }
+    let parts = request_line.split(" ")
+    if parts.len() != 3 {
+        let reason = "malformed request line '${request_line}'"
+        record.outcome = .Denied { code: "egress.bad_request", reason: reason.clone() }
+        EgressAuditService.record(record.clone())
+        return ProxyExchangeResult { head: error_http_head("400 Bad Request", "egress.bad_request", reason), body: [], record }
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+
+    if egress_ascii_lower(method) == "connect" {
+        record.protocol = .Connect
+        let split_res = try split_authority(target, .None)
+        let (host, port) = match split_res {
+            .Ok(pair) => pair
+            .Err(err) => {
+                let reason = err.to_str()
+                record.outcome = .Denied { code: "egress.bad_request", reason: reason.clone() }
+                EgressAuditService.record(record.clone())
+                return ProxyExchangeResult { head: error_http_head("400 Bad Request", "egress.bad_request", reason), body: [], record }
+            }
+        }
+        record.host = host.clone()
+        record.port = port
+
+        let addrs = match admit_egress_destination(config.policy.clone(), host, port) {
+            .Ok(a) => a
+            .Err((code, reason)) => {
+                let status = if code == "egress.upstream_failed" { "502 Bad Gateway" } else { "403 Forbidden" }
+                record.outcome = if code == "egress.upstream_failed" {
+                    .Failed { reason: reason.clone() }
+                } else {
+                    .Denied { code: code.clone(), reason: reason.clone() }
+                }
+                EgressAuditService.record(record.clone())
+                return ProxyExchangeResult { head: error_http_head(status, code, reason), body: [], record }
+            }
+        }
+        let ok_head = "HTTP/1.1 200 Connection established\r\n\r\n"
+        if tunnel_payload.len() > EGRESS_MAX_CLIENT_HELLO {
+            record.outcome = .Denied { code: "egress.not_tls", reason: "the TLS ClientHello is too large" }
+            EgressAuditService.record(record.clone())
+            return ProxyExchangeResult { head: ok_head, body: [], record }
+        }
+        let parsed_hello = parse_client_hello(tunnel_payload) ?? .NotTls
+        match parsed_hello {
+            .Ech => {
+                record.outcome = .Denied {
+                    code: "egress.ech",
+                    reason: "Encrypted Client Hello hides the server name; turn ECH off for proxied connections",
+                }
+                EgressAuditService.record(record.clone())
+                return ProxyExchangeResult { head: ok_head, body: [], record }
+            }
+            .NotTls => {
+                record.outcome = .Denied {
+                    code: "egress.not_tls",
+                    reason: "a CONNECT tunnel carries TLS only; use an http:// URL for plain HTTP",
+                }
+                EgressAuditService.record(record.clone())
+                return ProxyExchangeResult { head: ok_head, body: [], record }
+            }
+            .NoSni => {
+                record.sni = .None
+            }
+            .Sni { name } => {
+                record.sni = .Some(name)
+            }
+        }
+        if parse_ip_literal(host).is_none() {
+            match record.sni {
+                .None => {
+                    record.outcome = .Denied {
+                        code: "egress.no_sni",
+                        reason: "the TLS ClientHello names no server; it must name ${host}",
+                    }
+                    EgressAuditService.record(record.clone())
+                    return ProxyExchangeResult { head: ok_head, body: [], record }
+                }
+                .Some(sni_name) => {
+                    if normalize_egress_host(sni_name) != normalize_egress_host(host) {
+                        record.outcome = .Denied {
+                            code: "egress.sni_mismatch",
+                            reason: "the TLS ClientHello names '${sni_name}', not the CONNECT host '${host}'",
+                        }
+                        EgressAuditService.record(record.clone())
+                        return ProxyExchangeResult { head: ok_head, body: [], record }
+                    }
+                }
+            }
+        }
+
+        // Apply outbound byte cap (ClientHello always forwarded whole and counts toward cap).
+        let cap = config.limits.max_bytes_per_direction ?? std.u64.MAX
+        let (extra_kept, total_sent, out_capped) = relay_capped_bytes(extra_outbound, cap, tunnel_payload.len())
+        let combined: Vec<u8> = Vec.with_capacity(tunnel_payload.len() + extra_kept.len())
+        let c1: u64 = 0
+        while c1 < tunnel_payload.len() {
+            combined.push(tunnel_payload[c1])
+            c1 += 1
+        }
+        let c2: u64 = 0
+        while c2 < extra_kept.len() {
+            combined.push(extra_kept[c2])
+            c2 += 1
+        }
+
+        let addr = addrs[0]
+        record.address = .Some(addr)
+        let upstream_res = try EgressUpstreamService.connect_and_exchange(addr, combined.view_of())
+        match upstream_res {
+            .Err(err) => {
+                record.outcome = .Failed { reason: err.to_str() }
+                EgressAuditService.record(record.clone())
+                return ProxyExchangeResult { head: ok_head, body: [], record }
+            }
+            .Ok(reply) => {
+                let (in_kept, total_recv, in_capped) = relay_capped_bytes(reply.response_bytes.view_of(), cap, 0)
+                record.bytes_sent = total_sent
+                record.bytes_received = total_recv
+                let life_capped = match config.limits.max_lifetime_ms {
+                    .Some(limit) => reply.elapsed_ms >= limit
+                    .None => false
+                }
+                if out_capped || in_capped {
+                    record.outcome = .Capped { reason: "the cap of ${cap} bytes in one direction was reached" }
+                } else if life_capped {
+                    let limit = config.limits.max_lifetime_ms ?? 0
+                    record.outcome = .Capped { reason: "the connection lifetime cap of ${limit}ms was reached" }
+                } else {
+                    record.outcome = .Allowed
+                }
+                EgressAuditService.record(record.clone())
+                return ProxyExchangeResult { head: ok_head, body: in_kept, record }
+            }
+        }
+    }
+
+    // Plain HTTP absolute-form proxy request
+    record.protocol = .Http
+    if !target.starts_with("http://") {
+        let reason = "'${method} ${target}' is not a proxy request; send CONNECT for https and an absolute http:// URL for plain HTTP"
+        record.outcome = .Denied { code: "egress.bad_request", reason: reason.clone() }
+        EgressAuditService.record(record.clone())
+        return ProxyExchangeResult { head: error_http_head("400 Bad Request", "egress.bad_request", reason), body: [], record }
+    }
+    let after_scheme = target[7..target.len()].clone()
+    let split_idx: Option<u64> = .None
+    let s: u64 = 0
+    while s < after_scheme.len() {
+        let b = after_scheme.byte(s)
+        if b == 47 || b == 63 {
+            split_idx = .Some(s)
+            break
+        }
+        s += 1
+    }
+    let (authority, raw_path): (str, str) = match split_idx {
+        .Some(idx) => (after_scheme[0..idx].clone(), after_scheme[idx..after_scheme.len()].clone())
+        .None => (after_scheme, "/")
+    }
+    let req_path = if raw_path.starts_with("?") { "/${raw_path}" } else { raw_path }
+    let split_auth = try split_authority(authority, .Some(80))
+    let (host, port) = match split_auth {
+        .Ok(pair) => pair
+        .Err(err) => {
+            let reason = err.to_str()
+            record.outcome = .Denied { code: "egress.bad_request", reason: reason.clone() }
+            EgressAuditService.record(record.clone())
+            return ProxyExchangeResult { head: error_http_head("400 Bad Request", "egress.bad_request", reason), body: [], record }
+        }
+    }
+    record.host = host.clone()
+    record.port = port
+    if !config.policy.allows_plain_http() {
+        let reason = "plain HTTP is not allowed by egress policy for ${host}"
+        record.outcome = .Denied { code: "egress.plain_http", reason: reason.clone() }
+        EgressAuditService.record(record.clone())
+        return ProxyExchangeResult { head: error_http_head("403 Forbidden", "egress.plain_http", reason), body: [], record }
+    }
+    let addrs = match admit_egress_destination(config.policy.clone(), host, port) {
+        .Ok(a) => a
+        .Err((code, reason)) => {
+            let status = if code == "egress.upstream_failed" { "502 Bad Gateway" } else { "403 Forbidden" }
+            record.outcome = if code == "egress.upstream_failed" {
+                .Failed { reason: reason.clone() }
+            } else {
+                .Denied { code: code.clone(), reason: reason.clone() }
+            }
+            EgressAuditService.record(record.clone())
+            return ProxyExchangeResult { head: error_http_head(status, code, reason), body: [], record }
+        }
+    }
+
+    // Rewrite forwarded HTTP request with checked Host and stripped hop-by-hop headers.
+    let forwarded = "${method} ${req_path} ${version}\r\nHost: ${authority}\r\n"
+    let h: u64 = 1
+    while h < raw_lines.len() {
+        let line = raw_lines[h]
+        if !line.is_empty() {
+            let colon = try line.find(":")
+            let hname = match colon {
+                .Ok(idx) => egress_ascii_lower(line[0..idx].trim())
+                .Err(_) => ""
+            }
+            if !is_hop_by_hop(hname) {
+                forwarded.push(line)
+                forwarded.push("\r\n")
+            }
+        }
+        h += 1
+    }
+    forwarded.push("Connection: close\r\n\r\n")
+    let fwd_bytes = std.bytes.of_str(forwarded)
+    let addr = addrs[0]
+    record.address = .Some(addr)
+    let upstream_res = try EgressUpstreamService.connect_and_exchange(addr, fwd_bytes.view_of())
+    match upstream_res {
+        .Err(err) => {
+            let reason = err.to_str()
+            record.outcome = .Failed { reason: reason.clone() }
+            EgressAuditService.record(record.clone())
+            return ProxyExchangeResult { head: error_http_head("502 Bad Gateway", "egress.upstream_failed", reason), body: [], record }
+        }
+        .Ok(reply) => {
+            record.bytes_sent = fwd_bytes.len()
+            record.bytes_received = reply.response_bytes.len()
+            record.outcome = .Allowed
+            EgressAuditService.record(record.clone())
+            let resp_text = lossy_utf8(reply.response_bytes.view_of())
+            ProxyExchangeResult { head: resp_text, body: reply.response_bytes, record }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CallProxy & Namespace Port Reservation (for bubblewrap SandboxLoopback)
+// ---------------------------------------------------------------------------
+
+/// Handle representing an active egress proxy started for one sandboxed call.
+@derive(Copy, Eq)
+pub struct CallProxy {
+    pub network: NetworkAccess
+    pub listening: bool
+    pub reservation_id: Option<u64>
+}
+
+/// Starts a `CallProxy` for `listener_mode` on `port`.
+pub fn start_call_proxy(listener_mode: ProxyListener, port: u16, reservation_id: Option<u64>) -> CallProxy {
+    match listener_mode {
+        .HostLoopback => CallProxy {
+            network: .Proxied { endpoint: ProxyEndpoint { port } },
+            listening: true,
+            reservation_id: .None,
+        }
+        .SandboxLoopback => CallProxy {
+            network: .Proxied { endpoint: ProxyEndpoint { port } },
+            listening: false,
+            reservation_id,
+        }
+    }
+}
+
+/// Pure namespace port registry for coordinating `SandboxLoopback` listener delivery.
+@derive(Eq)
+pub struct NamespacePortRegistry {
+    priv next_offset: u16
+    priv next_id: u64
+    priv reserved: Map<u16, u64>
+    priv delivered: Set<u16>
+}
+
+/// Creates a new `NamespacePortRegistry` (ports in 20000..60000).
+pub fn NamespacePortRegistry.new() -> NamespacePortRegistry {
+    NamespacePortRegistry {
+        next_offset: 0,
+        next_id: 0,
+        reserved: Map.new(),
+        delivered: Set.new(),
+    }
+}
+
+/// Reserves a free namespace port, returning `(port, reservation_id)`.
+pub fn NamespacePortRegistry.reserve(mut me: NamespacePortRegistry) -> (u16, u64) fails { SandboxError } {
+    let first: u16 = 20000
+    let count: u16 = 40000
+    let tries: u16 = 0
+    while tries < count {
+        let port = first + (me.next_offset % count)
+        me.next_offset = (me.next_offset + 1) % count
+        if !me.reserved.contains(port) {
+            me.next_id += 1
+            let id = me.next_id
+            me.reserved.insert(port, id)
+            return (port, id)
+        }
+        tries += 1
+    }
+    fail .ExecutionFailed { message: "every egress proxy namespace port is in use" }
+}
+
+/// Delivers a listener for `port`, returning `true` if a call was waiting for it.
+pub fn NamespacePortRegistry.deliver(mut me: NamespacePortRegistry, port: u16) -> bool {
+    if me.reserved.remove(port).is_some() {
+        let _ = me.delivered.insert(port)
+        return true
+    }
+    false
+}
+
+/// Releases an undelivered reservation if still owned by `reservation_id`.
+pub fn NamespacePortRegistry.release(mut me: NamespacePortRegistry, port: u16, reservation_id: u64) {
+    if me.reserved.get_cloned(port) == .Some(reservation_id) {
+        let _ = me.reserved.remove(port)
+    }
+}

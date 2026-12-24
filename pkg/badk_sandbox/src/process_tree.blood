@@ -1,0 +1,702 @@
+/// Cross-platform process-tree containment models and service seams:
+/// - Windows `JobObject` (`CREATE_SUSPENDED`, `ContainedChild`, `ContainedProcess`,
+///   `kill_on_close`, `terminate`, `terminate_and_wait`, companion retention).
+/// - Unix `ProcessGroup` (`new_session`, `contain`, `wait_for_leader`, `SIGTERM` -> grace -> `SIGKILL`,
+///   `terminate_and_wait`).
+///
+/// Pure `caps: []` with zero `unsafe`, backed by swappable `service`/`layer` seams so all
+/// process-tree containment invariants run portably across Windows, Linux, and macOS.
+namespace badk_sandbox
+
+/// Windows process creation flag `CREATE_SUSPENDED` (0x0000_0004).
+pub const CREATE_SUSPENDED: u32 = 4
+
+/// Default termination wait budget for both `JobObject` and `ProcessGroup` (2 seconds).
+pub const PROCESS_TREE_TERMINATION_WAIT_MS: u64 = 2000
+
+/// Polling interval while waiting for a terminated process tree to exit (5 ms).
+pub const PROCESS_TREE_TERMINATION_POLL_MS: u64 = 5
+
+/// Signal kind sent to a Unix process group.
+@derive(Copy, Eq, Hash)
+pub enum ProcessSignal {
+    SigTerm
+    SigKill
+}
+
+/// Lifecycle state of a process tracked inside an in-memory process tree.
+@derive(Copy, Eq, Hash)
+pub enum TrackedProcessState {
+    Suspended
+    Running
+    Exited { code: i32 }
+}
+
+/// Snapshot of a process inside a `JobObject` or `ProcessGroup`.
+@derive(Eq)
+pub struct TrackedProcess {
+    pub pid: u32
+    pub pgid: u32
+    pub state: TrackedProcessState
+    pub ignores_sigterm: bool
+    pub handles_sigterm_output: Option<str>
+    pub reaped: bool
+}
+
+/// Pure `JobObject` state handle representing a Windows Job Object holding a process tree.
+@derive(Copy, Eq)
+pub struct JobObjectHandle {
+    pub id: u64
+    pub kill_on_close: bool
+    pub companions_count: u64
+}
+
+/// A process started outside standard command spawning, waitable by exit code.
+@derive(Copy, Eq)
+pub struct ContainedProcess {
+    pub pid: u32
+    pub job_id: u64
+}
+
+/// A running process held in a `JobObject` with piped standard streams.
+@derive(Eq)
+pub struct ContainedChild {
+    pub job: JobObjectHandle
+    pub process: ContainedProcess
+    pub stdin_open: bool
+    pub stdout_data: Vec<u8>
+    pub stderr_data: Vec<u8>
+}
+
+/// Service seam for Windows Job Object process-tree management.
+pub shareable service JobObjectService {
+    fn create_job() -> JobObjectHandle fails { SandboxError }
+    fn contain_suspended(pid: u32) -> JobObjectHandle fails { SandboxError }
+    fn assign_process(job_id: u64, pid: u32) -> () fails { SandboxError }
+    fn contains_process(job_id: u64, pid: u32) -> bool fails { SandboxError }
+    fn set_kill_on_close(job_id: u64, kill: bool) -> () fails { SandboxError }
+    fn attach_companion(job_id: u64, name: view str) -> () fails { SandboxError }
+    fn active_processes(job_id: u64) -> u32 fails { SandboxError }
+    fn process_ids(job_id: u64) -> Vec<u32> fails { SandboxError }
+    fn terminate(job_id: u64) -> () fails { SandboxError }
+    fn terminate_and_wait(job_id: u64, limit_ms: u64) -> bool fails { SandboxError }
+    fn close_job(job_id: u64) -> () fails { SandboxError }
+    fn spawn_tree(root_pid: u32, child_pids: [u32], suspended: bool) -> () fails { SandboxError }
+    fn is_pid_alive(pid: u32) -> bool
+    fn companions_released(job_id: u64) -> bool
+}
+
+@derive(Eq)
+priv struct JobEntry {
+    priv id: u64
+    priv kill_on_close: bool
+    priv pids: Vec<u32>
+    priv companions: Vec<str>
+    priv companions_released: bool
+    priv closed: bool
+}
+
+@derive(Eq)
+priv struct InMemoryJobState {
+    priv next_job_id: u64
+    priv jobs: Map<u64, JobEntry>
+    priv procs: Map<u32, TrackedProcess>
+}
+
+priv fn job_create(sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>) -> JobObjectHandle {
+    std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        st.next_job_id += 1
+        let id = st.next_job_id
+        st.jobs.insert(id, JobEntry {
+            id,
+            kill_on_close: true,
+            pids: [],
+            companions: [],
+            companions_released: false,
+            closed: false,
+        })
+        JobObjectHandle { id, kill_on_close: true, companions_count: 0 }
+    })
+}
+
+priv fn job_spawn_tree(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    root_pid: u32,
+    child_pids: [u32],
+    suspended: bool,
+) {
+    let children: Vec<u32> = Vec.with_capacity(child_pids.len())
+    let i: u64 = 0
+    while i < child_pids.len() {
+        children.push(child_pids[i])
+        i += 1
+    }
+    let state: TrackedProcessState = if suspended { .Suspended } else { .Running }
+    std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        st.procs.insert(root_pid, TrackedProcess {
+            pid: root_pid,
+            pgid: root_pid,
+            state,
+            ignores_sigterm: false,
+            handles_sigterm_output: .None,
+            reaped: false,
+        })
+        let j: u64 = 0
+        while j < children.len() {
+            let cpid = children[j]
+            st.procs.insert(cpid, TrackedProcess {
+                pid: cpid,
+                pgid: root_pid,
+                state,
+                ignores_sigterm: false,
+                handles_sigterm_output: .None,
+                reaped: false,
+            })
+            j += 1
+        }
+    })
+}
+
+priv fn job_contain_suspended(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    pid: u32,
+) -> JobObjectHandle fails { SandboxError } {
+    let res: Result<JobObjectHandle, SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        let opt = st.procs.get_cloned(pid)
+        match opt {
+            .None => .Err(.ExecutionFailed { message: "suspended process ${pid} not found" })
+            .Some(p) => {
+                if !(p.state is .Suspended) {
+                    return .Err(.ExecutionFailed { message: "process ${pid} is not suspended" })
+                }
+                st.next_job_id += 1
+                let id = st.next_job_id
+                let members: Vec<u32> = []
+                let all_pids: Vec<u32> = []
+                let raw_pids = st.procs.keys_view()
+                let r: u64 = 0
+                while r < raw_pids.len() {
+                    all_pids.push(raw_pids[r])
+                    r += 1
+                }
+                let k: u64 = 0
+                while k < all_pids.len() {
+                    let cand_pid = all_pids[k]
+                    if st.procs.get_cloned(cand_pid) is .Some(cp) {
+                        if cp.pgid == pid {
+                            let resumed = cp
+                            resumed.state = .Running
+                            st.procs.insert(cand_pid, resumed)
+                            members.push(cand_pid)
+                        }
+                    }
+                    k += 1
+                }
+                st.jobs.insert(id, JobEntry {
+                    id,
+                    kill_on_close: true,
+                    pids: members,
+                    companions: [],
+                    companions_released: false,
+                    closed: false,
+                })
+                .Ok(JobObjectHandle { id, kill_on_close: true, companions_count: 0 })
+            }
+        }
+    })
+    res?
+}
+
+priv fn job_assign(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    job_id: u64,
+    pid: u32,
+) -> () fails { SandboxError } {
+    let res: Result<(), SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        match st.jobs.get_cloned(job_id) {
+            .None => .Err(.ExecutionFailed { message: "job ${job_id} not found" })
+            .Some(job) => {
+                if !job.pids.contains(pid) {
+                    job.pids.push(pid)
+                }
+                st.jobs.insert(job_id, job)
+                .Ok(())
+            }
+        }
+    })
+    res?
+}
+
+priv fn job_contains(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    job_id: u64,
+    pid: u32,
+) -> bool fails { SandboxError } {
+    let res: Result<bool, SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        match st.jobs.get_view(job_id) {
+            .None => .Err(.ExecutionFailed { message: "job ${job_id} not found" })
+            .Some(job) => .Ok(job.pids.contains(pid))
+        }
+    })
+    res?
+}
+
+priv fn job_set_kill_on_close(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    job_id: u64,
+    kill: bool,
+) -> () fails { SandboxError } {
+    let res: Result<(), SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        match st.jobs.get_cloned(job_id) {
+            .None => .Err(.ExecutionFailed { message: "job ${job_id} not found" })
+            .Some(job) => {
+                job.kill_on_close = kill
+                job.companions_released = !kill
+                st.jobs.insert(job_id, job)
+                .Ok(())
+            }
+        }
+    })
+    res?
+}
+
+priv fn job_attach_companion(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    job_id: u64,
+    name: view str,
+) -> () fails { SandboxError } {
+    let owned = name.to_owned()
+    let res: Result<(), SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        match st.jobs.get_cloned(job_id) {
+            .None => .Err(.ExecutionFailed { message: "job ${job_id} not found" })
+            .Some(job) => {
+                job.companions.push(owned.clone())
+                st.jobs.insert(job_id, job)
+                .Ok(())
+            }
+        }
+    })
+    res?
+}
+
+priv fn job_active_processes(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    job_id: u64,
+) -> u32 fails { SandboxError } {
+    let res: Result<u32, SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        match st.jobs.get_view(job_id) {
+            .None => .Err(.ExecutionFailed { message: "job ${job_id} not found" })
+            .Some(job) => {
+                let count: u32 = 0
+                let i: u64 = 0
+                while i < job.pids.len() {
+                    let pid = job.pids[i]
+                    if st.procs.get_view(pid) is .Some(p) {
+                        if !(p.state is .Exited { .. }) {
+                            count += 1
+                        }
+                    }
+                    i += 1
+                }
+                .Ok(count)
+            }
+        }
+    })
+    res?
+}
+
+priv fn job_process_ids(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    job_id: u64,
+) -> Vec<u32> fails { SandboxError } {
+    let res: Result<Vec<u32>, SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        match st.jobs.get_view(job_id) {
+            .None => .Err(.ExecutionFailed { message: "job ${job_id} not found" })
+            .Some(job) => {
+                let live: Vec<u32> = []
+                let i: u64 = 0
+                while i < job.pids.len() {
+                    let pid = job.pids[i]
+                    if st.procs.get_view(pid) is .Some(p) {
+                        if !(p.state is .Exited { .. }) {
+                            live.push(pid)
+                        }
+                    }
+                    i += 1
+                }
+                .Ok(live)
+            }
+        }
+    })
+    res?
+}
+
+priv fn job_terminate(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    job_id: u64,
+) -> () fails { SandboxError } {
+    let res: Result<(), SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        let pids: Vec<u32> = match st.jobs.get_view(job_id) {
+            .None => return .Err(.ExecutionFailed { message: "job ${job_id} not found" })
+            .Some(job) => job.pids.clone()
+        }
+        let i: u64 = 0
+        while i < pids.len() {
+            let pid = pids[i]
+            if st.procs.get_cloned(pid) is .Some(p) {
+                p.state = .Exited { code: 1 }
+                p.reaped = true
+                st.procs.insert(pid, p)
+            }
+            i += 1
+        }
+        .Ok(())
+    })
+    res?
+}
+
+priv fn job_close(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>,
+    job_id: u64,
+) -> () fails { SandboxError } {
+    let res: Result<(), SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        match st.jobs.get_cloned(job_id) {
+            .None => .Err(.ExecutionFailed { message: "job ${job_id} not found" })
+            .Some(job) => {
+                if job.kill_on_close {
+                    let i: u64 = 0
+                    while i < job.pids.len() {
+                        let pid = job.pids[i]
+                        if st.procs.get_cloned(pid) is .Some(p) {
+                            p.state = .Exited { code: 1 }
+                            p.reaped = true
+                            st.procs.insert(pid, p)
+                        }
+                        i += 1
+                    }
+                }
+                job.closed = true
+                st.jobs.insert(job_id, job)
+                .Ok(())
+            }
+        }
+    })
+    res?
+}
+
+priv fn job_is_pid_alive(sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>, pid: u32) -> bool {
+    std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        match st.procs.get_view(pid) {
+            .Some(p) => !(p.state is .Exited { .. })
+            .None => false
+        }
+    })
+}
+
+priv fn job_companions_released(sh: std.sync.Shared<std.sync.Mutex<InMemoryJobState>>, job_id: u64) -> bool {
+    std.sync.Shared.with_mutex(sh, |mut st: InMemoryJobState| {
+        match st.jobs.get_view(job_id) {
+            .Some(j) => j.companions_released
+            .None => false
+        }
+    })
+}
+
+/// Pure in-memory Windows `JobObjectService` layer for portable cross-platform testing.
+pub layer InMemoryJobObjectLayer: JobObjectService {
+    let st: std.sync.Shared<std.sync.Mutex<InMemoryJobState>> = std.sync.Shared.new_mutex(InMemoryJobState {
+        next_job_id: 0,
+        jobs: Map.new(),
+        procs: Map.new(),
+    })
+    fn create_job() -> JobObjectHandle { job_create(st) }
+    fn contain_suspended(pid: u32) -> JobObjectHandle fails { SandboxError } { job_contain_suspended(st, pid)? }
+    fn assign_process(job_id: u64, pid: u32) fails { SandboxError } { job_assign(st, job_id, pid)? }
+    fn contains_process(job_id: u64, pid: u32) -> bool fails { SandboxError } { job_contains(st, job_id, pid)? }
+    fn set_kill_on_close(job_id: u64, kill: bool) fails { SandboxError } { job_set_kill_on_close(st, job_id, kill)? }
+    fn attach_companion(job_id: u64, name: view str) fails { SandboxError } { job_attach_companion(st, job_id, name)? }
+    fn active_processes(job_id: u64) -> u32 fails { SandboxError } { job_active_processes(st, job_id)? }
+    fn process_ids(job_id: u64) -> Vec<u32> fails { SandboxError } { job_process_ids(st, job_id)? }
+    fn terminate(job_id: u64) fails { SandboxError } { job_terminate(st, job_id)? }
+    fn terminate_and_wait(job_id: u64, _limit_ms: u64) -> bool fails { SandboxError } {
+        job_terminate(st, job_id)?
+        job_active_processes(st, job_id)? == 0
+    }
+    fn close_job(job_id: u64) fails { SandboxError } { job_close(st, job_id)? }
+    fn spawn_tree(root_pid: u32, child_pids: [u32], suspended: bool) { job_spawn_tree(st, root_pid, child_pids, suspended) }
+    fn is_pid_alive(pid: u32) -> bool { job_is_pid_alive(st, pid) }
+    fn companions_released(job_id: u64) -> bool { job_companions_released(st, job_id) }
+}
+
+// ---------------------------------------------------------------------------
+// Unix ProcessGroup model & service seam
+// ---------------------------------------------------------------------------
+
+/// Handle to a Unix session and process group (`ProcessGroup`).
+@derive(Copy, Eq)
+pub struct ProcessGroupHandle {
+    pub id: u32
+}
+
+/// Outcome of terminating a Unix process group (tracks signals delivered, grace used, and handler output).
+@derive(Eq)
+pub struct GroupTerminationOutcome {
+    pub finished: bool
+    pub signals_sent: Vec<ProcessSignal>
+    pub waited_grace_ms: u64
+    pub handler_output: str
+}
+
+/// Service seam for Unix `ProcessGroup` containment.
+pub shareable service ProcessGroupService {
+    fn register_process(
+        pid: u32,
+        pgid: u32,
+        descendants: [u32],
+        ignores_sigterm: bool,
+        sigterm_output: Option<str>,
+        leader_already_exited: bool,
+    )
+    fn contain(leader_pid: u32) -> ProcessGroupHandle fails { SandboxError }
+    fn wait_for_leader(group_id: u32, limit_ms: u64) -> bool fails { SandboxError }
+    fn terminate(group_id: u32) -> () fails { SandboxError }
+    fn terminate_and_wait(group_id: u32, limit_ms: u64) -> GroupTerminationOutcome fails { SandboxError }
+    fn drop_group(group_id: u32) -> () fails { SandboxError }
+    fn process_exists(pid: u32) -> bool
+}
+
+@derive(Eq)
+priv struct UnixGroupEntry {
+    priv id: u32
+    priv leader_reaped: bool
+    priv members: Vec<u32>
+}
+
+@derive(Eq)
+priv struct InMemoryUnixGroupState {
+    priv procs: Map<u32, TrackedProcess>
+    priv groups: Map<u32, UnixGroupEntry>
+}
+
+priv fn ug_register(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryUnixGroupState>>,
+    pid: u32,
+    pgid: u32,
+    descendants: [u32],
+    ignores_sigterm: bool,
+    sigterm_output: Option<str>,
+    leader_already_exited: bool,
+) {
+    let kids: Vec<u32> = Vec.with_capacity(descendants.len())
+    let i: u64 = 0
+    while i < descendants.len() {
+        kids.push(descendants[i])
+        i += 1
+    }
+    let leader_state: TrackedProcessState = if leader_already_exited { .Exited { code: 0 } } else { .Running }
+    std.sync.Shared.with_mutex(sh, |mut st: InMemoryUnixGroupState| {
+        st.procs.insert(pid, TrackedProcess {
+            pid,
+            pgid,
+            state: leader_state,
+            ignores_sigterm,
+            handles_sigterm_output: sigterm_output.clone(),
+            reaped: false,
+        })
+        let j: u64 = 0
+        while j < kids.len() {
+            let cid = kids[j]
+            st.procs.insert(cid, TrackedProcess {
+                pid: cid,
+                pgid,
+                state: .Running,
+                ignores_sigterm,
+                handles_sigterm_output: .None,
+                reaped: false,
+            })
+            j += 1
+        }
+    })
+}
+
+priv fn ug_contain(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryUnixGroupState>>,
+    leader_pid: u32,
+) -> ProcessGroupHandle fails { SandboxError } {
+    let res: Result<ProcessGroupHandle, SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryUnixGroupState| {
+        match st.procs.get_cloned(leader_pid) {
+            .None => .Err(.ExecutionFailed { message: "the process was reaped before its process group could be held" })
+            .Some(p) => {
+                if p.reaped {
+                    return .Err(.ExecutionFailed { message: "the process was reaped before its process group could be held" })
+                }
+                if leader_pid <= 1 || p.pgid != leader_pid {
+                    // Kill non-leader child so nothing leaks
+                    let killed = p
+                    killed.state = .Exited { code: -9 }
+                    killed.reaped = true
+                    st.procs.insert(leader_pid, killed)
+                    return .Err(.ExecutionFailed {
+                        message: "process ${leader_pid} leads no process group of its own, so the processes it starts could not be ended with it; start it with ProcessGroup::new_session",
+                    })
+                }
+                let members: Vec<u32> = []
+                let all_pids = st.procs.keys_view()
+                let k: u64 = 0
+                while k < all_pids.len() {
+                    let cand = all_pids[k]
+                    if st.procs.get_view(cand) is .Some(cp) {
+                        if cp.pgid == leader_pid {
+                            members.push(cand)
+                        }
+                    }
+                    k += 1
+                }
+                st.groups.insert(leader_pid, UnixGroupEntry {
+                    id: leader_pid,
+                    leader_reaped: false,
+                    members,
+                })
+                .Ok(ProcessGroupHandle { id: leader_pid })
+            }
+        }
+    })
+    res?
+}
+
+priv fn ug_wait_for_leader(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryUnixGroupState>>,
+    group_id: u32,
+) -> bool fails { SandboxError } {
+    let res: Result<bool, SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryUnixGroupState| {
+        match st.groups.get_view(group_id) {
+            .None => .Err(.ExecutionFailed { message: "process group ${group_id} not found" })
+            .Some(g) => {
+                if g.leader_reaped { return .Ok(true) }
+                match st.procs.get_view(group_id) {
+                    .Some(p) => .Ok(p.state is .Exited { .. })
+                    .None => .Ok(true)
+                }
+            }
+        }
+    })
+    res?
+}
+
+priv fn ug_terminate_sigkill(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryUnixGroupState>>,
+    group_id: u32,
+) -> () fails { SandboxError } {
+    let res: Result<(), SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryUnixGroupState| {
+        match st.groups.get_cloned(group_id) {
+            .None => .Err(.ExecutionFailed { message: "process group ${group_id} not found" })
+            .Some(g) => {
+                if !g.leader_reaped {
+                    let i: u64 = 0
+                    while i < g.members.len() {
+                        let pid = g.members[i]
+                        if st.procs.get_cloned(pid) is .Some(p) {
+                            p.state = .Exited { code: -9 }
+                            p.reaped = true
+                            st.procs.insert(pid, p)
+                        }
+                        i += 1
+                    }
+                    g.leader_reaped = true
+                    st.groups.insert(group_id, g)
+                }
+                .Ok(())
+            }
+        }
+    })
+    res?
+}
+
+priv fn ug_terminate_and_wait(
+    sh: std.sync.Shared<std.sync.Mutex<InMemoryUnixGroupState>>,
+    group_id: u32,
+    limit_ms: u64,
+) -> GroupTerminationOutcome fails { SandboxError } {
+    let res: Result<GroupTerminationOutcome, SandboxError> = std.sync.Shared.with_mutex(sh, |mut st: InMemoryUnixGroupState| {
+        match st.groups.get_cloned(group_id) {
+            .None => .Err(.ExecutionFailed { message: "process group ${group_id} not found" })
+            .Some(g) => {
+                if g.leader_reaped {
+                    return .Ok(GroupTerminationOutcome {
+                        finished: true,
+                        signals_sent: [],
+                        waited_grace_ms: 0,
+                        handler_output: "",
+                    })
+                }
+                let signals: Vec<ProcessSignal> = [.SigTerm]
+                let grace_used: u64 = 0
+                let handler_out = ""
+                if st.procs.get_cloned(group_id) is .Some(leader) {
+                    if !(leader.state is .Exited { .. }) {
+                        if leader.ignores_sigterm {
+                            grace_used = limit_ms / 2
+                        } else if leader.handles_sigterm_output is .Some(msg) {
+                            handler_out = msg
+                        }
+                    }
+                }
+                signals.push(.SigKill)
+                let i: u64 = 0
+                while i < g.members.len() {
+                    let pid = g.members[i]
+                    if st.procs.get_cloned(pid) is .Some(p) {
+                        p.state = .Exited { code: 0 }
+                        p.reaped = true
+                        st.procs.insert(pid, p)
+                    }
+                    i += 1
+                }
+                g.leader_reaped = true
+                st.groups.insert(group_id, g)
+                .Ok(GroupTerminationOutcome {
+                    finished: true,
+                    signals_sent: signals,
+                    waited_grace_ms: grace_used,
+                    handler_output: handler_out,
+                })
+            }
+        }
+    })
+    res?
+}
+
+priv fn ug_process_exists(sh: std.sync.Shared<std.sync.Mutex<InMemoryUnixGroupState>>, pid: u32) -> bool {
+    std.sync.Shared.with_mutex(sh, |mut st: InMemoryUnixGroupState| {
+        match st.procs.get_view(pid) {
+            .Some(p) => !p.reaped
+            .None => false
+        }
+    })
+}
+
+/// Pure in-memory Unix `ProcessGroupService` layer.
+pub layer InMemoryProcessGroupLayer: ProcessGroupService {
+    let st: std.sync.Shared<std.sync.Mutex<InMemoryUnixGroupState>> = std.sync.Shared.new_mutex(InMemoryUnixGroupState {
+        procs: Map.new(),
+        groups: Map.new(),
+    })
+    fn register_process(
+        pid: u32,
+        pgid: u32,
+        descendants: [u32],
+        ignores_sigterm: bool,
+        sigterm_output: Option<str>,
+        leader_already_exited: bool,
+    ) {
+        ug_register(st, pid, pgid, descendants, ignores_sigterm, sigterm_output, leader_already_exited)
+    }
+    fn contain(leader_pid: u32) -> ProcessGroupHandle fails { SandboxError } { ug_contain(st, leader_pid)? }
+    fn wait_for_leader(group_id: u32, _limit_ms: u64) -> bool fails { SandboxError } { ug_wait_for_leader(st, group_id)? }
+    fn terminate(group_id: u32) fails { SandboxError } { ug_terminate_sigkill(st, group_id)? }
+    fn terminate_and_wait(group_id: u32, limit_ms: u64) -> GroupTerminationOutcome fails { SandboxError } {
+        ug_terminate_and_wait(st, group_id, limit_ms)?
+    }
+    fn drop_group(group_id: u32) fails { SandboxError } { ug_terminate_sigkill(st, group_id)? }
+    fn process_exists(pid: u32) -> bool { ug_process_exists(st, pid) }
+}
