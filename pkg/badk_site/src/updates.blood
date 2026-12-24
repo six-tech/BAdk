@@ -1,0 +1,710 @@
+/// Constantly updated sites: lane routing, feed bounds, batching, exception holding,
+/// scheduled full checks, revert, and replay (`updates.rs` + `updates/held.rs` parity;
+/// spec 3.5 §7.8.3, A-I24–A-I27, §5 S19).
+namespace badk_site
+
+/// An alarm raised for the owner (spec 3.5 §7.21).
+@derive(Eq)
+pub struct SiteAlarm {
+    pub urgency: badk_awp_types.Urgency
+    pub code: str
+    pub title: str
+    pub detail: str
+    pub at: std.time.Timestamp
+}
+
+/// When the launch gate's full tier runs again (every 6 hours or 500 releases by default).
+@derive(Copy, Eq, Hash)
+pub struct FullCheckSchedule {
+    pub every_secs: u64
+    pub every_releases: u64
+    pub last_at: Option<std.time.Timestamp>
+    pub last_seq: u64
+}
+
+/// Default `FullCheckSchedule`: 6 hours or 500 releases.
+pub fn FullCheckSchedule.default() -> FullCheckSchedule {
+    FullCheckSchedule {
+        every_secs: 6 * 3600
+        every_releases: 500
+        last_at: .None
+        last_seq: 0
+    }
+}
+
+/// Returns `true` when full checks are due at `now` with release `seq` live.
+pub fn FullCheckSchedule.due(s: FullCheckSchedule, now: std.time.Timestamp, seq: u64) -> bool {
+    let .Some(last) = s.last_at else { return true }
+    let elapsed_ns = now.ns - last.ns
+    let limit_ns = s.every_secs.to_i64() * 1_000_000_000
+    let rel_diff = if seq >= s.last_seq { seq - s.last_seq } else { 0 }
+    elapsed_ns >= limit_ns || rel_diff >= s.every_releases
+}
+
+/// Records that full checks ran at `now` on release `seq`.
+pub fn FullCheckSchedule.ran(mut s: FullCheckSchedule, now: std.time.Timestamp, seq: u64) {
+    s.last_at = .Some(now)
+    s.last_seq = seq
+}
+
+/// Cost rates for weekly review reporting (millionths of currency unit).
+@derive(Copy, Eq, Hash)
+pub struct CostRates {
+    pub per_model_call_micros: u64
+    pub per_release_micros: u64
+}
+
+/// Default zero `CostRates`.
+pub fn CostRates.default() -> CostRates {
+    CostRates { per_model_call_micros: 0, per_release_micros: 0 }
+}
+
+/// Update counts and costs for the weekly review (spec 3.5 §7.8.3, §7.21).
+pub struct UpdateReview {
+    pub updates: u64
+    pub live_updates: u64
+    pub release_updates: u64
+    pub updates_with_model: u64
+    pub model_calls: u64
+    pub model_share: f64
+    pub deliveries: u64
+    pub held_deliveries: u64
+    pub held_items: u64
+    pub releases: u64
+    pub full_checks: u64
+    pub cost_micros: u64
+    pub cost_per_thousand_updates_micros: f64
+}
+
+/// Why an item was held alone while the rest of its batch published.
+pub enum HoldReason {
+    PriceRule { allowed_pct: f64 }
+    NewItem
+    FastTier { findings: Vec<Finding> }
+}
+
+/// An item held alone waiting for owner decision (A-I25).
+pub struct HeldItem {
+    pub update: Update
+    pub reason: HoldReason
+    pub batch: u64
+    pub held_at: std.time.Timestamp
+}
+
+/// A feed delivery held whole by its bounds (A-I27).
+pub struct HeldDelivery {
+    pub delivery: u64
+    pub feed: str
+    pub received_at: std.time.Timestamp
+    pub report: BoundsReport
+    pub changes: FeedChanges
+}
+
+/// Snapshot of held state for durable persistence across restarts (`updates/held.rs`).
+pub struct HeldState {
+    pub items: Vec<HeldItem>
+    pub deliveries: Vec<HeldDelivery>
+    pub next_delivery: u64
+}
+
+/// Empty `HeldState`.
+pub fn HeldState.empty() -> HeldState {
+    HeldState { items: [], deliveries: [], next_delivery: 0 }
+}
+
+/// Durable store seam for `HeldState`.
+pub trait HeldStore {
+    fn load(me: Self) -> HeldState fails { SiteError }
+    fn save(mut me: Self, state: HeldState) -> () fails { SiteError }
+}
+
+/// In-memory `HeldStore`.
+pub struct InMemoryHeldStore {
+    priv state: HeldState
+}
+
+/// Creates an empty `InMemoryHeldStore`.
+pub fn InMemoryHeldStore.new() -> InMemoryHeldStore {
+    InMemoryHeldStore { state: HeldState.empty() }
+}
+
+impl HeldStore for InMemoryHeldStore {
+    fn load(me: InMemoryHeldStore) -> HeldState fails { SiteError } { me.state.clone() }
+    fn save(mut me: InMemoryHeldStore, state: HeldState) -> () fails { SiteError } { me.state = state.clone() }
+}
+
+/// One published batch record (for `site batches`).
+@derive(Eq, Copy)
+pub struct BatchRecord {
+    pub id: u64
+    pub seq: Option<u64>
+    pub reason: FlushReason
+    pub items: u64
+    pub superseded: u64
+    pub held: u64
+    pub refused: bool
+    pub closed_at: std.time.Timestamp
+}
+
+/// Status of one registered feed (for `site feeds`).
+pub struct FeedStatus {
+    pub name: str
+    pub deliveries: u64
+    pub held_deliveries: u64
+    pub last_delivery_at: Option<std.time.Timestamp>
+    pub bounds: badk_awp_types.FeedBounds
+}
+
+/// Result of ingesting one feed delivery.
+pub struct FeedOutcome {
+    pub delivery: u64
+    pub held_delivery: Option<HeldDelivery>
+    pub live_written: u64
+    pub queued_updates: u64
+    pub held_items: u64
+    pub releases: Vec<Published>
+}
+
+/// Result of calling `UpdateEngine.tick`.
+pub struct TickReport {
+    pub releases: Vec<Published>
+    pub folded_streams: Vec<badk_awp_types.ContentId>
+    pub full_check: Option<GateReport>
+}
+
+priv struct RegisteredFeed {
+    priv mapping: FeedMapping
+    priv bounds: badk_awp_types.FeedBounds
+    priv deliveries: u64
+    priv held_deliveries: u64
+    priv last_delivery_at: Option<std.time.Timestamp>
+    priv recent_records: Vec<(std.time.Timestamp, u64)>
+}
+
+/// The constant-updates engine coordinating feeds, live lane, stream lane, batcher,
+/// exception holding, scheduled full checks, and per-item revert (spec 3.5 §7.8.3).
+pub struct UpdateEngine {
+    pub pipeline: PublishingPipeline
+    pub live: InMemoryLiveStore
+    pub streams: Option<StreamLane>
+    pub batcher: Batcher
+    pub full_check_schedule: FullCheckSchedule
+    pub cost_rates: CostRates
+    pub price_rule: badk_awp_types.PriceRule
+    pub hold_new_items: bool
+    pub alarms: Vec<SiteAlarm>
+    pub held_items: Vec<HeldItem>
+    pub held_deliveries: Vec<HeldDelivery>
+    pub batch_records: Vec<BatchRecord>
+    priv feeds_map: Map<str, RegisteredFeed>
+    priv next_delivery: u64
+    priv total_live_updates: u64
+    priv total_release_updates: u64
+    priv total_model_updates: u64
+    priv total_model_calls: u64
+    priv total_deliveries: u64
+    priv total_held_deliveries: u64
+    priv total_held_items: u64
+    priv total_releases: u64
+    priv total_full_checks: u64
+}
+
+/// Creates a new `UpdateEngine`, validating host fit against `policies` (Q16).
+pub fn UpdateEngine.new(
+    move pipeline: PublishingPipeline,
+    move live: InMemoryLiveStore,
+    policies: BatchPolicies,
+) -> UpdateEngine fails { SiteError } {
+    policies.validate()?
+    check_host(pipeline.host.limits(), policies).require()?
+    UpdateEngine {
+        pipeline
+        live
+        streams: .None
+        batcher: Batcher.new(policies)
+        full_check_schedule: FullCheckSchedule.default()
+        cost_rates: CostRates.default()
+        price_rule: badk_awp_types.PriceRule.default()
+        hold_new_items: false
+        alarms: []
+        held_items: []
+        held_deliveries: []
+        batch_records: []
+        feeds_map: Map.new()
+        next_delivery: 1
+        total_live_updates: 0
+        total_release_updates: 0
+        total_model_updates: 0
+        total_model_calls: 0
+        total_deliveries: 0
+        total_held_deliveries: 0
+        total_held_items: 0
+        total_releases: 0
+        total_full_checks: 0
+    }
+}
+
+/// Attaches a `StreamLane` for live blogs/tickers.
+pub fn UpdateEngine.with_stream_lane(move e: UpdateEngine, move lane: StreamLane) -> UpdateEngine {
+    e.streams = .Some(lane)
+    e
+}
+
+/// Sets the cost rates for weekly review calculation.
+pub fn UpdateEngine.with_cost_rates(move e: UpdateEngine, rates: CostRates) -> UpdateEngine {
+    e.cost_rates = rates
+    e
+}
+
+/// Registers a feed mapping with its `FeedBounds`.
+pub fn UpdateEngine.register_feed(
+    mut e: UpdateEngine,
+    mapping: FeedMapping,
+    bounds: badk_awp_types.FeedBounds,
+) -> () fails { SiteError } {
+    mapping.validate(e.pipeline.config)?
+    let name = mapping.feed.clone()
+    e.feeds_map.insert(name, RegisteredFeed {
+        mapping: mapping.clone()
+        bounds: bounds.clone()
+        deliveries: 0
+        held_deliveries: 0
+        last_delivery_at: .None
+        recent_records: []
+    })
+}
+
+/// Submits a direct `Update` into the batcher (flushing immediately if a trigger or limit fires).
+pub fn UpdateEngine.submit_update(
+    mut e: UpdateEngine,
+    update: Update,
+) -> Vec<Published> fails { SiteError } {
+    e.pipeline.set_time(update.at)
+    // Exception check: price rule or new item
+    let existing = e.pipeline.store.get_item(update.item.id)
+    if existing.is_none() && e.hold_new_items {
+        e.total_held_items += 1
+        e.held_items.push(HeldItem { update: update.clone(), reason: .NewItem, batch: 0, held_at: e.pipeline.now })
+        return []
+    }
+    if !price_within_rule(e.price_rule, existing, update.item) {
+        e.total_held_items += 1
+        let pct = e.price_rule.auto_within_pct
+        e.held_items.push(HeldItem {
+            update: update.clone()
+            reason: .PriceRule { allowed_pct: pct }
+            batch: 0
+            held_at: e.pipeline.now
+        })
+        e.alarms.push(SiteAlarm {
+            urgency: .P2
+            code: "site.item.held.price_rule"
+            title: "Item '${update.item.id.value}' held: price change exceeds rule"
+            detail: "allowed_pct=${pct}"
+            at: e.pipeline.now
+        })
+        return []
+    }
+    e.total_release_updates += 1
+    if update.model_calls > 0 {
+        e.total_model_updates += 1
+        e.total_model_calls += update.model_calls.to_u64()
+    }
+    let closed = e.batcher.push(update)
+    e.flush_batches(closed)?
+}
+
+/// Ingests one delivery of `records` for registered feed `feed_name` at `now` (A-I27).
+pub fn UpdateEngine.ingest_feed(
+    mut e: UpdateEngine,
+    feed_name: view str,
+    records: [FeedRecord],
+    now: std.time.Timestamp,
+) -> FeedOutcome fails { SiteError } {
+    e.pipeline.set_time(now)
+    let rf = match e.feeds_map.remove(feed_name.to_owned()) {
+        .Some(f) => f
+        .None => fail .NotFound { id: "feed '${feed_name}'" }
+    }
+    let delivery_id = e.next_delivery
+    e.next_delivery += 1
+    e.total_deliveries += 1
+    rf.deliveries += 1
+    rf.last_delivery_at = .Some(now)
+
+    // Prune rolling 60-second rate window
+    let cutoff = now.ns - 60 * 1_000_000_000
+    let kept: Vec<(std.time.Timestamp, u64)> = []
+    let last_min: u64 = records.len
+    for (ts, cnt) in rf.recent_records {
+        if ts.ns > cutoff {
+            kept.push((ts, cnt))
+            last_min += cnt
+        }
+    }
+    kept.push((now, records.len))
+    rf.recent_records = kept
+
+    // Map records (model-free: 0 model calls)
+    let mapped: Vec<MappedRecord> = []
+    let problems: Vec<RecordProblem> = []
+    for rec in records {
+        match rf.mapping.map_record(rec, now) {
+            .Ok(m) => mapped.push(m)
+            .Err(prob) => problems.push(prob)
+        }
+    }
+
+    // Build current item map & collection size for this feed's kind
+    let current: Map<str, badk_awp_types.ContentItem> = Map.new()
+    let collection_sz: u64 = 0
+    for it in e.pipeline.store.list_items() {
+        if it.kind == rf.mapping.kind { collection_sz += 1 }
+        current.insert(it.id.value.clone(), it.clone())
+    }
+    let changes = rf.mapping.compute_changes(e.pipeline.config, mapped.view_of(), current, now)
+    let report = check_feed_bounds(rf.bounds, FeedDelivery {
+        records: records.len
+        mapped
+        problems
+        changes: changes.clone()
+        collection: collection_sz
+        records_last_minute: last_min
+        now
+    })
+
+    if report.held() {
+        rf.held_deliveries += 1
+        e.total_held_deliveries += 1
+        let hd = HeldDelivery {
+            delivery: delivery_id
+            feed: feed_name.to_owned()
+            received_at: now
+            report
+            changes
+        }
+        e.held_deliveries.push(hd.clone())
+        e.alarms.push(SiteAlarm {
+            urgency: .P2
+            code: "site.feed.held"
+            title: "Feed '${feed_name}' delivery #${delivery_id} held by bounds (A-I27)"
+            detail: "items_changed=${hd.report.summary.items_changed}"
+            at: now
+        })
+        e.feeds_map.insert(feed_name.to_owned(), move rf)
+        return FeedOutcome {
+            delivery: delivery_id
+            held_delivery: .Some(hd)
+            live_written: 0
+            queued_updates: 0
+            held_items: 0
+            releases: []
+        }
+    }
+
+    let bounds_price_rule = rf.bounds.price_rule
+    e.feeds_map.insert(feed_name.to_owned(), move rf)
+    e.apply_feed_changes(feed_name, delivery_id, changes, bounds_price_rule, now)?
+}
+
+priv fn UpdateEngine.apply_feed_changes(
+    mut e: UpdateEngine,
+    feed_name: view str,
+    delivery_id: u64,
+    changes: FeedChanges,
+    price_rule: badk_awp_types.PriceRule,
+    now: std.time.Timestamp,
+) -> FeedOutcome fails { SiteError } {
+    // 1. Live lane values go directly to LiveStore (never released)
+    let live_written: u64 = 0
+    for lc in changes.live {
+        let lv_map: Map<str, LiveValue> = Map.new()
+        for fk in sorted_str_keys(lc.fields) {
+            if lc.fields.get_view(fk.clone()) is .Some(v) {
+                lv_map.insert(fk.clone(), LiveValue { value: v.to_owned(), at: now, feed: .Some(feed_name.to_owned()) })
+                live_written += 1
+            }
+        }
+        e.live.set_values(lc.id, lv_map)
+    }
+    e.total_live_updates += live_written
+
+    // 2. Release lane items: per-item price-rule & new-item exceptions
+    let queued: u64 = 0
+    let held_cnt: u64 = 0
+    let releases: Vec<Published> = []
+    for rc in changes.release {
+        let u = Update {
+            item: rc.after.clone()
+            at: now
+            entry: .Feed { feed: feed_name.to_owned() }
+            proposer: "feed:${feed_name}"
+            trigger: .None
+            model_calls: 0
+        }
+        if rc.before.is_none() && e.hold_new_items {
+            e.total_held_items += 1
+            held_cnt += 1
+            e.held_items.push(HeldItem { update: u, reason: .NewItem, batch: 0, held_at: now })
+            continue
+        }
+        if !price_within_rule(price_rule, rc.before, rc.after) {
+            e.total_held_items += 1
+            held_cnt += 1
+            e.held_items.push(HeldItem {
+                update: u
+                reason: .PriceRule { allowed_pct: price_rule.auto_within_pct }
+                batch: 0
+                held_at: now
+            })
+            continue
+        }
+        e.total_release_updates += 1
+        queued += 1
+        let closed = e.batcher.push(u)
+        for pub_r in e.flush_batches(closed)? {
+            releases.push(pub_r.clone())
+        }
+    }
+    FeedOutcome {
+        delivery: delivery_id
+        held_delivery: .None
+        live_written
+        queued_updates: queued
+        held_items: held_cnt
+        releases
+    }
+}
+
+/// Approves a held delivery by `delivery_id`, applying its live & release changes.
+pub fn UpdateEngine.approve_delivery(
+    mut e: UpdateEngine,
+    delivery_id: u64,
+    now: std.time.Timestamp,
+) -> FeedOutcome fails { SiteError } {
+    let found_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < e.held_deliveries.len() {
+        if e.held_deliveries[i].delivery == delivery_id { found_idx = .Some(i); break }
+        i += 1
+    }
+    let .Some(idx) = found_idx else {
+        fail .NotFound { id: "held delivery #${delivery_id}" }
+    }
+    let hd = e.held_deliveries[idx].clone()
+    let remaining: Vec<HeldDelivery> = []
+    let j: u64 = 0
+    while j < e.held_deliveries.len() {
+        if j != idx { remaining.push(e.held_deliveries[j].clone()) }
+        j += 1
+    }
+    e.held_deliveries = remaining
+    let unrestricted = badk_awp_types.PriceRule { auto_within_pct: 1000000.0 }
+    e.apply_feed_changes(hd.feed, delivery_id, hd.changes, unrestricted, now)?
+}
+
+/// Approves a held item by `id`, pushing it into the batcher with `OwnerRequest` flush trigger.
+pub fn UpdateEngine.approve_held_item(
+    mut e: UpdateEngine,
+    id: badk_awp_types.ContentId,
+    now: std.time.Timestamp,
+) -> Vec<Published> fails { SiteError } {
+    let found_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < e.held_items.len() {
+        if e.held_items[i].update.item.id == id { found_idx = .Some(i); break }
+        i += 1
+    }
+    let .Some(idx) = found_idx else {
+        fail .NotFound { id: "held item '${id.value}'" }
+    }
+    let hi = e.held_items[idx].clone()
+    let remaining: Vec<HeldItem> = []
+    let j: u64 = 0
+    while j < e.held_items.len() {
+        if j != idx { remaining.push(e.held_items[j].clone()) }
+        j += 1
+    }
+    e.held_items = remaining
+    let u = hi.update
+    u.at = now
+    u.trigger = .Some(.OwnerRequest)
+    let closed = e.batcher.push(u)
+    e.flush_batches(closed)?
+}
+
+priv fn UpdateEngine.flush_batches(
+    mut e: UpdateEngine,
+    batches: Vec<Batch>,
+) -> Vec<Published> fails { SiteError } {
+    let out: Vec<Published> = []
+    for batch in batches {
+        let res = e.pipeline.publish_batch(batch)?
+        let seq_opt: Option<u64> = match res.published {
+            .Some(pub_r) => {
+                e.total_releases += 1
+                let sq = pub_r.staged.manifest.seq
+                out.push(pub_r)
+                .Some(sq)
+            }
+            .None => .None
+        }
+        for (hid, findings) in res.held {
+            e.total_held_items += 1
+            for u in batch.updates {
+                if u.item.id == hid {
+                    e.held_items.push(HeldItem {
+                        update: u.clone()
+                        reason: .FastTier { findings: findings.clone() }
+                        batch: batch.id
+                        held_at: batch.closed_at
+                    })
+                    break
+                }
+            }
+        }
+        let rec = BatchRecord {
+            id: batch.id
+            seq: seq_opt
+            reason: batch.reason
+            items: batch.updates.len()
+            superseded: batch.superseded.len()
+            held: res.held.len()
+            refused: res.refused.is_some()
+            closed_at: batch.closed_at
+        }
+        e.batch_records.push(rec)
+    }
+    out
+}
+
+/// Closes elapsed batch windows, folds due streams, and runs scheduled full checks (6h / 500 releases).
+pub fn UpdateEngine.tick(mut e: UpdateEngine, now: std.time.Timestamp) -> TickReport fails { SiteError } {
+    e.pipeline.set_time(now)
+    let releases: Vec<Published> = []
+    let folded_streams: Vec<badk_awp_types.ContentId> = []
+
+    // 1. Fold due streams into the batcher
+    let taken_streams = std.mem.replace(mut e.streams, .None)
+    if taken_streams is .Some(lane) {
+        let due_ids = lane.due(now)
+        for sid in due_ids {
+            if e.pipeline.store.get_item(sid) is .Some(story) {
+                if lane.fold(story, now)? is .Some(folded_story) {
+                    folded_streams.push(sid.clone())
+                    let u = Update {
+                        item: folded_story
+                        at: now
+                        entry: .SiteAgent { agent: "stream-folder" }
+                        proposer: "stream-folder"
+                        trigger: .None
+                        model_calls: 0
+                    }
+                    let closed = e.batcher.push(u)
+                    for pub_r in e.flush_batches(closed)? {
+                        releases.push(pub_r.clone())
+                    }
+                }
+            }
+        }
+        e.streams = .Some(lane)
+    }
+
+    // 2. Poll elapsed batch windows
+    let due_batches = e.batcher.poll(now)
+    for pub_r in e.flush_batches(due_batches)? {
+        releases.push(pub_r.clone())
+    }
+
+    // 3. Scheduled full-tier launch gate check
+    let cur_seq = e.pipeline.log.size()
+    let full_check: Option<GateReport> = .None
+    if e.full_check_schedule.due(now, cur_seq) {
+        if e.pipeline.last_report is .Some(last_rep) {
+            let proj = SiteProject.new(e.pipeline.config, e.pipeline.store.list_items(), now)
+            proj.theme = e.pipeline.theme.clone()
+            let rep = e.pipeline.gate.run(.Full, GateInput {
+                project: proj
+                report: last_rep.clone()
+                changed: .None
+                quarantine: e.pipeline.quarantine.clone()
+            })
+            if !rep.passed() {
+                e.alarms.push(SiteAlarm {
+                    urgency: .P2
+                    code: "site.full_check.failed"
+                    title: "Scheduled full launch gate check failed at release ${cur_seq}"
+                    detail: rep.summary()
+                    at: now
+                })
+            }
+            e.full_check_schedule.ran(now, cur_seq)
+            e.total_full_checks += 1
+            full_check = .Some(rep)
+        }
+    }
+
+    TickReport { releases, folded_streams, full_check }
+}
+
+/// Drains all pending batches immediately.
+pub fn UpdateEngine.drain(mut e: UpdateEngine, now: std.time.Timestamp) -> Vec<Published> fails { SiteError } {
+    e.pipeline.set_time(now)
+    match e.batcher.drain(now) {
+        .Some(b) => e.flush_batches([b])?
+        .None => []
+    }
+}
+
+/// Reverts an item via `PublishingPipeline.revert_item`.
+pub fn UpdateEngine.revert(
+    mut e: UpdateEngine,
+    id: badk_awp_types.ContentId,
+    to_seq: Option<u64>,
+    actor: view str,
+) -> Published fails { SiteError } {
+    let pub_r = e.pipeline.revert_item(id, to_seq, actor)?
+    e.total_releases += 1
+    pub_r
+}
+
+/// Returns status of all registered feeds (`site feeds`).
+pub fn UpdateEngine.feeds(e: UpdateEngine) -> Vec<FeedStatus> {
+    let out: Vec<FeedStatus> = []
+    for k in sorted_str_keys(e.feeds_map) {
+        if e.feeds_map.get_view(k) is .Some(rf) {
+            out.push(FeedStatus {
+                name: rf.mapping.feed.clone()
+                deliveries: rf.deliveries
+                held_deliveries: rf.held_deliveries
+                last_delivery_at: rf.last_delivery_at
+                bounds: rf.bounds.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Returns the weekly review summary of updates and costs (spec 3.5 §7.8.3, §7.21).
+pub fn UpdateEngine.review(e: UpdateEngine) -> UpdateReview {
+    let updates = e.total_live_updates + e.total_release_updates
+    let model_share = if updates == 0 { 0.0 } else { e.total_model_updates.to_f64() / updates.to_f64() }
+    let cost = e.total_model_calls * e.cost_rates.per_model_call_micros
+        + e.total_releases * e.cost_rates.per_release_micros
+    let cost_per_k = if updates == 0 { 0.0 } else { cost.to_f64() * 1000.0 / updates.to_f64() }
+    UpdateReview {
+        updates
+        live_updates: e.total_live_updates
+        release_updates: e.total_release_updates
+        updates_with_model: e.total_model_updates
+        model_calls: e.total_model_calls
+        model_share
+        deliveries: e.total_deliveries
+        held_deliveries: e.total_held_deliveries
+        held_items: e.total_held_items
+        releases: e.total_releases
+        full_checks: e.total_full_checks
+        cost_micros: cost
+        cost_per_thousand_updates_micros: cost_per_k
+    }
+}

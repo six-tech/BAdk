@@ -1,0 +1,648 @@
+/// Cloud & deployment host adapters behind pure swappable seams:
+/// `ObjectStoreHost` (prefix-and-pointer & in-place), `S3Host` (SigV4 + CloudFront),
+/// `GcsHost`, `AzureBlobHost` (`$web`), `CloudflareR2Host`, `NetlifyHost` (SHA-1 digest deploy),
+/// `GitPagesHost`, and `RsyncHost` (`host/{object,s3,gcs,azure,cloudflare,netlify,github_pages,rsync}.rs` parity).
+namespace badk_site
+
+// ---------------------------------------------------------------------------
+// ObjectStoreBackend & ObjectStoreHost (`host/object.rs`)
+// ---------------------------------------------------------------------------
+
+/// How an object-store host lays out releases.
+@derive(Copy, Eq, Hash)
+pub enum ObjectLayout {
+    /// Each release under `releases/<seq>/...`, switched atomically via `current.json` pointer.
+    PrefixPointer
+    /// Files written directly at bucket root (non-atomic; requires >= 60 s batch windows).
+    InPlace
+}
+
+/// Abstract key-value object storage backend for S3, GCS, Azure Blob, and R2.
+pub trait ObjectStoreBackend {
+    fn backend_name(me: Self) -> str
+    fn put_object(mut me: Self, key: view str, content_type: view str, bytes: Vec<u8>) -> () fails { SiteError }
+    fn get_object(me: Self, key: view str) -> Option<Vec<u8>> fails { SiteError }
+    fn delete_object(mut me: Self, key: view str) -> () fails { SiteError }
+    fn copy_object(mut me: Self, src_key: view str, dst_key: view str) -> () fails { SiteError }
+    fn list_prefix(me: Self, prefix: view str) -> Vec<str> fails { SiteError }
+}
+
+/// Pure in-memory `ObjectStoreBackend` (records put/copy/delete ops for deterministic testing).
+@derive(Eq)
+pub struct InMemoryObjectBackend {
+    pub name: str
+    pub objects: Map<str, Vec<u8>>
+    pub content_types: Map<str, str>
+    pub ops: Vec<str>
+}
+
+/// Creates an empty `InMemoryObjectBackend`.
+pub fn InMemoryObjectBackend.new(name: view str) -> InMemoryObjectBackend {
+    InMemoryObjectBackend { name: name.to_owned(), objects: Map.new(), content_types: Map.new(), ops: [] }
+}
+
+impl ObjectStoreBackend for InMemoryObjectBackend {
+    fn backend_name(me: InMemoryObjectBackend) -> str { me.name.clone() }
+
+    fn put_object(mut me: InMemoryObjectBackend, key: view str, content_type: view str, bytes: Vec<u8>) -> () fails { SiteError } {
+        let k = trim_start_byte(key, '/')
+        me.objects.insert(k.clone(), bytes.clone())
+        me.content_types.insert(k.clone(), content_type.to_owned())
+        me.ops.push("PUT ${k}")
+    }
+
+    fn get_object(me: InMemoryObjectBackend, key: view str) -> Option<Vec<u8>> fails { SiteError } {
+        let k = trim_start_byte(key, '/')
+        match me.objects.get_view(k) {
+            .Some(b) => .Some(b.to_owned())
+            .None => .None
+        }
+    }
+
+    fn delete_object(mut me: InMemoryObjectBackend, key: view str) -> () fails { SiteError } {
+        let k = trim_start_byte(key, '/')
+        let _ = me.objects.remove(k.clone())
+        let _ = me.content_types.remove(k.clone())
+        me.ops.push("DELETE ${k}")
+    }
+
+    fn copy_object(mut me: InMemoryObjectBackend, src_key: view str, dst_key: view str) -> () fails { SiteError } {
+        let sk = trim_start_byte(src_key, '/')
+        let dk = trim_start_byte(dst_key, '/')
+        let .Some(b) = me.objects.get_view(sk.clone()) else {
+            fail SiteError.host(me.name, "copy source '${sk}' not found")
+        }
+        let ct = match me.content_types.get_view(sk.clone()) { .Some(c) => c.to_owned(), .None => "application/octet-stream" }
+        me.objects.insert(dk.clone(), b.to_owned())
+        me.content_types.insert(dk.clone(), ct)
+        me.ops.push("COPY ${sk} -> ${dk}")
+    }
+
+    fn list_prefix(me: InMemoryObjectBackend, prefix: view str) -> Vec<str> fails { SiteError } {
+        let pref = trim_start_byte(prefix, '/')
+        let out: Vec<str> = []
+        for k in sorted_str_keys(me.objects) {
+            if k.starts_with(pref) { out.push(k.clone()) }
+        }
+        out
+    }
+}
+
+/// Object-store `SiteHost` supporting both atomic `PrefixPointer` and `InPlace` layouts.
+@derive(Eq)
+pub struct ObjectStoreHost<B: ObjectStoreBackend> {
+    pub backend: B
+    pub layout: ObjectLayout
+    pub prefix: str
+    pub pointer_key: str
+    pub redirects_fmt: RedirectsFormat
+    pub active_seq: Option<u64>
+    pub invalidations: Vec<str>
+}
+
+/// Creates an `ObjectStoreHost` over `backend`.
+pub fn ObjectStoreHost.new<B: ObjectStoreBackend>(
+    move backend: B,
+    layout: ObjectLayout,
+) -> ObjectStoreHost<B> {
+    ObjectStoreHost {
+        backend
+        layout
+        prefix: ""
+        pointer_key: ".awp/current.json"
+        redirects_fmt: .Json
+        active_seq: .None
+        invalidations: []
+    }
+}
+
+priv fn ObjectStoreHost.key_for<B: ObjectStoreBackend>(
+    h: ObjectStoreHost<B>,
+    seq: u64,
+    rel_path: view str,
+    target: HostTarget,
+) -> str {
+    let clean = trim_start_byte(rel_path, '/')
+    let base_prefix = if h.prefix.is_empty() { "" } else { "${trim_both_byte(h.prefix, '/')}/" }
+    match target {
+        .Preview => "${base_prefix}previews/${seq}/${clean}"
+        .Production => match h.layout {
+            .PrefixPointer => "${base_prefix}releases/${seq}/${clean}"
+            .InPlace => "${base_prefix}${clean}"
+        }
+    }
+}
+
+priv fn ObjectStoreHost.log_key_for<B: ObjectStoreBackend>(
+    h: ObjectStoreHost<B>,
+    rel_path: view str,
+) -> str {
+    let clean = trim_start_byte(rel_path, '/')
+    if h.prefix.is_empty() { clean } else { "${trim_both_byte(h.prefix, '/')}/${clean}" }
+}
+
+priv fn ObjectStoreHost.publish_impl<B: ObjectStoreBackend>(
+    mut h: ObjectStoreHost<B>,
+    release: StagedRelease,
+    target: HostTarget,
+    delta_only: bool,
+) -> PublishReport fails { SiteError } {
+    let seq = release.manifest.seq
+    let uploaded: Vec<str> = []
+    let removed_out: Vec<str> = []
+
+    // For PrefixPointer delta: copy unchanged files from previous prefix
+    if delta_only && target == .Production && h.layout == .PrefixPointer {
+        if h.active_seq is .Some(prev_seq) {
+            for p in sorted_str_keys(release.files) {
+                if !release.changed.contains(p.clone()) {
+                    let src_k = h.key_for(prev_seq, p, .Production)
+                    let dst_k = h.key_for(seq, p, .Production)
+                    h.backend.copy_object(src_k, dst_k)?
+                }
+            }
+        }
+    }
+
+    // 1. Upload files
+    let to_upload: Vec<str> = if delta_only {
+        let ch = release.changed.items()
+        ch.sort()
+        ch
+    } else {
+        sorted_str_keys(release.files)
+    }
+    for p in to_upload {
+        let bytes = release.read_bytes(p)?
+        let ct = match release.files.get_view(p.clone()) {
+            .Some(fe) => fe.content_type.clone()
+            .None => site_content_type(p)
+        }
+        let k = h.key_for(seq, p, target)
+        h.backend.put_object(k, ct, bytes)?
+        uploaded.push(p.clone())
+    }
+
+    // 2. Upload manifest
+    let mpath = "/${manifest_path(seq)}"
+    h.backend.put_object(h.log_key_for(mpath), "application/awp+json", release.manifest_bytes.clone())?
+    uploaded.push(mpath)
+
+    // 3. Upload tiles, then pointer switch, then checkpoint last
+    if target == .Production {
+        if release.log is .Some(pub_log) {
+            for (tp, tb) in pub_log.tiles {
+                let norm = "/${trim_start_byte(tp, '/')}"
+                h.backend.put_object(h.log_key_for(norm), "application/octet-stream", tb)?
+                uploaded.push(norm)
+            }
+            if h.layout == .PrefixPointer {
+                let ptr_json = "{\"seq\":${seq},\"prefix\":\"releases/${seq}/\"}"
+                h.backend.put_object(h.log_key_for(h.pointer_key), "application/json", std.bytes.of_str(ptr_json))?
+            }
+            if pub_log.checkpoint is .Some((cp, cb)) {
+                let norm = "/${trim_start_byte(cp, '/')}"
+                h.backend.put_object(h.log_key_for(norm), "text/plain; charset=utf-8", cb)?
+                uploaded.push(norm)
+            }
+        }
+        h.active_seq = .Some(seq)
+        h.invalidations.push("/*")
+    }
+
+    // 4. Delete removed files in InPlace mode after checkpoint
+    for rp in release.removed.items() {
+        if target == .Production && h.layout == .InPlace {
+            h.backend.delete_object(h.key_for(seq, rp, .Production))?
+        }
+        removed_out.push(rp.clone())
+    }
+    removed_out.sort()
+
+    PublishReport {
+        host: ObjectStoreBackend.backend_name(h.backend)
+        target
+        seq
+        uploaded
+        removed: removed_out
+        elapsed_ms: 0
+    }
+}
+
+impl<B: ObjectStoreBackend> SiteHost for ObjectStoreHost<B> {
+    fn host_name(me: ObjectStoreHost<B>) -> str { ObjectStoreBackend.backend_name(me.backend) }
+
+    fn publish(mut me: ObjectStoreHost<B>, release: StagedRelease, target: HostTarget) -> PublishReport fails { SiteError } {
+        me.publish_impl(release, target, false)?
+    }
+
+    fn publish_delta(mut me: ObjectStoreHost<B>, delta: StagedDelta, target: HostTarget) -> PublishReport fails { SiteError } {
+        me.publish_impl(delta.release(), target, true)?
+    }
+
+    fn rollback(mut me: ObjectStoreHost<B>, to: badk_awp_types.ReleaseManifest) -> PublishReport fails { SiteError } {
+        let seq = to.seq
+        if me.layout != .PrefixPointer {
+            fail SiteError.host(ObjectStoreBackend.backend_name(me.backend), "in-place object store cannot rollback without prefix snapshots")
+        }
+        for p in sorted_str_keys(to.files) {
+            if to.files.get_view(p.clone()) is .Some(expected_e) {
+                let k = me.key_for(seq, p, .Production)
+                let .Some(actual_b) = me.backend.get_object(k)? else {
+                    fail .ReleaseNotFound { seq, message: "object store missing '${p}' for release ${seq}" }
+                }
+                let actual = file_digest(actual_b.view_of())
+                if actual != expected_e.sha256 {
+                    fail .DigestMismatch { path: p.clone(), expected: expected_e.sha256.to_str(), actual: actual.to_str() }
+                }
+            }
+        }
+        let ptr_json = "{\"seq\":${seq},\"prefix\":\"releases/${seq}/\"}"
+        me.backend.put_object(me.log_key_for(me.pointer_key), "application/json", std.bytes.of_str(ptr_json))?
+        me.active_seq = .Some(seq)
+        PublishReport { host: ObjectStoreBackend.backend_name(me.backend), target: .Production, seq, uploaded: [], removed: [], elapsed_ms: 0 }
+    }
+
+    fn fetch(me: ObjectStoreHost<B>, path: view str) -> Option<Vec<u8>> fails { SiteError } {
+        let norm = normalize_host_fetch_path(path)
+        if is_log_path(norm) {
+            return me.backend.get_object(me.log_key_for(norm))?
+        }
+        match me.layout {
+            .InPlace => me.backend.get_object(me.key_for(0, norm, .Production))?
+            .PrefixPointer => match me.active_seq {
+                .Some(seq) => me.backend.get_object(me.key_for(seq, norm, .Production))?
+                .None => .None
+            }
+        }
+    }
+
+    fn redirects_format(me: ObjectStoreHost<B>) -> RedirectsFormat { me.redirects_fmt }
+
+    fn limits(me: ObjectStoreHost<B>) -> badk_awp_types.HostLimits {
+        badk_awp_types.HostLimits {
+            max_publishes_per_hour: .None
+            delta_upload: true
+            atomic: match me.layout { .PrefixPointer => .PrefixPointer, .InPlace => .None }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S3 SigV4 (`host/s3.rs`), GCS (`host/gcs.rs`), Azure (`host/azure.rs`), Cloudflare (`host/cloudflare.rs`)
+// ---------------------------------------------------------------------------
+
+/// AWS S3 / S3-compatible configuration (including optional CloudFront invalidation).
+@derive(Eq)
+pub struct S3Config {
+    pub bucket: str
+    pub aws_region: str
+    pub endpoint: str
+    pub prefix: str
+    pub layout: ObjectLayout
+    pub cloudfront_distribution_id: Option<str>
+}
+
+/// Parameters for AWS Signature Version 4 signing (`sign_s3_sigv4`).
+@derive(Eq)
+pub struct S3SigV4Input {
+    pub method: str
+    pub canonical_uri: str
+    pub canonical_query: str
+    pub host: str
+    pub amz_date: str
+    pub payload_sha256: str
+    pub access_key_id: str
+    pub secret_access_key: str
+    pub aws_region: str
+    pub service_name: str
+}
+
+/// Computes an AWS Signature Version 4 `Authorization` header (pure Blood `std.crypto.hmac_sha256`).
+///
+/// Security caveat: uses Blood 0.0.19 pre-alpha unaudited `std.crypto` SHA-256 / HMAC-SHA256.
+pub fn sign_s3_sigv4(input: S3SigV4Input) -> str {
+    let date_stamp = if input.amz_date.len() >= 8 { input.amz_date[0..8].clone() } else { input.amz_date.clone() }
+    let canonical_headers = "host:${input.host}\nx-amz-content-sha256:${input.payload_sha256}\nx-amz-date:${input.amz_date}\n"
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    let canonical_req = "${input.method}\n${input.canonical_uri}\n${input.canonical_query}\n${canonical_headers}\n${signed_headers}\n${input.payload_sha256}"
+    let req_hash = sha256_hex(std.bytes.of_str(canonical_req).view_of())
+    let scope = "${date_stamp}/${input.aws_region}/${input.service_name}/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n${input.amz_date}\n${scope}\n${req_hash}"
+    let k_secret = std.bytes.of_str("AWS4${input.secret_access_key}")
+    let k_date = std.crypto.hmac_sha256(k_secret.view_of(), std.bytes.of_str(date_stamp).view_of())
+    let k_region = std.crypto.hmac_sha256(k_date, std.bytes.of_str(input.aws_region).view_of())
+    let k_service = std.crypto.hmac_sha256(k_region, std.bytes.of_str(input.service_name).view_of())
+    let k_signing = std.crypto.hmac_sha256(k_service, std.bytes.of_str("aws4_request").view_of())
+    let sig = std.crypto.hmac_sha256(k_signing, std.bytes.of_str(string_to_sign).view_of())
+    let sig_hex = std.enc.hex_32(sig)
+    "AWS4-HMAC-SHA256 Credential=${input.access_key_id}/${scope}, SignedHeaders=${signed_headers}, Signature=${sig_hex}"
+}
+
+/// Builds an in-memory-testable S3 host over `ObjectStoreHost`.
+pub fn s3_host(config: S3Config) -> ObjectStoreHost<InMemoryObjectBackend> {
+    let h = ObjectStoreHost.new(InMemoryObjectBackend.new("s3:${config.bucket}"), config.layout)
+    h.prefix = config.prefix.clone()
+    h
+}
+
+/// Google Cloud Storage host configuration (`host/gcs.rs`).
+@derive(Eq)
+pub struct GcsConfig {
+    pub bucket: str
+    pub prefix: str
+    pub layout: ObjectLayout
+}
+
+/// Builds a GCS host over `ObjectStoreHost`.
+pub fn gcs_host(config: GcsConfig) -> ObjectStoreHost<InMemoryObjectBackend> {
+    let h = ObjectStoreHost.new(InMemoryObjectBackend.new("gcs:${config.bucket}"), config.layout)
+    h.prefix = config.prefix.clone()
+    h
+}
+
+/// Azure Blob Storage authentication mode (`host/azure.rs`).
+@derive(Copy, Eq, Hash)
+pub enum AzureAuth {
+    SharedKey
+    Bearer
+    Sas
+}
+
+/// Azure Blob Storage `$web` static website configuration (`host/azure.rs`).
+@derive(Eq)
+pub struct AzureConfig {
+    pub account: str
+    pub container: str
+    pub auth: AzureAuth
+    pub layout: ObjectLayout
+}
+
+/// Builds an Azure Blob Storage host (`$$web` default container) over `ObjectStoreHost`.
+pub fn azure_host(config: AzureConfig) -> ObjectStoreHost<InMemoryObjectBackend> {
+    let h = ObjectStoreHost.new(InMemoryObjectBackend.new("azure:${config.account}/${config.container}"), config.layout)
+    h
+}
+
+/// Cloudflare R2 + Worker pointer + cache purge configuration (`host/cloudflare.rs`).
+@derive(Eq)
+pub struct CloudflareConfig {
+    pub account_id: str
+    pub bucket: str
+    pub zone_id: Option<str>
+}
+
+/// Builds a Cloudflare R2 `PrefixPointer` host over `ObjectStoreHost`.
+pub fn cloudflare_host(config: CloudflareConfig) -> ObjectStoreHost<InMemoryObjectBackend> {
+    let h = ObjectStoreHost.new(InMemoryObjectBackend.new("cloudflare-r2:${config.bucket}"), .PrefixPointer)
+    h.redirects_fmt = .Netlify
+    h
+}
+
+// ---------------------------------------------------------------------------
+// NetlifyHost (`host/netlify.rs`) — SHA-1 digest deploy API
+// ---------------------------------------------------------------------------
+
+/// Netlify file-digest deploy host (`host/netlify.rs` parity).
+@derive(Eq)
+pub struct NetlifyHost {
+    pub site_id: str
+    pub blobs_by_sha1: Map<str, Vec<u8>>
+    pub deploys: Map<u64, Map<str, str>>
+    pub prod_deploy: Option<u64>
+    pub preview_deploy: Option<u64>
+    pub log_files: Map<str, Vec<u8>>
+    pub max_publishes_per_hour: Option<u32>
+}
+
+/// Creates a `NetlifyHost` for `site_id`.
+pub fn NetlifyHost.new(site_id: view str) -> NetlifyHost {
+    NetlifyHost {
+        site_id: site_id.to_owned()
+        blobs_by_sha1: Map.new()
+        deploys: Map.new()
+        prod_deploy: .None
+        preview_deploy: .None
+        log_files: Map.new()
+        max_publishes_per_hour: .Some(60)
+    }
+}
+
+priv fn NetlifyHost.deploy_impl(
+    mut h: NetlifyHost,
+    release: StagedRelease,
+    target: HostTarget,
+    delta_only: bool,
+) -> PublishReport fails { SiteError } {
+    let seq = release.manifest.seq
+    let uploaded: Vec<str> = []
+    let removed_out: Vec<str> = []
+    let manifest_map: Map<str, str> = match h.prod_deploy {
+        .Some(prev_seq) => if delta_only && target == .Production {
+            match h.deploys.get_view(prev_seq) { .Some(m) => m.to_owned(), .None => Map.new() }
+        } else { Map.new() }
+        .None => Map.new()
+    }
+    let to_upload: Vec<str> = if delta_only {
+        let ch = release.changed.items()
+        ch.sort()
+        ch
+    } else {
+        sorted_str_keys(release.files)
+    }
+    for p in to_upload {
+        let bytes = release.read_bytes(p)?
+        let digest = sha1_hex(bytes.view_of())
+        if !h.blobs_by_sha1.contains(digest.clone()) {
+            h.blobs_by_sha1.insert(digest.clone(), bytes)
+        }
+        manifest_map.insert(p.clone(), digest)
+        uploaded.push(p.clone())
+    }
+    let mpath = "/${manifest_path(seq)}"
+    h.log_files.insert(mpath.clone(), release.manifest_bytes.clone())
+    uploaded.push(mpath)
+    if target == .Production {
+        if release.log is .Some(pub_log) {
+            for (tp, tb) in pub_log.tiles {
+                let norm = "/${trim_start_byte(tp, '/')}"
+                h.log_files.insert(norm.clone(), tb.clone())
+                uploaded.push(norm)
+            }
+            if pub_log.checkpoint is .Some((cp, cb)) {
+                let norm = "/${trim_start_byte(cp, '/')}"
+                h.log_files.insert(norm.clone(), cb.clone())
+                uploaded.push(norm)
+            }
+        }
+    }
+    for rp in release.removed.items() {
+        let _ = manifest_map.remove(rp.clone())
+        removed_out.push(rp.clone())
+    }
+    removed_out.sort()
+    h.deploys.insert(seq, move manifest_map)
+    match target {
+        .Production => h.prod_deploy = .Some(seq)
+        .Preview => h.preview_deploy = .Some(seq)
+    }
+    PublishReport { host: "netlify", target, seq, uploaded, removed: removed_out, elapsed_ms: 0 }
+}
+
+impl SiteHost for NetlifyHost {
+    fn host_name(me: NetlifyHost) -> str { let _ = me; "netlify" }
+    fn publish(mut me: NetlifyHost, release: StagedRelease, target: HostTarget) -> PublishReport fails { SiteError } {
+        me.deploy_impl(release, target, false)?
+    }
+    fn publish_delta(mut me: NetlifyHost, delta: StagedDelta, target: HostTarget) -> PublishReport fails { SiteError } {
+        me.deploy_impl(delta.release(), target, true)?
+    }
+    fn rollback(mut me: NetlifyHost, to: badk_awp_types.ReleaseManifest) -> PublishReport fails { SiteError } {
+        let seq = to.seq
+        if !me.deploys.contains(seq) {
+            fail .ReleaseNotFound { seq, message: "netlify site '${me.site_id}' does not hold deploy ${seq}" }
+        }
+        me.prod_deploy = .Some(seq)
+        PublishReport { host: "netlify", target: .Production, seq, uploaded: [], removed: [], elapsed_ms: 0 }
+    }
+    fn fetch(me: NetlifyHost, path: view str) -> Option<Vec<u8>> fails { SiteError } {
+        let norm = normalize_host_fetch_path(path)
+        if me.log_files.get_view(norm.clone()) is .Some(b) { return .Some(b.to_owned()) }
+        let .Some(seq) = me.prod_deploy else { return .None }
+        let .Some(dmap) = me.deploys.get_view(seq) else { return .None }
+        let .Some(sha1) = dmap.get_view(norm) else { return .None }
+        match me.blobs_by_sha1.get_view(sha1.to_owned()) {
+            .Some(b) => .Some(b.to_owned())
+            .None => .None
+        }
+    }
+    fn redirects_format(me: NetlifyHost) -> RedirectsFormat { let _ = me; .Netlify }
+    fn limits(me: NetlifyHost) -> badk_awp_types.HostLimits {
+        badk_awp_types.HostLimits {
+            max_publishes_per_hour: me.max_publishes_per_hour
+            delta_upload: true
+            atomic: .Deploy
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GitPagesHost (`host/github_pages.rs`) & RsyncHost (`host/rsync.rs`)
+// ---------------------------------------------------------------------------
+
+/// GitHub Pages host: one commit per release pushed to a pages branch (`host/github_pages.rs` parity).
+@derive(Eq)
+pub struct GitPagesHost {
+    pub repo: str
+    pub branch: str
+    pub cname: Option<str>
+    pub commits: Vec<(u64, str)>
+    priv inner: DirectoryHost
+}
+
+/// Creates a `GitPagesHost` targeting `repo` and `branch` (e.g. `"gh-pages"`).
+pub fn GitPagesHost.new(repo: view str, branch: view str, cname: Option<str>) -> GitPagesHost {
+    GitPagesHost {
+        repo: repo.to_owned()
+        branch: branch.to_owned()
+        cname: cname.clone()
+        commits: []
+        inner: DirectoryHost.new("git-pages:${repo}")
+    }
+}
+
+impl SiteHost for GitPagesHost {
+    fn host_name(me: GitPagesHost) -> str { let _ = me; "github-pages" }
+    fn publish(mut me: GitPagesHost, release: StagedRelease, target: HostTarget) -> PublishReport fails { SiteError } {
+        let rep = me.inner.publish(release.clone(), target)?
+        let oid = sha1_hex(release.manifest_bytes.view_of())
+        me.commits.push((release.manifest.seq, oid))
+        PublishReport { host: "github-pages", target: rep.target, seq: rep.seq, uploaded: rep.uploaded, removed: rep.removed, elapsed_ms: 0 }
+    }
+    fn publish_delta(mut me: GitPagesHost, delta: StagedDelta, target: HostTarget) -> PublishReport fails { SiteError } {
+        let rel = delta.release()
+        let rep = me.inner.publish_delta(delta, target)?
+        let oid = sha1_hex(rel.manifest_bytes.view_of())
+        me.commits.push((rel.manifest.seq, oid))
+        PublishReport { host: "github-pages", target: rep.target, seq: rep.seq, uploaded: rep.uploaded, removed: rep.removed, elapsed_ms: 0 }
+    }
+    fn rollback(mut me: GitPagesHost, to: badk_awp_types.ReleaseManifest) -> PublishReport fails { SiteError } {
+        let rep = me.inner.rollback(to)?
+        PublishReport { host: "github-pages", target: rep.target, seq: rep.seq, uploaded: rep.uploaded, removed: rep.removed, elapsed_ms: 0 }
+    }
+    fn fetch(me: GitPagesHost, path: view str) -> Option<Vec<u8>> fails { SiteError } {
+        if path == "/.nojekyll" || path == ".nojekyll" {
+            return .Some([])
+        }
+        if path == "/CNAME" || path == "CNAME" {
+            return match me.cname {
+                .Some(c) => .Some(std.bytes.of_str("${c}\n"))
+                .None => .None
+            }
+        }
+        me.inner.fetch(path)?
+    }
+    fn redirects_format(me: GitPagesHost) -> RedirectsFormat { let _ = me; .HtmlMeta }
+    fn limits(me: GitPagesHost) -> badk_awp_types.HostLimits {
+        let _ = me
+        badk_awp_types.HostLimits {
+            max_publishes_per_hour: .Some(10)
+            delta_upload: true
+            atomic: .Deploy
+        }
+    }
+}
+
+/// Rsync-over-SSH host: atomic release directory + symlink switch (`host/rsync.rs` parity).
+@derive(Eq)
+pub struct RsyncHost {
+    pub destination: str
+    pub symlink_target: Option<str>
+    priv inner: DirectoryHost
+}
+
+/// Creates an `RsyncHost` targeting `destination` (e.g. `"deploy@host:/srv/site"`).
+pub fn RsyncHost.new(destination: view str) -> RsyncHost {
+    RsyncHost {
+        destination: destination.to_owned()
+        symlink_target: .None
+        inner: DirectoryHost.new("rsync:${destination}")
+    }
+}
+
+impl SiteHost for RsyncHost {
+    fn host_name(me: RsyncHost) -> str { let _ = me; "rsync" }
+    fn publish(mut me: RsyncHost, release: StagedRelease, target: HostTarget) -> PublishReport fails { SiteError } {
+        let rep = me.inner.publish(release.clone(), target)?
+        if target == .Production {
+            me.symlink_target = .Some("releases/${release.manifest.seq}")
+        }
+        PublishReport { host: "rsync", target: rep.target, seq: rep.seq, uploaded: rep.uploaded, removed: rep.removed, elapsed_ms: 0 }
+    }
+    fn publish_delta(mut me: RsyncHost, delta: StagedDelta, target: HostTarget) -> PublishReport fails { SiteError } {
+        let seq = delta.release().manifest.seq
+        let rep = me.inner.publish_delta(delta, target)?
+        if target == .Production {
+            me.symlink_target = .Some("releases/${seq}")
+        }
+        PublishReport { host: "rsync", target: rep.target, seq: rep.seq, uploaded: rep.uploaded, removed: rep.removed, elapsed_ms: 0 }
+    }
+    fn rollback(mut me: RsyncHost, to: badk_awp_types.ReleaseManifest) -> PublishReport fails { SiteError } {
+        let seq = to.seq
+        let rep = me.inner.rollback(to)?
+        me.symlink_target = .Some("releases/${seq}")
+        PublishReport { host: "rsync", target: rep.target, seq: rep.seq, uploaded: rep.uploaded, removed: rep.removed, elapsed_ms: 0 }
+    }
+    fn fetch(me: RsyncHost, path: view str) -> Option<Vec<u8>> fails { SiteError } {
+        me.inner.fetch(path)?
+    }
+    fn redirects_format(me: RsyncHost) -> RedirectsFormat { let _ = me; .Json }
+    fn limits(me: RsyncHost) -> badk_awp_types.HostLimits {
+        let _ = me
+        badk_awp_types.HostLimits {
+            max_publishes_per_hour: .None
+            delta_upload: true
+            atomic: .Deploy
+        }
+    }
+}

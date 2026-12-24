@@ -1,0 +1,381 @@
+/// Keyless long-history benchmark measuring per-turn and per-iteration framework cost
+/// as session history grows, driven by a zero-latency scripted `LlmService`.
+namespace badk_bench
+
+/// What one step of `run_long_history` represents.
+@derive(Copy, Eq, Hash)
+pub enum LongHistoryMode {
+    /// Each step is one `Runner.run_with` on the same session: user message + tool call + answer.
+    Turns
+    /// One `Runner.run_with` whose model calls `read_chunk` `steps` times before answering.
+    Loop
+}
+
+/// What meters the model calls of a long-history run.
+@derive(Copy, Eq, Hash)
+pub enum LongHistoryMetering {
+    /// No metering overhead.
+    Unmetered
+    /// Tracks a `RunBudget` that is never exceeded.
+    Budget
+    /// Tracks `RunBudget` plus receipt recording.
+    Receipts
+}
+
+/// Configuration for a `run_long_history` / `run_metered_long_history` run.
+@derive(Copy, Eq)
+pub struct LongHistoryConfig {
+    pub mode: LongHistoryMode
+    pub steps: u64
+    pub tool_payload_bytes: u64
+    pub history_max_events: Option<u64>
+}
+
+/// Default `LongHistoryConfig` (`Turns`, `steps: 1000`, `tool_payload_bytes: 200`, unbounded history).
+pub fn LongHistoryConfig.default() -> LongHistoryConfig {
+    LongHistoryConfig {
+        mode: .Turns
+        steps: 1000
+        tool_payload_bytes: 200
+        history_max_events: .None
+    }
+}
+
+/// Measurements produced by a long-history benchmark run.
+@derive(Eq)
+pub struct LongHistoryReport {
+    pub mode: LongHistoryMode
+    pub metering: LongHistoryMetering
+    pub session_events: u64
+    pub step_wall_ns: Vec<u64>
+    pub step_cpu_ns: Vec<u64>
+    pub first: DurationStats
+    pub last: DurationStats
+    pub total_cpu_ns: Option<u64>
+    pub peak_rss_bytes: Option<u64>
+    pub receipts_recorded: u64
+}
+
+/// Ratio of last-tenth mean step cost to first-tenth mean step cost.
+/// A value near `1.0` proves per-step cost stays flat as history grows.
+pub fn LongHistoryReport.growth(report: LongHistoryReport) -> f64 {
+    let first_m = if report.first.mean_us == 0 { 1 } else { report.first.mean_us }
+    let last_m = if report.last.mean_us == 0 { 1 } else { report.last.mean_us }
+    last_m.to_f64() / first_m.to_f64()
+}
+
+/// Encodes `LongHistoryReport` summary fields to camelCase `JsonValue`.
+pub fn LongHistoryReport.to_json_value(r: LongHistoryReport) -> badk_core.JsonValue {
+    let mode_str = match r.mode { .Turns => "turns", .Loop => "loop" }
+    let meter_str = match r.metering { .Unmetered => "unmetered", .Budget => "budget", .Receipts => "receipts" }
+    let keys: Vec<str> = ["mode", "metering", "sessionEvents", "first", "last", "growth", "receiptsRecorded"]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(mode_str)
+        badk_core.JsonValue.from_str(meter_str)
+        badk_core.JsonValue.from_u64(r.session_events)
+        r.first.to_json_value()
+        r.last.to_json_value()
+        badk_core.JsonValue.from_f64(r.growth())
+        badk_core.JsonValue.from_u64(r.receipts_recorded)
+    ]
+    if r.total_cpu_ns is .Some(c) {
+        keys.push("totalCpuNs")
+        vals.push(badk_core.JsonValue.from_u64(c))
+    }
+    if r.peak_rss_bytes is .Some(rss) {
+        keys.push("peakRssBytes")
+        vals.push(badk_core.JsonValue.from_u64(rss))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+priv struct LongHistoryScriptInner {
+    pub mode: LongHistoryMode
+    pub steps: u64
+    pub calls: u64
+    pub receipts: u64
+    pub metering: LongHistoryMetering
+    pub stamps: Vec<(u64, Option<u64>)>
+}
+
+priv struct LongHistoryScriptHandle {
+    pub state: std.sync.Shared<std.sync.Mutex<LongHistoryScriptInner>>
+}
+
+priv fn lh_script_next(handle: LongHistoryScriptHandle, wall_ns: u64, cpu_ns: Option<u64>) -> badk_core.LlmResponse {
+    let call: u64 = 0
+    let calls_tool = false
+    std.sync.Shared.with_mutex<LongHistoryScriptInner, ()>(handle.state, |mut st: LongHistoryScriptInner| {
+        call = st.calls
+        st.calls += 1
+        if st.metering == .Receipts {
+            st.receipts += 1
+        }
+        st.stamps.push((wall_ns, cpu_ns))
+        calls_tool = match st.mode {
+            .Turns => (call % 2) == 0
+            .Loop => call < st.steps
+        }
+    })
+    let part: badk_core.Part = if calls_tool {
+        .FunctionCall {
+            name: "read_chunk"
+            args: badk_core.JsonValue.from_entries(["chunk"], [badk_core.JsonValue.from_u64(call)])
+            id: .Some("call_${call}")
+            thought_signature: .None
+        }
+    } else {
+        .Text { text: "Done." }
+    }
+    let resp = badk_core.LlmResponse.empty()
+    resp.content = .Some(badk_core.Content { role: .Model, parts: [part] })
+    resp.finish_reason = .Some(.Stop)
+    resp.turn_complete = !calls_tool
+    resp
+}
+
+priv layer LongHistoryLlmLayer(handle: LongHistoryScriptHandle): badk_core.LlmService needs { BenchClock } {
+    fn model_name() -> str { "scripted" }
+    fn generate(_req: badk_core.LlmRequest) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        let wall = BenchClock.monotonic_ns()
+        let cpu = BenchClock.process_cpu_ns()
+        lh_script_next(handle, wall, cpu)
+    }
+    fn generate_stream(
+        _req: badk_core.LlmRequest,
+        _sink: std.sync.Sink<badk_core.StreamDelta>,
+    ) -> badk_core.LlmResponse fails { badk_core.AdkError } {
+        let wall = BenchClock.monotonic_ns()
+        let cpu = BenchClock.process_cpu_ns()
+        lh_script_next(handle, wall, cpu)
+    }
+}
+
+priv layer ReadChunkToolLayer(payload: str): badk_core.ToolRegistry {
+    fn list_descriptors(_ctx: badk_core.ExecutionContext) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError } {
+        [
+            badk_core.ToolDescriptor {
+                name: "read_chunk"
+                description: "Reads the next chunk of a file."
+                parameters_schema: badk_core.empty_object_schema()
+                effect: .ReadOnly
+                effect_class: .Read
+                concurrency_safe: true
+                batch_group: .None
+                origin: .None
+            }
+        ]
+    }
+    fn execute_tool(
+        _ctx: badk_core.ExecutionContext,
+        _name: str,
+        args: badk_core.JsonValue,
+    ) -> badk_core.ToolOutcome fails { badk_core.AdkError } {
+        let chunk_v = match args.get_cloned("chunk") {
+            .Some(v) => v
+            .None => badk_core.JsonValue.from_u64(0)
+        }
+        .Ok {
+            value: badk_core.JsonValue.from_entries(
+                ["chunk", "data"]
+                [chunk_v, badk_core.JsonValue.from_str(payload)]
+            )
+        }
+    }
+}
+
+priv fn make_payload(bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    let i: u64 = 0
+    while i < bytes {
+        out.push_byte('x')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Interactive step-by-step handle for driving a long-history benchmark (release with `.close(move bench)`).
+pub struct LongHistoryBench {
+    pub config: LongHistoryConfig
+    pub metering: LongHistoryMetering
+    pub runner: badk_runner.Runner
+    priv script_handle: LongHistoryScriptHandle
+    priv payload: str
+    priv turns_run: u64
+}
+
+/// Constructs a new unmetered `LongHistoryBench`.
+pub fn LongHistoryBench.new(config: LongHistoryConfig) -> LongHistoryBench fails { BenchError } {
+    LongHistoryBench.metered(config, .Unmetered)?
+}
+
+/// Constructs a new `LongHistoryBench` with the requested `metering` mode.
+pub fn LongHistoryBench.metered(
+    config: LongHistoryConfig,
+    metering: LongHistoryMetering,
+) -> LongHistoryBench fails { BenchError } {
+    let arena = badk_agent.AgentArena.new()
+    let agent_cfg = badk_agent.LlmAgentConfig.new("worker", "scripted")
+    agent_cfg.instruction = .Some("Read the file one chunk at a time with read_chunk.")
+    agent_cfg.max_iterations = (config.steps + 10).to_u32()
+    let _ = arena.insert(.Llm { config: agent_cfg })
+    let id = match (try badk_core.AdkIdentity.from_parts("long-history", "bench", "long-history")) {
+        .Ok(v) => v
+        .Err(e) => fail .Llm { message: e.message() }
+    }
+    let runner = badk_runner.Runner.new(id, move arena, "worker", badk_runner.RunConfig.default())
+    let handle = LongHistoryScriptHandle {
+        state: std.sync.Shared.new_mutex(LongHistoryScriptInner {
+            mode: config.mode
+            steps: config.steps
+            calls: 0
+            receipts: 0
+            metering
+            stamps: []
+        })
+    }
+    LongHistoryBench {
+        config
+        metering
+        runner
+        script_handle: handle
+        payload: make_payload(config.tool_payload_bytes)
+        turns_run: 0
+    }
+}
+
+/// Releases the underlying shared state handle of `LongHistoryBench`.
+pub fn LongHistoryBench.close(move me: LongHistoryBench) {
+    let LongHistoryBench { script_handle, .. } = move me
+    let LongHistoryScriptHandle { state } = move script_handle
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Runs one `Runner.run_with` turn on `bench` and returns how many events were yielded.
+pub fn LongHistoryBench.turn(mut me: LongHistoryBench) -> u64 needs { BenchClock, badk_core.SessionService, std.tasks.Tasks } fails { BenchError } {
+    let turn_idx = me.turns_run
+    me.turns_run += 1
+    let emitted: u64 = 0
+    let prompt = badk_core.Content.with_text(.User, "Turn ${turn_idx}: read the next file.")
+    let ts_ms = (BenchClock.monotonic_ns() / 1000000).to_i64()
+    provide { LongHistoryLlmLayer(me.script_handle), ReadChunkToolLayer(me.payload.clone()), badk_agent.NoCustomAgents } {
+        match (try me.runner.run_with(move prompt, ts_ms, false) { _ev => emitted += 1 }) {
+            .Ok(_) => ()
+            .Err(e) => fail bench_err_from_adk(e)
+        }
+    }
+    if me.config.history_max_events is .Some(max_ev) {
+        if me.runner.history.len() > max_ev {
+            let _ = me.runner.compact_history(max_ev)
+        }
+    }
+    emitted
+}
+
+/// Returns the number of events currently recorded in the bench runner's SSOT history.
+pub fn LongHistoryBench.session_events(me: LongHistoryBench) -> u64 {
+    me.runner.history.len()
+}
+
+/// Runs `config` unmetered and measures every step.
+pub fn run_long_history(
+    config: LongHistoryConfig,
+) -> LongHistoryReport needs { BenchClock, BenchMemory, std.tasks.Tasks } fails { BenchError } {
+    run_metered_long_history(config, .Unmetered)?
+}
+
+/// Runs `config` with `metering` on every model call and measures every step.
+pub fn run_metered_long_history(
+    config: LongHistoryConfig,
+    metering: LongHistoryMetering,
+) -> LongHistoryReport needs { BenchClock, BenchMemory, std.tasks.Tasks } fails { BenchError } {
+    let bench = LongHistoryBench.metered(config, metering)?
+    defer LongHistoryBench.close(move bench)
+    let start_cpu = BenchClock.process_cpu_ns()
+    let step_wall_ns: Vec<u64> = []
+    let step_cpu_ns: Vec<u64> = []
+    provide { badk_session.InMemorySessionLayer } {
+        match (try badk_core.SessionService.create(bench.runner.identity, Map.new())) {
+            .Ok(_) => ()
+            .Err(e) => fail bench_err_from_adk(e)
+        }
+        match config.mode {
+            .Turns => {
+                let i: u64 = 0
+                while i < config.steps {
+                    let t0 = BenchClock.monotonic_ns()
+                    let c0 = BenchClock.process_cpu_ns()
+                    let _ = bench.turn()?
+                    let t1 = BenchClock.monotonic_ns()
+                    let c1 = BenchClock.process_cpu_ns()
+                    step_wall_ns.push(if t1 >= t0 { t1 - t0 } else { 0 })
+                    if c0 is .Some(cb) {
+                        if c1 is .Some(ca) {
+                            step_cpu_ns.push(if ca >= cb { ca - cb } else { 0 })
+                        }
+                    }
+                    i += 1
+                }
+            }
+            .Loop => {
+                let _ = bench.turn()?
+                let stamps: Vec<(u64, Option<u64>)> = []
+                std.sync.Shared.with_mutex<LongHistoryScriptInner, ()>(bench.script_handle.state, |mut st: LongHistoryScriptInner| {
+                    stamps = st.stamps.clone()
+                })
+                let i: u64 = 0
+                while i + 1 < stamps.len() {
+                    let (w0, c0) = stamps[i]
+                    let (w1, c1) = stamps[i + 1]
+                    step_wall_ns.push(if w1 >= w0 { w1 - w0 } else { 0 })
+                    if c0 is .Some(cb) {
+                        if c1 is .Some(ca) {
+                            step_cpu_ns.push(if ca >= cb { ca - cb } else { 0 })
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    let end_cpu = BenchClock.process_cpu_ns()
+    let total_cpu_ns: Option<u64> = match start_cpu {
+        .Some(sc) => match end_cpu {
+            .Some(ec) => .Some(if ec >= sc { ec - sc } else { 0 })
+            .None => .None
+        }
+        .None => .None
+    }
+    let measured = if step_cpu_ns.len() == step_wall_ns.len() && !step_cpu_ns.is_empty() {
+        step_cpu_ns.view_of()
+    } else {
+        step_wall_ns.view_of()
+    }
+    let n = measured.len
+    let tenth_raw = n / 10
+    let tenth = if n == 0 { 0 } else if tenth_raw == 0 { 1 } else if tenth_raw > n { n } else { tenth_raw }
+    let first_slice: Vec<u64> = []
+    let last_slice: Vec<u64> = []
+    let k: u64 = 0
+    while k < tenth {
+        first_slice.push(measured[k])
+        last_slice.push(measured[n - tenth + k])
+        k += 1
+    }
+    let receipts_recorded: u64 = 0
+    std.sync.Shared.with_mutex<LongHistoryScriptInner, ()>(bench.script_handle.state, |mut st: LongHistoryScriptInner| {
+        receipts_recorded = st.receipts
+    })
+    LongHistoryReport {
+        mode: config.mode
+        metering
+        session_events: bench.session_events()
+        step_wall_ns
+        step_cpu_ns
+        first: compute_stats_ns(first_slice.view_of())
+        last: compute_stats_ns(last_slice.view_of())
+        total_cpu_ns
+        peak_rss_bytes: BenchMemory.peak_rss_bytes()
+        receipts_recorded
+    }
+}

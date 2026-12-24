@@ -1,0 +1,849 @@
+/// Migration sources (WordPress REST, WXR, Crawl, Presence, IsolatedReplay), feature mapping,
+/// content conversion, freeze, parity check, live probes, and preview handler
+/// (`migrate/{sources/*,mapping,convert,freeze,parity,probe,serve}.rs` parity).
+namespace badk_site
+
+// ---------------------------------------------------------------------------
+// HTML Page Metadata & Feature Extraction Helpers
+// ---------------------------------------------------------------------------
+
+/// Extracts `<title>`, `<meta name="description">`, canonical, OpenGraph, and JSON-LD from HTML.
+pub fn extract_page_meta(html: view str) -> PageMeta {
+    let doc = parse_html_doc(html)
+    let meta = PageMeta.empty()
+    for nd in doc.nodes {
+        if nd.is_text { continue }
+        match nd.tag {
+            "html" => {
+                if html_attr(nd, "lang") is .Some(l) {
+                    if !l.trim().is_empty() { meta.language = .Some(l.trim()) }
+                }
+            }
+            "title" => {
+                let t = html_visible_text(doc, nd.id)
+                if !t.is_empty() && meta.title.is_none() { meta.title = .Some(t) }
+            }
+            "link" => {
+                if ascii_lower(html_attr(nd, "rel") ?? "") == "canonical" {
+                    if html_attr(nd, "href") is .Some(h) { meta.canonical = .Some(h.trim()) }
+                }
+            }
+            "meta" => {
+                let name = ascii_lower(html_attr(nd, "name") ?? "")
+                let prop = ascii_lower(html_attr(nd, "property") ?? "")
+                let content = (html_attr(nd, "content") ?? "").trim()
+                if content.is_empty() { continue }
+                if name == "description" && meta.description.is_none() { meta.description = .Some(content.clone()) }
+                if prop == "og:title" { meta.og_title = .Some(content.clone()) }
+                if prop == "og:description" { meta.og_description = .Some(content.clone()) }
+                if prop == "og:image" { meta.og_image = .Some(content) }
+            }
+            _ => ()
+        }
+    }
+    for blk in html_json_ld_blocks(doc) {
+        if (try parse_json_str(blk)) is .Ok(jv) {
+            meta.json_ld.push(jv)
+        }
+    }
+    meta
+}
+
+/// Detects forms, search, ecommerce, booking, newsletter, login, and analytics features on a page.
+pub fn detect_page_features(url: view str, html: view str) -> Vec<DetectedFeature> {
+    let doc = parse_html_doc(html)
+    let out: Vec<DetectedFeature> = []
+    for nd in doc.nodes {
+        if nd.is_text { continue }
+        if nd.tag == "form" {
+            let action = html_attr(nd, "action")
+            let fields: Vec<FormField> = []
+            let has_email = false
+            let has_password = false
+            let has_search = false
+            let has_date = false
+            let has_message = false
+            for sub in doc.nodes {
+                if sub.is_text { continue }
+                // Check descendant of form
+                let is_desc = false
+                let p = sub.parent
+                while p is .Some(pid) {
+                    if pid == nd.id { is_desc = true; break }
+                    p = doc.nodes[pid].parent
+                }
+                if !is_desc { continue }
+                if sub.tag == "input" || sub.tag == "textarea" || sub.tag == "select" {
+                    let fname = html_attr(sub, "name") ?? html_attr(sub, "id") ?? ""
+                    let ftype = if sub.tag == "textarea" { "textarea" }
+                        else if sub.tag == "select" { "select" }
+                        else { ascii_lower(html_attr(sub, "type") ?? "text") }
+                    if ftype == "hidden" || ftype == "submit" { continue }
+                    if ftype == "email" || ascii_lower(fname).contains("email") { has_email = true }
+                    if ftype == "password" { has_password = true }
+                    if ftype == "search" || ascii_lower(fname) == "s" || ascii_lower(fname) == "q" { has_search = true }
+                    if ftype == "date" || ascii_lower(fname).contains("date") { has_date = true }
+                    if sub.tag == "textarea" || ascii_lower(fname).contains("message") { has_message = true }
+                    fields.push(FormField {
+                        name: fname
+                        field_type: ftype
+                        required: sub.attrs.contains("required")
+                        label: html_attr(sub, "aria-label")
+                    })
+                }
+            }
+            let (kind, name): (FeatureKind, str) = if has_password {
+                (.Login, "login")
+            } else if has_search {
+                (.Search, "search")
+            } else if has_date {
+                (.Booking, "booking")
+            } else if has_email && !has_message && fields.len() <= 2 {
+                (.Newsletter, "newsletter")
+            } else {
+                (.ContactForm, "contact")
+            }
+            out.push(DetectedFeature {
+                kind
+                name
+                evidence: [FeatureEvidence {
+                    url: url.to_owned()
+                    detail: "HTML <form> with ${fields.len()} field(s)"
+                    action
+                    fields
+                }]
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// WordPress REST, WXR, Crawl, Presence & IsolatedReplay Sources
+// ---------------------------------------------------------------------------
+
+priv fn wp_rendered_str(obj: std.json.Value, field: view str) -> str {
+    match obj.get_view(field.to_owned()) {
+        .Some(v) => {
+            let val = v.to_owned()
+            match val.get_view("rendered") {
+                .Some(rv) => rv.to_owned().as_str() ?? ""
+                .None => val.as_str() ?? ""
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn wp_status_parse(s: view str) -> ItemStatus {
+    match ascii_lower(s) {
+        "publish" => .Published
+        "draft" => .Draft
+        "private" => .Private
+        "pending" => .Pending
+        "trash" => .Trashed
+        _ => .Published
+    }
+}
+
+priv fn url_to_rel_path(url: view str) -> str {
+    let s = url.to_owned().trim()
+    let lower = ascii_lower(s)
+    let after_scheme = if lower.starts_with("https://") { s[8..s.len()].clone() }
+        else if lower.starts_with("http://") { s[7..s.len()].clone() }
+        else { return if s.starts_with("/") { s } else { "/${s}" } }
+    let slash = after_scheme.find("/") ?? after_scheme.len()
+    if slash >= after_scheme.len() { "/" } else { after_scheme[slash..after_scheme.len()].clone() }
+}
+
+/// Parses a WordPress REST export directory/file map (`index.json`, `posts.json`, `pages.json`,
+/// `products.json`, `media.json`, `categories.json`, `tags.json`, `menu-items.json`).
+pub fn inventory_from_wordpress_rest(
+    origin: view str,
+    files: Map<str, Vec<u8>>,
+) -> SiteInventory {
+    let inv = SiteInventory.new(origin, .WordPressRest)
+    // 1. Site metadata from index.json
+    if files.get_view("index.json") is .Some(ib) {
+        let txt = std.text.from_utf8(ib.to_owned()) ?? ""
+        if (try parse_json_str(txt)) is .Ok(root) {
+            if root.get_view("name") is .Some(v) { inv.site_name = v.to_owned().as_str() }
+            if root.get_view("description") is .Some(v) { inv.site_description = v.to_owned().as_str() }
+        }
+    }
+    // 2. Taxonomies (categories, tags)
+    let cat_names: Map<u64, str> = Map.new()
+    if files.get_view("categories.json") is .Some(cb) {
+        let terms: Vec<Term> = []
+        let txt = std.text.from_utf8(cb.to_owned()) ?? ""
+        if (try parse_json_str(txt)) is .Ok(arr) {
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(ev) {
+                    let e = ev.to_owned()
+                    let id = match e.get_view("id") { .Some(v) => json_as_u64(v.to_owned()) ?? 0, .None => 0 }
+                    let slug = match e.get_view("slug") { .Some(v) => v.to_owned().as_str() ?? "", .None => "" }
+                    let name = match e.get_view("name") { .Some(v) => v.to_owned().as_str() ?? slug.clone(), .None => slug.clone() }
+                    if id > 0 { cat_names.insert(id, name.clone()) }
+                    if !slug.is_empty() { terms.push(Term { slug, name }) }
+                }
+                i += 1
+            }
+        }
+        if !terms.is_empty() { inv.taxonomies.push(Taxonomy { name: "categories", terms }) }
+    }
+    let tag_names: Map<u64, str> = Map.new()
+    if files.get_view("tags.json") is .Some(tb) {
+        let terms: Vec<Term> = []
+        let txt = std.text.from_utf8(tb.to_owned()) ?? ""
+        if (try parse_json_str(txt)) is .Ok(arr) {
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(ev) {
+                    let e = ev.to_owned()
+                    let id = match e.get_view("id") { .Some(v) => json_as_u64(v.to_owned()) ?? 0, .None => 0 }
+                    let slug = match e.get_view("slug") { .Some(v) => v.to_owned().as_str() ?? "", .None => "" }
+                    let name = match e.get_view("name") { .Some(v) => v.to_owned().as_str() ?? slug.clone(), .None => slug.clone() }
+                    if id > 0 { tag_names.insert(id, name.clone()) }
+                    if !slug.is_empty() { terms.push(Term { slug, name }) }
+                }
+                i += 1
+            }
+        }
+        if !terms.is_empty() { inv.taxonomies.push(Taxonomy { name: "tags", terms }) }
+    }
+    // 3. Posts, drafts, pages, products
+    let collections: [(str, badk_awp_types.ContentKind); 4] = [
+        ("posts.json", .Post)
+        ("posts-drafts.json", .Post)
+        ("pages.json", .Page)
+        ("products.json", .Product)
+    ]
+    let ci: u64 = 0
+    while ci < 4 {
+        let (fname, kind) = collections[ci]
+        if files.get_view(fname) is .Some(fb) {
+            let txt = std.text.from_utf8(fb.to_owned()) ?? ""
+            if (try parse_json_str(txt)) is .Ok(arr) {
+                let i: u64 = 0
+                while i < arr.len() {
+                    if arr.at_view(i) is .Some(ev) {
+                        let e = ev.to_owned()
+                        let slug = match e.get_view("slug") { .Some(v) => v.to_owned().as_str() ?? "item-${i}", .None => "item-${i}" }
+                        let title = wp_rendered_str(e, "title")
+                        let body_html = wp_rendered_str(e, "content")
+                        let excerpt = wp_rendered_str(e, "excerpt")
+                        let link = match e.get_view("link") { .Some(v) => v.to_owned().as_str() ?? "/${slug}/", .None => "/${slug}/" }
+                        let status_s = match e.get_view("status") { .Some(v) => v.to_owned().as_str() ?? "publish", .None => "publish" }
+                        let date_s: Option<str> = match e.get_view("date_gmt") {
+                            .Some(v) => v.to_owned().as_str()
+                            .None => match e.get_view("date") { .Some(v2) => v2.to_owned().as_str(), .None => Option.None }
+                        }
+                        let mod_s: Option<str> = match e.get_view("modified_gmt") { .Some(v) => v.to_owned().as_str(), .None => Option.None }
+                        let cats: Vec<str> = []
+                        if e.get_view("categories") is .Some(cv) {
+                            let carr = cv.to_owned()
+                            let j: u64 = 0
+                            while j < carr.len() {
+                                if carr.at_view(j) is .Some(cid_v) {
+                                    let cid = json_as_u64(cid_v.to_owned()) ?? 0
+                                    if cat_names.get_view(cid) is .Some(cn) { cats.push(cn.to_owned()) }
+                                }
+                                j += 1
+                            }
+                        }
+                        let tgs: Vec<str> = []
+                        if e.get_view("tags") is .Some(tv) {
+                            let tarr = tv.to_owned()
+                            let j: u64 = 0
+                            while j < tarr.len() {
+                                if tarr.at_view(j) is .Some(tid_v) {
+                                    let tid = json_as_u64(tid_v.to_owned()) ?? 0
+                                    if tag_names.get_view(tid) is .Some(tn) { tgs.push(tn.to_owned()) }
+                                }
+                                j += 1
+                            }
+                        }
+                        let fields: Map<str, std.json.Value> = Map.new()
+                        if e.get_view("sku") is .Some(sv) { fields.insert("sku", sv.to_owned()) }
+                        if e.get_view("prices") is .Some(pv) {
+                            let pobj = pv.to_owned()
+                            if pobj.get_view("price") is .Some(pr) { fields.insert("price", pr.to_owned()) }
+                            if pobj.get_view("currency_code") is .Some(cc) { fields.insert("currency", cc.to_owned()) }
+                        }
+                        let path = url_to_rel_path(link)
+                        let key = "${kind_directory(kind)}/${slug}"
+                        inv.items.push(InventoryItem {
+                            key
+                            kind
+                            status: wp_status_parse(status_s)
+                            url: path.clone()
+                            slug
+                            title: if title.is_empty() { slug.clone() } else { title }
+                            summary: if excerpt.trim().is_empty() { .None } else { .Some(Sanitiser.new().sanitise(excerpt).markdown.trim()) }
+                            body_html: body_html.clone()
+                            published_at: date_s
+                            modified_at: mod_s
+                            author: .None
+                            categories: cats
+                            tags: tgs
+                            fields
+                            meta: extract_page_meta(body_html)
+                        })
+                        inv.urls.push(InventoryUrl { path, status: 200, content_type: .Some("text/html"), redirect_to: .None, digest: .None })
+                    }
+                    i += 1
+                }
+            }
+        }
+        ci += 1
+    }
+    // 4. Media
+    if files.get_view("media.json") is .Some(mb) {
+        let txt = std.text.from_utf8(mb.to_owned()) ?? ""
+        if (try parse_json_str(txt)) is .Ok(arr) {
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(ev) {
+                    let e = ev.to_owned()
+                    let src = match e.get_view("source_url") { .Some(v) => v.to_owned().as_str() ?? "", .None => "" }
+                    let ct: Option<str> = match e.get_view("mime_type") { .Some(v) => v.to_owned().as_str(), .None => Option.None }
+                    let alt: Option<str> = match e.get_view("alt_text") { .Some(v) => v.to_owned().as_str(), .None => Option.None }
+                    if !src.is_empty() {
+                        inv.media.push(InventoryMedia { path: url_to_rel_path(src), source_url: src, content_type: ct, alt, bytes: .None })
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    // 5. Menus
+    if files.get_view("menu-items.json") is .Some(mib) {
+        let entries: Vec<MenuEntry> = []
+        let txt = std.text.from_utf8(mib.to_owned()) ?? ""
+        if (try parse_json_str(txt)) is .Ok(arr) {
+            let i: u64 = 0
+            while i < arr.len() {
+                if arr.at_view(i) is .Some(ev) {
+                    let e = ev.to_owned()
+                    let t = wp_rendered_str(e, "title")
+                    let u = match e.get_view("url") { .Some(v) => v.to_owned().as_str() ?? "/", .None => "/" }
+                    let ord = match e.get_view("menu_order") { .Some(v) => (json_as_u64(v.to_owned()) ?? i).to_u32(), .None => i.to_u32() }
+                    entries.push(MenuEntry { title: t, url: url_to_rel_path(u), order: ord })
+                }
+                i += 1
+            }
+        }
+        if !entries.is_empty() { inv.menus.push(Menu { name: "primary", entries }) }
+    }
+    inv
+}
+
+/// Parses a WordPress WXR XML export (`export.xml`) into a `SiteInventory`.
+pub fn inventory_from_wxr(xml_text: view str) -> SiteInventory {
+    let doc = parse_xml_doc(xml_text)
+    let origin = "https://example.com"
+    let inv = SiteInventory.new(origin, .Wxr)
+    for nd in doc.nodes {
+        if nd.is_text { continue }
+        if nd.name == "channel" {
+            if xml_child_text(doc, nd.id, "title") is .Some(t) { inv.site_name = .Some(t.trim()) }
+            if xml_child_text(doc, nd.id, "description") is .Some(d) { inv.site_description = .Some(d.trim()) }
+            if xml_child_text(doc, nd.id, "link") is .Some(l) { inv.origin = l.trim() }
+            if xml_child_text(doc, nd.id, "language") is .Some(la) { inv.language = .Some(la.trim()) }
+        } else if nd.name == "item" {
+            let ptype = (xml_child_text(doc, nd.id, "wp:post_type") ?? "post").trim()
+            if ptype == "attachment" {
+                let src = (xml_child_text(doc, nd.id, "wp:attachment_url") ?? "").trim()
+                if !src.is_empty() {
+                    inv.media.push(InventoryMedia {
+                        path: url_to_rel_path(src)
+                        source_url: src
+                        content_type: .None
+                        alt: xml_child_text(doc, nd.id, "title")
+                        bytes: .None
+                    })
+                }
+                continue
+            }
+            if ptype == "nav_menu_item" { continue }
+            let kind: badk_awp_types.ContentKind = match ptype {
+                "page" => .Page
+                "product" => .Product
+                "event" => .Event
+                _ => .Post
+            }
+            let title = (xml_child_text(doc, nd.id, "title") ?? "").trim()
+            let slug = (xml_child_text(doc, nd.id, "wp:post_name") ?? slugify_tag(title)).trim()
+            let link = (xml_child_text(doc, nd.id, "link") ?? "/${slug}/").trim()
+            let status_s = (xml_child_text(doc, nd.id, "wp:status") ?? "publish").trim()
+            let body_html = xml_child_text(doc, nd.id, "content:encoded") ?? ""
+            let excerpt = xml_child_text(doc, nd.id, "excerpt:encoded") ?? ""
+            let pub_date = xml_child_text(doc, nd.id, "wp:post_date_gmt")
+            let author = xml_child_text(doc, nd.id, "dc:creator")
+            let cats: Vec<str> = []
+            let tgs: Vec<str> = []
+            for ch in nd.children {
+                let cnd = doc.nodes[ch]
+                if !cnd.is_text && cnd.name == "category" {
+                    let dom = cnd.attrs.get_view("domain")
+                    let txt = xml_node_text(doc, ch).trim()
+                    if !txt.is_empty() {
+                        match dom {
+                            .Some(dv) => if dv.to_owned() == "post_tag" { tgs.push(txt) } else { cats.push(txt) }
+                            .None => cats.push(txt)
+                        }
+                    }
+                }
+            }
+            let path = url_to_rel_path(link)
+            inv.items.push(InventoryItem {
+                key: "${kind_directory(kind)}/${slug}"
+                kind
+                status: wp_status_parse(status_s)
+                url: path.clone()
+                slug
+                title: if title.is_empty() { slug.clone() } else { title }
+                summary: if excerpt.trim().is_empty() { .None } else { .Some(excerpt.trim()) }
+                body_html: body_html.clone()
+                published_at: pub_date
+                modified_at: .None
+                author
+                categories: cats
+                tags: tgs
+                fields: Map.new()
+                meta: extract_page_meta(body_html)
+            })
+            inv.urls.push(InventoryUrl { path, status: 200, content_type: .Some("text/html"), redirect_to: .None, digest: .None })
+        }
+    }
+    inv
+}
+
+/// Crawls a static site fixture tree (`rel_path -> bytes`) respecting `robots.txt` (RFC 9309)
+/// and sitemaps into a `SiteInventory`.
+pub fn inventory_from_crawl_tree(
+    origin: view str,
+    crawler_token: view str,
+    site_tree: Map<str, Vec<u8>>,
+) -> SiteInventory {
+    let inv = SiteInventory.new(origin, .Crawl)
+    let robots = match site_tree.get_view("robots.txt") {
+        .Some(rb) => RobotsTxt.parse(std.text.from_utf8(rb.to_owned()) ?? "")
+        .None => RobotsTxt.allow_all()
+    }
+    for rel in sorted_str_keys(site_tree) {
+        let url_path = if rel == "index.html" {
+            "/"
+        } else if rel.ends_with("/index.html") {
+            "/${rel[0..(rel.len() - 10)]}"
+        } else {
+            "/${rel}"
+        }
+        if !robots.allows(crawler_token, url_path) {
+            inv.notes.push("disallowed by robots.txt: ${url_path}")
+            continue
+        }
+        let bytes = match site_tree.get_view(rel.clone()) { .Some(b) => b.to_owned(), .None => continue }
+        let dig = file_digest(bytes.view_of())
+        let ct = site_content_type(rel)
+        inv.urls.push(InventoryUrl { path: url_path.clone(), status: 200, content_type: .Some(ct.clone()), redirect_to: .None, digest: .Some(dig) })
+        if !rel.ends_with(".html") && !rel.ends_with(".htm") { continue }
+        let html = std.text.from_utf8(bytes) ?? ""
+        let meta = extract_page_meta(html)
+        if url_path == "/" && inv.site_name.is_none() { inv.site_name = meta.title.clone() }
+        for feat in detect_page_features(url_path, html) {
+            inv.features.push(feat.clone())
+        }
+        let slug = trim_both_byte(url_path, '/')
+        let clean_slug = if slug.is_empty() { "index" } else { slug }
+        let kind: badk_awp_types.ContentKind = if url_path.starts_with("/products/") {
+            .Product
+        } else if url_path.starts_with("/20") {
+            .Post
+        } else {
+            .Page
+        }
+        inv.items.push(InventoryItem {
+            key: "${kind_directory(kind)}/${clean_slug}"
+            kind
+            status: .Published
+            url: url_path
+            slug: clean_slug.clone()
+            title: meta.title.clone() ?? clean_slug
+            summary: meta.description.clone()
+            body_html: html
+            published_at: .None
+            modified_at: .None
+            author: .None
+            categories: []
+            tags: []
+            fields: Map.new()
+            meta
+        })
+    }
+    inv
+}
+
+/// Extracts business facts, Schema.org JSON-LD entities, OpenGraph metadata, and review quotes
+/// from external directory / social presence HTML pages (`migrate/sources/presence.rs`).
+pub fn inventory_from_presence_pages(
+    origin: view str,
+    pages: [(str, str)],
+) -> SiteInventory {
+    let inv = SiteInventory.new(origin, .Presence)
+    for (url, html) in pages {
+        let meta = extract_page_meta(html)
+        if inv.site_name.is_none() {
+            inv.site_name = match meta.og_title { .Some(t) => .Some(t), .None => meta.title.clone() }
+        }
+        if inv.site_description.is_none() {
+            inv.site_description = match meta.og_description { .Some(d) => .Some(d), .None => meta.description.clone() }
+        }
+        for ld in meta.json_ld {
+            if ld.get_view("name") is .Some(nv) {
+                if nv.to_owned().as_str() is .Some(ns) {
+                    inv.facts.push(Fact { key: "name", value: ns, source_url: url.clone() })
+                }
+            }
+            if ld.get_view("telephone") is .Some(tv) {
+                if tv.to_owned().as_str() is .Some(ts) {
+                    inv.facts.push(Fact { key: "telephone", value: ts, source_url: url.clone() })
+                }
+            }
+            if ld.get_view("email") is .Some(ev) {
+                if ev.to_owned().as_str() is .Some(es) {
+                    inv.facts.push(Fact { key: "email", value: es, source_url: url.clone() })
+                }
+            }
+            if ld.get_view("openingHours") is .Some(ov) {
+                inv.facts.push(Fact { key: "openingHours", value: json_value_display(ov.to_owned()), source_url: url.clone() })
+            }
+            if ld.get_view("review") is .Some(rv) {
+                let rval = rv.to_owned()
+                if rval.is_array() {
+                    let i: u64 = 0
+                    while i < rval.len() {
+                        if rval.at_view(i) is .Some(item) {
+                            let robj = item.to_owned()
+                            let rbody = match robj.get_view("reviewBody") { .Some(v) => v.to_owned().as_str() ?? "", .None => "" }
+                            let rauth: Option<str> = match robj.get_view("author") {
+                                .Some(av) => {
+                                    let a = av.to_owned()
+                                    match a.get_view("name") { .Some(nv) => nv.to_owned().as_str(), .None => a.as_str() }
+                                }
+                                .None => .None
+                            }
+                            if !rbody.is_empty() {
+                                inv.reviews.push(ReviewQuote { text: rbody, author: rauth, rating: .None, source_url: url.clone() })
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+        }
+        inv.urls.push(InventoryUrl { path: url.clone(), status: 200, content_type: .Some("text/html"), redirect_to: .None, digest: .None })
+    }
+    inv
+}
+
+// ---------------------------------------------------------------------------
+// Feature Mapping (`migrate/mapping.rs`), Convert (`migrate/convert.rs`), Freeze (`migrate/freeze.rs`)
+// ---------------------------------------------------------------------------
+
+/// A proposed AWP 2.0 capability mapping for a detected legacy dynamic feature.
+@derive(Eq)
+pub struct MappedFeature {
+    pub feature: FeatureKind
+    pub capability_name: str
+    pub requires_owner_decision: bool
+    pub summary: str
+}
+
+/// Maps detected legacy features to proposed AWP 2.0 edge capabilities (spec 3.5 §7.8, N5).
+pub fn map_features(features: [DetectedFeature]) -> Vec<MappedFeature> {
+    let out: Vec<MappedFeature> = []
+    for f in features {
+        let (cap_name, owner_dec, sum): (str, bool, str) = match f.kind {
+            .ContactForm => ("submit_inquiry", false, "Route contact form submissions to AWP edge inquiry capability")
+            .Booking => ("request_booking", true, "Map booking form to AWP booking capability with owner confirmation")
+            .Ecommerce => ("create_order", true, "Map legacy cart/checkout to AWP checkout & payment capability")
+            .Search => ("search_site", false, "Replace server search with static index or edge search capability")
+            .Newsletter => ("subscribe_newsletter", false, "Map newsletter signup to consent-backed edge subscription capability")
+            .Login => ("authenticate_member", true, "Owner decision required: migrate member login or retire")
+            .Comments => ("post_comment", true, "Owner decision required: moderate comments at edge or retire")
+            .MapEmbed => ("embed_map", false, "Replace map widget with privacy-enhanced OpenStreetMap link")
+            .VideoEmbed => ("embed_video", false, "Replace video embed with privacy-enhanced link")
+            .Analytics => ("drop_tracker", false, "Drop third-party analytics tracker (spec 3.5 §7.16.1)")
+        }
+        out.push(MappedFeature {
+            feature: f.kind
+            capability_name: cap_name
+            requires_owner_decision: owner_dec
+            summary: sum
+        })
+    }
+    out
+}
+
+/// Options for converting a `SiteInventory` into `badk_site` content items.
+@derive(Eq)
+pub struct ConvertOptions {
+    pub language: badk_awp_types.LanguageTag
+    pub keep_legacy_paths: bool
+}
+
+/// Result of converting a `SiteInventory` into content items and redirects.
+@derive(Eq)
+pub struct ConvertedSite {
+    pub items: Vec<badk_awp_types.ContentItem>
+    pub redirects: Vec<badk_awp_types.Redirect>
+    pub dropped_count: u64
+}
+
+/// Converts a `SiteInventory` into sanitised `ContentItem`s preserving legacy URLs or adding 301 redirects.
+pub fn convert_inventory_to_content(
+    inv: SiteInventory,
+    options: ConvertOptions,
+) -> ConvertedSite {
+    let san = Sanitiser.new()
+    let items: Vec<badk_awp_types.ContentItem> = []
+    let redirects: Vec<badk_awp_types.Redirect> = []
+    let dropped_count: u64 = 0
+
+    for it in inv.items {
+        let cleaned = san.sanitise(it.body_html)
+        dropped_count += cleaned.dropped.len()
+        let fields = it.fields.clone()
+        fields.insert("title", .Str { value: it.title.clone() })
+        if it.summary is .Some(s) { fields.insert("summary", .Str { value: s.clone() }) }
+        if it.published_at is .Some(pa) { fields.insert("publishedAt", .Str { value: pa.clone() }) }
+        if !it.tags.is_empty() {
+            let tarr: buf<std.json.Value> = std.buf.new()
+            for t in it.tags { std.buf.push(mut tarr, .Str { value: t.clone() }) }
+            fields.insert("tags", .List { items: tarr })
+        }
+        let norm_url = if it.url.ends_with("/") { it.url.clone() } else { "${it.url}/" }
+        let target_path = if it.kind == .Page && (it.slug == "index" || it.slug == "home") {
+            "/"
+        } else if it.kind == .Page {
+            "/${it.slug}/"
+        } else {
+            "/${kind_directory(it.kind)}/${it.slug}/"
+        }
+        if options.keep_legacy_paths && norm_url.starts_with("/") && !norm_url.contains("..") {
+            fields.insert("path", .Str { value: norm_url.clone() })
+        } else if norm_url != target_path {
+            redirects.push(badk_awp_types.Redirect { from: norm_url, to: target_path, status: 301 })
+        }
+        let state: badk_awp_types.ContentState = match it.status {
+            .Published => .Published
+            _ => .Draft
+        }
+        let id = badk_awp_types.ContentId.from_str("${kind_directory(it.kind)}/${it.slug}/${options.language.as_str_view()}")
+        items.push(badk_awp_types.ContentItem {
+            id
+            kind: it.kind
+            slug: it.slug.clone()
+            language: options.language.clone()
+            fields
+            volatile: []
+            body: if cleaned.markdown.trim().is_empty() { .None } else { .Some(badk_awp_types.Markdown { value: cleaned.markdown }) }
+            media: []
+            sources: []
+            schedule: .None
+            state
+        })
+    }
+    ConvertedSite { items, redirects, dropped_count }
+}
+
+/// Freezes a crawled site tree into a static `StagedRelease` (requiring a proven domain, A-I9).
+pub fn freeze_site_tree(
+    domain: view str,
+    scope: ClaimScope,
+    crawled_tree: Map<str, Vec<u8>>,
+    now: std.time.Timestamp,
+) -> (StagedRelease, Vec<MappedFeature>) fails { MigrateError } {
+    let _ = scope.require(domain, "freeze")?
+    let san = Sanitiser.new()
+    let clean_tree: Map<str, Vec<u8>> = Map.new()
+    let all_features: Vec<DetectedFeature> = []
+    for rel in sorted_str_keys(crawled_tree) {
+        let bytes = match crawled_tree.get_view(rel.clone()) { .Some(b) => b.to_owned(), .None => continue }
+        if !scan_file(rel, bytes.view_of()).is_empty() { continue }
+        if rel.ends_with(".html") || rel.ends_with(".htm") {
+            let html = std.text.from_utf8(bytes) ?? ""
+            for f in detect_page_features("/${rel}", html) { all_features.push(f.clone()) }
+            let cleaned = san.sanitise(html)
+            let meta = extract_page_meta(html)
+            let title = meta.title ?? domain.to_owned()
+            let frozen_html = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>${html_escape(title)}</title></head><body><main><h1>${html_escape(title)}</h1>${markdown_to_html(cleaned.markdown)}</main></body></html>\n"
+            clean_tree.insert(rel.clone(), std.bytes.of_str(frozen_html))
+        } else {
+            clean_tree.insert(rel.clone(), bytes)
+        }
+    }
+    let opts = ReleaseOptions {
+        source: .Migration
+        generator: badk_awp_types.GeneratorRef { name: "adk-site-freeze", version: package_version() }
+        charter_version: 1
+        redirects: []
+        written: .None
+        force_snapshot: true
+    }
+    let staged = try {
+        ReleaseBuilder.new().with_time(now).stage_tree(clean_tree, .None, opts)?
+    } catch {
+        e => fail .Site { error: e }
+    }
+    (staged, map_features(all_features.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Migration Parity (`migrate/parity.rs`), Probes (`migrate/probe.rs`), Serve (`migrate/serve.rs`)
+// ---------------------------------------------------------------------------
+
+/// Computes Jaccard word-set similarity in `[0.0, 1.0]` between two texts.
+pub fn text_word_similarity(a: view str, b: view str) -> f64 {
+    let sa: Set<str> = Set.new()
+    for w in extract_alnum_words(a) { let _ = sa.insert(w.clone()) }
+    let sb: Set<str> = Set.new()
+    for w in extract_alnum_words(b) { let _ = sb.insert(w.clone()) }
+    if sa.is_empty() && sb.is_empty() { return 1.0 }
+    let inter: u64 = 0
+    for w in sa.items() {
+        if sb.contains(w) { inter += 1 }
+    }
+    let union = sa.len() + sb.len() - inter
+    if union == 0 { 1.0 } else { inter.to_f64() / union.to_f64() }
+}
+
+/// Checks URL coverage and content parity between a legacy `SiteInventory` and a new `BuildReport`.
+pub fn check_migration_parity(
+    legacy: SiteInventory,
+    report: BuildReport,
+    min_text_similarity: f64,
+) -> CheckResult {
+    let redirs: Set<str> = Set.new()
+    for r in report.redirects { let _ = redirs.insert(r.from.clone()) }
+    let findings: Vec<Finding> = []
+    for u in legacy.urls {
+        if u.status != 200 { continue }
+        let clean = trim_start_byte(u.path, '/')
+        if !link_target_exists(clean, report.outputs, redirs) {
+            findings.push(Finding.blocking(
+                "parity-url-missing", .Some(u.path.clone()), .None,
+                "legacy URL '${u.path}' has neither a page nor a redirect in the new release"
+            ))
+        }
+    }
+    for it in legacy.items {
+        if it.status != .Published { continue }
+        let rel_html = if it.url == "/" {
+            "index.html"
+        } else {
+            "${trim_both_byte(it.url, '/')}/index.html"
+        }
+        if report.files.get_view(rel_html.clone()) is .Some(nb) {
+            let new_html = std.text.from_utf8(nb.to_owned()) ?? ""
+            let old_text = html_visible_text(parse_html_doc(it.body_html), 0)
+            let new_text = html_visible_text(parse_html_doc(new_html), 0)
+            if !old_text.is_empty() {
+                let sim = text_word_similarity(old_text, new_text)
+                if sim < min_text_similarity {
+                    findings.push(Finding.blocking(
+                        "parity-text-drift", .Some(rel_html), .None,
+                        "main-text similarity for '${it.url}' is ${sim}, below threshold ${min_text_similarity}"
+                    ))
+                }
+            }
+        }
+    }
+    CheckResult.from_findings(.MigrationParity, findings)
+}
+
+/// Required security headers checked by `probe_security_headers`.
+pub fn required_security_headers() -> Vec<str> {
+    ["strict-transport-security", "x-content-type-options", "x-frame-options", "referrer-policy", "content-security-policy"]
+}
+
+/// Result of probing a live/served release against its manifest (`migrate/probe.rs`, S5).
+@derive(Eq)
+pub struct ProbeReport {
+    pub checked_paths: u64
+    pub missing_paths: Vec<str>
+    pub digest_mismatches: Vec<str>
+    pub missing_security_headers: Vec<str>
+    pub drifted: bool
+}
+
+/// Probes a `SiteHost` against `expected` manifest and checks security headers.
+pub fn probe_served_release<H: SiteHost>(
+    host: H,
+    expected: badk_awp_types.ReleaseManifest,
+    headers: Map<str, str>,
+) -> ProbeReport fails { SiteError } {
+    let missing_paths: Vec<str> = []
+    let digest_mismatches: Vec<str> = []
+    let checked: u64 = 0
+    for p in sorted_str_keys(expected.files) {
+        checked += 1
+        if expected.files.get_view(p.clone()) is .Some(fe) {
+            match SiteHost.fetch(host, p)? {
+                .None => missing_paths.push(p.clone())
+                .Some(b) => {
+                    if file_digest(b.view_of()) != fe.sha256 {
+                        digest_mismatches.push(p.clone())
+                    }
+                }
+            }
+        }
+    }
+    let lower_hdrs: Set<str> = Set.new()
+    for hk in sorted_str_keys(headers) { let _ = lower_hdrs.insert(ascii_lower(hk)) }
+    let missing_hdrs: Vec<str> = []
+    for req in required_security_headers() {
+        if !lower_hdrs.contains(req.clone()) { missing_hdrs.push(req.clone()) }
+    }
+    let drifted = !missing_paths.is_empty() || !digest_mismatches.is_empty()
+    ProbeReport {
+        checked_paths: checked
+        missing_paths
+        digest_mismatches
+        missing_security_headers: missing_hdrs
+        drifted
+    }
+}
+
+/// Pure local preview HTTP response (`migrate/serve.rs`).
+@derive(Eq)
+pub struct PreviewResponse {
+    pub status: u16
+    pub content_type: str
+    pub location: Option<str>
+    pub body: Vec<u8>
+}
+
+/// Pure request router serving a `StagedRelease` (files, redirects, 404, 410).
+pub fn serve_preview_request(staged: StagedRelease, request_path: view str) -> PreviewResponse {
+    let raw_path = strip_query_and_fragment(request_path)
+    // 1. Check redirects first
+    for r in staged.manifest.redirects {
+        if r.from == raw_path {
+            if r.status == 410 {
+                let body = staged.read_bytes(GONE_PAGE) ?? std.bytes.of_str("410 Gone")
+                return PreviewResponse { status: 410, content_type: "text/html; charset=utf-8", location: .None, body }
+            }
+            return PreviewResponse { status: r.status, content_type: "text/plain", location: .Some(r.to.clone()), body: [] }
+        }
+    }
+    // 2. Serve file directly or index.html
+    let norm = normalize_host_fetch_path(raw_path)
+    if (try staged.read_bytes(norm)) is .Ok(bytes) {
+        return PreviewResponse { status: 200, content_type: site_content_type(norm), location: .None, body: bytes }
+    }
+    let body404 = staged.read_bytes("/404.html") ?? std.bytes.of_str("404 Not Found")
+    PreviewResponse { status: 404, content_type: "text/html; charset=utf-8", location: .None, body: body404 }
+}

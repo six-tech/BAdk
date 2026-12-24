@@ -1,0 +1,482 @@
+/// Benchmark runner orchestrator: workload resolution, cost guards, warmup/measurement
+/// execution, concurrency sweep, CV instability check, baseline save, and regression detection.
+namespace badk_bench
+
+/// Default concurrency sweep levels when sweep mode is enabled with an empty list.
+pub const DEFAULT_SWEEP_LEVELS: [u64; 7] = [1, 2, 4, 8, 16, 32, 64]
+
+/// Coefficient of variation threshold (20%) above which overhead measurements are flagged unstable.
+pub const CV_WARNING_THRESHOLD: f64 = 0.20
+
+/// A timing regression detected during baseline comparison.
+@derive(Eq)
+pub struct RegressionReport {
+    /// Regressed metric suffix (e.g., `"overhead_mean_us"`).
+    pub metric_name: str
+    /// Workload where the regression occurred.
+    pub workload_name: str
+    /// Baseline metric value.
+    pub baseline_value: f64
+    /// Current measured metric value.
+    pub current_value: f64
+    /// Relative degradation fraction (`(current - baseline) / baseline`).
+    pub degradation: f64
+}
+
+/// Top-level orchestrator for running benchmark suites and checking regressions.
+@derive(Eq)
+pub struct BenchRunner {
+    pub config: RunnerBenchConfig
+    pub cost_tracker: badk_eval.CostTracker
+}
+
+/// Creates a new `BenchRunner` with the given `RunnerBenchConfig` and default `CostTracker`.
+pub fn BenchRunner.new(move config: RunnerBenchConfig) -> BenchRunner {
+    BenchRunner {
+        config
+        cost_tracker: badk_eval.CostTracker.new()
+    }
+}
+
+/// Resolves workloads from `config.workload` (file path via `BenchFs` or built-in name)
+/// or returns all built-in workloads (plus `multi_agent_delegation` when `experimental` is true).
+pub fn BenchRunner.resolve_workloads(me: BenchRunner) -> Vec<Workload> needs { BenchFs } fails { BenchError } {
+    if me.config.workload is .Some(target) {
+        if BenchFs.exists(target) {
+            return [load_workload(target)?]
+        }
+        let all = builtin_workloads()
+        if me.config.experimental {
+            all.push(multi_agent_delegation_workload())
+        }
+        for w in all {
+            if w.name == target {
+                return [w.clone()]
+            }
+        }
+        fail .WorkloadNotFound { path: target.clone() }
+    }
+    let workloads = builtin_workloads()
+    if me.config.experimental {
+        workloads.push(multi_agent_delegation_workload())
+    }
+    workloads
+}
+
+/// Estimates total API cost in USD for `workloads` under `me.config` using `badk_eval.CostTracker`.
+pub fn BenchRunner.estimate_cost(me: BenchRunner, workloads: [Workload]) -> f64 {
+    let input_per_turn: u64 = 500
+    let output_per_turn: u64 = 200
+    let conc_mult: u64 = match me.config.concurrency_sweep {
+        .Some(levels) => {
+            let total: u64 = 0
+            for l in levels { total += l }
+            if total == 0 { 1 } else { total }
+        }
+        .None => if me.config.concurrency == 0 { 1 } else { me.config.concurrency }
+    }
+    let total_cost: f64 = 0.0
+    for w in workloads {
+        let iters = (me.config.runs + me.config.warmup) * conc_mult
+        let prompt_toks = w.expected_turns * input_per_turn * iters
+        let comp_toks = w.expected_turns * output_per_turn * iters
+        if me.cost_tracker.compute_cost(me.config.model, prompt_toks, comp_toks) is .Some(c) {
+            total_cost += c
+        }
+    }
+    total_cost
+}
+
+/// Returns true if `stats` exceeds `CV_WARNING_THRESHOLD` (`20%`) with more than 1 sample.
+pub fn is_high_cv_unstable(stats: DurationStats) -> bool {
+    stats.count > 1 && stats.coefficient_of_variation > CV_WARNING_THRESHOLD
+}
+
+/// Builds `RunMetadata` provenance from `BenchClock`.
+pub fn build_run_metadata(os: view str, arch: view str) -> RunMetadata needs { BenchClock } {
+    RunMetadata {
+        timestamp: BenchClock.rfc3339_now()
+        adk_version: package_version()
+        blood_version: "0.0.19"
+        os: os.to_owned()
+        arch: arch.to_owned()
+    }
+}
+
+priv layer WorkloadToolLayer(tools: Map<str, ToolDefinition>): badk_core.ToolRegistry {
+    fn list_descriptors(_ctx: badk_core.ExecutionContext) -> Vec<badk_core.ToolDescriptor> fails { badk_core.AdkError } {
+        let out: Vec<badk_core.ToolDescriptor> = []
+        tools.for_each { name, def =>
+            out.push(badk_core.ToolDescriptor {
+                name: name.clone()
+                description: def.description.clone()
+                parameters_schema: def.parameters.clone()
+                effect: .ReadOnly
+                effect_class: .Read
+                concurrency_safe: true
+                batch_group: .None
+                origin: .None
+            })
+        }
+        out
+    }
+    fn execute_tool(
+        _ctx: badk_core.ExecutionContext,
+        name: str,
+        _args: badk_core.JsonValue,
+    ) -> badk_core.ToolOutcome fails { badk_core.AdkError } {
+        let val = match tools.get_cloned(name) {
+            .Some(def) => match def.fixed_response {
+                .Some(fr) => fr
+                .None => badk_core.JsonValue.from_entries(["status"], [badk_core.JsonValue.from_str("success")])
+            }
+            .None => badk_core.JsonValue.from_entries(["status"], [badk_core.JsonValue.from_str("success")])
+        }
+        .Ok { value: val }
+    }
+}
+
+/// Executes one workload iteration against `badk_core.LlmService` through `badk_runner.Runner`,
+/// returning `(cold_start_us, per_turn_overheads_us)`.
+pub fn execute_single_workload_iteration(
+    workload: Workload,
+    model_name: view str,
+    iter_index: u64,
+) -> (u64, Vec<u64>) needs { badk_core.LlmService, BenchClock, std.tasks.Tasks } fails { BenchError } {
+    let run_start_ns = BenchClock.monotonic_ns()
+    let recorder = InstrumentedLlmRecorder.new().with_provider("gemini")
+    defer InstrumentedLlmRecorder.close(move recorder)
+    let arena = badk_agent.AgentArena.new()
+    let agent_cfg = badk_agent.LlmAgentConfig.new(workload.name, model_name)
+    agent_cfg.instruction = .Some(workload.agent.instructions.clone())
+    agent_cfg.max_iterations = (workload.expected_turns + 4).to_u32()
+    let _ = arena.insert(.Llm { config: agent_cfg })
+    let id = match (try badk_core.AdkIdentity.from_parts("bench-${workload.name}", "bench-user", "bench-${iter_index}")) {
+        .Ok(v) => v
+        .Err(e) => fail .Llm { message: e.message() }
+    }
+    let runner = badk_runner.Runner.new(id.clone(), move arena, workload.name, badk_runner.RunConfig.default())
+    let turn_start_ns = BenchClock.monotonic_ns()
+    provide { InstrumentedLlmLayer(recorder), WorkloadToolLayer(workload.agent.tools.clone()), badk_agent.NoCustomAgents, badk_session.InMemorySessionLayer } {
+        match (try badk_core.SessionService.create(id, Map.new())) {
+            .Ok(_) => ()
+            .Err(e) => fail bench_err_from_adk(e)
+        }
+        let prompt = badk_core.Content.with_text(.User, workload.agent.user_message)
+        match (try runner.run_with(move prompt, (turn_start_ns / 1000000).to_i64(), false) { _ev => () }) {
+            .Ok(_) => ()
+            .Err(e) => fail bench_err_from_adk(e)
+        }
+    }
+    let turn_end_ns = BenchClock.monotonic_ns()
+    let total_turn_ns = if turn_end_ns >= turn_start_ns { turn_end_ns - turn_start_ns } else { 0 }
+    let recs = recorder.records()
+    let cold_start_us: u64 = if !recs.is_empty() {
+        let first_sent = recs[0].request_sent_ns
+        if first_sent >= run_start_ns { (first_sent - run_start_ns) / 1000 } else { 0 }
+    } else {
+        total_turn_ns / 1000
+    }
+    let total_llm_ns: u64 = 0
+    for r in recs {
+        total_llm_ns += r.round_trip_ns
+    }
+    let overhead_us = compute_turn_overhead_us(total_turn_ns, total_llm_ns)
+    (cold_start_us, [overhead_us])
+}
+
+/// Runs the configured benchmark suite (resolving workloads, enforcing cost guards,
+/// running warmup + measurement + optional concurrency/sweep, sampling memory).
+pub fn BenchRunner.run(
+    me: BenchRunner,
+) -> Vec<BenchmarkResult> needs { badk_core.LlmService, BenchClock, BenchFs, BenchMemory, std.tasks.Tasks } fails { BenchError } {
+    me.config.validate()?
+    let workloads = me.resolve_workloads()?
+    let estimated_cost = me.estimate_cost(workloads.view_of())
+    if me.config.dry_run {
+        return []
+    }
+    if me.config.max_cost_usd is .Some(max_cost) {
+        if estimated_cost > max_cost {
+            fail .Baseline {
+                message: "estimated cost $$${format_fixed_f64(estimated_cost, 4)} exceeds --max-cost-usd limit $$${format_fixed_f64(max_cost, 4)}"
+            }
+        }
+    }
+    if estimated_cost > 1.0 && !me.config.confirm_cost {
+        fail .Baseline {
+            message: "estimated cost $$${format_fixed_f64(estimated_cost, 4)} exceeds $$1.00; pass --confirm-cost to proceed"
+        }
+    }
+    let results: Vec<BenchmarkResult> = []
+    for w in workloads {
+        let res = if me.config.concurrency_sweep is .Some(levels) {
+            me.run_workload_sweep(w, levels.view_of())?
+        } else if me.config.concurrency > 1 {
+            me.run_workload_concurrent(w, me.config.concurrency)?
+        } else {
+            me.run_workload_sequential(w)?
+        }
+        results.push(move res)
+    }
+    results
+}
+
+priv fn BenchRunner.run_workload_sequential(
+    me: BenchRunner,
+    workload: Workload,
+) -> BenchmarkResult needs { badk_core.LlmService, BenchClock, BenchMemory, std.tasks.Tasks } fails { BenchError } {
+    let wu: u64 = 0
+    while wu < me.config.warmup {
+        let _ = execute_single_workload_iteration(workload, me.config.model, wu)?
+        wu += 1
+    }
+    let before_rss: Option<u64> = match (try BenchMemory.current_rss_bytes()) { .Ok(v) => .Some(v), .Err(_) => .None }
+    let cold_us: Vec<u64> = []
+    let over_us: Vec<u64> = []
+    let mem_samples: Vec<u64> = []
+    let r: u64 = 0
+    while r < me.config.runs {
+        let (cs, ovs) = execute_single_workload_iteration(workload, me.config.model, me.config.warmup + r)?
+        cold_us.push(cs)
+        for o in ovs { over_us.push(o) }
+        let sample: Option<u64> = match (try BenchMemory.current_rss_bytes()) { .Ok(v) => .Some(v), .Err(_) => .None }
+        if sample is .Some(s) { mem_samples.push(s) }
+        r += 1
+    }
+    BenchmarkResult {
+        schema_version: 1
+        workload_name: workload.name.clone()
+        model: me.config.model.clone()
+        metadata: build_run_metadata("blood-portable", "x86_64")
+        cold_start: compute_stats_us(cold_us.view_of())
+        agent_loop_overhead: compute_stats_us(over_us.view_of())
+        throughput: .None
+        memory: compute_memory_metrics(mem_samples.view_of(), before_rss, 1)
+        reproducibility_rate: .None
+        iterations: me.config.runs
+    }
+}
+
+priv fn BenchRunner.run_workload_concurrent(
+    me: BenchRunner,
+    workload: Workload,
+    concurrency: u64,
+) -> BenchmarkResult needs { badk_core.LlmService, BenchClock, BenchMemory, std.tasks.Tasks } fails { BenchError } {
+    let wu: u64 = 0
+    while wu < me.config.warmup {
+        let c: u64 = 0
+        while c < concurrency {
+            let _ = execute_single_workload_iteration(workload, me.config.model, wu * concurrency + c)?
+            c += 1
+        }
+        wu += 1
+    }
+    let before_rss: Option<u64> = match (try BenchMemory.current_rss_bytes()) { .Ok(v) => .Some(v), .Err(_) => .None }
+    let cold_us: Vec<u64> = []
+    let over_us: Vec<u64> = []
+    let comp_us: Vec<u64> = []
+    let mem_samples: Vec<u64> = []
+    let r: u64 = 0
+    while r < me.config.runs {
+        let batch_t0 = BenchClock.monotonic_ns()
+        let c: u64 = 0
+        while c < concurrency {
+            let (cs, ovs) = execute_single_workload_iteration(workload, me.config.model, 1000 + r * concurrency + c)?
+            cold_us.push(cs)
+            for o in ovs { over_us.push(o) }
+            c += 1
+        }
+        let batch_t1 = BenchClock.monotonic_ns()
+        let elapsed_us = if batch_t1 >= batch_t0 { (batch_t1 - batch_t0) / 1000 } else { 1 }
+        comp_us.push(if elapsed_us == 0 { 1 } else { elapsed_us })
+        let sample: Option<u64> = match (try BenchMemory.current_rss_bytes()) { .Ok(v) => .Some(v), .Err(_) => .None }
+        if sample is .Some(s) { mem_samples.push(s) }
+        r += 1
+    }
+    let comp_stats = compute_stats_us(comp_us.view_of())
+    let mean_secs = if comp_stats.mean_us == 0 { 0.000001 } else { comp_stats.mean_us.to_f64() / 1000000.0 }
+    let aps = concurrency.to_f64() / mean_secs
+    BenchmarkResult {
+        schema_version: 1
+        workload_name: workload.name.clone()
+        model: me.config.model.clone()
+        metadata: build_run_metadata("blood-portable", "x86_64")
+        cold_start: compute_stats_us(cold_us.view_of())
+        agent_loop_overhead: compute_stats_us(over_us.view_of())
+        throughput: .Some(ThroughputMetrics {
+            levels: [ConcurrencyLevel { concurrency, agents_per_second: aps, completion_time: comp_stats }]
+        })
+        memory: compute_memory_metrics(mem_samples.view_of(), before_rss, concurrency)
+        reproducibility_rate: .None
+        iterations: me.config.runs
+    }
+}
+
+priv fn BenchRunner.run_workload_sweep(
+    me: BenchRunner,
+    workload: Workload,
+    sweep_levels: [u64],
+) -> BenchmarkResult needs { badk_core.LlmService, BenchClock, BenchMemory, std.tasks.Tasks } fails { BenchError } {
+    let levels: Vec<u64> = []
+    if sweep_levels.len == 0 {
+        for l in DEFAULT_SWEEP_LEVELS { levels.push(l) }
+    } else {
+        for l in sweep_levels { levels.push(l) }
+    }
+    let peak_level: u64 = 1
+    for l in levels {
+        if l > peak_level { peak_level = l }
+    }
+    let before_rss: Option<u64> = match (try BenchMemory.current_rss_bytes()) { .Ok(v) => .Some(v), .Err(_) => .None }
+    let all_cold_us: Vec<u64> = []
+    let all_over_us: Vec<u64> = []
+    let mem_samples: Vec<u64> = []
+    let tp_levels: Vec<ConcurrencyLevel> = []
+    let seq_idx: u64 = 0
+    for level in levels {
+        let comp_us: Vec<u64> = []
+        let r: u64 = 0
+        while r < me.config.runs {
+            let batch_t0 = BenchClock.monotonic_ns()
+            let c: u64 = 0
+            while c < level {
+                let (cs, ovs) = execute_single_workload_iteration(workload, me.config.model, 2000 + seq_idx)?
+                all_cold_us.push(cs)
+                for o in ovs { all_over_us.push(o) }
+                seq_idx += 1
+                c += 1
+            }
+            let batch_t1 = BenchClock.monotonic_ns()
+            let elapsed_us = if batch_t1 >= batch_t0 { (batch_t1 - batch_t0) / 1000 } else { 1 }
+            comp_us.push(if elapsed_us == 0 { 1 } else { elapsed_us })
+            let sample: Option<u64> = match (try BenchMemory.current_rss_bytes()) { .Ok(v) => .Some(v), .Err(_) => .None }
+            if sample is .Some(s) { mem_samples.push(s) }
+            r += 1
+        }
+        let comp_stats = compute_stats_us(comp_us.view_of())
+        let mean_secs = if comp_stats.mean_us == 0 { 0.000001 } else { comp_stats.mean_us.to_f64() / 1000000.0 }
+        tp_levels.push(ConcurrencyLevel {
+            concurrency: level
+            agents_per_second: level.to_f64() / mean_secs
+            completion_time: comp_stats
+        })
+    }
+    BenchmarkResult {
+        schema_version: 1
+        workload_name: workload.name.clone()
+        model: me.config.model.clone()
+        metadata: build_run_metadata("blood-portable", "x86_64")
+        cold_start: compute_stats_us(all_cold_us.view_of())
+        agent_loop_overhead: compute_stats_us(all_over_us.view_of())
+        throughput: .Some(ThroughputMetrics { levels: tp_levels })
+        memory: compute_memory_metrics(mem_samples.view_of(), before_rss, peak_level)
+        reproducibility_rate: .None
+        iterations: me.config.runs
+    }
+}
+
+/// Converts benchmark results into a flat `"workload::metric"` -> `f64` baseline table.
+pub fn results_to_baseline_map(results: [BenchmarkResult]) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    for r in results {
+        let p = r.workload_name
+        out.insert("${p}::cold_start_mean_us", r.cold_start.mean_us.to_f64())
+        out.insert("${p}::cold_start_p95_us", r.cold_start.p95_us.to_f64())
+        out.insert("${p}::overhead_mean_us", r.agent_loop_overhead.mean_us.to_f64())
+        out.insert("${p}::overhead_p95_us", r.agent_loop_overhead.p95_us.to_f64())
+    }
+    out
+}
+
+/// Persists `results` as JSON baseline to `me.config.baseline_path` via `BenchFs`.
+pub fn BenchRunner.save_baseline(
+    me: BenchRunner,
+    results: [BenchmarkResult],
+) -> () needs { BenchFs, BenchClock } fails { BenchError } {
+    let flat = results_to_baseline_map(results)
+    let mk: Vec<str> = []
+    let mv: Vec<badk_core.JsonValue> = []
+    flat.for_each { k, v =>
+        mk.push(k.clone())
+        mv.push(badk_core.JsonValue.from_f64(v))
+    }
+    let timing_obj = badk_core.JsonValue.from_entries(move mk, move mv)
+    let metrics_obj = badk_core.JsonValue.from_entries(["timing"], [move timing_obj])
+    let root = badk_core.JsonValue.from_entries(
+        ["evalSetId", "timestamp", "metrics"]
+        [
+            badk_core.JsonValue.from_str("badk-bench")
+            badk_core.JsonValue.from_str(BenchClock.rfc3339_now())
+            move metrics_obj
+        ]
+    )
+    BenchFs.write_text(me.config.baseline_path, root.encode())?
+}
+
+/// Compares `results` against a saved timing baseline using `(current - baseline) / baseline > tolerance`.
+/// Returns an empty list if no baseline file exists or no regressions exceed `tolerance`.
+pub fn BenchRunner.check_regression(
+    me: BenchRunner,
+    results: [BenchmarkResult],
+) -> Vec<RegressionReport> needs { BenchFs } fails { BenchError } {
+    if !BenchFs.exists(me.config.baseline_path) {
+        return []
+    }
+    let raw = BenchFs.read_text(me.config.baseline_path)?
+    let root = match (try badk_core.JsonValue.parse(raw)) {
+        .Ok(v) => v
+        .Err(_) => fail .Baseline { message: "invalid baseline JSON" }
+    }
+    let baseline_map: Map<str, f64> = Map.new()
+    if root.get_cloned("metrics") is .Some(m) {
+        if m.get_cloned("timing") is .Some(t) {
+            match t.inner {
+                .Object { keys, values } => {
+                    let n = std.buf.len(keys)
+                    let i: u64 = 0
+                    while i < n {
+                        let k = std.buf.get(keys, i).clone()
+                        let v_raw = badk_core.JsonValue.from_raw(std.buf.get(values, i).clone())
+                        if v_raw.as_f64() is .Some(f) {
+                            baseline_map.insert(move k, f)
+                        }
+                        i += 1
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    compare_timing_baselines(baseline_map, results_to_baseline_map(results), me.config.tolerance)
+}
+
+/// Pure timing-regression comparator (`(current - baseline) / baseline > tolerance`).
+pub fn compare_timing_baselines(
+    baseline: Map<str, f64>,
+    current: Map<str, f64>,
+    tolerance: f64,
+) -> Vec<RegressionReport> {
+    let reports: Vec<RegressionReport> = []
+    baseline.for_each { case_id, b_val =>
+        if current.get_cloned(case_id.clone()) is .Some(c_val) {
+            let deg = if b_val > 0.0 { (c_val - b_val) / b_val } else { 0.0 }
+            if deg > tolerance {
+                let (wname, mname) = split_case_id(case_id)
+                reports.push(RegressionReport {
+                    metric_name: mname
+                    workload_name: wname
+                    baseline_value: b_val
+                    current_value: c_val
+                    degradation: deg
+                })
+            }
+        }
+    }
+    reports
+}
+
+priv fn split_case_id(case_id: view str) -> (str, str) {
+    let idx = try { case_id.find("::")? } catch { std.NotFound { .. } => return ("timing", case_id.to_owned()) }
+    (case_id[0..idx].clone(), case_id[(idx + 2)..case_id.len()].clone())
+}
