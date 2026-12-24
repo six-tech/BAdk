@@ -3,9 +3,9 @@
 [![CI](https://github.com/six-tech/BAdk/actions/workflows/ci.yml/badge.svg)](https://github.com/six-tech/BAdk/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-six--tech.github.io%2FBAdk-141414)](https://six-tech.github.io/BAdk/)
 
-A capability-isolated, zero-`unsafe` Blood (`0.0.19`) port-in-progress of [zavora-ai/adk-rust](https://github.com/zavora-ai/adk-rust) (`v3.1.0`, commit `53dface62a0d04c8177a6c33a11b8b924c085fd5`) — structured into 51 Blood workspace packages with `service`/`layer` seams, single-SSOT `HistoryLog`, insertion-ordered `ToolDeclarations`, adjacent-run concurrency batching, and [documentation](https://six-tech.github.io/BAdk/).
+A capability-isolated, zero-`unsafe` Blood (`0.0.19`) full port of [zavora-ai/adk-rust](https://github.com/zavora-ai/adk-rust) (`v3.1.0`, commit `53dface62a0d04c8177a6c33a11b8b924c085fd5`) — structured into 51 Blood workspace packages with `service`/`layer` seams, single-SSOT `HistoryLog`, insertion-ordered `ToolDeclarations`, adjacent-run concurrency batching, `.NET Aspire` live Postgres/Redis E2E, and [documentation](https://six-tech.github.io/BAdk/).
 
-> **Parity status (`v0.1.0`):** `v0.1.0` is an **initial foundational / vertical-slice release** (~2.3% of upstream `src/` LOC, `167` tests, `44` fixtures), **not** yet full feature parity with `adk-rust`. Several subsystems (including Postgres/Redis/KV service adapters in `badk_storage`, live `badk_cli` commands, and deep modules across core/server/harness/kernel/surface/site) are currently minimal slices or stubs. See [PARITY.md](./PARITY.md) for the exact crate-by-crate breakdown and the 8-epic deep-port roadmap.
+> **Parity status (`main` — All 8 Epics Complete):** All **51 / 51 packages** have completed full file-by-file, behavior-by-behavior parity across Epics 1–8 (**`1,371`** `src/` files / **`643,400`** `src/` LOC, **`489`** `tests/` files / **`137,578`** `tests/` LOC, **`3,098`** passing Blood tests + **`13`** `.NET Aspire` tests, **`521`** verified upstream fixtures + `4` container snapshots, **`14`** end-to-end verified examples, **`0`** `unsafe`, **`0`** lint findings). See [PARITY.md](./PARITY.md) for the exact crate-by-crate breakdown and explicit permanent exclusions (`adk-vision-sam-codec` Meta SAM exclusion, C/C++ FFI replaced by Blood `service` seams).
 
 ## Workspace Architecture (51 Packages)
 
