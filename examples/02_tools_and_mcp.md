@@ -4,7 +4,7 @@ Shows governed tool execution (`before_tool` rewriting before approval fingerpri
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_tools_mcp
 
 pub fn run_tools_and_mcp_example() -> bool fails { badk_core.AdkError } {

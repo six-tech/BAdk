@@ -4,7 +4,7 @@ Demonstrates citation verification (`badk_guardrail.check_citations`), content f
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_guardrails_auth
 
 pub fn run_guardrails_and_auth_example() -> bool {

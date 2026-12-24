@@ -4,7 +4,7 @@ Shows WAV encoding via `badk_audio.encode_wav_frame`, clean-room Apache-2.0 RLE 
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_audio_vision
 
 pub fn run_audio_and_vision_example() -> bool fails { badk_vision.VisionError } {

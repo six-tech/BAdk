@@ -4,7 +4,7 @@ Projects an A2A AgentCard from an `LlmAgentConfig` (`badk_server.project_agent_c
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_server_a2a_awp
 
 pub fn run_server_a2a_awp_example() -> bool {

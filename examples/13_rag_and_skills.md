@@ -4,7 +4,7 @@ Exercises `badk_rag` text chunking (`split_by_size`, `FixedSizeChunker`, `RagCon
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_rag_skills
 
 pub fn run_rag_and_skills_example() -> bool {

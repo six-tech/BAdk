@@ -4,7 +4,7 @@ Constructs a LangGraph-style `StateGraph` with typed `ChannelDef` reducers, vali
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_graph_workflow
 
 layer WorkflowNodes: badk_graph.GraphNodeService {

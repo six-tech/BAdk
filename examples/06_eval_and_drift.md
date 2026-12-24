@@ -4,7 +4,7 @@ Covers response similarity scoring, tool trajectory comparison, `CostTracker`, s
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_eval_drift
 
 pub fn run_eval_and_drift_example() -> bool {

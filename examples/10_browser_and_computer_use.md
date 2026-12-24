@@ -4,7 +4,7 @@ Demonstrates `badk_browser` tool catalog inspection (`BrowserUseMember`, `Sessio
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_browser_computer_use
 
 pub fn run_browser_and_computer_use_example() -> bool {

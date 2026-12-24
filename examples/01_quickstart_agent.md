@@ -4,7 +4,7 @@ Demonstrates provider detection from environment variables, single-turn `badk.ru
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_quickstart
 
 pub fn run_quickstart_pipeline() -> str fails { badk_core.AdkError } {

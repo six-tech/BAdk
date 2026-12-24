@@ -4,7 +4,7 @@ Demonstrates realtime session concurrency admission (`badk_realtime.AdmissionLin
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_realtime_voice
 
 pub fn run_realtime_voice_example() -> bool {

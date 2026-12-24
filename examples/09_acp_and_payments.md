@@ -4,7 +4,7 @@ Covers Agent Client Protocol (ACP) shell command parsing, base64 content framing
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_acp_payments
 
 pub fn run_acp_and_payments_example() -> bool fails { badk_acp.AcpError } {

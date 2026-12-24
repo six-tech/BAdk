@@ -4,7 +4,7 @@ Exercises session creation, event appending, forking, rewinding, archival, SQLit
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_session_memory
 
 pub fn run_session_memory_example() -> bool fails { badk_core.AdkError } {

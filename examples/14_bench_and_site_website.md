@@ -4,7 +4,7 @@ Demonstrates running the `badk_bench` domain benchmark suite + Markdown/CSV repo
 
 Verified end-to-end in [examples_e2e_tests.blood](../pkg/badk/tests/examples_e2e_tests.blood).
 
-```blood
+```rust
 namespace example_bench_site
 
 pub fn run_bench_and_site_example() -> bool fails { badk_core.AdkError } {
