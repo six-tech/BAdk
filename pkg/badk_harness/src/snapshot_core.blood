@@ -1,0 +1,493 @@
+/// Deterministic workspace snapshots: content-addressed SHA-256 object store, record store, and BFS tree walker.
+namespace badk_harness
+
+/// Maximum not-covered files listed inline on a snapshot record.
+pub const SNAP_NOT_COVERED_LISTED: u64 = 200
+
+/// Audit action emitted when a snapshot is taken.
+pub const SNAP_TAKEN_ACTION: str = "harness.snapshot.taken"
+
+/// Audit action emitted before a rewind changes any file.
+pub const SNAP_REWIND_ACTION: str = "harness.rewind"
+
+/// Default build/dependency directory names skipped by snapshot walks.
+pub fn snap_default_skip_dirs() -> Vec<str> {
+    ["target", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".next"]
+}
+
+/// Snapshot retention and walk budget configuration (spec 3.1 §7.27).
+@derive(Eq)
+pub struct SnapConfig {
+    pub keep_turns: u32
+    pub max_bytes: u64
+    pub max_files: u64
+    pub max_file_bytes: u64
+    pub skip_dirs: Vec<str>
+}
+
+/// Default `SnapConfig` (50 turns, 2 GiB, 50,000 files, 8 MiB max file).
+pub fn SnapConfig.default() -> SnapConfig {
+    SnapConfig {
+        keep_turns: 50
+        max_bytes: 2 * 1024 * 1024 * 1024
+        max_files: 50000
+        max_file_bytes: 8 * 1024 * 1024
+        skip_dirs: snap_default_skip_dirs()
+    }
+}
+
+/// Why a snapshot was taken.
+@derive(Copy, Eq, Hash)
+pub enum SnapKind {
+    Turn
+    Step
+    Destructive
+    Rewind
+}
+
+/// Wire spelling for `SnapKind`.
+pub fn SnapKind.as_str_view(k: SnapKind) -> view str {
+    match k {
+        .Turn => "turn"
+        .Step => "step"
+        .Destructive => "destructive"
+        .Rewind => "rewind"
+    }
+}
+
+/// File entry kind recorded by a tree walk.
+@derive(Copy, Eq, Hash)
+pub enum SnapEntryKind {
+    File
+    Symlink
+}
+
+/// Reason a file was omitted from a snapshot.
+@derive(Copy, Eq, Hash)
+pub enum SnapSkipReason {
+    TooLarge { len: u64 }
+    Excluded
+}
+
+/// Path observed during a walk but not snapshotted.
+@derive(Eq)
+pub struct SnapNotCovered {
+    pub path: str
+    pub reason: SnapSkipReason
+}
+
+/// One file in a snapshot manifest.
+@derive(Eq)
+pub struct SnapFileEntry {
+    pub path: str
+    pub sha256: str
+    pub len: u64
+    pub mode: u32
+    pub mtime_ns: u64
+    pub inode: u64
+    pub link: Option<str>
+}
+
+/// Returns true if two entries carry identical content, mode, and symlink target.
+pub fn SnapFileEntry.same_content(a: SnapFileEntry, b: SnapFileEntry) -> bool {
+    a.sha256 == b.sha256 && a.mode == b.mode && a.link == b.link
+}
+
+/// Plan graph progress captured at snapshot time.
+@derive(Eq)
+pub struct SnapPlanMark {
+    pub plan_hash: str
+    pub thread_id: str
+    pub completed: Vec<str>
+    pub running: bool
+}
+
+/// Removed transcript event IDs stored on a rewind snapshot for `/redo`.
+@derive(Eq)
+pub struct SnapTranscriptTail {
+    pub after_event_id: Option<str>
+    pub removed_event_ids: Vec<str>
+}
+
+/// Stored metadata record for one snapshot.
+@derive(Eq)
+pub struct SnapRecord {
+    pub id: str
+    pub app_name: str
+    pub user_id: str
+    pub session_id: str
+    pub root_digest: str
+    pub created_at_ms: i64
+    pub kind: SnapKind
+    pub invocation_id: str
+    pub step: Option<str>
+    pub files: Vec<SnapFileEntry>
+    pub manifest_digest: str
+    pub total_bytes: u64
+    pub bytes_new: u64
+    pub partial: bool
+    pub not_covered: Vec<SnapNotCovered>
+    pub not_covered_more: u64
+    pub plan: Option<SnapPlanMark>
+    pub transcript: Option<SnapTranscriptTail>
+    pub rewound_paths: Map<str, Option<str>>
+}
+
+/// Computes the 64-char lowercase hex SHA-256 object ID of raw `bytes`.
+pub fn snap_object_id(bytes: [u8]) -> str {
+    let prefixed = badk_core.sha256_digest(bytes)
+    if prefixed.starts_with("sha256:") && prefixed.len() > 7 {
+        let hex: view str = prefixed[7..prefixed.len()]
+        hex.to_owned()
+    } else {
+        prefixed
+    }
+}
+
+/// Computes the 64-char lowercase hex SHA-256 object ID of UTF-8 text.
+pub fn snap_text_object_id(text: view str) -> str {
+    let bytes = std.bytes.of_str(text.to_owned())
+    snap_object_id(bytes.view_of())
+}
+
+/// Computes the 64-char hex workspace root digest.
+pub fn snap_root_digest(root: view str) -> str {
+    facts_sha256_hex(root)
+}
+
+/// Computes a deterministic integrity digest over an ordered list of `SnapFileEntry`.
+pub fn snap_manifest_digest(files: [SnapFileEntry]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for f in files {
+        buf.push_str(f.path)
+        buf.push_byte(0)
+        buf.push_str(f.sha256)
+        buf.push_byte(':')
+        buf.push_u64(f.len)
+        buf.push_byte(':')
+        buf.push_u64(f.mode.to_u64())
+        if f.link is .Some(target) {
+            buf.push_str("->")
+            buf.push_str(target)
+        }
+        buf.push_byte('\n')
+    }
+    snap_object_id(buf.view_of())
+}
+
+/// Summary of one object in `SnapObjectStore`.
+@derive(Eq)
+pub struct SnapObjectInfo {
+    pub id: str
+    pub bytes: u64
+}
+
+priv fn snap_valid_object_id(id: view str) -> bool {
+    if id.len() != 64 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let b = id.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+/// Content-addressed in-memory object store for snapshots (deduplicates unchanged files).
+@derive(Eq)
+pub struct SnapObjectStore {
+    priv objects: Map<str, Vec<u8>>
+}
+
+/// Creates an empty `SnapObjectStore`.
+pub fn SnapObjectStore.new() -> SnapObjectStore {
+    SnapObjectStore { objects: Map.new() }
+}
+
+/// Returns true if object `id` is stored.
+pub fn SnapObjectStore.contains(store: SnapObjectStore, id: view str) -> bool {
+    store.objects.contains(id.to_owned())
+}
+
+/// Stores `bytes` under `id` if absent; returns newly written byte count (`0` on dedup hit).
+pub fn SnapObjectStore.put(mut store: SnapObjectStore, id: view str, bytes: [u8]) -> u64 fails { badk_core.AdkError } {
+    if !snap_valid_object_id(id) {
+        fail badk_core.AdkError.invalid_input(.Agent, "harness.snapshot.invalid_object", "'${id}' is not a valid 64-hex snapshot object id")
+    }
+    if store.objects.contains(id.to_owned()) {
+        return 0
+    }
+    let copy: Vec<u8> = Vec.with_capacity(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        copy.push(bytes[i])
+        i += 1
+    }
+    let n = copy.len()
+    store.objects.insert(id.to_owned(), move copy)
+    n
+}
+
+/// Reads plaintext bytes for `id`, verifying integrity against its SHA-256 ID.
+pub fn SnapObjectStore.get(store: SnapObjectStore, id: view str) -> Vec<u8> fails { badk_core.AdkError } {
+    let .Some(bytes) = store.objects.get_cloned(id.to_owned()) else {
+        fail badk_core.AdkError.not_found(.Agent, "harness.snapshot.missing_object", "snapshot object ${id} is not in the store")
+    }
+    let actual = snap_object_id(bytes.view_of())
+    if actual != id {
+        fail badk_core.AdkError.internal(.Agent, "harness.snapshot.corrupt_object", "snapshot object ${id} failed integrity check (got ${actual})")
+    }
+    bytes
+}
+
+/// Lists all stored objects sorted by ID.
+pub fn SnapObjectStore.list(store: SnapObjectStore) -> Vec<SnapObjectInfo> {
+    let out: Vec<SnapObjectInfo> = []
+    store.objects.for_each { id, data =>
+        out.push(SnapObjectInfo { id: id.clone(), bytes: data.len() })
+    }
+    out.sort_by { a, b =>
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    }
+    out
+}
+
+/// Removes object `id` if present.
+pub fn SnapObjectStore.remove(mut store: SnapObjectStore, id: view str) {
+    let _ = store.objects.remove(id.to_owned())
+}
+
+/// Total stored bytes across all objects.
+pub fn SnapObjectStore.total_bytes(store: SnapObjectStore) -> u64 {
+    let total: u64 = 0
+    store.objects.for_each { _k, data =>
+        total += data.len()
+    }
+    total
+}
+
+/// In-memory store for `SnapRecord` entries, returning lists oldest-first.
+@derive(Eq)
+pub struct SnapRecordStore {
+    priv records: Map<str, SnapRecord>
+}
+
+/// Creates an empty `SnapRecordStore`.
+pub fn SnapRecordStore.new() -> SnapRecordStore {
+    SnapRecordStore { records: Map.new() }
+}
+
+/// Inserts or replaces a snapshot record.
+pub fn SnapRecordStore.put(mut store: SnapRecordStore, move record: SnapRecord) {
+    store.records.insert(record.id.clone(), move record)
+}
+
+/// Retrieves a snapshot record by `id`.
+pub fn SnapRecordStore.get(store: SnapRecordStore, id: view str) -> Option<SnapRecord> {
+    store.records.get_cloned(id.to_owned())
+}
+
+priv fn snap_sort_oldest_first(mut list: Vec<SnapRecord>) {
+    list.sort_by { a, b =>
+        if a.created_at_ms < b.created_at_ms { .Less }
+        else if a.created_at_ms > b.created_at_ms { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+}
+
+/// Lists all snapshot records for `(app, user, session)`, oldest first.
+pub fn SnapRecordStore.list_session(store: SnapRecordStore, app: view str, user: view str, session: view str) -> Vec<SnapRecord> {
+    let out: Vec<SnapRecord> = []
+    store.records.for_each { _k, r =>
+        if r.app_name == app && r.user_id == user && r.session_id == session {
+            out.push(r.clone())
+        }
+    }
+    snap_sort_oldest_first(mut out)
+    out
+}
+
+/// Lists all snapshot records for a workspace `root_digest`, oldest first.
+pub fn SnapRecordStore.list_root(store: SnapRecordStore, root_digest: view str) -> Vec<SnapRecord> {
+    let out: Vec<SnapRecord> = []
+    store.records.for_each { _k, r =>
+        if r.root_digest == root_digest {
+            out.push(r.clone())
+        }
+    }
+    snap_sort_oldest_first(mut out)
+    out
+}
+
+/// Deletes records with IDs in `ids`.
+pub fn SnapRecordStore.delete(mut store: SnapRecordStore, ids: Vec<str>) {
+    for id in ids {
+        let _ = store.records.remove(id)
+    }
+}
+
+/// Options governing a deterministic tree walk.
+@derive(Eq)
+pub struct SnapWalkOptions {
+    pub max_files: u64
+    pub max_file_bytes: Option<u64>
+    pub skip_dirs: Vec<str>
+    pub exclude_globs: Vec<str>
+    pub gitignore: bool
+}
+
+/// Default `SnapWalkOptions` matching `SnapConfig.default()`.
+pub fn SnapWalkOptions.default() -> SnapWalkOptions {
+    SnapWalkOptions {
+        max_files: 50000
+        max_file_bytes: .Some(8 * 1024 * 1024)
+        skip_dirs: snap_default_skip_dirs()
+        exclude_globs: []
+        gitignore: true
+    }
+}
+
+/// One virtual workspace file fed into `snap_walk_virtual`.
+@derive(Eq)
+pub struct SnapVirtualFile {
+    pub path: str
+    pub kind: SnapEntryKind
+    pub content: Vec<u8>
+    pub mode: u32
+    pub link: Option<str>
+}
+
+/// Result of walking a virtual workspace tree.
+@derive(Eq)
+pub struct SnapTreeWalk {
+    pub files: Vec<SnapVirtualFile>
+    pub partial: bool
+    pub not_covered: Vec<SnapNotCovered>
+}
+
+/// Simple glob matcher supporting `*`, `?`, and `**` path patterns.
+pub fn snap_glob_match(pattern: view str, text: view str) -> bool {
+    let plen = pattern.len()
+    let tlen = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0
+    while ti < tlen {
+        if pi < plen && (pattern.byte(pi) == '?' || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < plen && pattern.byte(pi) == '*' {
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < plen && pattern.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == plen
+}
+
+priv fn snap_path_matches_rule(rule: view str, rel: view str) -> bool {
+    let trimmed = rule.to_owned().trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") { return false }
+    let pat = if trimmed.ends_with("/") {
+        let p: view str = trimmed[0..(trimmed.len() - 1)]
+        "${p}/*"
+    } else {
+        trimmed.clone()
+    }
+    if snap_glob_match(pat, rel) { return true }
+    // Also match basename when rule has no slash.
+    if !trimmed.contains("/") {
+        let parts = rel.to_owned().split("/")
+        for seg in parts {
+            if snap_glob_match(trimmed, seg) { return true }
+        }
+    }
+    false
+}
+
+/// Deterministically walks virtual workspace files in sorted path order, honouring `.git` exclusion,
+/// `skip_dirs`, `.gitignore` rules, `exclude_globs`, `max_file_bytes`, and `max_files`.
+pub fn snap_walk_virtual(files: [SnapVirtualFile], options: SnapWalkOptions) -> SnapTreeWalk {
+    let sorted: Vec<SnapVirtualFile> = []
+    let ignore_rules: Vec<str> = []
+    for f in files {
+        sorted.push(f.clone())
+        if options.gitignore && f.path == ".gitignore" {
+            if (try std.text.from_utf8_slice(f.content.view_of())) is .Ok(txt) {
+                for line in txt.lines() {
+                    let t = line.trim()
+                    if !t.is_empty() && !t.starts_with("#") {
+                        ignore_rules.push(t)
+                    }
+                }
+            }
+        }
+    }
+    sorted.sort_by { a, b =>
+        if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    }
+
+    let kept: Vec<SnapVirtualFile> = []
+    let not_covered: Vec<SnapNotCovered> = []
+    let partial = for f in move sorted {
+        let parts = f.path.split("/")
+        let skip_it = for seg in parts {
+            if seg == ".git" { break true }
+            if options.skip_dirs.contains(seg) { break true }
+        } else {
+            false
+        }
+        if skip_it { continue }
+
+        if options.gitignore && f.path != ".gitignore" {
+            let ignored = for rule in ignore_rules {
+                if snap_path_matches_rule(rule, f.path) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if ignored { continue }
+        }
+
+        let excluded = for g in options.exclude_globs {
+            if snap_path_matches_rule(g, f.path) {
+                break true
+            }
+        } else {
+            false
+        }
+        if excluded {
+            not_covered.push(SnapNotCovered { path: f.path.clone(), reason: .Excluded })
+            continue
+        }
+
+        if options.max_file_bytes is .Some(limit) {
+            if f.kind == .File && f.content.len() > limit {
+                not_covered.push(SnapNotCovered { path: f.path.clone(), reason: .TooLarge { len: f.content.len() } })
+                continue
+            }
+        }
+
+        if kept.len() >= options.max_files {
+            break true
+        }
+        kept.push(move f)
+    } else {
+        false
+    }
+    SnapTreeWalk { files: kept, partial, not_covered }
+}

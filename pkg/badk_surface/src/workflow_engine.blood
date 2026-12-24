@@ -1,0 +1,472 @@
+/// Workflow graph topology & layered DAG layout projection, live execution cursor,
+/// read-only time-travel checkpoint inspection, governed fork creation, and HITL approval
+/// node hints integrating `badk_graph` and `badk_action`
+/// (`adk-surface/src/workflow/{mod,project}.rs`).
+namespace badk_surface
+
+/// Request to fork a workflow run from a completed checkpoint with optional channel edits.
+@derive(Eq)
+pub struct SurfWfForkRequest {
+    pub from_checkpoint_id: str
+    pub new_thread_id: str
+    pub edits: Map<str, badk_core.JsonValue>
+}
+
+/// Outcome of creating a workflow fork from a completed checkpoint.
+@derive(Eq)
+pub struct SurfWfForkOutcome {
+    pub forked_checkpoint: badk_graph.Checkpoint
+    pub new_thread_id: str
+    pub parent_checkpoint_id: str
+    pub parent_step: u64
+    pub edited_keys: Vec<str>
+    pub message: str
+}
+
+/// Deterministic layered DAG layout assignment over `(nodes, edges, entry)`.
+/// Places entry nodes on layer 0 and assigns each reachable node to `max(parent_layer + 1)`,
+/// spacing lanes cleanly on a `(240 px, 120 px)` grid.
+pub fn surf_wf_layout_graph(
+    node_names: [str],
+    edges: [SurfWfEdgeView],
+    entry: [str],
+) -> Map<str, SurfWfNodeLayout> {
+    let layers: Map<str, u64> = Map.new()
+    for n in node_names {
+        layers.insert(n.clone(), 0)
+    }
+    let max_passes = node_names.len + 1
+    let pass: u64 = 0
+    while pass < max_passes {
+        let changed = false
+        for e in edges {
+            if e.to == "__end__" {
+                continue
+            }
+            let from_l = layers.get_cloned(e.from.clone()) ?? 0
+            let to_l = layers.get_cloned(e.to.clone()) ?? 0
+            if from_l + 1 > to_l && from_l + 1 <= node_names.len {
+                layers.insert(e.to.clone(), from_l + 1)
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+        pass += 1
+    }
+    // Ensure entry nodes stay at layer 0 if they have no predecessors
+    for en in entry {
+        if !layers.contains(en.clone()) {
+            layers.insert(en.clone(), 0)
+        }
+    }
+    let lane_counts: Map<u64, u64> = Map.new()
+    let coords: Map<str, SurfWfNodeLayout> = Map.new()
+    for n in node_names {
+        let l = layers.get_cloned(n.clone()) ?? 0
+        let lane = lane_counts.get_cloned(l) ?? 0
+        lane_counts.insert(l, lane + 1)
+        coords.insert(
+            n.clone(),
+            SurfWfNodeLayout {
+                layer: l
+                lane
+                x: (l.to_f32()) * 240.0
+                y: (lane.to_f32()) * 120.0
+            },
+        )
+    }
+    coords
+}
+
+/// Projects a static `badk_graph.GraphShape` + declared `channels` into a `SurfWfGraphView`
+/// with HITL approval badges (`"Asks first"`, `"Spends money"`, `"Can't be undone"`) and DAG coordinates.
+pub fn surf_wf_project_graph(
+    name: view str,
+    description: view str,
+    shape: badk_graph.GraphShape,
+    channels: [str],
+) -> SurfWfGraphView {
+    let edges: Vec<SurfWfEdgeView> = []
+    for e in shape.edges {
+        edges.push(SurfWfEdgeView { from: e.from.clone(), to: e.to.clone(), conditional: e.conditional })
+    }
+    let names: Vec<str> = []
+    for n in shape.nodes {
+        names.push(n.name.clone())
+    }
+    names.sort()
+    let layouts = surf_wf_layout_graph(names.view_of(), edges.view_of(), shape.entry.view_of())
+
+    let node_views: Vec<SurfWfNodeView> = []
+    for n in shape.nodes {
+        let badges: Vec<str> = []
+        let is_hitl = n.interrupt_before || n.interrupt_after || n.governed.is_some()
+        let spends_money = false
+        if n.governed is .Some(gov) {
+            badges.push(SURF_WF_BADGE_ASKS_FIRST.clone())
+            if gov.spends_money {
+                spends_money = true
+                badges.push(SURF_WF_BADGE_SPENDS_MONEY.clone())
+            }
+            if n.effect == .Some(.NonIdempotent) {
+                badges.push(SURF_WF_BADGE_CANT_BE_UNDONE.clone())
+            }
+        } else if n.interrupt_before || n.interrupt_after {
+            badges.push(SURF_WF_BADGE_ASKS_FIRST.clone())
+        }
+        let lay = layouts.get_cloned(n.name.clone()) ?? SurfWfNodeLayout { layer: 0, lane: 0, x: 0.0, y: 0.0 }
+        node_views.push(SurfWfNodeView {
+            name: n.name.clone()
+            description: n.description.clone()
+            kind: n.kind.as_str_view().to_owned()
+            kind_text: surf_wf_node_kind_text(n.kind).to_owned()
+            badges
+            is_hitl_approval: is_hitl
+            spends_money
+            layout: lay
+        })
+    }
+    let ch_out: Vec<str> = []
+    for c in channels { ch_out.push(c.clone()) }
+    ch_out.sort()
+    SurfWfGraphView {
+        name: name.to_owned()
+        description: description.to_owned()
+        nodes: node_views
+        edges
+        entry: shape.entry.clone()
+        channels: ch_out
+    }
+}
+
+priv fn map_node_status(status: badk_graph.NodeStatus, has_waiting_decision: bool) -> SurfWfNodeState {
+    match status {
+        .Done => .Done
+        .Paused => if has_waiting_decision { .Waiting } else { .Paused }
+        .Failed => .Failed
+        .Recorded => .Recorded
+        .Refused | .NotRun => .NotRun
+    }
+}
+
+/// Projects a sequence of `badk_graph.Checkpoint`s (oldest first) for a thread into a live
+/// `SurfWfRunView`, computing the active execution cursor, node states, step list, and lineage.
+pub fn surf_wf_project_run(
+    graph: SurfWfGraphView,
+    thread_id: view str,
+    checkpoints: [badk_graph.Checkpoint],
+    waiting_decision_id: Option<str>,
+    globally_stopped: bool,
+) -> SurfWfRunView {
+    let state_map: Map<str, SurfWfNodeState> = Map.new()
+    for nv in graph.nodes {
+        state_map.insert(nv.name.clone(), .Idle)
+    }
+    if checkpoints.len == 0 {
+        let pairs: Vec<(str, SurfWfNodeState)> = []
+        for nv in graph.nodes {
+            pairs.push((nv.name.clone(), .Idle))
+        }
+        return SurfWfRunView {
+            graph_name: graph.name.clone()
+            thread_id: thread_id.to_owned()
+            status: .NoRun
+            status_text: surf_wf_run_status_text(.NoRun).to_owned()
+            active_cursor_node: .None
+            waiting_decision_id: .None
+            node_states: pairs
+            steps: []
+            lineage: .None
+        }
+    }
+
+    let steps: Vec<SurfWfRunStep> = []
+    let lineage_view: Option<SurfWfRunLineage> = .None
+    let last_step_state = SurfWfStepState.Completed
+    let ci: u64 = 0
+    while ci < checkpoints.len {
+        let cp = checkpoints[ci].clone()
+        let cp_lineage: Option<badk_graph.Lineage> = match (try cp.lineage()) {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        if cp_lineage is .Some(lin) {
+            lineage_view = .Some(SurfWfRunLineage {
+                root: lin.root
+                parent: lin.parent
+                parent_checkpoint: lin.parent_checkpoint
+                parent_step: lin.parent_step
+                edited: lin.edited.clone()
+                checked: lin.checked
+                text: surf_wf_fork_of_text(.None, lin.parent_step, lin.edited.view_of())
+            })
+        }
+        let step_recs: Vec<badk_graph.StepRecord> = match (try cp.step_records()) {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        let wrote_keys: Vec<str> = []
+        let node_runs: Vec<SurfWfNodeRun> = []
+        let st_state = SurfWfStepState.Completed
+        for sr in step_recs {
+            match sr.kind {
+                .Paused => st_state = .Paused
+                .Failed => st_state = .Failed
+                .Completed => {}
+            }
+            for nr in sr.nodes {
+                let is_wait = nr.status == .Paused && waiting_decision_id.is_some()
+                let ns = map_node_status(nr.status, is_wait)
+                state_map.insert(nr.node.clone(), ns)
+                for wk in nr.writes.clone() {
+                    if !wrote_keys.contains(wk.clone()) { wrote_keys.push(wk.clone()) }
+                }
+                node_runs.push(SurfWfNodeRun {
+                    node: nr.node.clone()
+                    state: ns
+                    state_text: surf_wf_node_state_text(ns).to_owned()
+                    duration_ms: .Some(nr.duration_ms)
+                    attempt: .Some(nr.attempt)
+                    writes: nr.writes.clone()
+                    error: nr.error.clone()
+                    decision_id: if is_wait { waiting_decision_id.clone() } else { .None }
+                    inherited_from: .None
+                })
+            }
+        }
+        wrote_keys.sort()
+        let is_forkable = st_state == .Completed && !cp.pending_nodes.is_empty()
+        last_step_state = st_state
+        steps.push(SurfWfRunStep {
+            step: cp.step_label()
+            label: surf_wf_step_label(cp.step_label())
+            state: st_state
+            checkpoint_id: .Some(cp.checkpoint_id)
+            nodes: node_runs
+            wrote: wrote_keys
+            forkable: is_forkable
+        })
+        ci += 1
+    }
+
+    let latest = checkpoints[checkpoints.len - 1].clone()
+    let cursor: Option<str> = if !latest.pending_nodes.is_empty() {
+        .Some(latest.pending_nodes[0].clone())
+    } else {
+        .None
+    }
+    let status = if globally_stopped && !latest.pending_nodes.is_empty() {
+        SurfWfRunStatus.Stopped
+    } else if last_step_state == .Failed {
+        SurfWfRunStatus.Failed
+    } else if waiting_decision_id.is_some() {
+        SurfWfRunStatus.Waiting
+    } else if last_step_state == .Paused {
+        SurfWfRunStatus.Paused
+    } else if latest.pending_nodes.is_empty() {
+        SurfWfRunStatus.Done
+    } else if steps.len() == 1 && steps[0].nodes.is_empty() && lineage_view.is_some() {
+        SurfWfRunStatus.NotStarted
+    } else {
+        if cursor.clone() is .Some(cnode) {
+            if state_map.get_cloned(cnode.clone()) == .Some(.Idle) {
+                state_map.insert(cnode, .Working)
+            }
+        }
+        SurfWfRunStatus.Working
+    }
+
+    let pairs: Vec<(str, SurfWfNodeState)> = []
+    for nv in graph.nodes {
+        let st = state_map.get_cloned(nv.name.clone()) ?? .Idle
+        pairs.push((nv.name.clone(), st))
+    }
+    SurfWfRunView {
+        graph_name: graph.name.clone()
+        thread_id: thread_id.to_owned()
+        status
+        status_text: surf_wf_run_status_text(status).to_owned()
+        active_cursor_node: cursor
+        waiting_decision_id: waiting_decision_id.clone()
+        node_states: pairs
+        steps
+        lineage: lineage_view
+    }
+}
+
+/// Read-only time-travel checkpoint inspection (S-I1: loading a checkpoint mutates nothing).
+/// Diffs `target` against `previous` with secret redaction & host hidden keys, and reports
+/// whether a fork may start from `target`.
+pub fn surf_wf_inspect_step(
+    target: badk_graph.Checkpoint,
+    previous: Option<badk_graph.Checkpoint>,
+    display: SurfWfValueDisplay,
+    has_waiting_decision: bool,
+) -> SurfWfStepDetail {
+    let prev_state: Map<str, badk_core.JsonValue> = match previous {
+        .Some(p) => p.state
+        .None => Map.new()
+    }
+    let changes = display.diff_states(prev_state, target.state)
+    let snap_keys: Vec<str> = []
+    target.state.for_each { k, _ => snap_keys.push(k.clone()) }
+    snap_keys.sort()
+    let snapshot: Vec<(str, str)> = []
+    for k in snap_keys {
+        if target.state.get_cloned(k.clone()) is .Some(v) {
+            let fmt = display.format_entry(k, v)
+            snapshot.push((k.clone(), fmt.0))
+        }
+    }
+    let step_recs: Vec<badk_graph.StepRecord> = match (try target.step_records()) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    let st_state = SurfWfStepState.Completed
+    for sr in step_recs {
+        match sr.kind {
+            .Paused => st_state = .Paused
+            .Failed => st_state = .Failed
+            .Completed => {}
+        }
+    }
+    let block_reason: Option<str> = if has_waiting_decision {
+        .Some("Answer the waiting decision first")
+    } else if st_state == .Paused {
+        .Some("A node waits in this step; fork from the step before it")
+    } else if target.pending_nodes.is_empty() {
+        .Some("Nothing runs after the last step")
+    } else {
+        .None
+    }
+    SurfWfStepDetail {
+        checkpoint_id: target.checkpoint_id.clone()
+        step: target.step_label()
+        label: surf_wf_step_label(target.step_label())
+        state: st_state
+        forkable: block_reason.is_none()
+        fork_block_reason: block_reason
+        pending_nodes: target.pending_nodes.clone()
+        changes
+        snapshot
+    }
+}
+
+/// Governance flags governing whether a workflow fork is permitted now.
+@derive(Copy, Eq)
+pub struct SurfWfForkPolicy {
+    pub has_waiting_decision: bool
+    pub globally_stopped: bool
+}
+
+/// Creates a lineage-tracked fork from `source` checkpoint into `req.new_thread_id` using
+/// `badk_graph.forked_checkpoint`, enforcing:
+/// - No waiting decision active on the session
+/// - Source checkpoint is not paused and has pending work after it
+/// - Every edited channel is declared by `declared_channels` (when non-empty)
+/// - Every edited value is within `SURF_WF_FORK_VALUE_LIMIT` (64 KiB)
+pub fn surf_wf_fork_from_step(
+    source: badk_graph.Checkpoint,
+    req: SurfWfForkRequest,
+    declared_channels: [str],
+    policy: SurfWfForkPolicy,
+    now_us: i64,
+) -> SurfWfForkOutcome fails { badk_core.AdkError } {
+    if policy.has_waiting_decision {
+        fail badk_core.AdkError.conflict(.Graph, "surface.workflow.waiting", "Answer the waiting decision first")
+    }
+    if source.checkpoint_id != req.from_checkpoint_id {
+        fail badk_core.AdkError.not_found(.Graph, "surface.workflow.checkpoint", "checkpoint id mismatch")
+    }
+    if source.pending_nodes.is_empty() {
+        fail badk_core.AdkError.invalid_input(.Graph, "surface.workflow.last_step", "Nothing runs after the last step")
+    }
+    let step_recs: Vec<badk_graph.StepRecord> = match (try source.step_records()) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    for sr in step_recs {
+        if sr.kind == .Paused {
+            fail badk_core.AdkError.invalid_input(.Graph, "surface.workflow.paused", "A node waits in this step; fork from the step before it")
+        }
+    }
+    let edited_keys: Vec<str> = []
+    let oversize_key: Option<str> = .None
+    let undeclared_key: Option<str> = .None
+    req.edits.for_each { k, v =>
+        if v.encode().len() > SURF_WF_FORK_VALUE_LIMIT {
+            oversize_key = .Some(k.clone())
+        }
+        if declared_channels.len > 0 {
+            let found = for dc in declared_channels {
+                if dc == k {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                undeclared_key = .Some(k.clone())
+            }
+        }
+        edited_keys.push(k.clone())
+    }
+    if oversize_key is .Some(ok) {
+        fail badk_core.AdkError.invalid_input(.Graph, "surface.workflow.edit_too_large", "fork edit for '${ok}' exceeds 64 KiB")
+    }
+    if undeclared_key is .Some(uk) {
+        fail badk_core.AdkError.invalid_input(.Graph, "surface.workflow.undeclared_channel", "fork edit writes undeclared channel '${uk}'")
+    }
+    edited_keys.sort()
+    let forked = try {
+        badk_graph.forked_checkpoint(
+            source,
+            req.new_thread_id,
+            1,
+            req.edits,
+            declared_channels.len > 0,
+            now_us,
+        )?
+    } catch {
+        _ => fail badk_core.AdkError.graph("failed to construct forked checkpoint")
+    }
+    let msg = if policy.globally_stopped {
+        "Forked. Everything is stopped — start it after Resume all."
+    } else {
+        "Forked. The original run is unchanged."
+    }
+    SurfWfForkOutcome {
+        forked_checkpoint: forked
+        new_thread_id: req.new_thread_id.clone()
+        parent_checkpoint_id: source.checkpoint_id.clone()
+        parent_step: source.step_label()
+        edited_keys
+        message: msg
+    }
+}
+
+/// Builds the HITL approval card hint for a governed workflow node (`workflow/mod.rs`).
+/// Always sets `allow_always: false` and marks money-spending nodes as `SurfChanRisk.Money`.
+pub fn surf_wf_approval_hint(
+    graph: SurfWfGraphView,
+    node_name: view str,
+) -> Option<SurfWfDecisionHint> {
+    for nv in graph.nodes {
+        if nv.name == node_name {
+            if !nv.is_hitl_approval {
+                return .None
+            }
+            let risk = if nv.spends_money { SurfChanRisk.Money } else { SurfChanRisk.Medium }
+            return .Some(SurfWfDecisionHint {
+                graph_name: graph.name.clone()
+                node_name: nv.name.clone()
+                source_line: surf_wf_from_workflow_link(graph.name)
+                risk
+                allow_always: false
+            })
+        }
+    }
+    .None
+}

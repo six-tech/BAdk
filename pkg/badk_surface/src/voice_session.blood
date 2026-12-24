@@ -1,0 +1,420 @@
+/// Voice surface turn/barge-in/transcript/decision-binding state machine, realtime event
+/// bridge (`badk_realtime`), and camera-to-voice frame bridge
+/// (`adk-surface/src/voice/{session,hub,source}.rs` + `camera/bridge.rs`).
+namespace badk_surface
+
+/// Active turn phase of a live voice conversation.
+@derive(Copy, Eq, Hash)
+pub enum SurfVoiceTurnPhase {
+    Idle
+    Listening
+    UserSpeaking
+    ModelSpeaking
+    BargeInFlushing
+    Ended
+}
+
+/// Decision card currently prompted on the voice screen.
+@derive(Eq)
+pub struct SurfVoicePromptedDecision {
+    pub decision_id: str
+    pub version: u64
+    pub risk: SurfChanRisk
+    pub prompted_at_ms: i64
+}
+
+/// Spoken `"allow once"` waiting inside its cancel window before committing.
+@derive(Eq)
+pub struct SurfVoicePendingSpoken {
+    pub decision_id: str
+    pub version: u64
+    pub cancel_until_ms: i64
+    pub transcript_digest: str
+}
+
+/// Audit record emitted when a spoken answer commits or is denied (never stores raw text/audio).
+@derive(Eq)
+pub struct SurfVoiceAuditRecord {
+    pub decision_id: str
+    pub version: u64
+    pub answer: SurfChanAnswer
+    pub transcript_digest: str
+    pub decided_at_ms: i64
+}
+
+@derive(Eq)
+priv struct SurfVoiceUtteranceSlot {
+    priv started_at_ms: i64
+    priv bound_decision_id: Option<str>
+    priv bound_version: Option<u64>
+    priv ignored_due_to_model_audio: bool
+}
+
+/// Voice surface session state machine enforcing spec 3.3 §5.6:
+/// - Speech starting while model audio is playing (or during barge-in before `PlaybackEnded`)
+///   never answers a decision.
+/// - A spoken answer binds ONLY to the card prompted when the user started speaking AND on
+///   screen for `>= 1000 ms`, verified against current card id & version when transcript arrives.
+/// - High-risk / Money decisions emit `DecideOnScreen` and can never be approved by voice.
+/// - `"allow once"` waits inside `cancel_window_ms` (`5000 ms`) until settled or cancelled.
+/// - `"stop all"` cancels any pending spoken answer, flips `kill_switch_triggered`, and ends session.
+pub struct SurfVoiceSession {
+    pub session_id: str
+    pub owner_user_id: str
+    pub phase: SurfVoiceTurnPhase
+    pub mic_on: bool
+    pub visual: SurfVoiceVisualInputs
+    pub vad: SurfVoiceVadState
+    pub prompted: Option<SurfVoicePromptedDecision>
+    pub pending_spoken: Option<SurfVoicePendingSpoken>
+    pub kill_switch_triggered: bool
+    pub transcript_history: Vec<str>
+    pub audit_records: Vec<SurfVoiceAuditRecord>
+    priv utterances: Vec<SurfVoiceUtteranceSlot>
+}
+
+/// Creates a live `SurfVoiceSession` bound to `session_id`, `owner_user_id`, and visual `policy`.
+pub fn SurfVoiceSession.new(
+    session_id: view str,
+    owner_user_id: view str,
+    policy: SurfVoiceFramePolicy,
+) -> SurfVoiceSession {
+    SurfVoiceSession {
+        session_id: session_id.to_owned()
+        owner_user_id: owner_user_id.to_owned()
+        phase: .Listening
+        mic_on: true
+        visual: SurfVoiceVisualInputs.new(policy)
+        vad: SurfVoiceVadState.new(SurfVoiceVadConfig.default())
+        prompted: .None
+        pending_spoken: .None
+        kill_switch_triggered: false
+        transcript_history: []
+        audit_records: []
+        utterances: []
+    }
+}
+
+/// Prompts a decision card on the voice screen (one card at a time).
+/// High-risk / Money cards emit `DecideOnScreen` instead of voice-answerable `Prompted`.
+pub fn SurfVoiceSession.prompt_decision(
+    mut me: SurfVoiceSession,
+    card: SurfVoicePromptedDecision,
+) -> SurfVoiceUpdate {
+    if card.risk == .High || card.risk == .Money {
+        me.prompted = .None
+        return .DecideOnScreen {
+            decision_id: card.decision_id.clone()
+            text: "Decide on screen"
+        }
+    }
+    let did = card.decision_id.clone()
+    let ver = card.version
+    me.prompted = .Some(card.clone())
+    .Prompted { decision_id: .Some(did), version: .Some(ver) }
+}
+
+/// Handles a client WebSocket control message (`Switch`, `PlaybackEnded`, `End`, `CancelAction`).
+pub fn SurfVoiceSession.on_client_message(
+    mut me: SurfVoiceSession,
+    msg: SurfVoiceClientMessage,
+) -> Vec<SurfVoiceUpdate> {
+    let out: Vec<SurfVoiceUpdate> = []
+    match msg {
+        .Hello { .. } => {}
+        .Switch { source, on } => {
+            match source {
+                .Mic => me.mic_on = on
+                .Camera => me.visual.switch(.Camera, on)
+                .Screen => me.visual.switch(.Screen, on)
+            }
+        }
+        .PlaybackEnded => {
+            if me.phase == .ModelSpeaking || me.phase == .BargeInFlushing {
+                me.phase = .Listening
+                out.push(.Listening)
+            }
+        }
+        .End => {
+            if me.pending_spoken.clone() is .Some(pend) {
+                me.pending_spoken = .None
+                out.push(.Outcome {
+                    decision_id: pend.decision_id
+                    decided: false
+                    text: .Some("Cancelled · conversation ended")
+                })
+            }
+            me.phase = .Ended
+            me.visual.switch(.Camera, false)
+            me.visual.switch(.Screen, false)
+            out.push(.Stopped { reason: "ended" })
+        }
+        .CancelAction { action_id } => {
+            if me.pending_spoken.clone() is .Some(pend) {
+                if pend.decision_id == action_id || action_id.is_empty() {
+                    me.pending_spoken = .None
+                    out.push(.Outcome {
+                        decision_id: pend.decision_id
+                        decided: false
+                        text: .Some("Cancelled · nothing changed")
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Handles user speech start (barge-in if model was speaking; records utterance binding slot).
+pub fn SurfVoiceSession.on_speech_started(
+    mut me: SurfVoiceSession,
+    now_ms: i64,
+) -> Option<badk_realtime.ClientEvent> {
+    if me.phase == .Ended {
+        return .None
+    }
+    let during_model_audio = me.phase == .ModelSpeaking || me.phase == .BargeInFlushing
+    let bound_id: Option<str> = .None
+    let bound_ver: Option<u64> = .None
+    if !during_model_audio {
+        if me.prompted.clone() is .Some(card) {
+            if now_ms >= card.prompted_at_ms + SURF_VOICE_MIN_CARD_AGE_MS {
+                bound_id = .Some(card.decision_id)
+                bound_ver = .Some(card.version)
+            }
+        }
+    }
+    me.utterances.push(SurfVoiceUtteranceSlot {
+        started_at_ms: now_ms
+        bound_decision_id: bound_id
+        bound_version: bound_ver
+        ignored_due_to_model_audio: during_model_audio
+    })
+    if me.phase == .ModelSpeaking {
+        me.phase = .BargeInFlushing
+        return .Some(.Interrupt)
+    }
+    if !during_model_audio {
+        me.phase = .UserSpeaking
+    }
+    .None
+}
+
+/// Handles a completed user input transcript (matching oldest utterance slot in FIFO order).
+pub fn SurfVoiceSession.on_user_transcript_done(
+    mut me: SurfVoiceSession,
+    transcript: view str,
+    now_ms: i64,
+) -> Vec<SurfVoiceUpdate> {
+    let out: Vec<SurfVoiceUpdate> = []
+    if me.phase == .Ended {
+        return out
+    }
+    let clean = surf_chan_clean_inbound(transcript) ?? ""
+    if clean.is_empty() {
+        return out
+    }
+    me.transcript_history.push(clean.clone())
+    out.push(.Heard { text: clean.clone() })
+
+    let slot: Option<SurfVoiceUtteranceSlot> = if !me.utterances.is_empty() {
+        let first = me.utterances[0].clone()
+        let rest: Vec<SurfVoiceUtteranceSlot> = []
+        let i: u64 = 1
+        while i < me.utterances.len() {
+            rest.push(me.utterances[i].clone())
+            i += 1
+        }
+        me.utterances = rest
+        .Some(first)
+    } else {
+        .None
+    }
+
+    let parsed = surf_voice_parse_spoken(clean, me.pending_spoken.is_some())
+    let spoken = match parsed {
+        .Some(s) => s
+        .None => return out
+    }
+    if spoken == .StopAll {
+        me.kill_switch_triggered = true
+        if me.pending_spoken.clone() is .Some(pend) {
+            me.pending_spoken = .None
+            out.push(.Outcome {
+                decision_id: pend.decision_id
+                decided: false
+                text: .Some("Cancelled · Stop all")
+            })
+        }
+        me.phase = .Ended
+        me.visual.switch(.Camera, false)
+        me.visual.switch(.Screen, false)
+        out.push(.Stopped { reason: "stop_all" })
+        return out
+    }
+    if spoken == .Cancel {
+        if me.pending_spoken.clone() is .Some(pend) {
+            me.pending_spoken = .None
+            out.push(.Outcome {
+                decision_id: pend.decision_id
+                decided: false
+                text: .Some("Cancelled · nothing changed")
+            })
+        }
+        return out
+    }
+    // Check utterance binding: speech while model audio played is ignored
+    let utt = match slot {
+        .Some(s) => s
+        .None => return out
+    }
+    if utt.ignored_due_to_model_audio {
+        return out
+    }
+    let bound_did = match utt.bound_decision_id {
+        .Some(d) => d
+        .None => return out
+    }
+    let bound_ver = match utt.bound_version {
+        .Some(v) => v
+        .None => return out
+    }
+    // Verify prompted card and version did not change before transcript arrived
+    let current = match me.prompted.clone() {
+        .Some(c) => c
+        .None => return out
+    }
+    if current.decision_id != bound_did || current.version != bound_ver {
+        return out
+    }
+    let digest = badk_core.sha256_digest(std.bytes.of_str(clean).view_of())
+    if spoken == .Deny {
+        me.prompted = .None
+        me.audit_records.push(SurfVoiceAuditRecord {
+            decision_id: bound_did.clone()
+            version: bound_ver
+            answer: .Deny
+            transcript_digest: digest
+            decided_at_ms: now_ms
+        })
+        out.push(.Outcome { decision_id: bound_did, decided: true, text: .Some("Denied") })
+        return out
+    }
+    // AllowOnce enters cancel window
+    let cancel_until = now_ms + SURF_VOICE_CANCEL_WINDOW_MS
+    me.pending_spoken = .Some(SurfVoicePendingSpoken {
+        decision_id: bound_did.clone()
+        version: bound_ver
+        cancel_until_ms: cancel_until
+        transcript_digest: digest
+    })
+    out.push(.Pending {
+        decision_id: bound_did
+        cancel_until_ms: cancel_until
+        text: "Allowing once in 5 seconds"
+    })
+    out
+}
+
+/// Settles a pending spoken `"allow once"` once `now_ms >= cancel_until_ms`.
+pub fn SurfVoiceSession.tick(mut me: SurfVoiceSession, now_ms: i64) -> Option<SurfVoiceUpdate> {
+    let pend = me.pending_spoken.clone()?
+    if now_ms < pend.cancel_until_ms {
+        return .None
+    }
+    me.pending_spoken = .None
+    // Still verify prompted card hasn't changed out from under us
+    let current = match me.prompted.clone() {
+        .Some(c) => c
+        .None => return .Some(.Outcome {
+            decision_id: pend.decision_id
+            decided: false
+            text: .Some("Card already closed")
+        })
+    }
+    if current.decision_id != pend.decision_id || current.version != pend.version {
+        return .Some(.Outcome {
+            decision_id: pend.decision_id
+            decided: false
+            text: .Some("Card changed before decision settled")
+        })
+    }
+    me.prompted = .None
+    me.audit_records.push(SurfVoiceAuditRecord {
+        decision_id: pend.decision_id.clone()
+        version: pend.version
+        answer: .AllowOnce
+        transcript_digest: pend.transcript_digest
+        decided_at_ms: now_ms
+    })
+    .Some(.Outcome { decision_id: pend.decision_id, decided: true, text: .Some("Allowed once") })
+}
+
+/// Bridges a `badk_realtime.ServerEvent` into the `SurfVoiceSession` state machine,
+/// returning `(voice_updates, optional_client_interrupt_event)`.
+pub fn surf_voice_bridge_server_event(
+    mut session: SurfVoiceSession,
+    ev: badk_realtime.ServerEvent,
+    now_ms: i64,
+) -> (Vec<SurfVoiceUpdate>, Option<badk_realtime.ClientEvent>) {
+    let updates: Vec<SurfVoiceUpdate> = []
+    let client_ev: Option<badk_realtime.ClientEvent> = .None
+    match ev {
+        .SessionCreated { session_id, .. } => {
+            updates.push(.Ready { session_id: session_id.clone(), input_rate_hz: 16000, output_rate_hz: 24000 })
+            updates.push(.Listening)
+        }
+        .SpeechStarted { .. } => {
+            client_ev = session.on_speech_started(now_ms)
+        }
+        .InputAudioTranscriptDone { transcript, .. } => {
+            for u in session.on_user_transcript_done(transcript, now_ms) {
+                updates.push(u.clone())
+            }
+        }
+        .AudioDelta { .. } => {
+            if session.phase != .ModelSpeaking && session.phase != .Ended {
+                session.phase = .ModelSpeaking
+                updates.push(.Speaking)
+            }
+        }
+        .AudioDone { .. } | .ResponseDone { .. } => {
+            if session.phase == .ModelSpeaking {
+                session.phase = .Listening
+                updates.push(.Listening)
+            }
+        }
+        .Interrupted => {
+            if session.phase == .ModelSpeaking || session.phase == .BargeInFlushing {
+                session.phase = .Listening
+                updates.push(.Listening)
+            }
+        }
+        .Disconnected { reason, .. } => {
+            session.phase = .Ended
+            updates.push(.Stopped { reason: reason.clone() })
+        }
+        _ => {}
+    }
+    (updates, client_ev)
+}
+
+/// Bridges a camera frame from `SurfCamHub` into a voice session's `SurfVoiceVisualInputs`
+/// gate (`camera/bridge.rs`): returns true only when BOTH the camera hub is live AND the
+/// voice session's camera switch & `FramePolicy` allow forwarding.
+pub fn surf_voice_bridge_camera_frame(
+    hub: SurfCamHub,
+    camera_id: view str,
+    mut session: SurfVoiceSession,
+    frame_bytes: [u8],
+    now_ms: i64,
+) -> bool {
+    let cam_state = match hub.effective_state(camera_id) {
+        .Some(st) => st
+        .None => return false
+    }
+    if cam_state != .Live && cam_state != .SavingFrames {
+        return false
+    }
+    session.visual.offer(.Camera, frame_bytes, now_ms)
+}

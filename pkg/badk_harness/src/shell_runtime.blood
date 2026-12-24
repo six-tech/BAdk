@@ -1,0 +1,568 @@
+/// Pure `ShellExecutorService` seam, session output store with truncation/redaction, background supervisor & file gate.
+namespace badk_harness
+
+/// Maximum inline characters returned directly from a shell execution before spilling to `ShellOutputStore`.
+pub const SHELL_INLINE_OUTPUT_CHARS: u64 = 30000
+
+/// Tool name for reading kept shell output.
+pub const SHELL_OUTPUT_TOOL_NAME: str = "shell_output"
+
+/// Tool name for killing a background shell.
+pub const SHELL_KILL_TOOL_NAME: str = "shell_kill"
+
+/// Maximum unattended background shell lifetime in milliseconds (30 minutes).
+pub const SHELL_MAX_UNATTENDED_MS: u64 = 1800000
+
+/// Request handed to `ShellExecutorService`.
+@derive(Eq)
+pub struct ShellExecRequest {
+    pub command: str
+    pub cwd_rel: str
+    pub timeout_ms: u64
+    pub sandboxed: bool
+    pub env_keys: Vec<str>
+    pub env_vals: Vec<str>
+}
+
+/// Outcome returned by `ShellExecutorService`.
+@derive(Eq)
+pub struct ShellExecOutcome {
+    pub exit_code: Option<i32>
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    pub duration_ms: u64
+}
+
+/// Pure capability-free service seam for executing shell commands (default fails closed).
+pub service ShellExecutorService default ShellExecutorService.Denied {
+    fn execute(req: ShellExecRequest) -> ShellExecOutcome fails { badk_core.AdkError }
+}
+
+/// Default fail-closed layer refusing host shell execution in pure `caps: []` contexts.
+pub layer ShellExecutorService.Denied: ShellExecutorService {
+    fn execute(req: ShellExecRequest) -> ShellExecOutcome fails { badk_core.AdkError } {
+        fail badk_core.AdkError.unavailable(.Tool, SHELL_SANDBOX_UNAVAILABLE_CODE, "no shell executor layer provided for '${req.command}'")
+    }
+}
+
+/// Deterministic simulated shell layer for pure tests and virtual workspaces.
+pub layer ShellExecutorService.Simulated(default_stdout: str, default_exit: i32): ShellExecutorService {
+    fn execute(req: ShellExecRequest) -> ShellExecOutcome fails { badk_core.AdkError } {
+        if req.command.starts_with("echo ") {
+            let body: view str = req.command[5..req.command.len()]
+            return ShellExecOutcome {
+                exit_code: .Some(0)
+                stdout: "${body}\n"
+                stderr: ""
+                timed_out: false
+                duration_ms: 1
+            }
+        }
+        if req.command == "pwd" {
+            let dir = if req.cwd_rel.is_empty() { "/workspace" } else { "/workspace/${req.cwd_rel}" }
+            return ShellExecOutcome {
+                exit_code: .Some(0)
+                stdout: "${dir}\n"
+                stderr: ""
+                timed_out: false
+                duration_ms: 1
+            }
+        }
+        if req.command.starts_with("sleep ") {
+            return ShellExecOutcome {
+                exit_code: .None
+                stdout: ""
+                stderr: "command timed out after ${req.timeout_ms}ms"
+                timed_out: true
+                duration_ms: req.timeout_ms
+            }
+        }
+        if req.command.starts_with("fail ") {
+            let msg: view str = req.command[5..req.command.len()]
+            return ShellExecOutcome {
+                exit_code: .Some(1)
+                stdout: ""
+                stderr: msg.to_owned()
+                timed_out: false
+                duration_ms: 2
+            }
+        }
+        ShellExecOutcome {
+            exit_code: .Some(default_exit)
+            stdout: default_stdout.clone()
+            stderr: ""
+            timed_out: false
+            duration_ms: 1
+        }
+    }
+}
+
+/// Redacts secrets & PII from shell output and truncates beyond `max_chars` with an explicit marker.
+pub fn shell_sanitize_output(raw: view str, max_chars: u64, output_id: Option<str>) -> (str, bool, bool) {
+    let redacted = false
+    let (pii_clean, pii_hit) = facts_redact_pii(raw)
+    if pii_hit { redacted = true }
+    let text = pii_clean
+    if facts_find_secret(text) is .Some(_) {
+        redacted = true
+        let lines = text.lines()
+        let safe_lines: Vec<str> = []
+        for line in lines {
+            if facts_find_secret(line).is_some() {
+                safe_lines.push("[redacted: secret-pattern]")
+            } else {
+                safe_lines.push(line.clone())
+            }
+        }
+        text = std.text.join(safe_lines, "\n")
+    }
+    let truncated = false
+    if text.len() > max_chars {
+        truncated = true
+        let cut = text.floor_char_boundary(max_chars)
+        let prefix: view str = text[0..cut]
+        let note = match output_id {
+            .Some(id) => "\n[output truncated; read full output with shell_output(shell_id=\"${id}\")]"
+            .None => "\n[output truncated]"
+        }
+        text = "${prefix}${note}"
+    }
+    (text, truncated, redacted)
+}
+
+/// One stored shell output record in `ShellOutputStore`.
+@derive(Eq)
+pub struct ShellOutputRecord {
+    pub id: str
+    pub session_key: str
+    pub command: str
+    pub content: str
+    pub exit_code: Option<i32>
+    pub duration_ms: u64
+    pub started_at_ms: i64
+}
+
+/// Query slice for reading from `ShellOutputStore`.
+@derive(Eq)
+pub enum ShellOutputSlice {
+    TailBytes { max_bytes: u64 }
+    TailLines { lines: u64 }
+    Range { offset: u64, limit: u64 }
+    Pattern { needle: str }
+}
+
+/// Result of reading a slice from `ShellOutputStore`.
+@derive(Eq)
+pub struct ShellOutputRead {
+    pub text: str
+    pub total_bytes: u64
+    pub truncated: bool
+}
+
+/// Pure in-memory session-isolated shell output store (spec 3.1 §7.29).
+@derive(Eq)
+pub struct ShellOutputStore {
+    priv next_by_session: Map<str, u64>
+    priv records: Map<str, ShellOutputRecord>
+}
+
+/// Creates an empty `ShellOutputStore`.
+pub fn ShellOutputStore.new() -> ShellOutputStore {
+    ShellOutputStore {
+        next_by_session: Map.new()
+        records: Map.new()
+    }
+}
+
+/// Computes the isolated session directory key (`32` hex chars of SHA-256).
+pub fn shell_session_output_key(sess: ShellSessionRef) -> str {
+    let full = facts_sha256_hex("${sess.app}\u{001f}${sess.user}\u{001f}${sess.session}")
+    if full.len() >= 32 {
+        let sub: view str = full[0..32]
+        sub.to_owned()
+    } else {
+        full
+    }
+}
+
+priv fn shell_output_record_key(session_key: view str, id: view str) -> str {
+    "${session_key}/${id}"
+}
+
+priv fn shell_is_decimal_id(id: view str) -> bool {
+    if id.is_empty() || id.len() > 20 { return false }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+/// Allocates a new output log entry for `sess` and returns its decimal `id`.
+pub fn ShellOutputStore.allocate(
+    mut store: ShellOutputStore,
+    sess: ShellSessionRef,
+    command: view str,
+    started_at_ms: i64,
+) -> str {
+    let skey = shell_session_output_key(sess)
+    let next_num: u64 = match store.next_by_session.get_cloned(skey.clone()) {
+        .Some(n) => n
+        .None => 1
+    }
+    store.next_by_session.insert(skey.clone(), next_num + 1)
+    let id_buf = std.bytes.Bytes.with_capacity(20)
+    id_buf.push_u64(next_num)
+    let id = id_buf.to_str() ?? "1"
+    let rec = ShellOutputRecord {
+        id: id.clone()
+        session_key: skey.clone()
+        command: command.to_owned()
+        content: ""
+        exit_code: .None
+        duration_ms: 0
+        started_at_ms
+    }
+    store.records.insert(shell_output_record_key(skey, id), move rec)
+    id
+}
+
+/// Appends `chunk` to an existing output log entry.
+pub fn ShellOutputStore.append(
+    mut store: ShellOutputStore,
+    sess: ShellSessionRef,
+    id: view str,
+    chunk: view str,
+) -> bool {
+    let skey = shell_session_output_key(sess)
+    let rkey = shell_output_record_key(skey, id)
+    let .Some(rec) = store.records.remove(rkey.clone()) else {
+        return false
+    }
+    rec.content.push(chunk)
+    store.records.insert(rkey, move rec)
+    true
+}
+
+/// Marks an output log entry finished with `exit_code` and `duration_ms`.
+pub fn ShellOutputStore.finish(
+    mut store: ShellOutputStore,
+    sess: ShellSessionRef,
+    id: view str,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+) {
+    let skey = shell_session_output_key(sess)
+    let rkey = shell_output_record_key(skey, id)
+    if store.records.remove(rkey.clone()) is .Some(rec) {
+        rec.exit_code = exit_code
+        rec.duration_ms = duration_ms
+        store.records.insert(rkey, move rec)
+    }
+}
+
+/// Reads a slice of a session's output log. Enforces strict session isolation and decimal ID syntax.
+pub fn ShellOutputStore.read(
+    store: ShellOutputStore,
+    sess: ShellSessionRef,
+    id: view str,
+    slice: ShellOutputSlice,
+) -> ShellOutputRead fails { badk_core.AdkError } {
+    if !shell_is_decimal_id(id) {
+        fail badk_core.AdkError.not_found(.Tool, "harness.shell.output_not_found", "no output ${id}")
+    }
+    let skey = shell_session_output_key(sess)
+    let rkey = shell_output_record_key(skey, id)
+    let .Some(rec) = store.records.get_cloned(rkey) else {
+        fail badk_core.AdkError.not_found(.Tool, "harness.shell.output_not_found", "no output ${id}")
+    }
+    let total = rec.content.len()
+    match slice {
+        .TailBytes { max_bytes } => {
+            if total <= max_bytes {
+                ShellOutputRead { text: rec.content, total_bytes: total, truncated: false }
+            } else {
+                let start = rec.content.floor_char_boundary(total - max_bytes)
+                let tail: view str = rec.content[start..total]
+                ShellOutputRead { text: tail.to_owned(), total_bytes: total, truncated: true }
+            }
+        }
+        .TailLines { lines } => {
+            let all = rec.content.lines()
+            if all.len() <= lines {
+                ShellOutputRead { text: std.text.join(all, "\n"), total_bytes: total, truncated: false }
+            } else {
+                let start = all.len() - lines
+                let sub = all.slice(start, all.len())
+                ShellOutputRead { text: std.text.join(sub, "\n"), total_bytes: total, truncated: true }
+            }
+        }
+        .Range { offset, limit } => {
+            if offset >= total {
+                ShellOutputRead { text: "", total_bytes: total, truncated: false }
+            } else {
+                let start = rec.content.floor_char_boundary(offset)
+                let end_raw = if offset + limit > total { total } else { offset + limit }
+                let end = rec.content.floor_char_boundary(end_raw)
+                let part: view str = rec.content[start..end]
+                ShellOutputRead { text: part.to_owned(), total_bytes: total, truncated: end < total }
+            }
+        }
+        .Pattern { needle } => {
+            let all = rec.content.lines()
+            let matched: Vec<str> = []
+            let line_no: u64 = 1
+            for line in all {
+                if line.contains(needle) {
+                    matched.push("${line_no}: ${line}")
+                }
+                line_no += 1
+            }
+            ShellOutputRead { text: std.text.join(matched, "\n"), total_bytes: total, truncated: false }
+        }
+    }
+}
+
+/// Lifecycle state of a supervised background shell.
+@derive(Copy, Eq, Hash)
+pub enum ShellStatus {
+    Running
+    Exited
+    Killed
+    TimedOut
+}
+
+/// Wire name for `ShellStatus`.
+pub fn ShellStatus.as_str_view(s: ShellStatus) -> view str {
+    match s {
+        .Running => "running"
+        .Exited => "exited"
+        .Killed => "killed"
+        .TimedOut => "timed_out"
+    }
+}
+
+/// Cause recorded when a background shell is terminated.
+@derive(Copy, Eq, Hash)
+pub enum ShellKillCause {
+    UserRequested
+    SessionEnded
+    Timeout
+    OrphanReaped
+}
+
+/// Metadata for a supervised background shell process.
+@derive(Eq)
+pub struct ShellInfo {
+    pub shell_id: str
+    pub session_key: str
+    pub command: str
+    pub pid: u32
+    pub status: ShellStatus
+    pub exit_code: Option<i32>
+    pub kill_cause: Option<ShellKillCause>
+    pub started_at_ms: i64
+    pub max_lifetime_ms: u64
+    pub output_read: bool
+}
+
+/// Pure in-memory background shell supervisor managing launch, completion, kill, and orphan reaping.
+@derive(Eq)
+pub struct ShellSupervisor {
+    priv shells: Map<str, ShellInfo>
+    priv next_pid: u32
+    pub outputs: ShellOutputStore
+}
+
+/// Creates an empty `ShellSupervisor`.
+pub fn ShellSupervisor.new() -> ShellSupervisor {
+    ShellSupervisor {
+        shells: Map.new()
+        next_pid: 10000
+        outputs: ShellOutputStore.new()
+    }
+}
+
+/// Launches a background shell entry, allocating its output log and synthetic PID.
+pub fn ShellSupervisor.launch(
+    mut sup: ShellSupervisor,
+    sess: ShellSessionRef,
+    command: view str,
+    now_ms: i64,
+    max_lifetime_ms: u64,
+) -> ShellInfo {
+    let id = sup.outputs.allocate(sess, command, now_ms)
+    let skey = shell_session_output_key(sess)
+    let pid = sup.next_pid
+    sup.next_pid += 1
+    let eff_life: u64 = if max_lifetime_ms == 0 { SHELL_MAX_UNATTENDED_MS } else { max_lifetime_ms }
+    let info = ShellInfo {
+        shell_id: id.clone()
+        session_key: skey.clone()
+        command: command.to_owned()
+        pid
+        status: .Running
+        exit_code: .None
+        kill_cause: .None
+        started_at_ms: now_ms
+        max_lifetime_ms: eff_life
+        output_read: false
+    }
+    let ret = info.clone()
+    sup.shells.insert(shell_output_record_key(skey, id), move info)
+    ret
+}
+
+/// Records completion of a background shell with `exit_code` and `duration_ms`.
+pub fn ShellSupervisor.complete(
+    mut sup: ShellSupervisor,
+    sess: ShellSessionRef,
+    shell_id: view str,
+    exit_code: i32,
+    duration_ms: u64,
+) -> bool {
+    let skey = shell_session_output_key(sess)
+    let rkey = shell_output_record_key(skey, shell_id)
+    let .Some(info) = sup.shells.remove(rkey.clone()) else { return false }
+    info.status = .Exited
+    info.exit_code = .Some(exit_code)
+    sup.shells.insert(rkey, move info)
+    sup.outputs.finish(sess, shell_id, .Some(exit_code), duration_ms)
+    true
+}
+
+/// Kills a running background shell with `cause`.
+pub fn ShellSupervisor.kill(
+    mut sup: ShellSupervisor,
+    sess: ShellSessionRef,
+    shell_id: view str,
+    cause: ShellKillCause,
+    duration_ms: u64,
+) -> bool {
+    let skey = shell_session_output_key(sess)
+    let rkey = shell_output_record_key(skey, shell_id)
+    let .Some(info) = sup.shells.remove(rkey.clone()) else { return false }
+    if info.status != .Running {
+        sup.shells.insert(rkey, move info)
+        return false
+    }
+    info.status = if cause == .Timeout { .TimedOut } else { .Killed }
+    info.kill_cause = .Some(cause)
+    sup.shells.insert(rkey, move info)
+    sup.outputs.finish(sess, shell_id, .None, duration_ms)
+    true
+}
+
+/// Reaps any running shells whose elapsed lifetime exceeds `max_lifetime_ms` at `now_ms`.
+pub fn ShellSupervisor.reap_expired(mut sup: ShellSupervisor, now_ms: i64) -> Vec<str> {
+    let reaped: Vec<str> = []
+    let keys = sup.shells.keys_view()
+    for k in keys {
+        if sup.shells.get_view(k) is .Some(info) {
+            if info.status == .Running && now_ms >= info.started_at_ms {
+                let elapsed = (now_ms - info.started_at_ms).to_u64()
+                if elapsed > info.max_lifetime_ms {
+                    reaped.push(k.clone())
+                }
+            }
+        }
+    }
+    let out_ids: Vec<str> = []
+    for k in reaped {
+        if sup.shells.remove(k.clone()) is .Some(info) {
+            info.status = .TimedOut
+            info.kill_cause = .Some(.Timeout)
+            out_ids.push(info.shell_id.clone())
+            sup.shells.insert(k.clone(), move info)
+        }
+    }
+    out_ids
+}
+
+/// Returns status info for `shell_id` in `sess`.
+pub fn ShellSupervisor.get(sup: ShellSupervisor, sess: ShellSessionRef, shell_id: view str) -> Option<ShellInfo> {
+    let skey = shell_session_output_key(sess)
+    sup.shells.get_cloned(shell_output_record_key(skey, shell_id))
+}
+
+/// Executes a planned command via `ShellExecutorService`, records it in `ledger`, and stores/sanitizes output.
+pub fn shell_execute_planned(
+    plan: ShellPlannedCommand,
+    sess: ShellSessionRef,
+    call_id: view str,
+    isolation: ShellIsolationStatus,
+    now_ms: i64,
+    mut ledger: ShellLedger,
+    mut outputs: ShellOutputStore,
+) -> (ShellExecOutcome, str, str) needs { ShellExecutorService } fails { badk_core.AdkError } {
+    match plan.verdict {
+        .Allow => ()
+        .Deny { reason } => fail badk_core.AdkError.forbidden(.Tool, "harness.shell.denied", reason)
+        .NeedsApproval { reason } => fail badk_core.AdkError.forbidden(.Tool, "harness.shell.needs_approval", reason)
+    }
+    let req = ShellExecRequest {
+        command: plan.command.clone()
+        cwd_rel: plan.cwd_rel.clone()
+        timeout_ms: plan.timeout_ms
+        sandboxed: plan.sandboxed
+        env_keys: []
+        env_vals: []
+    }
+    let outcome = ShellExecutorService.execute(req)?
+    let out_id = outputs.allocate(sess, plan.command, now_ms)
+    let combined = if outcome.stderr.is_empty() {
+        outcome.stdout.clone()
+    } else if outcome.stdout.is_empty() {
+        outcome.stderr.clone()
+    } else {
+        "${outcome.stdout}\n${outcome.stderr}"
+    }
+    let _ = outputs.append(sess, out_id, combined)
+    outputs.finish(sess, out_id, outcome.exit_code, outcome.duration_ms)
+    let entry = ShellLedgerEntry.new(call_id, plan.command, plan.sandboxed, outcome.exit_code, now_ms)
+    entry.enforcer = .Some(isolation.enforcer_name().to_owned())
+    entry.denial_suspected = shell_denial_suspected(outcome.stderr)
+    ledger.record(sess, move entry)
+    let (sanitized, _, _) = shell_sanitize_output(combined, SHELL_INLINE_OUTPUT_CHARS, .Some(out_id.clone()))
+    (outcome, sanitized, out_id)
+}
+
+/// Pure single-owner coordination state enforcing mutual exclusion between host file tools (shared)
+/// and unapproved sandboxed shell commands (exclusive, spec 3.1 §9.2 I26).
+@derive(Copy, Eq)
+pub struct ShellFileGate {
+    priv shared_holders: u32
+    priv exclusive_held: bool
+}
+
+/// Creates an unlocked `ShellFileGate`.
+pub fn ShellFileGate.new() -> ShellFileGate {
+    ShellFileGate { shared_holders: 0, exclusive_held: false }
+}
+
+/// Acquires shared access for a file tool; returns false if an exclusive shell command holds the gate.
+pub fn ShellFileGate.try_acquire_shared(mut g: ShellFileGate) -> bool {
+    if g.exclusive_held { return false }
+    g.shared_holders += 1
+    true
+}
+
+/// Releases one shared file-tool hold.
+pub fn ShellFileGate.release_shared(mut g: ShellFileGate) {
+    if g.shared_holders > 0 { g.shared_holders -= 1 }
+}
+
+/// Acquires exclusive access for a sandboxed shell command; returns false if any holder is active.
+pub fn ShellFileGate.try_acquire_exclusive(mut g: ShellFileGate) -> bool {
+    if g.exclusive_held || g.shared_holders > 0 { return false }
+    g.exclusive_held = true
+    true
+}
+
+/// Releases exclusive shell access.
+pub fn ShellFileGate.release_exclusive(mut g: ShellFileGate) {
+    g.exclusive_held = false
+}

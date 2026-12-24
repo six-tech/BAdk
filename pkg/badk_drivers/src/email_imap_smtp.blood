@@ -1,0 +1,536 @@
+/// Pure IMAP (RFC 9051/3501) and SMTP (RFC 5321/3207/4954) mail codecs and client behind `MailTransportService`.
+namespace badk_drivers
+
+/// Maximum IMAP literal payload accepted (25 MiB).
+pub const MAX_IMAP_LITERAL: u64 = 26214400
+
+/// Transport security mode for IMAP and SMTP connections.
+@derive(Copy, Eq, Hash)
+pub enum MailSecurity {
+    Tls
+    StartTls
+    Plain
+}
+
+/// Mail server host, port, and security configuration.
+@derive(Eq)
+pub struct MailEndpoint {
+    pub host: str
+    pub port: u16
+    pub security: MailSecurity
+    pub timeout_secs: u64
+}
+
+priv fn make_mail_endpoint(host: view str, port: u16, security: MailSecurity) -> MailEndpoint fails { DriverError } {
+    let clean = host.trim()
+    if clean.is_empty() {
+        fail DriverError.invalid("a mail server needs a host")
+    }
+    MailEndpoint { host: clean, port, security, timeout_secs: 30 }
+}
+
+/// Implicit TLS mail endpoint (IMAPS 993, SMTPS 465).
+pub fn MailEndpoint.tls(host: view str, port: u16) -> MailEndpoint fails { DriverError } {
+    make_mail_endpoint(host, port, .Tls)?
+}
+
+/// STARTTLS mail endpoint (IMAP 143, SMTP submission 587).
+pub fn MailEndpoint.starttls(host: view str, port: u16) -> MailEndpoint fails { DriverError } {
+    make_mail_endpoint(host, port, .StartTls)?
+}
+
+/// Plaintext mail endpoint restricted strictly to loopback addresses.
+pub fn MailEndpoint.plain(host: view str, port: u16) -> MailEndpoint fails { DriverError } {
+    let clean = drv_to_lower(host.trim())
+    let loopback = clean == "localhost" || clean == "127.0.0.1" || clean == "::1" || clean == "[::1]"
+    if !loopback {
+        fail DriverError.invalid("`$host` is not loopback; use TLS or STARTTLS for a mail server on a network")
+    }
+    make_mail_endpoint(host, port, .Plain)?
+}
+
+/// Service seam isolating IMAP and SMTP line/byte transport and TLS upgrades.
+pub shareable service MailTransportService {
+    fn connect(service_name: str, host: str, port: u16, implicit_tls: bool) -> u64 fails { DriverError }
+    fn is_tls(conn_id: u64) -> bool
+    fn upgrade_tls(conn_id: u64) fails { DriverError }
+    fn write_line(conn_id: u64, line: str) fails { DriverError }
+    fn write_bytes(conn_id: u64, data: Vec<u8>) fails { DriverError }
+    fn read_line(conn_id: u64) -> str fails { DriverError }
+    fn read_exact(conn_id: u64, len: u64) -> Vec<u8> fails { DriverError }
+    fn close(conn_id: u64)
+}
+
+/// Extracts a literal byte length `{N}` or `{N+}` at the end of an IMAP response line.
+pub fn imap_literal_length(line: view str) -> Option<u64> {
+    if !line.ends_with("}") { return .None }
+    let inner = line[0..line.len() - 1].clone()
+    let open: i64 = -1
+    let i: u64 = 0
+    while i < inner.len() {
+        if inner.byte(i) == 123 { open = i.to_i64() }
+        i += 1
+    }
+    if open < 0 { return .None }
+    let num_s = drv_trim_end_byte(inner[open.to_u64() + 1..inner.len()].clone(), 43)
+    let parsed: Option<u64> = try std.num.parse_u64(num_s)
+    parsed
+}
+
+/// Escapes `text` as an IMAP quoted string, rejecting CR, LF, and NUL.
+pub fn imap_quoted(text: view str) -> str fails { DriverError } {
+    if text.contains("\r") || text.contains("\n") {
+        fail DriverError.invalid("an IMAP credential may not contain a line break")
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0 {
+            fail DriverError.invalid("an IMAP credential may not contain a NUL byte")
+        }
+        i += 1
+    }
+    let escaped = text.to_owned().replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+/// Extracts an unsigned 32-bit decimal integer immediately following `key` (case-insensitive).
+pub fn imap_number_after(text: view str, key: view str) -> Option<u32> {
+    let upper = drv_to_upper(text)
+    let key_u = drv_to_upper(key)
+    let pos = match (try upper.find(key_u)) {
+        .Ok(p) => p + key_u.len()
+        .Err(_) => return .None
+    }
+    let i = pos
+    while i < text.len() && drv_is_ws(text.byte(i)) { i += 1 }
+    let start = i
+    while i < text.len() && drv_is_digit(text.byte(i)) { i += 1 }
+    if i == start { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(text[start..i].clone())
+    match parsed {
+        .Some(n) => .Some(n.to_u32())
+        .None => .None
+    }
+}
+
+priv fn parse_month_abbr(m: view str) -> Option<u8> {
+    let l = drv_to_lower(m)
+    if l == "jan" { return .Some(1) }
+    if l == "feb" { return .Some(2) }
+    if l == "mar" { return .Some(3) }
+    if l == "apr" { return .Some(4) }
+    if l == "may" { return .Some(5) }
+    if l == "jun" { return .Some(6) }
+    if l == "jul" { return .Some(7) }
+    if l == "aug" { return .Some(8) }
+    if l == "sep" { return .Some(9) }
+    if l == "oct" { return .Some(10) }
+    if l == "nov" { return .Some(11) }
+    if l == "dec" { return .Some(12) }
+    .None
+}
+
+/// Parses an IMAP `INTERNALDATE "17-Jul-1996 02:44:25 -0700"` field from a FETCH response.
+pub fn imap_internal_date(text: view str) -> Option<UtcTime> {
+    let upper = drv_to_upper(text)
+    let marker = "INTERNALDATE \""
+    let start = match (try upper.find(marker)) {
+        .Ok(p) => p + marker.len()
+        .Err(_) => return .None
+    }
+    let rest = text[start..text.len()].clone()
+    let end = match (try rest.find("\"")) {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    let raw = rest[0..end].trim()
+    let parts = drv_split_ws(raw)
+    if parts.len() != 3 { return .None }
+    let dparts = parts[0].split("-")
+    let tparts = parts[1].split(":")
+    if dparts.len() != 3 || tparts.len() != 3 { return .None }
+    let day_opt: Option<u64> = try std.num.parse_u64(dparts[0])
+    let .Some(day) = day_opt else { return .None }
+    let mon = parse_month_abbr(dparts[1]) ?? return .None
+    let year_opt: Option<i64> = try std.num.parse_i64(dparts[2])
+    let .Some(year) = year_opt else { return .None }
+    let hh_opt: Option<u64> = try std.num.parse_u64(tparts[0])
+    let .Some(hh) = hh_opt else { return .None }
+    let mm_opt: Option<u64> = try std.num.parse_u64(tparts[1])
+    let .Some(mm) = mm_opt else { return .None }
+    let ss_opt: Option<u64> = try std.num.parse_u64(tparts[2])
+    let .Some(ss) = ss_opt else { return .None }
+    let tz = parts[2]
+    if tz.len() != 5 { return .None }
+    let sign: i64 = if tz.byte(0) == 43 { 1 } else if tz.byte(0) == 45 { -1 } else { return .None }
+    let tzh_opt: Option<u64> = try std.num.parse_u64(tz[1..3].clone())
+    let .Some(tzh) = tzh_opt else { return .None }
+    let tzm_opt: Option<u64> = try std.num.parse_u64(tz[3..5].clone())
+    let .Some(tzm) = tzm_opt else { return .None }
+    let offset_secs = sign * (tzh * 3600 + tzm * 60).to_i64()
+    let base = UtcTime.from_ymd_hms(year.to_i32(), mon, day.to_u8(), hh.to_u8(), mm.to_u8(), ss.to_u8())
+    .Some(UtcTime { epoch_secs: base.epoch_secs - offset_secs })
+}
+
+/// Applies RFC 5321 §4.5.2 dot-stuffing and appends the terminating `\r\n.\r\n`.
+pub fn smtp_dot_stuffed(message: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(message.len + 16)
+    let line_start = true
+    let i: u64 = 0
+    while i < message.len {
+        let b = message[i]
+        if line_start && b == 46 {
+            out.push(46)
+        }
+        out.push(b)
+        line_start = b == 10
+        i += 1
+    }
+    let has_crlf = out.len() >= 2 && out[out.len() - 2] == 13 && out[out.len() - 1] == 10
+    if !has_crlf {
+        out.push(13)
+        out.push(10)
+    }
+    out.push(46)
+    out.push(13)
+    out.push(10)
+    out
+}
+
+priv struct ImapUntagged {
+    priv text: str
+    priv literals: Vec<Vec<u8>>
+}
+
+priv fn imap_read_response(conn_id: u64) -> (str, Vec<Vec<u8>>) needs { MailTransportService } fails { DriverError } {
+    let text: str = ""
+    let literals: Vec<Vec<u8>> = []
+    loop {
+        let line = MailTransportService.read_line(conn_id)?
+        match imap_literal_length(line) {
+            .Some(n) => {
+                if n > MAX_IMAP_LITERAL {
+                    fail DriverError.protocol("imap", "a message is larger than 25 MiB")
+                }
+                let brace: u64 = line.len()
+                let i: u64 = 0
+                while i < line.len() {
+                    if line.byte(i) == 123 { brace = i }
+                    i += 1
+                }
+                text.push(line[0..brace].clone())
+                text.push("{}")
+                literals.push(MailTransportService.read_exact(conn_id, n)?)
+            }
+            .None => {
+                text.push(line)
+                return (text, literals)
+            }
+        }
+    }
+}
+
+priv fn imap_run_cmd(conn_id: u64, mut tag_seq: u32, cmd: view str, shown: view str) -> Vec<ImapUntagged> needs { MailTransportService } fails { DriverError } {
+    tag_seq += 1
+    let tag = "a$tag_seq"
+    MailTransportService.write_line(conn_id, "$tag $cmd")?
+    let out: Vec<ImapUntagged> = []
+    loop {
+        let (text, literals) = imap_read_response(conn_id)?
+        let prefix = "$tag "
+        if text.starts_with(prefix) {
+            let status = text[prefix.len()..text.len()].clone()
+            let ok = status.len() >= 2 && drv_eq_ignore_ascii_case(status[0..2].clone(), "OK")
+            if !ok {
+                let detail = bounded_text(status, 200)
+                if shown == "LOGIN" {
+                    fail .Unauthorized { service: "imap", reason: detail }
+                }
+                fail DriverError.unavailable("imap", "$shown: $detail")
+            }
+            return out
+        }
+        if text.starts_with("*") {
+            out.push(ImapUntagged { text, literals })
+        }
+    }
+}
+
+priv struct SmtpReply {
+    priv code: u16
+    priv lines: Vec<str>
+}
+
+priv fn smtp_read_reply(conn_id: u64) -> SmtpReply needs { MailTransportService } fails { DriverError } {
+    let lines: Vec<str> = []
+    loop {
+        let line = MailTransportService.read_line(conn_id)?
+        if line.len() < 3 {
+            fail DriverError.protocol("smtp", "`${bounded_text(line, 80)}` is not an SMTP reply")
+        }
+        let code = std.num.parse_u64(line[0..3].clone()) catch {
+            _ => fail DriverError.protocol("smtp", "`${bounded_text(line, 80)}` is not an SMTP reply")
+        }
+        let more = line.len() > 3 && line.byte(3) == 45
+        let msg = if line.len() > 4 { line[4..line.len()].clone() } else { "" }
+        lines.push(msg)
+        if !more {
+            return SmtpReply { code: code.to_u16(), lines }
+        }
+    }
+}
+
+priv fn smtp_failure(what: view str, r: SmtpReply) -> DriverError {
+    let detail = "$what: ${r.code} ${bounded_text(std.text.join(r.lines, " "), 200)}"
+    if r.code == 535 || r.code == 530 {
+        return .Unauthorized { service: "smtp", reason: detail }
+    }
+    if r.code >= 400 && r.code <= 499 {
+        return DriverError.unavailable("smtp", detail)
+    }
+    DriverError.refused(detail)
+}
+
+priv fn smtp_cmd(conn_id: u64, cmd: view str, expected_class: u16, shown: view str) -> SmtpReply needs { MailTransportService } fails { DriverError } {
+    MailTransportService.write_line(conn_id, cmd.to_owned())?
+    let r = smtp_read_reply(conn_id)?
+    if r.code / 100 != expected_class {
+        fail smtp_failure(shown, r)
+    }
+    r
+}
+
+/// Email driver speaking read-only IMAP (`EXAMINE`, `BODY.PEEK[]`) and SMTP submission behind `MailTransportService`.
+@derive(Eq)
+pub struct ImapSmtpEmail {
+    pub imap: MailEndpoint
+    pub smtp: MailEndpoint
+    pub username: str
+    priv password: str
+    pub mailbox: str
+    pub helo: str
+    pub log: DeliveryLog
+}
+
+/// Creates a new `ImapSmtpEmail` account driver.
+pub fn ImapSmtpEmail.new(
+    move imap: MailEndpoint,
+    move smtp: MailEndpoint,
+    username: view str,
+    password: view str,
+) -> ImapSmtpEmail fails { DriverError } {
+    let user = username.trim()
+    if user.is_empty() || password.is_empty() {
+        fail DriverError.invalid("an email account needs a user name and a password")
+    }
+    let parts = user.split("@")
+    let domain = if parts.len() >= 2 && parts[parts.len() - 1].contains(".") {
+        parts[parts.len() - 1].clone()
+    } else {
+        "localhost"
+    }
+    ImapSmtpEmail {
+        imap
+        smtp
+        username: user
+        password: password.to_owned()
+        mailbox: "INBOX"
+        helo: domain
+        log: DeliveryLog.new()
+    }
+}
+
+/// Parses an IMAP cursor `"<uidvalidity>:<uid>"`.
+pub fn parse_imap_cursor(cursor: view str) -> (u32, u32) fails { DriverError } {
+    let colon = match (try cursor.find(":")) {
+        .Ok(p) => p
+        .Err(_) => fail DriverError.invalid("`$cursor` is not a cursor this driver gave")
+    }
+    let v = std.num.parse_u64(cursor[0..colon].clone()) catch { _ => fail DriverError.invalid("`$cursor` is not a cursor this driver gave") }
+    let u = std.num.parse_u64(cursor[colon + 1..cursor.len()].clone()) catch { _ => fail DriverError.invalid("`$cursor` is not a cursor this driver gave") }
+    (v.to_u32(), u.to_u32())
+}
+
+/// Reads unread/new messages after `cursor` via IMAP `EXAMINE` + `UID SEARCH` + `UID FETCH BODY.PEEK[]`.
+pub fn ImapSmtpEmail.inbox(mut e: ImapSmtpEmail, cursor: Option<str>, limit: u64) -> InboxPage needs { MailTransportService, DriverClockService } fails { DriverError } {
+    let after: Option<(u32, u32)> = match cursor {
+        .Some(c) => .Some(parse_imap_cursor(c)?)
+        .None => .None
+    }
+    let conn = MailTransportService.connect("imap", e.imap.host, e.imap.port, e.imap.security == .Tls)?
+    let tag_seq: u32 = 0
+    let (greeting, _) = imap_read_response(conn)?
+    if !drv_to_upper(greeting).starts_with("* OK") {
+        MailTransportService.close(conn)
+        fail DriverError.unavailable("imap", "greeting: ${bounded_text(greeting, 120)}")
+    }
+    if e.imap.security == .StartTls {
+        let _ = imap_run_cmd(conn, mut tag_seq, "STARTTLS", "STARTTLS")?
+        MailTransportService.upgrade_tls(conn)?
+    }
+    if !MailTransportService.is_tls(conn) && e.imap.security != .Plain {
+        MailTransportService.close(conn)
+        fail DriverError.refused("refusing to log in to IMAP without TLS")
+    }
+    let _ = imap_run_cmd(conn, mut tag_seq, "LOGIN ${imap_quoted(e.username)?} ${imap_quoted(e.password)?}", "LOGIN")?
+    let examined = imap_run_cmd(conn, mut tag_seq, "EXAMINE ${imap_quoted(e.mailbox)?}", "EXAMINE")?
+    let uid_validity: Option<u32> = .None
+    for resp in examined {
+        if imap_number_after(resp.text, "UIDVALIDITY") is .Some(v) {
+            uid_validity = .Some(v)
+            break
+        }
+    }
+    let uv = match uid_validity {
+        .Some(v) => v
+        .None => {
+            MailTransportService.close(conn)
+            fail DriverError.protocol("imap", "the server gave no UIDVALIDITY")
+        }
+    }
+    let last_uid: u32 = match after {
+        .Some(pair) => if pair.0 == uv { pair.1 } else { 0 }
+        .None => 0
+    }
+    let found = imap_run_cmd(conn, mut tag_seq, "UID SEARCH UID ${last_uid + 1}:*", "UID SEARCH")?
+    let uids: Vec<u32> = []
+    for resp in found {
+        if drv_to_upper(resp.text).starts_with("* SEARCH") {
+            let words = drv_split_ws(resp.text)
+            let wi: u64 = 2
+            while wi < words.len() {
+                let parsed: Option<u64> = try std.num.parse_u64(words[wi])
+                if parsed is .Some(u) {
+                    if u.to_u32() > last_uid { uids.push(u.to_u32()) }
+                }
+                wi += 1
+            }
+        }
+    }
+    // Sort and cap to limit
+    let si: u64 = 1
+    while si < uids.len() {
+        let cur = uids[si]
+        let sj = si
+        while sj > 0 && uids[sj - 1] > cur { uids[sj] = uids[sj - 1]; sj -= 1 }
+        uids[sj] = cur
+        si += 1
+    }
+    let capped: Vec<u32> = []
+    for u in uids {
+        if capped.len() >= limit { break }
+        if capped.is_empty() || capped[capped.len() - 1] != u { capped.push(u) }
+    }
+    let messages: Vec<InboundEmail> = []
+    let final_uid = last_uid
+    if !capped.is_empty() {
+        let uid_strs: Vec<str> = []
+        for u in capped { uid_strs.push("$u") }
+        let set_s = std.text.join(uid_strs, ",")
+        let fetched = imap_run_cmd(conn, mut tag_seq, "UID FETCH $set_s (UID INTERNALDATE BODY.PEEK[])", "UID FETCH")?
+        let now = DriverClockService.now_utc()
+        for resp in fetched {
+            let uid = match imap_number_after(resp.text, "UID") { .Some(u) => u, .None => continue }
+            if resp.literals.is_empty() { continue }
+            let raw = resp.literals[0].clone()
+            let rcv_at = imap_internal_date(resp.text) ?? now
+            messages.push(parse_mime_message(raw.view_of(), rcv_at, "$uid.$uv@imap.invalid"))
+            if uid > final_uid { final_uid = uid }
+        }
+    }
+    if (try imap_run_cmd(conn, mut tag_seq, "LOGOUT", "LOGOUT")).is_ok() {}
+    MailTransportService.close(conn)
+    e.log.record_reports(messages.view_of())
+    InboxPage { messages, cursor: .Some("$uv:$final_uid") }
+}
+
+/// Submits `message` via SMTP (`EHLO`, optional `STARTTLS`, `AUTH PLAIN`/`LOGIN`, `MAIL FROM`, `RCPT TO`, `DATA`, `QUIT`).
+pub fn ImapSmtpEmail.send(mut e: ImapSmtpEmail, message: OutboundEmail) -> SentEmail needs { MailTransportService, DriverClockService } fails { DriverError } {
+    let at = DriverClockService.now_utc()
+    let wire = render_mime_message(message, at)?
+    let conn = MailTransportService.connect("smtp", e.smtp.host, e.smtp.port, e.smtp.security == .Tls)?
+    let greeting = smtp_read_reply(conn)?
+    if greeting.code != 220 {
+        MailTransportService.close(conn)
+        fail smtp_failure("greeting", greeting)
+    }
+    let exts = smtp_cmd(conn, "EHLO ${e.helo}", 2, "EHLO")?.lines
+    if e.smtp.security == .StartTls {
+        let has_starttls = for line in exts {
+            if drv_eq_ignore_ascii_case(line.trim(), "STARTTLS") { break true }
+        } else { false }
+        if !has_starttls {
+            MailTransportService.close(conn)
+            fail DriverError.refused("the SMTP server does not offer STARTTLS; refusing to send in clear text")
+        }
+        let _ = smtp_cmd(conn, "STARTTLS", 2, "STARTTLS")?
+        MailTransportService.upgrade_tls(conn)?
+        exts = smtp_cmd(conn, "EHLO ${e.helo}", 2, "EHLO")?.lines
+    }
+    if !MailTransportService.is_tls(conn) && e.smtp.security != .Plain {
+        MailTransportService.close(conn)
+        fail DriverError.refused("refusing to authenticate without TLS")
+    }
+    let has_plain = false
+    let has_login = false
+    for line in exts {
+        let up = drv_to_upper(line.trim())
+        if up.starts_with("AUTH ") || up.starts_with("AUTH=") {
+            let tail = up[5..up.len()].clone()
+            for mech in drv_split_ws(tail) {
+                if mech == "PLAIN" { has_plain = true }
+                if mech == "LOGIN" { has_login = true }
+            }
+        }
+    }
+    if has_plain {
+        let raw_auth = std.bytes.Bytes.new()
+        raw_auth.push_byte(0)
+        raw_auth.push_str(e.username)
+        raw_auth.push_byte(0)
+        raw_auth.push_str(e.password)
+        let tok = std.enc.base64_str(raw_auth.view_of(), .Standard)
+        let _ = smtp_cmd(conn, "AUTH PLAIN $tok", 2, "AUTH PLAIN")?
+    } else if has_login {
+        let _ = smtp_cmd(conn, "AUTH LOGIN", 3, "AUTH LOGIN")?
+        let u_b64 = std.enc.base64_str(std.bytes.of_str(e.username).view_of(), .Standard)
+        let p_b64 = std.enc.base64_str(std.bytes.of_str(e.password).view_of(), .Standard)
+        let _ = smtp_cmd(conn, u_b64, 3, "AUTH LOGIN user")?
+        let _ = smtp_cmd(conn, p_b64, 2, "AUTH LOGIN")?
+    } else {
+        MailTransportService.close(conn)
+        fail DriverError.refused("the SMTP server offers neither AUTH PLAIN nor AUTH LOGIN")
+    }
+    let _ = smtp_cmd(conn, "MAIL FROM:<${message.from.address}>", 2, "MAIL FROM")?
+    let accepted: Vec<str> = []
+    let rejected: Vec<str> = []
+    for rcpt in message.to {
+        let addr = rcpt.address.clone()
+        if addr.contains("\r") || addr.contains("\n") || addr.contains("<") || addr.contains(">") {
+            rejected.push(addr)
+            continue
+        }
+        MailTransportService.write_line(conn, "RCPT TO:<$addr>")?
+        let r = smtp_read_reply(conn)?
+        if r.code / 100 == 2 { accepted.push(addr) } else { rejected.push(addr) }
+    }
+    if accepted.is_empty() {
+        if (try smtp_cmd(conn, "RSET", 2, "RSET")).is_ok() {}
+        if (try MailTransportService.write_line(conn, "QUIT")).is_ok() {}
+        MailTransportService.close(conn)
+        for _ in rejected { e.log.record(.Rejected, at) }
+        fail DriverError.refused("the SMTP server accepted no recipient")
+    }
+    let _ = smtp_cmd(conn, "DATA", 3, "DATA")?
+    MailTransportService.write_bytes(conn, smtp_dot_stuffed(wire.view_of()))?
+    let data_reply = smtp_read_reply(conn)?
+    if data_reply.code / 100 != 2 {
+        MailTransportService.close(conn)
+        fail smtp_failure("message", data_reply)
+    }
+    if (try MailTransportService.write_line(conn, "QUIT")).is_ok() {}
+    MailTransportService.close(conn)
+    for _ in rejected { e.log.record(.Rejected, at) }
+    e.log.record(.Sent, at)
+    SentEmail { message_id: message.message_id.clone(), accepted, at }
+}

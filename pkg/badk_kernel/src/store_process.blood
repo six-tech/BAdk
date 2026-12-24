@@ -1,0 +1,456 @@
+/// Kernel `ProcessStore` side table: process metadata, wake sets, suspension requests,
+/// and per-day spend/usage counters with thread-safe in-memory and durable-snapshot layers.
+namespace badk_kernel
+
+/// Canonical scheduling queue class stored by `KStoreProcessStore`.
+@derive(Eq, Hash)
+pub enum KStoreQueueClass {
+    Interactive
+    Foreground
+    Background
+    Maintenance
+    Named { name: str }
+}
+
+/// Returns the wire string of `q`.
+pub fn KStoreQueueClass.as_str(q: KStoreQueueClass) -> str {
+    match q {
+        .Interactive => "interactive"
+        .Foreground => "foreground"
+        .Background => "background"
+        .Maintenance => "maintenance"
+        .Named { name } => name.clone()
+    }
+}
+
+/// Canonicalizes a queue name into its variant (matching upstream `QueueClass::from_name`).
+pub fn KStoreQueueClass.from_name(raw: view str) -> KStoreQueueClass {
+    if raw == "interactive" {
+        .Interactive
+    } else if raw == "foreground" {
+        .Foreground
+    } else if raw == "background" {
+        .Background
+    } else if raw == "maintenance" {
+        .Maintenance
+    } else {
+        .Named { name: raw.to_owned() }
+    }
+}
+
+/// Normalizes a `Named` queue class whose name matches a built-in queue.
+pub fn KStoreQueueClass.canonical(q: KStoreQueueClass) -> KStoreQueueClass {
+    match q {
+        .Named { name } => KStoreQueueClass.from_name(name)
+        other => other.clone()
+    }
+}
+
+/// Process kind stored in `adk_kernel_processes`.
+@derive(Eq)
+pub enum KStoreProcessKind {
+    Interactive
+    Goal
+    Workflow
+    Cron { source: str }
+    Subagent { role: str }
+    Consolidation
+    Proactive { agenda_id: str }
+}
+
+/// Missed-fire policy for cron wakes.
+@derive(Copy, Eq, Hash)
+pub enum KStoreMissedFire {
+    Skip
+    FireOnce
+    CatchUp { max_runs: u32 }
+}
+
+/// Action taken when a wake set expires.
+@derive(Copy, Eq, Hash)
+pub enum KStoreExpiryAction {
+    Run
+    Cancel
+    Fail
+}
+
+/// Complete wake condition covering every upstream `Wake` variant.
+@derive(Eq)
+pub enum KStoreWakeSpec {
+    At { ts_ns: i64 }
+    Cron { expr: str, missed: KStoreMissedFire }
+    FileChange { root: str, glob: str, debounce_ms: u64 }
+    Webhook { hook: str }
+    Queue { source: str }
+    Signal { kind: str, partition: Option<str> }
+    BudgetReplenished { partition: str }
+    Approval { fingerprint: str }
+    RunFinished { pid: str }
+    Manual
+}
+
+/// Process wake set persisted in `adk_kernel_processes.wake`.
+@derive(Eq)
+pub struct KStoreWakeSet {
+    pub any_of: Vec<KStoreWakeSpec>
+    pub expires_at_ns: Option<i64>
+    pub on_expiry: Option<KStoreExpiryAction>
+}
+
+/// Constructs a `KStoreWakeSet` with `any_of` triggers.
+pub fn KStoreWakeSet.any_of(move wakes: Vec<KStoreWakeSpec>) -> KStoreWakeSet {
+    KStoreWakeSet { any_of: wakes, expires_at_ns: .None, on_expiry: .None }
+}
+
+/// Attaches an expiry deadline and action to a wake set.
+pub fn KStoreWakeSet.with_expiry(move ws: KStoreWakeSet, expires_at_ns: i64, on_expiry: KStoreExpiryAction) -> KStoreWakeSet {
+    ws.expires_at_ns = .Some(expires_at_ns)
+    ws.on_expiry = .Some(on_expiry)
+    ws
+}
+
+/// Suspension metadata recorded on a suspended process.
+@derive(Eq)
+pub struct KStoreSuspension {
+    pub actor: str
+    pub reason: str
+    pub at_ns: i64
+}
+
+/// Process side-table row persisted in `KStoreProcessStore`.
+@derive(Eq)
+pub struct KStoreProcessMeta {
+    pub pid: str
+    pub parent: Option<str>
+    pub partition: str
+    pub queue: KStoreQueueClass
+    pub kind: KStoreProcessKind
+    pub wake: Option<KStoreWakeSet>
+    pub suspended_by: Option<KStoreSuspension>
+    pub suspend_requested: bool
+    pub agenda_item: Option<str>
+    pub labels: Map<str, str>
+}
+
+/// Constructs a default `KStoreProcessMeta` in the `"default"` partition.
+pub fn KStoreProcessMeta.new(pid: view str, move queue: KStoreQueueClass, move kind: KStoreProcessKind) -> KStoreProcessMeta {
+    let canon_q = KStoreQueueClass.canonical(queue)
+    KStoreProcessMeta {
+        pid: pid.to_owned()
+        parent: .None
+        partition: "default"
+        queue: move canon_q
+        kind
+        wake: .None
+        suspended_by: .None
+        suspend_requested: false
+        agenda_item: .None
+        labels: Map.new()
+    }
+}
+
+/// Filter passed to `KStoreProcessStore.list`.
+@derive(Eq)
+pub struct KStoreProcessFilter {
+    pub partition: Option<str>
+    pub states: Vec<str>
+    pub queue: Option<KStoreQueueClass>
+    pub parent: Option<str>
+    pub suspend_requested: Option<bool>
+    pub target: Option<str>
+    pub limit: Option<u64>
+}
+
+/// Constructs an empty filter matching every row.
+pub fn KStoreProcessFilter.empty() -> KStoreProcessFilter {
+    KStoreProcessFilter {
+        partition: .None
+        states: []
+        queue: .None
+        parent: .None
+        suspend_requested: .None
+        target: .None
+        limit: .None
+    }
+}
+
+/// True when `meta` matches all side-table filter fields (`states` and `target` are ignored here).
+pub fn KStoreProcessFilter.matches(f: KStoreProcessFilter, meta: KStoreProcessMeta) -> bool {
+    if f.partition is .Some(p) {
+        if p != meta.partition { return false }
+    }
+    if f.queue is .Some(q) {
+        if KStoreQueueClass.canonical(q) != KStoreQueueClass.canonical(meta.queue) {
+            return false
+        }
+    }
+    if f.parent is .Some(par) {
+        match meta.parent {
+            .Some(mp) => { if mp != par { return false } }
+            .None => return false
+        }
+    }
+    if f.suspend_requested is .Some(req) {
+        if req != meta.suspend_requested { return false }
+    }
+    true
+}
+
+priv struct KStoreSpendEntry {
+    priv pid: str
+    priv partition: str
+    priv day: i64
+    priv totals: KStoreUsageTotals
+}
+
+/// In-memory `ProcessStore` implementation preserving byte-order `pid` listing and durable spend totals.
+pub struct KStoreProcessMemory {
+    priv rows: Map<str, KStoreProcessMeta>
+    priv spend: Map<str, KStoreSpendEntry>
+}
+
+/// Creates an empty `KStoreProcessMemory`.
+pub fn KStoreProcessMemory.new() -> KStoreProcessMemory {
+    KStoreProcessMemory { rows: Map.new(), spend: Map.new() }
+}
+
+priv fn kstore_spend_key(pid: view str, partition: view str, day: i64) -> str {
+    "${pid}\u{001f}${partition}\u{001f}${day}"
+}
+
+/// Inserts or replaces a process row.
+pub fn KStoreProcessMemory.put(mut store: KStoreProcessMemory, move meta: KStoreProcessMeta) {
+    let cq = KStoreQueueClass.canonical(meta.queue)
+    meta.queue = move cq
+    let pid = meta.pid.clone()
+    store.rows.insert(pid, move meta)
+}
+
+/// Fetches a process row by `pid`.
+pub fn KStoreProcessMemory.get(store: KStoreProcessMemory, pid: view str) -> Option<KStoreProcessMeta> {
+    store.rows.get_cloned(pid.to_owned())
+}
+
+/// Lists matching process rows ordered by `pid` in UTF-8 byte order, capped by `filter.limit`.
+pub fn KStoreProcessMemory.list(store: KStoreProcessMemory, filter: KStoreProcessFilter) -> Vec<KStoreProcessMeta> {
+    let matched: Vec<KStoreProcessMeta> = []
+    for k in store.rows.keys_view() {
+        if store.rows.get_view(k) is .Some(meta) {
+            let owned = meta.to_owned()
+            if filter.matches(owned) {
+                matched.push(move owned)
+            }
+        }
+    }
+    matched.sort_by { a, b => kstore_cmp_bytes(a.pid, b.pid) }
+    match filter.limit {
+        .Some(lim) => {
+            if matched.len() > lim {
+                matched.slice(0, lim)
+            } else {
+                matched
+            }
+        }
+        .None => matched
+    }
+}
+
+/// Sets or clears `wake` for `pid`; fails with `kernel.not_found` when absent.
+pub fn KStoreProcessMemory.set_wake(mut store: KStoreProcessMemory, pid: view str, move wake: Option<KStoreWakeSet>) -> () fails { badk_core.AdkError } {
+    let key = pid.to_owned()
+    let .Some(row) = store.rows.get_cloned(key.clone()) else {
+        fail kstore_not_found_error(pid)
+    }
+    row.wake = wake
+    store.rows.insert(key, move row)
+}
+
+/// Sets `queue` for `pid`; fails with `kernel.not_found` when absent.
+pub fn KStoreProcessMemory.set_queue(mut store: KStoreProcessMemory, pid: view str, move queue: KStoreQueueClass) -> () fails { badk_core.AdkError } {
+    let key = pid.to_owned()
+    let .Some(row) = store.rows.get_cloned(key.clone()) else {
+        fail kstore_not_found_error(pid)
+    }
+    let cq = KStoreQueueClass.canonical(queue)
+    row.queue = move cq
+    store.rows.insert(key, move row)
+}
+
+/// Sets or clears `suspend_requested` for `pid`; fails with `kernel.not_found` when absent.
+pub fn KStoreProcessMemory.set_suspend_requested(mut store: KStoreProcessMemory, pid: view str, requested: bool) -> () fails { badk_core.AdkError } {
+    let key = pid.to_owned()
+    let .Some(row) = store.rows.get_cloned(key.clone()) else {
+        fail kstore_not_found_error(pid)
+    }
+    row.suspend_requested = requested
+    store.rows.insert(key, move row)
+}
+
+/// Deletes `pid` (keeping its historical spend/usage rows).
+pub fn KStoreProcessMemory.delete(mut store: KStoreProcessMemory, pid: view str) -> bool {
+    store.rows.remove(pid.to_owned()).is_some()
+}
+
+/// Adds `delta` to `(pid, partition, day)`.
+pub fn KStoreProcessMemory.add_spend(mut store: KStoreProcessMemory, pid: view str, partition: view str, day: i64, delta: KStoreSpendDelta) {
+    let key = kstore_spend_key(pid, partition, day)
+    match store.spend.remove(key.clone()) {
+        .Some(entry) => {
+            entry.totals.add_delta(delta)
+            store.spend.insert(key, move entry)
+        }
+        .None => {
+            let totals = KStoreUsageTotals.zero()
+            totals.add_delta(delta)
+            store.spend.insert(key, KStoreSpendEntry {
+                pid: pid.to_owned()
+                partition: partition.to_owned()
+                day
+                totals
+            })
+        }
+    }
+}
+
+/// Sums usage over `[from_day, to_day_inclusive]` for `scope`.
+pub fn KStoreProcessMemory.usage(store: KStoreProcessMemory, scope: KStoreSpendScope, from_day: i64, to_day_inclusive: i64) -> KStoreUsageTotals {
+    let totals = KStoreUsageTotals.zero()
+    if from_day > to_day_inclusive {
+        return totals
+    }
+    for k in store.spend.keys_view() {
+        if store.spend.get_view(k) is .Some(entry) {
+            if entry.day >= from_day && entry.day <= to_day_inclusive {
+                let in_scope = match scope {
+                    .Process { pid } => entry.pid == pid
+                    .Partition { partition_id } => entry.partition == partition_id
+                }
+                if in_scope {
+                    totals.merge(entry.totals.clone())
+                }
+            }
+        }
+    }
+    totals
+}
+
+/// Sums micro-USD spend over `[from_day, to_day_inclusive]` for `scope`.
+pub fn KStoreProcessMemory.spend(store: KStoreProcessMemory, scope: KStoreSpendScope, from_day: i64, to_day_inclusive: i64) -> u64 {
+    store.usage(scope, from_day, to_day_inclusive).micro_usd
+}
+
+/// Clones the full state of `KStoreProcessMemory` for durable restart simulation.
+pub fn KStoreProcessMemory.snapshot_clone(store: KStoreProcessMemory) -> KStoreProcessMemory {
+    let rows: Map<str, KStoreProcessMeta> = Map.new()
+    for k in store.rows.keys_view() {
+        if store.rows.get_cloned(k.clone()) is .Some(v) {
+            rows.insert(k.clone(), move v)
+        }
+    }
+    let spend: Map<str, KStoreSpendEntry> = Map.new()
+    for k in store.spend.keys_view() {
+        if store.spend.get_view(k) is .Some(e) {
+            spend.insert(k.clone(), KStoreSpendEntry {
+                pid: e.pid.clone()
+                partition: e.partition.clone()
+                day: e.day
+                totals: e.totals.clone()
+            })
+        }
+    }
+    KStoreProcessMemory { rows, spend }
+}
+
+/// Shareable service seam for `ProcessStore` operations across threads.
+pub shareable service KStoreProcessService {
+    fn put(meta: KStoreProcessMeta) -> () fails { badk_core.AdkError }
+    fn get(pid: str) -> Option<KStoreProcessMeta> fails { badk_core.AdkError }
+    fn list(filter: KStoreProcessFilter) -> Vec<KStoreProcessMeta> fails { badk_core.AdkError }
+    fn set_wake(pid: str, wake: Option<KStoreWakeSet>) -> () fails { badk_core.AdkError }
+    fn set_queue(pid: str, queue: KStoreQueueClass) -> () fails { badk_core.AdkError }
+    fn set_suspend_requested(pid: str, requested: bool) -> () fails { badk_core.AdkError }
+    fn delete(pid: str) -> bool fails { badk_core.AdkError }
+    fn add_spend(pid: str, partition: str, day: i64, delta: KStoreSpendDelta) -> () fails { badk_core.AdkError }
+    fn spend(scope: KStoreSpendScope, from_day: i64, to_day_inclusive: i64) -> u64 fails { badk_core.AdkError }
+    fn usage(scope: KStoreSpendScope, from_day: i64, to_day_inclusive: i64) -> KStoreUsageTotals fails { badk_core.AdkError }
+}
+
+priv fn kstore_proc_svc_put(m: std.sync.Mutex<KStoreProcessMemory>, meta: KStoreProcessMeta) {
+    let owned = meta.clone()
+    m.with { mut st => st.put(move owned) }
+}
+
+priv fn kstore_proc_svc_get(m: std.sync.Mutex<KStoreProcessMemory>, pid: str) -> Option<KStoreProcessMeta> {
+    m.with { st => st.get(pid) }
+}
+
+priv fn kstore_proc_svc_list(m: std.sync.Mutex<KStoreProcessMemory>, filter: KStoreProcessFilter) -> Vec<KStoreProcessMeta> {
+    m.with { st => st.list(filter) }
+}
+
+priv fn kstore_proc_svc_set_wake(m: std.sync.Mutex<KStoreProcessMemory>, pid: str, wake: Option<KStoreWakeSet>) -> () fails { badk_core.AdkError } {
+    let owned = wake.clone()
+    let r: Result<(), badk_core.AdkError> = m.with { mut st => try st.set_wake(pid, move owned) }
+    match r { .Ok(_) => (), .Err(e) => fail e }
+}
+
+priv fn kstore_proc_svc_set_queue(m: std.sync.Mutex<KStoreProcessMemory>, pid: str, queue: KStoreQueueClass) -> () fails { badk_core.AdkError } {
+    let owned = queue.clone()
+    let r: Result<(), badk_core.AdkError> = m.with { mut st => try st.set_queue(pid, move owned) }
+    match r { .Ok(_) => (), .Err(e) => fail e }
+}
+
+priv fn kstore_proc_svc_set_suspend(m: std.sync.Mutex<KStoreProcessMemory>, pid: str, requested: bool) -> () fails { badk_core.AdkError } {
+    let r: Result<(), badk_core.AdkError> = m.with { mut st => try st.set_suspend_requested(pid, requested) }
+    match r { .Ok(_) => (), .Err(e) => fail e }
+}
+
+priv fn kstore_proc_svc_delete(m: std.sync.Mutex<KStoreProcessMemory>, pid: str) -> bool {
+    m.with { mut st => st.delete(pid) }
+}
+
+priv fn kstore_proc_svc_add_spend(m: std.sync.Mutex<KStoreProcessMemory>, pid: str, partition: str, day: i64, delta: KStoreSpendDelta) {
+    m.with { mut st => st.add_spend(pid, partition, day, delta) }
+}
+
+priv fn kstore_proc_svc_spend(m: std.sync.Mutex<KStoreProcessMemory>, scope: KStoreSpendScope, from_day: i64, to_day_inclusive: i64) -> u64 {
+    m.with { st => st.spend(scope, from_day, to_day_inclusive) }
+}
+
+priv fn kstore_proc_svc_usage(m: std.sync.Mutex<KStoreProcessMemory>, scope: KStoreSpendScope, from_day: i64, to_day_inclusive: i64) -> KStoreUsageTotals {
+    m.with { st => st.usage(scope, from_day, to_day_inclusive) }
+}
+
+/// Thread-safe in-memory layer for `KStoreProcessService`.
+pub layer KStoreProcessService.InMemory(move state: std.sync.Mutex<KStoreProcessMemory>): KStoreProcessService {
+    fn put(meta: KStoreProcessMeta) -> () fails { badk_core.AdkError } {
+        kstore_proc_svc_put(state, meta)
+    }
+    fn get(pid: str) -> Option<KStoreProcessMeta> fails { badk_core.AdkError } {
+        kstore_proc_svc_get(state, pid)
+    }
+    fn list(filter: KStoreProcessFilter) -> Vec<KStoreProcessMeta> fails { badk_core.AdkError } {
+        kstore_proc_svc_list(state, filter)
+    }
+    fn set_wake(pid: str, wake: Option<KStoreWakeSet>) -> () fails { badk_core.AdkError } {
+        kstore_proc_svc_set_wake(state, pid, wake)?
+    }
+    fn set_queue(pid: str, queue: KStoreQueueClass) -> () fails { badk_core.AdkError } {
+        kstore_proc_svc_set_queue(state, pid, queue)?
+    }
+    fn set_suspend_requested(pid: str, requested: bool) -> () fails { badk_core.AdkError } {
+        kstore_proc_svc_set_suspend(state, pid, requested)?
+    }
+    fn delete(pid: str) -> bool fails { badk_core.AdkError } {
+        kstore_proc_svc_delete(state, pid)
+    }
+    fn add_spend(pid: str, partition: str, day: i64, delta: KStoreSpendDelta) -> () fails { badk_core.AdkError } {
+        kstore_proc_svc_add_spend(state, pid, partition, day, delta)
+    }
+    fn spend(scope: KStoreSpendScope, from_day: i64, to_day_inclusive: i64) -> u64 fails { badk_core.AdkError } {
+        kstore_proc_svc_spend(state, scope, from_day, to_day_inclusive)
+    }
+    fn usage(scope: KStoreSpendScope, from_day: i64, to_day_inclusive: i64) -> KStoreUsageTotals fails { badk_core.AdkError } {
+        kstore_proc_svc_usage(state, scope, from_day, to_day_inclusive)
+    }
+}

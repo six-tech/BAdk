@@ -1,0 +1,532 @@
+/// Path confinement, protected/guarded paths, shell isolation policy, command planner, and per-session shell ledger.
+namespace badk_harness
+
+/// Error code when a requested sandbox is unavailable (spec 3.1 §7.9).
+pub const SHELL_SANDBOX_UNAVAILABLE_CODE: str = "harness.sandbox_unavailable"
+
+/// Error code when `auto_allow_sandboxed` cannot be honoured (spec 3.1 §7.9, I26).
+pub const SHELL_AUTO_ALLOW_UNAVAILABLE_CODE: str = "harness.auto_allow_sandboxed_unavailable"
+
+/// Protected root-level names kept read-only inside a read-write sandbox (spec 3.1 §9.1, I26).
+pub fn shell_protected_paths() -> Vec<str> {
+    [
+        ".git", ".adk", ".skills", ".claude", ".cargo", "AGENTS.md", "AGENT.md",
+        "CLAUDE.md", "MEMORY.md", ".mcp.json", ".envrc", "lefthook.yml", "lefthook.yaml"
+    ]
+}
+
+/// Additional startup/hook/tool manager names guarded against silent modification.
+pub fn shell_guarded_names() -> Vec<str> {
+    [
+        ".codex", ".cursor", ".gemini", ".kiro", ".husky", "lefthook.toml", "lefthook.json",
+        ".lefthook.yml", ".lefthook.yaml", ".lefthook.toml", ".lefthook.json",
+        ".pre-commit-config.yaml", ".pre-commit-config.yml", "mise.toml", ".mise.toml",
+        ".mise", ".tool-versions", "rust-toolchain", "rust-toolchain.toml",
+        ".npmrc", ".yarnrc", ".yarnrc.yml"
+    ]
+}
+
+/// Owner-only file permission descriptor (Unix `0600` / Windows protected single-ACE DACL, spec 3.2 §10 W4).
+@derive(Copy, Eq, Hash)
+pub struct ShellOwnerOnlyPolicy {
+    pub unix_mode: u32
+    pub windows_dacl_protected: bool
+    pub allow_inherited_aces: bool
+    pub fail_if_exists: bool
+}
+
+/// Canonical owner-only file creation policy (`0600`, protected DACL, no inherited ACEs).
+pub fn ShellOwnerOnlyPolicy.strict_new() -> ShellOwnerOnlyPolicy {
+    ShellOwnerOnlyPolicy {
+        unix_mode: 384
+        windows_dacl_protected: true
+        allow_inherited_aces: false
+        fail_if_exists: true
+    }
+}
+
+/// Normalizes a relative workspace path to `/` separators and rejects traversal (`..`),
+/// leading drive/root prefixes, or NUL bytes.
+pub fn shell_confine_path(raw: view str) -> str fails { badk_core.AdkError } {
+    if raw.is_empty() {
+        return ""
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 0 {
+            fail badk_core.AdkError.invalid_input(.Tool, "harness.fs.invalid_path", "path contains NUL byte")
+        }
+        i += 1
+    }
+    let slash = raw.to_owned().replace("\\", "/")
+    if slash.starts_with("/") || slash.starts_with("//") {
+        fail badk_core.AdkError.forbidden(.Tool, "harness.fs.outside_workspace", "absolute path '${raw}' escapes workspace root")
+    }
+    if slash.len() >= 2 && slash.byte(1) == ':' {
+        fail badk_core.AdkError.forbidden(.Tool, "harness.fs.outside_workspace", "drive-letter path '${raw}' escapes workspace root")
+    }
+    let parts = slash.split("/")
+    let stack: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            let _ = stack.pop() catch {
+                NotFound { .. } => fail badk_core.AdkError.forbidden(.Tool, "harness.fs.outside_workspace", "path '${raw}' traverses above workspace root")
+            }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    std.text.join(stack, "/")
+}
+
+priv fn shell_ascii_lower(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? s.to_owned()
+}
+
+/// Returns true if normalized relative path `rel` refers to or lies beneath a protected workspace path (I29).
+pub fn shell_is_protected_path(rel: view str) -> bool {
+    let norm = match (try shell_confine_path(rel)) {
+        .Ok(p) => p
+        .Err(_) => return true
+    }
+    if norm.is_empty() { return false }
+    let parts = norm.split("/")
+    let protected = shell_protected_paths()
+    let guarded = shell_guarded_names()
+    for seg in parts {
+        let seg_low = shell_ascii_lower(seg)
+        for p in protected {
+            if seg == p || seg_low == shell_ascii_lower(p) {
+                return true
+            }
+        }
+        for g in guarded {
+            if seg == g || seg_low == shell_ascii_lower(g) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Requested shell isolation backend (spec 3.1 §7.9).
+@derive(Eq)
+pub enum ShellIsolation {
+    Host
+    OsSandbox { enforcer: str }
+    Container { image: str }
+    Remote { provider: str, off_host: bool }
+}
+
+/// Wire name for requested isolation.
+pub fn ShellIsolation.requested_name(iso: ShellIsolation) -> view str {
+    match iso {
+        .Host => "host"
+        .OsSandbox { .. } => "os_sandbox"
+        .Container { .. } => "container"
+        .Remote { .. } => "remote"
+    }
+}
+
+/// Resolved isolation status under which commands actually execute.
+@derive(Eq)
+pub enum ShellIsolationStatus {
+    Host
+    OsSandbox { enforcer: str }
+    Container { image: str }
+    Remote { provider: str, off_host: bool }
+    Degraded { requested: str, reason: str }
+}
+
+/// Returns true if commands execute with host-equivalent access.
+pub fn ShellIsolationStatus.behaves_as_host(st: ShellIsolationStatus) -> bool {
+    match st {
+        .Host => true
+        .Degraded { .. } => true
+        .Remote { off_host, .. } => !off_host
+        .OsSandbox { .. } => false
+        .Container { .. } => false
+    }
+}
+
+/// Returns the enforcer name for audit records.
+pub fn ShellIsolationStatus.enforcer_name(st: ShellIsolationStatus) -> view str {
+    match st {
+        .Host => "host"
+        .Degraded { .. } => "host"
+        .OsSandbox { enforcer } => enforcer
+        .Container { .. } => "container"
+        .Remote { .. } => "remote"
+    }
+}
+
+/// Returns true if this isolation confines reads (Seatbelt, bubblewrap, container, off-host remote).
+/// Windows `restricted-token` does not confine reads (spec 3.2 §10 W5).
+pub fn ShellIsolationStatus.confines_reads(st: ShellIsolationStatus) -> bool {
+    match st {
+        .Host => false
+        .Degraded { .. } => false
+        .OsSandbox { enforcer } => enforcer != "restricted-token"
+        .Container { .. } => true
+        .Remote { off_host, .. } => off_host
+    }
+}
+
+/// Shell execution configuration (spec 3.1 §7.9).
+@derive(Eq)
+pub struct ShellConfig {
+    pub isolation: ShellIsolation
+    pub fail_if_unavailable: bool
+    pub auto_allow_sandboxed: bool
+    pub allow_unsandboxed_retry: bool
+    pub allow_host_shell_in_auto: bool
+    pub default_timeout_ms: u64
+}
+
+/// Default `ShellConfig` (host shell, unsandboxed retry allowed, 60s timeout).
+pub fn ShellConfig.default() -> ShellConfig {
+    ShellConfig {
+        isolation: .Host
+        fail_if_unavailable: false
+        auto_allow_sandboxed: false
+        allow_unsandboxed_retry: true
+        allow_host_shell_in_auto: false
+        default_timeout_ms: 60000
+    }
+}
+
+/// Probe result for resolving a requested shell isolation backend.
+@derive(Copy, Eq)
+pub struct ShellProbeStatus {
+    pub available: bool
+    pub s3_protected: bool
+}
+
+/// Resolves `config` against whether the requested sandbox enforcer is available and passes S3 probes.
+pub fn shell_resolve_isolation(
+    config: ShellConfig,
+    probe: ShellProbeStatus,
+    unavailable_reason: view str,
+) -> ShellIsolationStatus fails { badk_core.AdkError } {
+    let status: ShellIsolationStatus = match config.isolation {
+        .Host => .Host
+        .OsSandbox { enforcer } => {
+            if probe.available {
+                .OsSandbox { enforcer: enforcer.clone() }
+            } else if config.fail_if_unavailable {
+                fail badk_core.AdkError.unavailable(.Tool, SHELL_SANDBOX_UNAVAILABLE_CODE, "requested os_sandbox unavailable: ${unavailable_reason}")
+            } else {
+                .Degraded { requested: "os_sandbox", reason: unavailable_reason.to_owned() }
+            }
+        }
+        .Container { image } => {
+            if probe.available {
+                .Container { image: image.clone() }
+            } else if config.fail_if_unavailable {
+                fail badk_core.AdkError.unavailable(.Tool, SHELL_SANDBOX_UNAVAILABLE_CODE, "requested container unavailable: ${unavailable_reason}")
+            } else {
+                .Degraded { requested: "container", reason: unavailable_reason.to_owned() }
+            }
+        }
+        .Remote { provider, off_host } => {
+            if probe.available {
+                .Remote { provider: provider.clone(), off_host }
+            } else if config.fail_if_unavailable {
+                fail badk_core.AdkError.unavailable(.Tool, SHELL_SANDBOX_UNAVAILABLE_CODE, "requested remote sandbox unavailable: ${unavailable_reason}")
+            } else {
+                .Degraded { requested: "remote", reason: unavailable_reason.to_owned() }
+            }
+        }
+    }
+    if config.auto_allow_sandboxed && !status.behaves_as_host() && !probe.s3_protected {
+        fail badk_core.AdkError.invalid_input(.Tool, SHELL_AUTO_ALLOW_UNAVAILABLE_CODE, "auto_allow_sandboxed requires verified S3 path protection")
+    }
+    status
+}
+
+/// Verdict of evaluating a shell command against allow/deny policy rules.
+@derive(Eq)
+pub enum ShellPolicyVerdict {
+    Allow
+    NeedsApproval { reason: str }
+    Deny { reason: str }
+}
+
+/// Allow/deny command policy for the harness shell planner.
+@derive(Eq)
+pub struct ShellCommandPolicy {
+    pub deny_substrings: Vec<str>
+    pub allow_prefixes: Vec<str>
+    pub require_approval_substrings: Vec<str>
+    pub allow_shell_chaining: bool
+}
+
+/// Default conservative `ShellCommandPolicy` blocking destructive patterns like `rm -rf /` and fork bombs.
+pub fn ShellCommandPolicy.default() -> ShellCommandPolicy {
+    ShellCommandPolicy {
+        deny_substrings: ["rm -rf /", ":(){ :|:& };:", "mkfs.", "dd if=/dev/zero of=/dev/"]
+        allow_prefixes: ["echo ", "pwd", "ls", "cat ", "git status", "git diff", "git log"]
+        require_approval_substrings: ["rm -rf", "git push", "git reset --hard", "curl ", "wget ", "chmod ", "chown "]
+        allow_shell_chaining: true
+    }
+}
+
+/// Validated, normalized plan for running a shell command.
+@derive(Eq)
+pub struct ShellPlannedCommand {
+    pub command: str
+    pub cwd_rel: str
+    pub timeout_ms: u64
+    pub sandboxed: bool
+    pub verdict: ShellPolicyVerdict
+    pub touches_protected: bool
+}
+
+/// Plans a shell command, checking confinement of `cwd_rel`, protected path references,
+/// deny/approval/allow rules, and harness mode.
+pub fn shell_plan_command(
+    command: view str,
+    cwd_rel: view str,
+    timeout_ms: u64,
+    mode: HarnessMode,
+    isolation: ShellIsolationStatus,
+    config: ShellConfig,
+    policy: ShellCommandPolicy,
+) -> ShellPlannedCommand fails { badk_core.AdkError } {
+    let trimmed = command.to_owned().trim()
+    if trimmed.is_empty() {
+        fail badk_core.AdkError.invalid_input(.Tool, "harness.shell.empty_command", "shell command cannot be empty")
+    }
+    let norm_cwd = shell_confine_path(cwd_rel)?
+    let eff_timeout: u64 = if timeout_ms == 0 { config.default_timeout_ms } else { timeout_ms }
+    let sandboxed = !isolation.behaves_as_host()
+    let lower = shell_ascii_lower(trimmed)
+
+    // Detect if command mentions any protected workspace path.
+    let touches_protected = for tok in trimmed.split(" ") {
+        let clean_tok = tok.trim()
+        if !clean_tok.is_empty() && !clean_tok.starts_with("-") {
+            if shell_is_protected_path(clean_tok) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+
+    // 1. Explicit deny rules always win.
+    for denied in policy.deny_substrings {
+        if !denied.is_empty() && lower.contains(shell_ascii_lower(denied)) {
+            return ShellPlannedCommand {
+                command: trimmed
+                cwd_rel: norm_cwd
+                timeout_ms: eff_timeout
+                sandboxed
+                verdict: .Deny { reason: "command matched deny pattern '${denied}'" }
+                touches_protected
+            }
+        }
+    }
+    if !policy.allow_shell_chaining && (trimmed.contains(";") || trimmed.contains("&&") || trimmed.contains("||") || trimmed.contains("|")) {
+        return ShellPlannedCommand {
+            command: trimmed
+            cwd_rel: norm_cwd
+            timeout_ms: eff_timeout
+            sandboxed
+            verdict: .Deny { reason: "shell command chaining is disallowed by policy" }
+            touches_protected
+        }
+    }
+
+    // 2. Mode gate: ReadOnly denies shell; Plan denies unless read-only sandbox; Ask/Auto apply approval rules.
+    let verdict: ShellPolicyVerdict = match mode {
+        .ReadOnly => .Deny { reason: "shell execution is denied in read_only mode" }
+        .Plan => {
+            if sandboxed && isolation.confines_reads() && !touches_protected {
+                let is_allowed = for pref in policy.allow_prefixes {
+                    if lower == shell_ascii_lower(pref) || lower.starts_with(shell_ascii_lower(pref)) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if is_allowed { .Allow } else { .Deny { reason: "mutating or non-allowlisted command denied in plan mode" } }
+            } else {
+                .Deny { reason: "shell execution denied in plan mode without read-confining sandbox" }
+            }
+        }
+        .Ask => {
+            if touches_protected {
+                .NeedsApproval { reason: "command references a protected workspace path" }
+            } else if sandboxed && config.auto_allow_sandboxed {
+                .Allow
+            } else {
+                .NeedsApproval { reason: "shell command requires approval in ask mode" }
+            }
+        }
+        .Auto => {
+            let needs_hold = touches_protected
+            let hold_reason: str = "command references a protected workspace path"
+            if !needs_hold {
+                for pat in policy.require_approval_substrings {
+                    if !pat.is_empty() && lower.contains(shell_ascii_lower(pat)) {
+                        needs_hold = true
+                        hold_reason = "command matched approval pattern '${pat}'"
+                        break
+                    }
+                }
+            }
+            if needs_hold {
+                .NeedsApproval { reason: hold_reason }
+            } else if sandboxed || config.allow_host_shell_in_auto {
+                .Allow
+            } else {
+                .NeedsApproval { reason: "host shell execution requires approval unless allow_host_shell_in_auto is enabled" }
+            }
+        }
+    }
+
+    ShellPlannedCommand {
+        command: trimmed
+        cwd_rel: norm_cwd
+        timeout_ms: eff_timeout
+        sandboxed
+        verdict
+        touches_protected
+    }
+}
+
+/// Returns true if stderr text suggests an OS sandbox or permission denial.
+pub fn shell_denial_suspected(stderr: view str) -> bool {
+    let low = shell_ascii_lower(stderr)
+    low.contains("operation not permitted")
+        || low.contains("permission denied")
+        || low.contains("read-only file system")
+        || low.contains("sandbox")
+        || low.contains("eperm")
+        || low.contains("eacces")
+}
+
+/// One recorded shell call in the per-session ledger (spec 3.1 §7.9, I25).
+@derive(Eq)
+pub struct ShellLedgerEntry {
+    pub function_call_id: str
+    pub command: str
+    pub sandboxed: bool
+    pub enforcer: Option<str>
+    pub exit_code: Option<i32>
+    pub denial_suspected: bool
+    pub retried_by: Option<str>
+    pub at_ms: i64
+}
+
+/// Creates a `ShellLedgerEntry` for a finished command.
+pub fn ShellLedgerEntry.new(call_id: view str, command: view str, sandboxed: bool, exit_code: Option<i32>, at_ms: i64) -> ShellLedgerEntry {
+    ShellLedgerEntry {
+        function_call_id: call_id.to_owned()
+        command: command.to_owned()
+        sandboxed
+        enforcer: .None
+        exit_code
+        denial_suspected: false
+        retried_by: .None
+        at_ms
+    }
+}
+
+/// Returns true if the command failed (non-zero exit, killed, or timed out).
+pub fn ShellLedgerEntry.failed(e: ShellLedgerEntry) -> bool {
+    match e.exit_code {
+        .Some(code) => code != 0
+        .None => true
+    }
+}
+
+/// Returns the canonical `sha256:<hex>` failure digest for audit binding (spec 3.1 §9.3).
+pub fn ShellLedgerEntry.digest(e: ShellLedgerEntry) -> str {
+    let enf = match e.enforcer {
+        .Some(s) => badk_core.JsonValue.from_str(s)
+        .None => badk_core.JsonValue.null()
+    }
+    let code = match e.exit_code {
+        .Some(c) => badk_core.JsonValue.from_i64(c.to_i64())
+        .None => badk_core.JsonValue.null()
+    }
+    let obj = badk_core.JsonValue.from_entries(
+        ["functionCallId", "command", "sandboxed", "enforcer", "exitCode", "denialSuspected"]
+        [
+            badk_core.JsonValue.from_str(e.function_call_id)
+            badk_core.JsonValue.from_str(e.command)
+            badk_core.JsonValue.from_bool(e.sandboxed)
+            enf
+            code
+            badk_core.JsonValue.from_bool(e.denial_suspected)
+        ]
+    )
+    let bytes = std.bytes.of_str(obj.to_canonical_str())
+    badk_core.sha256_digest(bytes.view_of())
+}
+
+/// Per-session ledger ensuring an unsandboxed retry consumes a failed sandboxed call at most once (I25).
+@derive(Eq)
+pub struct ShellLedger {
+    priv entries: Map<str, ShellLedgerEntry>
+}
+
+/// Creates an empty `ShellLedger`.
+pub fn ShellLedger.new() -> ShellLedger {
+    ShellLedger { entries: Map.new() }
+}
+
+/// Session identity tuple scoping shell ledgers, output stores, and background supervisors.
+@derive(Eq, Hash)
+pub struct ShellSessionRef {
+    pub app: str
+    pub user: str
+    pub session: str
+}
+
+/// Creates a `ShellSessionRef`.
+pub fn ShellSessionRef.new(app: view str, user: view str, session: view str) -> ShellSessionRef {
+    ShellSessionRef { app: app.to_owned(), user: user.to_owned(), session: session.to_owned() }
+}
+
+priv fn shell_ledger_key(sess: ShellSessionRef, call_id: view str) -> str {
+    "${sess.app}\u{001f}${sess.user}\u{001f}${sess.session}\u{001f}${call_id}"
+}
+
+/// Records a finished shell call.
+pub fn ShellLedger.record(mut ledger: ShellLedger, sess: ShellSessionRef, move entry: ShellLedgerEntry) {
+    let key = shell_ledger_key(sess, entry.function_call_id)
+    ledger.entries.insert(key, move entry)
+}
+
+/// Retrieves a recorded shell call by session and call ID.
+pub fn ShellLedger.get(ledger: ShellLedger, sess: ShellSessionRef, call_id: view str) -> Option<ShellLedgerEntry> {
+    ledger.entries.get_cloned(shell_ledger_key(sess, call_id))
+}
+
+/// Consumes a recorded failed sandboxed call for one unsandboxed retry. Returns true only on the first retry.
+pub fn ShellLedger.mark_retried(mut ledger: ShellLedger, sess: ShellSessionRef, call_id: view str, by: view str) -> bool {
+    let key = shell_ledger_key(sess, call_id)
+    let .Some(entry) = ledger.entries.remove(key.clone()) else {
+        return false
+    }
+    if entry.retried_by.is_some() || !entry.failed() || !entry.sandboxed {
+        ledger.entries.insert(key, move entry)
+        return false
+    }
+    entry.retried_by = .Some(by.to_owned())
+    ledger.entries.insert(key, move entry)
+    true
+}

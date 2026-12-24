@@ -1,0 +1,714 @@
+/// Kernel `DeviceStore` (pairing codes, devices, claim counters, CAS attachments),
+/// `ChannelBindingStore` (chat bindings & take-once pairing requests), `ControlStore`
+/// (atomic area settings updates & monotonic away cursors), and runtime persistence stores
+/// (leases with fencing epochs, checkpoints, dead-letters, audit logs, and bundle snapshots).
+namespace badk_kernel
+
+// ---------------------------------------------------------------------------
+// DeviceStore (spec 3.3 §10 K2)
+// ---------------------------------------------------------------------------
+
+/// Capability scope granted to a paired device.
+@derive(Copy, Eq, Hash)
+pub enum KStoreDeviceScope {
+    Read
+    Decide
+    Stop
+}
+
+/// Physical/client kind of a paired device.
+@derive(Copy, Eq, Hash)
+pub enum KStoreDeviceKind {
+    Phone
+    Desktop
+    Tray
+    Cli
+}
+
+/// Waiting pairing code stored hashed by `code_hash`.
+@derive(Eq)
+pub struct KStorePairingCode {
+    pub code_hash: str
+    pub owner: str
+    pub ttl_secs: u64
+    pub created_us: i64
+    pub expires_us: i64
+    pub groups: Vec<str>
+    pub scopes: Vec<KStoreDeviceScope>
+    pub name: Option<str>
+    pub kind: Option<KStoreDeviceKind>
+}
+
+/// Paired device record persisted by `KStoreDeviceStore`.
+@derive(Eq)
+pub struct KStoreDeviceRecord {
+    pub id: str
+    pub name: str
+    pub owner: str
+    pub token_hash: str
+    pub paired_us: i64
+    pub expires_us: i64
+    pub revoked_us: Option<i64>
+    pub scopes: Vec<KStoreDeviceScope>
+    pub groups: Vec<str>
+    pub kind: KStoreDeviceKind
+}
+
+/// Owner of a device attachment (`Device` or `User`).
+@derive(Eq, Hash)
+pub enum KStoreAttachmentHolder {
+    Device { id: str }
+    User { id: str }
+}
+
+/// Wire string key of an attachment holder.
+pub fn KStoreAttachmentHolder.as_key(h: KStoreAttachmentHolder) -> str {
+    match h {
+        .Device { id } => "device:${id}"
+        .User { id } => "user:${id}"
+    }
+}
+
+/// Arbitrary JSON attachment stored per `(holder, kind, key)`.
+@derive(Eq)
+pub struct KStoreDeviceAttachment {
+    pub holder: KStoreAttachmentHolder
+    pub kind: str
+    pub key: str
+    pub payload_json: str
+    pub updated_us: i64
+}
+
+priv fn kstore_attach_key(holder: KStoreAttachmentHolder, kind: view str, key: view str) -> str {
+    "${holder.as_key()}\u{001f}${kind}\u{001f}${key}"
+}
+
+/// In-memory `DeviceStore` supporting take-once codes, claim counting, and CAS attachments.
+pub struct KStoreDeviceMemory {
+    priv codes: Map<str, KStorePairingCode>
+    priv devices: Map<str, KStoreDeviceRecord>
+    priv claim_attempts: u64
+    priv attachments: Map<str, KStoreDeviceAttachment>
+}
+
+/// Creates an empty `KStoreDeviceMemory`.
+pub fn KStoreDeviceMemory.new() -> KStoreDeviceMemory {
+    KStoreDeviceMemory {
+        codes: Map.new()
+        devices: Map.new()
+        claim_attempts: 0
+        attachments: Map.new()
+    }
+}
+
+/// Stores or replaces a pairing code.
+pub fn KStoreDeviceMemory.put_code(mut store: KStoreDeviceMemory, move code: KStorePairingCode) {
+    let key = code.code_hash.clone()
+    store.codes.insert(key, move code)
+}
+
+/// Atomically takes a pairing code once (returns expired codes too; caller checks expiry).
+pub fn KStoreDeviceMemory.take_code(mut store: KStoreDeviceMemory, code_hash: view str) -> Option<KStorePairingCode> {
+    store.codes.remove(code_hash.to_owned())
+}
+
+/// Removes all codes with `expires_us <= now_us` and returns count removed.
+pub fn KStoreDeviceMemory.prune_codes(mut store: KStoreDeviceMemory, now_us: i64) -> u64 {
+    let stale: Vec<str> = []
+    for k in store.codes.keys_view() {
+        if store.codes.get_view(k) is .Some(c) {
+            if c.expires_us <= now_us { stale.push(k.clone()) }
+        }
+    }
+    let n: u64 = 0
+    for k in stale {
+        if store.codes.remove(k).is_some() { n += 1 }
+    }
+    n
+}
+
+/// Removes every waiting pairing code.
+pub fn KStoreDeviceMemory.clear_codes(mut store: KStoreDeviceMemory) {
+    store.codes = Map.new()
+}
+
+/// Stores or replaces a paired device record.
+pub fn KStoreDeviceMemory.put_device(mut store: KStoreDeviceMemory, move dev: KStoreDeviceRecord) {
+    let id = dev.id.clone()
+    store.devices.insert(id, move dev)
+}
+
+/// Fetches a paired device by `id`.
+pub fn KStoreDeviceMemory.get_device(store: KStoreDeviceMemory, id: view str) -> Option<KStoreDeviceRecord> {
+    store.devices.get_cloned(id.to_owned())
+}
+
+/// Lists all paired devices ordered by `(paired_us ASC, id byte-order ASC)`.
+pub fn KStoreDeviceMemory.list_devices(store: KStoreDeviceMemory) -> Vec<KStoreDeviceRecord> {
+    let out: Vec<KStoreDeviceRecord> = []
+    for k in store.devices.keys_view() {
+        if store.devices.get_cloned(k.clone()) is .Some(d) {
+            out.push(move d)
+        }
+    }
+    out.sort_by { a, b =>
+        if a.paired_us < b.paired_us { .Less } else if a.paired_us > b.paired_us { .Greater } else { kstore_cmp_bytes(a.id, b.id) }
+    }
+    out
+}
+
+/// Increments the shared claim attempt counter and returns the new value (starting at 1).
+pub fn KStoreDeviceMemory.increment_claim_attempts(mut store: KStoreDeviceMemory) -> u64 {
+    store.claim_attempts += 1
+    store.claim_attempts
+}
+
+/// Resets the shared claim attempt counter to 0.
+pub fn KStoreDeviceMemory.reset_claim_attempts(mut store: KStoreDeviceMemory) {
+    store.claim_attempts = 0
+}
+
+/// Inserts or replaces a device attachment.
+pub fn KStoreDeviceMemory.put_attachment(mut store: KStoreDeviceMemory, move att: KStoreDeviceAttachment) {
+    let key = kstore_attach_key(att.holder.clone(), att.kind, att.key)
+    store.attachments.insert(key, move att)
+}
+
+/// Inserts `att` ONLY if no attachment exists for `(holder, kind, key)`.
+pub fn KStoreDeviceMemory.put_attachment_if_absent(mut store: KStoreDeviceMemory, move att: KStoreDeviceAttachment) -> bool {
+    let key = kstore_attach_key(att.holder.clone(), att.kind, att.key)
+    if store.attachments.contains(key.clone()) {
+        return false
+    }
+    store.attachments.insert(key, move att)
+    true
+}
+
+/// Replaces `att` ONLY if an attachment already exists for `(holder, kind, key)`.
+pub fn KStoreDeviceMemory.put_attachment_if_present(mut store: KStoreDeviceMemory, move att: KStoreDeviceAttachment) -> bool {
+    let key = kstore_attach_key(att.holder.clone(), att.kind, att.key)
+    if !store.attachments.contains(key.clone()) {
+        return false
+    }
+    store.attachments.insert(key, move att)
+    true
+}
+
+/// Lists attachments for `(holder, kind)` ordered by `key` in UTF-8 byte order.
+pub fn KStoreDeviceMemory.attachments(store: KStoreDeviceMemory, holder: KStoreAttachmentHolder, kind: view str) -> Vec<KStoreDeviceAttachment> {
+    let out: Vec<KStoreDeviceAttachment> = []
+    for k in store.attachments.keys_view() {
+        if store.attachments.get_view(k) is .Some(a) {
+            if a.holder == holder && a.kind == kind {
+                out.push(a.to_owned())
+            }
+        }
+    }
+    out.sort_by { a, b => kstore_cmp_bytes(a.key, b.key) }
+    out
+}
+
+/// Removes one attachment by `(holder, kind, key)`.
+pub fn KStoreDeviceMemory.remove_attachment(mut store: KStoreDeviceMemory, holder: KStoreAttachmentHolder, kind: view str, key: view str) -> bool {
+    store.attachments.remove(kstore_attach_key(holder, kind, key)).is_some()
+}
+
+/// Removes every attachment of `holder` across all kinds and returns count removed.
+pub fn KStoreDeviceMemory.remove_attachments(mut store: KStoreDeviceMemory, holder: KStoreAttachmentHolder) -> u64 {
+    let keys: Vec<str> = []
+    for k in store.attachments.keys_view() {
+        if store.attachments.get_view(k) is .Some(a) {
+            if a.holder == holder { keys.push(k.clone()) }
+        }
+    }
+    let n: u64 = 0
+    for k in keys {
+        if store.attachments.remove(k).is_some() { n += 1 }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// ChannelBindingStore (spec 3.3 §10 K1)
+// ---------------------------------------------------------------------------
+
+/// Paired chat account binding record.
+@derive(Eq)
+pub struct KStoreChannelBinding {
+    pub id: str
+    pub channel: str
+    pub account: str
+    pub thread: str
+    pub owner: str
+    pub paired_us: i64
+    pub revoked_us: Option<i64>
+    pub groups: Vec<str>
+    pub display_name: Option<str>
+}
+
+/// Pending chat pairing request keyed by `(channel, account)` and indexed by `code_hash`.
+@derive(Eq)
+pub struct KStoreChannelPairingRequest {
+    pub code_hash: str
+    pub channel: str
+    pub account: str
+    pub thread: str
+    pub requested_us: i64
+    pub expires_us: i64
+    pub display_name: Option<str>
+}
+
+priv fn kstore_chan_acct_key(channel: view str, account: view str) -> str {
+    "${channel}\u{001f}${account}"
+}
+
+/// In-memory `ChannelBindingStore`.
+pub struct KStoreChannelBindingMemory {
+    priv bindings: Map<str, KStoreChannelBinding>
+    priv requests_by_acct: Map<str, KStoreChannelPairingRequest>
+    priv code_to_acct: Map<str, str>
+}
+
+/// Creates an empty `KStoreChannelBindingMemory`.
+pub fn KStoreChannelBindingMemory.new() -> KStoreChannelBindingMemory {
+    KStoreChannelBindingMemory {
+        bindings: Map.new()
+        requests_by_acct: Map.new()
+        code_to_acct: Map.new()
+    }
+}
+
+/// Inserts or replaces a channel binding.
+pub fn KStoreChannelBindingMemory.put_binding(mut store: KStoreChannelBindingMemory, move binding: KStoreChannelBinding) {
+    let id = binding.id.clone()
+    store.bindings.insert(id, move binding)
+}
+
+/// Fetches a channel binding by `id`.
+pub fn KStoreChannelBindingMemory.get_binding(store: KStoreChannelBindingMemory, id: view str) -> Option<KStoreChannelBinding> {
+    store.bindings.get_cloned(id.to_owned())
+}
+
+/// Lists all bindings ordered by `(paired_us ASC, id byte-order ASC)`.
+pub fn KStoreChannelBindingMemory.list_bindings(store: KStoreChannelBindingMemory) -> Vec<KStoreChannelBinding> {
+    let out: Vec<KStoreChannelBinding> = []
+    for k in store.bindings.keys_view() {
+        if store.bindings.get_cloned(k.clone()) is .Some(b) { out.push(move b) }
+    }
+    out.sort_by { a, b =>
+        if a.paired_us < b.paired_us { .Less } else if a.paired_us > b.paired_us { .Greater } else { kstore_cmp_bytes(a.id, b.id) }
+    }
+    out
+}
+
+/// Inserts or replaces the pairing request for `(channel, account)`, invalidating any prior code.
+pub fn KStoreChannelBindingMemory.put_request(mut store: KStoreChannelBindingMemory, move req: KStoreChannelPairingRequest) {
+    let akey = kstore_chan_acct_key(req.channel, req.account)
+    if store.requests_by_acct.remove(akey.clone()) is .Some(old) {
+        let _ = store.code_to_acct.remove(old.code_hash)
+    }
+    let chash = req.code_hash.clone()
+    store.code_to_acct.insert(chash, akey.clone())
+    store.requests_by_acct.insert(akey, move req)
+}
+
+/// Fetches the pending request for `(channel, account)`.
+pub fn KStoreChannelBindingMemory.get_request(store: KStoreChannelBindingMemory, channel: view str, account: view str) -> Option<KStoreChannelPairingRequest> {
+    store.requests_by_acct.get_cloned(kstore_chan_acct_key(channel, account))
+}
+
+/// Atomically takes a request once by `code_hash` (returns expired requests too).
+pub fn KStoreChannelBindingMemory.take_request(mut store: KStoreChannelBindingMemory, code_hash: view str) -> Option<KStoreChannelPairingRequest> {
+    let .Some(akey) = store.code_to_acct.remove(code_hash.to_owned()) else {
+        return .None
+    }
+    store.requests_by_acct.remove(akey)
+}
+
+/// Removes requests with `expires_us <= now_us` and returns count removed.
+pub fn KStoreChannelBindingMemory.prune_requests(mut store: KStoreChannelBindingMemory, now_us: i64) -> u64 {
+    let stale: Vec<str> = []
+    for k in store.requests_by_acct.keys_view() {
+        if store.requests_by_acct.get_view(k) is .Some(r) {
+            if r.expires_us <= now_us { stale.push(k.clone()) }
+        }
+    }
+    let n: u64 = 0
+    for k in stale {
+        if store.requests_by_acct.remove(k) is .Some(r) {
+            let _ = store.code_to_acct.remove(r.code_hash)
+            n += 1
+        }
+    }
+    n
+}
+
+/// Lists all pending requests ordered by `(requested_us ASC, channel ASC, account ASC)`.
+pub fn KStoreChannelBindingMemory.list_requests(store: KStoreChannelBindingMemory) -> Vec<KStoreChannelPairingRequest> {
+    let out: Vec<KStoreChannelPairingRequest> = []
+    for k in store.requests_by_acct.keys_view() {
+        if store.requests_by_acct.get_cloned(k.clone()) is .Some(r) { out.push(move r) }
+    }
+    out.sort_by { a, b =>
+        if a.requested_us < b.requested_us { return .Less }
+        if a.requested_us > b.requested_us { return .Greater }
+        let c = kstore_cmp_bytes(a.channel, b.channel)
+        if c != .Equal { return c }
+        kstore_cmp_bytes(a.account, b.account)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ControlStore (spec 3.3 §10 K3, K4)
+// ---------------------------------------------------------------------------
+
+/// Recorded change to an area setting.
+@derive(Eq)
+pub struct KStoreSettingChange {
+    pub value_json: str
+    pub by: str
+    pub at_us: i64
+}
+
+/// Runtime-mutable settings for one partition/area.
+@derive(Eq)
+pub struct KStoreAreaSettings {
+    pub partition: str
+    pub quiet_time: Option<KStoreSettingChange>
+    pub daily_spending_limit: Option<KStoreSettingChange>
+    pub mode: Option<KStoreSettingChange>
+    pub earlier_quiet_time: Vec<KStoreSettingChange>
+}
+
+/// Constructs blank `KStoreAreaSettings` for `partition`.
+pub fn KStoreAreaSettings.new(partition: view str) -> KStoreAreaSettings {
+    KStoreAreaSettings {
+        partition: partition.to_owned()
+        quiet_time: .None
+        daily_spending_limit: .None
+        mode: .None
+        earlier_quiet_time: []
+    }
+}
+
+/// Atomic single-field patch applied by `KStoreControlMemory.update_area_settings`.
+@derive(Eq)
+pub enum KStoreAreaPatch {
+    SetQuietTime { change: KStoreSettingChange }
+    SetDailySpendLimit { change: KStoreSettingChange }
+    SetMode { change: KStoreSettingChange }
+    PushEarlierQuietTime { change: KStoreSettingChange }
+}
+
+/// Per-(user, viewer) "While you were away" ledger cursor.
+@derive(Eq)
+pub struct KStoreAwayCursor {
+    pub user: str
+    pub viewer: str
+    pub seq: u64
+    pub seen_at_us: i64
+}
+
+priv fn kstore_cursor_key(user: view str, viewer: view str) -> str {
+    "${user}\u{001f}${viewer}"
+}
+
+/// In-memory `ControlStore`.
+pub struct KStoreControlMemory {
+    priv settings: Map<str, KStoreAreaSettings>
+    priv cursors: Map<str, KStoreAwayCursor>
+}
+
+/// Creates an empty `KStoreControlMemory`.
+pub fn KStoreControlMemory.new() -> KStoreControlMemory {
+    KStoreControlMemory { settings: Map.new(), cursors: Map.new() }
+}
+
+/// Inserts or replaces an area's settings.
+pub fn KStoreControlMemory.put_area_settings(mut store: KStoreControlMemory, move settings: KStoreAreaSettings) {
+    let key = settings.partition.clone()
+    store.settings.insert(key, move settings)
+}
+
+/// Reads an area's settings.
+pub fn KStoreControlMemory.area_settings(store: KStoreControlMemory, partition: view str) -> Option<KStoreAreaSettings> {
+    store.settings.get_cloned(partition.to_owned())
+}
+
+/// Lists all area settings ordered by `partition` in UTF-8 byte order.
+pub fn KStoreControlMemory.list_area_settings(store: KStoreControlMemory) -> Vec<KStoreAreaSettings> {
+    let out: Vec<KStoreAreaSettings> = []
+    for k in store.settings.keys_view() {
+        if store.settings.get_cloned(k.clone()) is .Some(s) { out.push(move s) }
+    }
+    out.sort_by { a, b => kstore_cmp_bytes(a.partition, b.partition) }
+    out
+}
+
+/// Atomically applies `patch` to `partition`, creating default settings if absent.
+pub fn KStoreControlMemory.update_area_settings(mut store: KStoreControlMemory, partition: view str, move patch: KStoreAreaPatch) -> KStoreAreaSettings {
+    let key = partition.to_owned()
+    let cur = store.settings.remove(key.clone()) ?? KStoreAreaSettings.new(partition)
+    match patch {
+        .SetQuietTime { change } => cur.quiet_time = .Some(move change)
+        .SetDailySpendLimit { change } => cur.daily_spending_limit = .Some(move change)
+        .SetMode { change } => cur.mode = .Some(move change)
+        .PushEarlierQuietTime { change } => cur.earlier_quiet_time.push(move change)
+    }
+    let out = cur.clone()
+    store.settings.insert(key, move cur)
+    out
+}
+
+/// Reads the away cursor for `(user, viewer)`.
+pub fn KStoreControlMemory.cursor(store: KStoreControlMemory, user: view str, viewer: view str) -> Option<KStoreAwayCursor> {
+    store.cursors.get_cloned(kstore_cursor_key(user, viewer))
+}
+
+/// Monotonically advances `(user, viewer)`'s cursor (`seq < stored.seq` keeps stored; `seq >= stored.seq` updates).
+pub fn KStoreControlMemory.advance_cursor(mut store: KStoreControlMemory, move cursor: KStoreAwayCursor) -> KStoreAwayCursor {
+    let key = kstore_cursor_key(cursor.user, cursor.viewer)
+    match store.cursors.get_cloned(key.clone()) {
+        .Some(prev) => {
+            if cursor.seq < prev.seq {
+                prev
+            } else {
+                let out = cursor.clone()
+                store.cursors.insert(key, move cursor)
+                out
+            }
+        }
+        .None => {
+            let out = cursor.clone()
+            store.cursors.insert(key, move cursor)
+            out
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel Runtime Extras: Leases (fencing epochs), Checkpoints, Dead-Letters, Audit Logs
+// ---------------------------------------------------------------------------
+
+/// Fenced distributed lease with monotonic epoch.
+@derive(Eq)
+pub struct KStoreLease {
+    pub resource: str
+    pub owner: str
+    pub epoch: u64
+    pub expires_at_ms: i64
+}
+
+/// In-memory fenced `LeaseStore` guaranteeing monotonic epochs across expiry/release/takeover.
+pub struct KStoreLeaseMemory {
+    priv active: Map<str, KStoreLease>
+    priv last_epoch: Map<str, u64>
+}
+
+/// Creates an empty `KStoreLeaseMemory`.
+pub fn KStoreLeaseMemory.new() -> KStoreLeaseMemory {
+    KStoreLeaseMemory { active: Map.new(), last_epoch: Map.new() }
+}
+
+/// Acquires `resource` for `owner` at `now_ms` with `ttl_ms`, bumping epoch on takeover or re-acquire.
+pub fn KStoreLeaseMemory.acquire(mut store: KStoreLeaseMemory, resource: view str, owner: view str, ttl_ms: i64, now_ms: i64) -> Option<KStoreLease> {
+    let key = resource.to_owned()
+    if store.active.get_view(key.clone()) is .Some(cur) {
+        if cur.expires_at_ms > now_ms && cur.owner != owner {
+            return .None
+        }
+    }
+    let next_epoch = (store.last_epoch.get_cloned(key.clone()) ?? 0) + 1
+    store.last_epoch.insert(key.clone(), next_epoch)
+    let lease = KStoreLease {
+        resource: key.clone()
+        owner: owner.to_owned()
+        epoch: next_epoch
+        expires_at_ms: now_ms + ttl_ms
+    }
+    store.active.insert(key, lease.clone())
+    .Some(lease)
+}
+
+/// Renews `lease` iff `(owner, epoch)` still matches the active grant.
+pub fn KStoreLeaseMemory.renew(mut store: KStoreLeaseMemory, lease: KStoreLease, ttl_ms: i64, now_ms: i64) -> KStoreLease fails { badk_core.AdkError } {
+    let key = lease.resource.clone()
+    let .Some(cur) = store.active.get_cloned(key.clone()) else {
+        fail kstore_conflict_error("lease.stale_epoch", "lease for '${lease.resource}' is not held")
+    }
+    if cur.epoch != lease.epoch || cur.owner != lease.owner {
+        fail kstore_conflict_error("lease.stale_epoch", "lease epoch ${lease.epoch} fenced by epoch ${cur.epoch}")
+    }
+    cur.expires_at_ms = now_ms + ttl_ms
+    store.active.insert(key, cur.clone())
+    cur
+}
+
+/// Releases `lease` iff `(owner, epoch)` matches; stale releases fail with `lease.stale_epoch`.
+pub fn KStoreLeaseMemory.release(mut store: KStoreLeaseMemory, lease: KStoreLease) -> () fails { badk_core.AdkError } {
+    let key = lease.resource.clone()
+    let .Some(cur) = store.active.get_view(key.clone()) else {
+        fail kstore_conflict_error("lease.stale_epoch", "lease for '${lease.resource}' is already released")
+    }
+    if cur.epoch != lease.epoch || cur.owner != lease.owner {
+        fail kstore_conflict_error("lease.stale_epoch", "cannot release fenced lease epoch ${lease.epoch}")
+    }
+    let _ = store.active.remove(key)
+}
+
+/// Returns the currently live lease at `now_ms`, or `None` if absent or expired.
+pub fn KStoreLeaseMemory.current(store: KStoreLeaseMemory, resource: view str, now_ms: i64) -> Option<KStoreLease> {
+    match store.active.get_cloned(resource.to_owned()) {
+        .Some(cur) => if cur.expires_at_ms > now_ms { .Some(cur) } else { .None }
+        .None => .None
+    }
+}
+
+/// Durable execution checkpoint record keyed by `(run_id, step)`.
+@derive(Eq)
+pub struct KStoreCheckpoint {
+    pub run_id: str
+    pub step: u64
+    pub partition: str
+    pub state_json: str
+    pub created_at_ms: i64
+}
+
+/// Dead-letter record for failed wakes, deliveries, or poisoned runs.
+@derive(Eq)
+pub struct KStoreDeadLetter {
+    pub id: str
+    pub partition: str
+    pub source: str
+    pub reason: str
+    pub payload_json: str
+    pub attempts: u32
+    pub failed_at_ms: i64
+    pub replayed: bool
+}
+
+/// Structured kernel audit log entry (content-free ids & metadata).
+@derive(Eq)
+pub struct KStoreAuditRecord {
+    pub seq: u64
+    pub action: str
+    pub actor: str
+    pub target: str
+    pub partition: str
+    pub ext_json: str
+    pub at_ms: i64
+}
+
+/// Combined checkpoint, dead-letter, and audit-log store.
+pub struct KStoreOpsMemory {
+    priv checkpoints: Map<str, Vec<KStoreCheckpoint>>
+    priv dead_letters: Map<str, KStoreDeadLetter>
+    priv audits: Vec<KStoreAuditRecord>
+}
+
+/// Creates an empty `KStoreOpsMemory`.
+pub fn KStoreOpsMemory.new() -> KStoreOpsMemory {
+    KStoreOpsMemory { checkpoints: Map.new(), dead_letters: Map.new(), audits: [] }
+}
+
+/// Saves a checkpoint for `cp.run_id` (deduplicating/replacing same `step`).
+pub fn KStoreOpsMemory.put_checkpoint(mut store: KStoreOpsMemory, move cp: KStoreCheckpoint) {
+    let key = cp.run_id.clone()
+    let list: Vec<KStoreCheckpoint> = store.checkpoints.remove(key.clone()) ?? []
+    let updated: Vec<KStoreCheckpoint> = []
+    let replaced = false
+    for existing in list {
+        if existing.step == cp.step {
+            updated.push(cp.clone())
+            replaced = true
+        } else {
+            updated.push(existing.clone())
+        }
+    }
+    if !replaced {
+        updated.push(move cp)
+    }
+    updated.sort_by { a, b =>
+        if a.step < b.step { .Less } else if a.step > b.step { .Greater } else { .Equal }
+    }
+    store.checkpoints.insert(key, move updated)
+}
+
+/// Returns the latest checkpoint for `run_id`.
+pub fn KStoreOpsMemory.latest_checkpoint(store: KStoreOpsMemory, run_id: view str) -> Option<KStoreCheckpoint> {
+    match store.checkpoints.get_view(run_id.to_owned()) {
+        .Some(list) => if list.is_empty() { .None } else { .Some(list[list.len() - 1].clone()) }
+        .None => .None
+    }
+}
+
+/// Records a dead-letter entry.
+pub fn KStoreOpsMemory.put_dead_letter(mut store: KStoreOpsMemory, move dl: KStoreDeadLetter) {
+    let id = dl.id.clone()
+    store.dead_letters.insert(id, move dl)
+}
+
+/// Atomically marks a dead-letter entry replayed (returns `false` if absent or already replayed).
+pub fn KStoreOpsMemory.mark_dead_letter_replayed(mut store: KStoreOpsMemory, id: view str) -> bool {
+    let key = id.to_owned()
+    let .Some(dl) = store.dead_letters.remove(key.clone()) else { return false }
+    if dl.replayed {
+        store.dead_letters.insert(key, move dl)
+        return false
+    }
+    dl.replayed = true
+    store.dead_letters.insert(key, move dl)
+    true
+}
+
+/// Lists dead-letter entries (optionally filtered by `partition` and `only_pending`), ordered by `(failed_at_ms ASC, id ASC)`.
+pub fn KStoreOpsMemory.list_dead_letters(store: KStoreOpsMemory, partition: Option<str>, only_pending: bool) -> Vec<KStoreDeadLetter> {
+    let out: Vec<KStoreDeadLetter> = []
+    for k in store.dead_letters.keys_view() {
+        if store.dead_letters.get_view(k) is .Some(dl) {
+            let ok_p = match partition { .Some(p) => dl.partition == p, .None => true }
+            let ok_r = !only_pending || !dl.replayed
+            if ok_p && ok_r { out.push(dl.to_owned()) }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.failed_at_ms < b.failed_at_ms { .Less } else if a.failed_at_ms > b.failed_at_ms { .Greater } else { kstore_cmp_bytes(a.id, b.id) }
+    }
+    out
+}
+
+/// Appends an audit record with monotonic sequence numbering starting at 1.
+pub fn KStoreOpsMemory.append_audit(
+    mut store: KStoreOpsMemory,
+    action: view str,
+    actor: view str,
+    at_ms: i64,
+    target: view str,
+    partition: view str,
+    ext_json: view str,
+) -> KStoreAuditRecord {
+    let seq = store.audits.len() + 1
+    let rec = KStoreAuditRecord {
+        seq
+        action: action.to_owned()
+        actor: actor.to_owned()
+        target: target.to_owned()
+        partition: partition.to_owned()
+        ext_json: ext_json.to_owned()
+        at_ms
+    }
+    store.audits.push(rec.clone())
+    rec
+}
+
+/// Lists audit records matching optional `action` and `partition`, in ascending `seq` order.
+pub fn KStoreOpsMemory.list_audits(store: KStoreOpsMemory, action: Option<str>, partition: Option<str>) -> Vec<KStoreAuditRecord> {
+    let out: Vec<KStoreAuditRecord> = []
+    for rec in store.audits {
+        let ok_a = match action { .Some(a) => rec.action == a, .None => true }
+        let ok_p = match partition { .Some(p) => rec.partition == p, .None => true }
+        if ok_a && ok_p { out.push(rec.clone()) }
+    }
+    out
+}

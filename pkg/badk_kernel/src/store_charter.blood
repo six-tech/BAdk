@@ -1,0 +1,769 @@
+/// Kernel charter stores: `CharterStore` (gapless versioned charters, A-I14/A-I23),
+/// `KpiStore` (microsecond-deduped samples + gapless aggregates + guardrail states),
+/// `AutonomyStore` (revision-CAS autonomy transitions & decisions), and
+/// `SignalStore` (open signal coalescing & sliding-window rate counters).
+namespace badk_kernel
+
+/// Sliding rate-limit horizon kept by `KStoreSignalStore.hit` (1 hour in microseconds).
+pub const KSTORE_SIGNAL_RATE_HORIZON_US: i64 = 3600000000
+
+/// Governance role in a charter signing chain.
+@derive(Copy, Eq, Hash)
+pub enum KStoreCharterRole {
+    Owner
+    Operator
+    Finance
+    Reviewer
+}
+
+/// Assignment of a human principal to a charter role.
+@derive(Eq)
+pub struct KStoreRoleHolder {
+    pub role: KStoreCharterRole
+    pub principal: str
+    pub is_agent: bool
+}
+
+/// Target KPI with an optional baseline (A-I14 requires a baseline on every target).
+@derive(Eq)
+pub struct KStoreCharterTarget {
+    pub kpi: str
+    pub goal_value: f64
+    pub baseline: Option<f64>
+}
+
+/// Signature entry inside a charter approval decision.
+@derive(Eq)
+pub struct KStoreCharterSignature {
+    pub role: KStoreCharterRole
+    pub principal: str
+}
+
+/// Decision signing a charter commit (A-I23: distinct human holders for every required role).
+@derive(Eq)
+pub struct KStoreCharterDecision {
+    pub decision_id: str
+    pub at_us: i64
+    pub signatures: Vec<KStoreCharterSignature>
+    pub note: str
+}
+
+/// Signed metadata attached to a committed charter version.
+@derive(Eq)
+pub struct KStoreCharterSigned {
+    pub decision: str
+    pub principal: str
+    pub note: str
+    pub at_us: i64
+}
+
+/// Draft or committed charter payload for a site.
+@derive(Eq)
+pub struct KStoreCharter {
+    pub site_id: str
+    pub required_chain: Vec<KStoreCharterRole>
+    pub holders: Vec<KStoreRoleHolder>
+    pub targets: Vec<KStoreCharterTarget>
+    pub daily_ceiling_micro_usd: Option<u64>
+    pub signed: Option<KStoreCharterSigned>
+}
+
+/// Committed immutable charter version (`version >= 1`).
+@derive(Eq)
+pub struct KStoreCharterVersion {
+    pub site_id: str
+    pub version: u32
+    pub committed_at_us: i64
+    pub charter: KStoreCharter
+}
+
+/// Validates a charter draft and verifies that `decision` satisfies the governing charter's chain.
+pub fn kstore_validate_charter_commit(
+    governing: Option<KStoreCharter>,
+    draft: KStoreCharter,
+    decision: KStoreCharterDecision,
+) -> () fails { badk_core.AdkError } {
+    // A-I14: every target must carry a baseline.
+    for t in draft.targets {
+        if t.baseline.is_none() {
+            fail badk_core.AdkError.new(.Agent, .InvalidInput, "kernel.charter.no_baseline", "target '${t.kpi}' has no baseline (A-I14)")
+        }
+    }
+    // No agent may hold a charter governance role.
+    for h in draft.holders {
+        if h.is_agent {
+            fail badk_core.AdkError.new(.Agent, .Forbidden, "kernel.charter.agent_role", "agent '${h.principal}' cannot hold a charter governance role")
+        }
+    }
+    // The charter currently in force governs changes (a draft cannot loosen its own approval chain).
+    let chain = match governing {
+        .Some(prev) => prev.required_chain.clone()
+        .None => draft.required_chain.clone()
+    }
+    let holders = match governing {
+        .Some(prev) => prev.holders.clone()
+        .None => draft.holders.clone()
+    }
+    if chain.is_empty() {
+        fail badk_core.AdkError.new(.Agent, .InvalidInput, "kernel.charter.empty_chain", "charter requires a non-empty approval chain")
+    }
+    // A-I23: every role in the governing chain must be signed by a distinct human holder of that role.
+    let used_principals: Vec<str> = []
+    for req_role in chain {
+        let matched_principal: Option<str> = .None
+        for sig in decision.signatures {
+            if sig.role == req_role {
+                let already_used = for up in used_principals { if up == sig.principal { break true } } else { false }
+                if already_used { continue }
+                let valid_holder = for h in holders {
+                    if !h.is_agent && h.role == req_role && h.principal == sig.principal {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if valid_holder {
+                    matched_principal = .Some(sig.principal.clone())
+                    break
+                }
+            }
+        }
+        match matched_principal {
+            .Some(p) => used_principals.push(move p)
+            .None => fail badk_core.AdkError.new(.Agent, .Forbidden, "kernel.charter.chain_unsatisfied", "charter signing chain not satisfied by distinct human role holders (A-I23)")
+        }
+    }
+}
+
+/// In-memory `CharterStore` enforcing gapless append-only versions per site.
+pub struct KStoreCharterMemory {
+    priv versions: Map<str, Vec<KStoreCharterVersion>>
+}
+
+/// Creates an empty `KStoreCharterMemory`.
+pub fn KStoreCharterMemory.new() -> KStoreCharterMemory {
+    KStoreCharterMemory { versions: Map.new() }
+}
+
+/// Appends `version` iff `version.version == current_len + 1`.
+pub fn KStoreCharterMemory.append(mut store: KStoreCharterMemory, move version: KStoreCharterVersion) -> bool {
+    let key = version.site_id.clone()
+    let list: Vec<KStoreCharterVersion> = store.versions.remove(key.clone()) ?? []
+    if version.version.to_u64() != list.len() + 1 {
+        store.versions.insert(key, move list)
+        return false
+    }
+    list.push(move version)
+    store.versions.insert(key, move list)
+    true
+}
+
+/// Validates and commits `draft` as the next gapless version signed by `decision`.
+pub fn KStoreCharterMemory.commit(
+    mut store: KStoreCharterMemory,
+    move draft: KStoreCharter,
+    decision: KStoreCharterDecision,
+) -> KStoreCharterVersion fails { badk_core.AdkError } {
+    let site_id = draft.site_id.clone()
+    let cur = store.current(site_id)
+    let gov: Option<KStoreCharter> = match cur {
+        .Some(v) => .Some(v.charter.clone())
+        .None => .None
+    }
+    kstore_validate_charter_commit(gov, draft, decision)?
+    let next_ver: u32 = match cur {
+        .Some(v) => v.version + 1
+        .None => 1
+    }
+    let lead_principal = if decision.signatures.is_empty() { "" } else { decision.signatures[0].principal.clone() }
+    draft.signed = .Some(KStoreCharterSigned {
+        decision: decision.decision_id.clone()
+        principal: lead_principal
+        note: decision.note.clone()
+        at_us: decision.at_us
+    })
+    let committed = KStoreCharterVersion {
+        site_id: site_id.clone()
+        version: next_ver
+        committed_at_us: decision.at_us
+        charter: draft
+    }
+    if !store.append(committed.clone()) {
+        fail kstore_conflict_error("kernel.charter.version_conflict", "concurrent charter commit conflicted")
+    }
+    committed
+}
+
+/// Returns the latest committed charter version for `site_id`.
+pub fn KStoreCharterMemory.current(store: KStoreCharterMemory, site_id: view str) -> Option<KStoreCharterVersion> {
+    match store.versions.get_view(site_id.to_owned()) {
+        .Some(list) => {
+            if list.is_empty() { .None } else { .Some(list[list.len() - 1].clone()) }
+        }
+        .None => .None
+    }
+}
+
+/// Returns the full version history for `site_id`, oldest first.
+pub fn KStoreCharterMemory.history(store: KStoreCharterMemory, site_id: view str) -> Vec<KStoreCharterVersion> {
+    match store.versions.get_cloned(site_id.to_owned()) {
+        .Some(list) => list
+        .None => []
+    }
+}
+
+/// Returns specific 1-indexed `version` for `site_id`.
+pub fn KStoreCharterMemory.get(store: KStoreCharterMemory, site_id: view str, version: u32) -> Option<KStoreCharterVersion> {
+    if version == 0 { return .None }
+    match store.versions.get_view(site_id.to_owned()) {
+        .Some(list) => {
+            let idx = (version - 1).to_u64()
+            if idx < list.len() { .Some(list[idx].clone()) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KpiStore (spec 3.5 §7.11)
+// ---------------------------------------------------------------------------
+
+/// Single timestamped KPI sample (deduplicated by `(site_id, kpi, at_us)`).
+@derive(Eq)
+pub struct KStoreKpiSample {
+    pub site_id: str
+    pub kpi: str
+    pub at_us: i64
+    pub value: f64
+    pub source: str
+}
+
+/// Validates that `sample.value` is finite (rejects NaN and ±Infinity).
+pub fn KStoreKpiSample.validate(s: KStoreKpiSample) -> () fails { badk_core.AdkError } {
+    let v = s.value
+    // NaN fails `v == v`; +/-Inf fails finite range check `v - v == 0.0`.
+    if !(v == v) || !((v - v) == 0.0) {
+        fail badk_core.AdkError.new(.Agent, .InvalidInput, "kernel.kpi.non_finite", "KPI sample value must be finite")
+    }
+}
+
+/// Aggregation period for gapless KPI rollups.
+@derive(Copy, Eq, Hash)
+pub enum KStoreKpiPeriod {
+    Daily
+    Weekly
+}
+
+/// One bucket in a gapless KPI aggregate series.
+@derive(Copy, Eq)
+pub struct KStoreKpiAggregate {
+    pub period_start_day: i64
+    pub count: u64
+    pub sum: f64
+    pub min: Option<f64>
+    pub max: Option<f64>
+}
+
+/// Stored KPI tracker state.
+@derive(Eq)
+pub struct KStoreKpiState {
+    pub site_id: str
+    pub kpi: str
+    pub status: str
+    pub last_value: f64
+    pub updated_at_us: i64
+}
+
+/// Stored guardrail tracker state.
+@derive(Eq)
+pub struct KStoreGuardrailState {
+    pub site_id: str
+    pub guardrail: str
+    pub tripped: bool
+    pub breach_count: u64
+    pub updated_at_us: i64
+}
+
+priv fn kstore_site_key(site_id: view str, name: view str) -> str {
+    "${site_id}\u{001f}${name}"
+}
+
+/// In-memory `KpiStore` storing samples, KPI states, and guardrail states.
+pub struct KStoreKpiMemory {
+    priv samples: Map<str, Map<i64, KStoreKpiSample>>
+    priv states: Map<str, KStoreKpiState>
+    priv guardrails: Map<str, KStoreGuardrailState>
+}
+
+/// Creates an empty `KStoreKpiMemory`.
+pub fn KStoreKpiMemory.new() -> KStoreKpiMemory {
+    KStoreKpiMemory { samples: Map.new(), states: Map.new(), guardrails: Map.new() }
+}
+
+/// Records `sample` iff finite and no sample exists for `(site_id, kpi, at_us)`.
+pub fn KStoreKpiMemory.record(mut store: KStoreKpiMemory, move sample: KStoreKpiSample) -> bool fails { badk_core.AdkError } {
+    sample.validate()?
+    let key = kstore_site_key(sample.site_id, sample.kpi)
+    let series: Map<i64, KStoreKpiSample> = store.samples.remove(key.clone()) ?? Map.new()
+    if series.contains(sample.at_us) {
+        store.samples.insert(key, move series)
+        return false
+    }
+    let at_us = sample.at_us
+    series.insert(at_us, move sample)
+    store.samples.insert(key, move series)
+    true
+}
+
+/// Returns samples for `(site_id, kpi)` in `[from_us, to_us)` ordered oldest first.
+pub fn KStoreKpiMemory.samples(store: KStoreKpiMemory, site_id: view str, kpi: view str, from_us: i64, to_us: i64) -> Vec<KStoreKpiSample> {
+    if from_us >= to_us { return [] }
+    let key = kstore_site_key(site_id, kpi)
+    let out: Vec<KStoreKpiSample> = []
+    match store.samples.get_view(key) {
+        .Some(series) => {
+            for ts in series.keys_view() {
+                if ts >= from_us && ts < to_us {
+                    if series.get_cloned(ts) is .Some(s) {
+                        out.push(move s)
+                    }
+                }
+            }
+        }
+        .None => return []
+    }
+    out.sort_by { a, b =>
+        if a.at_us < b.at_us { .Less } else if a.at_us > b.at_us { .Greater } else { .Equal }
+    }
+    out
+}
+
+/// Computes gapless daily or weekly aggregates across `[from_day, to_day_inclusive]`.
+pub fn KStoreKpiMemory.aggregates(
+    store: KStoreKpiMemory,
+    site_id: view str,
+    kpi: view str,
+    period: KStoreKpiPeriod,
+    from_day: i64,
+    to_day_inclusive: i64,
+) -> Vec<KStoreKpiAggregate> {
+    if from_day > to_day_inclusive { return [] }
+    let step: i64 = match period { .Daily => 1, .Weekly => 7 }
+    let us_per_day: i64 = 86400000000
+    let from_us = (from_day - 719163) * us_per_day
+    let to_us = (to_day_inclusive - 719163 + 1) * us_per_day
+    let all = store.samples(site_id, kpi, from_us, to_us)
+    let out: Vec<KStoreKpiAggregate> = []
+    let cur = from_day
+    while cur <= to_day_inclusive {
+        let bucket_end = cur + step
+        let count: u64 = 0
+        let sum: f64 = 0.0
+        let min_v: Option<f64> = .None
+        let max_v: Option<f64> = .None
+        for s in all {
+            let d = kstore_day_from_utc_us(s.at_us)
+            if d >= cur && d < bucket_end {
+                count += 1
+                sum = sum + s.value
+                min_v = match min_v {
+                    .Some(m) => if s.value < m { .Some(s.value) } else { .Some(m) }
+                    .None => .Some(s.value)
+                }
+                max_v = match max_v {
+                    .Some(m) => if s.value > m { .Some(s.value) } else { .Some(m) }
+                    .None => .Some(s.value)
+                }
+            }
+        }
+        out.push(KStoreKpiAggregate { period_start_day: cur, count, sum, min: min_v, max: max_v })
+        cur += step
+    }
+    out
+}
+
+/// Reads KPI state for `(site_id, kpi)`.
+pub fn KStoreKpiMemory.state(store: KStoreKpiMemory, site_id: view str, kpi: view str) -> Option<KStoreKpiState> {
+    store.states.get_cloned(kstore_site_key(site_id, kpi))
+}
+
+/// Inserts or replaces KPI state.
+pub fn KStoreKpiMemory.put_state(mut store: KStoreKpiMemory, move state: KStoreKpiState) {
+    let key = kstore_site_key(state.site_id, state.kpi)
+    store.states.insert(key, move state)
+}
+
+/// Reads guardrail state for `(site_id, guardrail)`.
+pub fn KStoreKpiMemory.guardrail(store: KStoreKpiMemory, site_id: view str, guardrail: view str) -> Option<KStoreGuardrailState> {
+    store.guardrails.get_cloned(kstore_site_key(site_id, guardrail))
+}
+
+/// Inserts or replaces guardrail state.
+pub fn KStoreKpiMemory.put_guardrail(mut store: KStoreKpiMemory, move state: KStoreGuardrailState) {
+    let key = kstore_site_key(state.site_id, state.guardrail)
+    store.guardrails.insert(key, move state)
+}
+
+// ---------------------------------------------------------------------------
+// AutonomyStore (spec 3.5 §7.11)
+// ---------------------------------------------------------------------------
+
+/// Autonomy level ladder for chartered jobs.
+@derive(Copy, Eq, Hash)
+pub enum KStoreAutonomyLevel {
+    Observe
+    Suggest
+    ActWithApproval
+    Autonomous
+}
+
+/// Current job autonomy record with optimistic `revision`.
+@derive(Eq)
+pub struct KStoreJobAutonomy {
+    pub site_id: str
+    pub job: str
+    pub area: str
+    pub level: KStoreAutonomyLevel
+    pub revision: u64
+    pub updated_at_us: i64
+}
+
+/// Recorded autonomy transition change appended on successful `apply`.
+@derive(Eq)
+pub struct KStoreAutonomyChange {
+    pub site_id: str
+    pub job: str
+    pub revision: u64
+    pub from_level: Option<KStoreAutonomyLevel>
+    pub to_level: KStoreAutonomyLevel
+    pub reason: str
+    pub by: str
+    pub at_us: i64
+}
+
+/// Outcome of an owner decision on a job proposal.
+@derive(Copy, Eq, Hash)
+pub enum KStoreDecisionOutcome {
+    Approved
+    Rejected
+    Modified
+}
+
+/// Deduplicated job proposal decision record.
+@derive(Eq)
+pub struct KStoreJobDecision {
+    pub id: str
+    pub site_id: str
+    pub job: str
+    pub outcome: KStoreDecisionOutcome
+    pub by: str
+    pub at_us: i64
+}
+
+/// Checks that `change` matches `record` (site, job, revision, target level, timestamp).
+pub fn kstore_check_autonomy_apply(record: KStoreJobAutonomy, change: KStoreAutonomyChange) -> () fails { badk_core.AdkError } {
+    if record.site_id != change.site_id || record.job != change.job {
+        fail badk_core.AdkError.new(.Agent, .InvalidInput, "kernel.autonomy.mismatch", "autonomy change site/job does not match record")
+    }
+    if record.revision == 0 || record.revision != change.revision {
+        fail badk_core.AdkError.new(.Agent, .InvalidInput, "kernel.autonomy.revision_mismatch", "autonomy change revision does not match record")
+    }
+    if record.level != change.to_level {
+        fail badk_core.AdkError.new(.Agent, .InvalidInput, "kernel.autonomy.level_mismatch", "autonomy change target level does not match record")
+    }
+}
+
+/// In-memory `AutonomyStore` with revision-CAS `apply` and deduplicated decisions.
+pub struct KStoreAutonomyMemory {
+    priv records: Map<str, KStoreJobAutonomy>
+    priv history: Map<str, Vec<KStoreAutonomyChange>>
+    priv decisions: Map<str, Map<str, KStoreJobDecision>>
+}
+
+/// Creates an empty `KStoreAutonomyMemory`.
+pub fn KStoreAutonomyMemory.new() -> KStoreAutonomyMemory {
+    KStoreAutonomyMemory { records: Map.new(), history: Map.new(), decisions: Map.new() }
+}
+
+/// Reads the autonomy record for `(site_id, job)`.
+pub fn KStoreAutonomyMemory.get(store: KStoreAutonomyMemory, site_id: view str, job: view str) -> Option<KStoreJobAutonomy> {
+    store.records.get_cloned(kstore_site_key(site_id, job))
+}
+
+/// Lists all jobs of `site_id` ordered by `job` in UTF-8 byte order.
+pub fn KStoreAutonomyMemory.list(store: KStoreAutonomyMemory, site_id: view str) -> Vec<KStoreJobAutonomy> {
+    let out: Vec<KStoreJobAutonomy> = []
+    for k in store.records.keys_view() {
+        if store.records.get_view(k) is .Some(r) {
+            if r.site_id == site_id {
+                out.push(r.to_owned())
+            }
+        }
+    }
+    out.sort_by { a, b => kstore_cmp_bytes(a.job, b.job) }
+    out
+}
+
+/// Atomically applies `(record, change)` iff `stored_revision + 1 == record.revision`.
+pub fn KStoreAutonomyMemory.apply(
+    mut store: KStoreAutonomyMemory,
+    move record: KStoreJobAutonomy,
+    move change: KStoreAutonomyChange,
+) -> bool fails { badk_core.AdkError } {
+    kstore_check_autonomy_apply(record, change)?
+    let key = kstore_site_key(record.site_id, record.job)
+    let stored_rev: u64 = match store.records.get_view(key.clone()) {
+        .Some(r) => r.revision
+        .None => 0
+    }
+    if stored_rev + 1 != record.revision {
+        return false
+    }
+    store.records.insert(key.clone(), move record)
+    let hist: Vec<KStoreAutonomyChange> = store.history.remove(key.clone()) ?? []
+    hist.push(move change)
+    store.history.insert(key, move hist)
+    true
+}
+
+/// Returns the change history of `(site_id, job)` in revision order.
+pub fn KStoreAutonomyMemory.history(store: KStoreAutonomyMemory, site_id: view str, job: view str) -> Vec<KStoreAutonomyChange> {
+    store.history.get_cloned(kstore_site_key(site_id, job)) ?? []
+}
+
+/// Records `decision` iff its `id` has not been recorded for `(site_id, job)`.
+pub fn KStoreAutonomyMemory.record_decision(mut store: KStoreAutonomyMemory, move decision: KStoreJobDecision) -> bool {
+    let key = kstore_site_key(decision.site_id, decision.job)
+    let map: Map<str, KStoreJobDecision> = store.decisions.remove(key.clone()) ?? Map.new()
+    if map.contains(decision.id) {
+        store.decisions.insert(key, move map)
+        return false
+    }
+    let id = decision.id.clone()
+    map.insert(id, move decision)
+    store.decisions.insert(key, move map)
+    true
+}
+
+/// Lists decisions for `(site_id, job)` with `at_us >= since_us`, ordered by `(at_us ASC, id ASC)`.
+pub fn KStoreAutonomyMemory.decisions(store: KStoreAutonomyMemory, site_id: view str, job: view str, since_us: i64) -> Vec<KStoreJobDecision> {
+    let out: Vec<KStoreJobDecision> = []
+    match store.decisions.get_view(kstore_site_key(site_id, job)) {
+        .Some(map) => {
+            for k in map.keys_view() {
+                if map.get_view(k) is .Some(d) {
+                    if d.at_us >= since_us {
+                        out.push(d.to_owned())
+                    }
+                }
+            }
+        }
+        .None => return []
+    }
+    out.sort_by { a, b =>
+        if a.at_us < b.at_us { .Less } else if a.at_us > b.at_us { .Greater } else { kstore_cmp_bytes(a.id, b.id) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SignalStore (spec 3.5 §7.10)
+// ---------------------------------------------------------------------------
+
+/// Coalescing key `(partition, kind, topic)` of a signal record.
+@derive(Eq, Hash)
+pub struct KStoreSignalKey {
+    pub partition: str
+    pub kind: str
+    pub topic: str
+}
+
+/// Constructs a normalized `KStoreSignalKey` (lowercasing topic for coalescing).
+pub fn KStoreSignalKey.new(partition: view str, kind: view str, topic: view str) -> KStoreSignalKey {
+    KStoreSignalKey {
+        partition: partition.to_owned()
+        kind: kind.to_owned()
+        topic: kstore_ascii_lower(topic.to_owned().trim())
+    }
+}
+
+/// Coalesced signal record persisted by `KStoreSignalStore`.
+@derive(Eq)
+pub struct KStoreSignalRecord {
+    pub id: str
+    pub partition: str
+    pub kind: str
+    pub topic: str
+    pub count: u64
+    pub payload_json: str
+    pub source: str
+    pub first_at_us: i64
+    pub last_at_us: i64
+    pub open: bool
+}
+
+/// Filter for `KStoreSignalStore.list`.
+@derive(Eq)
+pub struct KStoreSignalFilter {
+    pub partition: Option<str>
+    pub kind: Option<str>
+    pub open: Option<bool>
+    pub limit: Option<u64>
+}
+
+/// Constructs an empty signal filter.
+pub fn KStoreSignalFilter.empty() -> KStoreSignalFilter {
+    KStoreSignalFilter { partition: .None, kind: .None, open: .None, limit: .None }
+}
+
+priv fn kstore_sig_open_key(key: KStoreSignalKey) -> str {
+    "${key.partition}\u{001f}${key.kind}\u{001f}${key.topic}"
+}
+
+priv struct KStoreRateBucket {
+    priv source: str
+    priv window_us: i64
+    priv count: u64
+}
+
+priv fn kstore_rate_key(source: view str, window_us: i64) -> str {
+    "${source}\u{001f}${window_us}"
+}
+
+/// In-memory `SignalStore` with open-key coalescing, close/reopen, and sliding-window rate counters.
+pub struct KStoreSignalMemory {
+    priv records: Map<str, KStoreSignalRecord>
+    priv open: Map<str, str>
+    priv rates: Map<str, KStoreRateBucket>
+}
+
+/// Creates an empty `KStoreSignalMemory`.
+pub fn KStoreSignalMemory.new() -> KStoreSignalMemory {
+    KStoreSignalMemory { records: Map.new(), open: Map.new(), rates: Map.new() }
+}
+
+/// Records a signal under `key`: increments the open record if present, else opens `new_id`.
+/// Returns `(record, opened_new)`.
+pub fn KStoreSignalMemory.record(
+    mut store: KStoreSignalMemory,
+    key: KStoreSignalKey,
+    payload_json: view str,
+    source: view str,
+    at_us: i64,
+    new_id: view str,
+) -> (KStoreSignalRecord, bool) {
+    let okey = kstore_sig_open_key(key)
+    if store.open.get_cloned(okey.clone()) is .Some(open_id) {
+        if store.records.remove(open_id.clone()) is .Some(rec) {
+            rec.count = kstore_sat_add_u64(rec.count, 1)
+            rec.payload_json = payload_json.to_owned()
+            rec.source = source.to_owned()
+            rec.last_at_us = at_us
+            let out = rec.clone()
+            store.records.insert(open_id, move rec)
+            return (out, false)
+        }
+    }
+    let rec = KStoreSignalRecord {
+        id: new_id.to_owned()
+        partition: key.partition.clone()
+        kind: key.kind.clone()
+        topic: key.topic.clone()
+        count: 1
+        payload_json: payload_json.to_owned()
+        source: source.to_owned()
+        first_at_us: at_us
+        last_at_us: at_us
+        open: true
+    }
+    store.open.insert(okey, new_id.to_owned())
+    store.records.insert(new_id.to_owned(), rec.clone())
+    (rec, true)
+}
+
+/// Fetches a signal record by `id`.
+pub fn KStoreSignalMemory.get(store: KStoreSignalMemory, id: view str) -> Option<KStoreSignalRecord> {
+    store.records.get_cloned(id.to_owned())
+}
+
+/// Lists matching signal records ordered by `(first_at_us ASC, id byte-order ASC)`.
+pub fn KStoreSignalMemory.list(store: KStoreSignalMemory, filter: KStoreSignalFilter) -> Vec<KStoreSignalRecord> {
+    let out: Vec<KStoreSignalRecord> = []
+    for k in store.records.keys_view() {
+        if store.records.get_view(k) is .Some(rec) {
+            let ok_p = match filter.partition { .Some(p) => rec.partition == p, .None => true }
+            let ok_k = match filter.kind { .Some(kd) => rec.kind == kd, .None => true }
+            let ok_o = match filter.open { .Some(op) => rec.open == op, .None => true }
+            if ok_p && ok_k && ok_o {
+                out.push(rec.to_owned())
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.first_at_us < b.first_at_us {
+            .Less
+        } else if a.first_at_us > b.first_at_us {
+            .Greater
+        } else {
+            kstore_cmp_bytes(a.id, b.id)
+        }
+    }
+    match filter.limit {
+        .Some(lim) => { if out.len() > lim { out.slice(0, lim) } else { out } }
+        .None => out
+    }
+}
+
+/// Closes an open signal record, detaching it from the open-key index.
+pub fn KStoreSignalMemory.close(mut store: KStoreSignalMemory, id: view str) -> bool {
+    let key = id.to_owned()
+    let .Some(rec) = store.records.remove(key.clone()) else {
+        return false
+    }
+    if !rec.open {
+        store.records.insert(key, move rec)
+        return false
+    }
+    let okey = kstore_sig_open_key(KStoreSignalKey {
+        partition: rec.partition.clone()
+        kind: rec.kind.clone()
+        topic: rec.topic.clone()
+    })
+    rec.open = false
+    store.records.insert(key, move rec)
+    if store.open.get_cloned(okey.clone()) is .Some(cur_open) {
+        if cur_open == id {
+            let _ = store.open.remove(okey)
+        }
+    }
+    true
+}
+
+/// Increments the rate counter for `(source, window_start_us)`, pruning expired windows.
+pub fn KStoreSignalMemory.hit(mut store: KStoreSignalMemory, source: view str, window_start_us: i64) -> u64 {
+    let horizon = window_start_us - KSTORE_SIGNAL_RATE_HORIZON_US
+    let stale: Vec<str> = []
+    for k in store.rates.keys_view() {
+        if store.rates.get_view(k) is .Some(b) {
+            if b.window_us < horizon {
+                stale.push(k.clone())
+            }
+        }
+    }
+    for sk in stale {
+        let _ = store.rates.remove(sk)
+    }
+    let rkey = kstore_rate_key(source, window_start_us)
+    match store.rates.remove(rkey.clone()) {
+        .Some(bucket) => {
+            bucket.count += 1
+            let out = bucket.count
+            store.rates.insert(rkey, move bucket)
+            out
+        }
+        .None => {
+            store.rates.insert(rkey, KStoreRateBucket { source: source.to_owned(), window_us: window_start_us, count: 1 })
+            1
+        }
+    }
+}
