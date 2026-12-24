@@ -235,3 +235,337 @@ pub fn run_reactor_raw_until_stop(
     handler.state.close()
     std.sync.Shared.release_atomic(move stop_flag)
 }
+
+/// Composable builder configuring all Track A server surfaces: SecurityConfig, A2A v1.0 + v0.3,
+/// Agent Engine, Dynamic Registry, Webhook Ingress, UI capabilities, Span Bridge, and ShutdownHandle.
+pub struct ServerBuilder {
+    pub options: ServerRuntimeOptions
+    pub a2a_handler: Option<A2aV1RequestHandler>
+    pub agent_engine: Option<AgentEngineState>
+    pub registry: Option<InMemoryAgentRegistryStore>
+    pub webhooks: Option<WebhookIngress>
+    pub ui_features: UiFeatureFlags
+}
+
+/// Creates a new `ServerBuilder` for `app_name` with default production-safe `SecurityConfig`.
+pub fn ServerBuilder.new(app_name: view str) -> ServerBuilder {
+    ServerBuilder {
+        options: ServerRuntimeOptions.new(app_name)
+        a2a_handler: .None
+        agent_engine: .None
+        registry: .None
+        webhooks: .None
+        ui_features: UiFeatureFlags.none()
+    }
+}
+
+/// Configures `SecurityConfig` on `builder`.
+pub fn ServerBuilder.with_security(move b: ServerBuilder, move security: SecurityConfig) -> ServerBuilder {
+    b.options.security = move security
+    b
+}
+
+/// Attaches an A2A v1.0/v0.3 request handler to `builder`.
+pub fn ServerBuilder.with_a2a_v1(move b: ServerBuilder, move handler: A2aV1RequestHandler) -> ServerBuilder {
+    b.a2a_handler = .Some(handler)
+    b
+}
+
+/// Attaches a Vertex Agent Engine dispatch state to `builder`.
+pub fn ServerBuilder.with_agent_engine(move b: ServerBuilder, move engine: AgentEngineState) -> ServerBuilder {
+    b.agent_engine = .Some(engine)
+    b
+}
+
+/// Attaches a dynamic Agent Registry store to `builder`.
+pub fn ServerBuilder.with_registry(move b: ServerBuilder, move store: InMemoryAgentRegistryStore) -> ServerBuilder {
+    b.registry = .Some(store)
+    b
+}
+
+/// Attaches signed webhook ingress routes (`POST /hooks/{name}`) to `builder`.
+pub fn ServerBuilder.with_webhook_ingress(move b: ServerBuilder, move ingress: WebhookIngress) -> ServerBuilder {
+    b.webhooks = .Some(ingress)
+    b
+}
+
+/// Configures optional AG-UI capability flags advertised by `GET /api/ui/capabilities`.
+pub fn ServerBuilder.with_ui_features(move b: ServerBuilder, flags: UiFeatureFlags) -> ServerBuilder {
+    b.ui_features = flags
+    b
+}
+
+/// Live Track A server router holding all configured protocol subsystems and request telemetry.
+pub struct TrackAServerApp {
+    pub options: ServerRuntimeOptions
+    pub a2a_handler: A2aV1RequestHandler
+    pub agent_engine: AgentEngineState
+    pub registry: InMemoryAgentRegistryStore
+    pub webhooks: WebhookIngress
+    pub ui_features: UiFeatureFlags
+    pub requests_total: u64
+    pub sse_streams_total: u64
+    pub detached_fds: Vec<i32>
+}
+
+/// Finalizes `ServerBuilder` into a runnable `TrackAServerApp`.
+pub fn ServerBuilder.build(move b: ServerBuilder) -> TrackAServerApp {
+    let default_card = a2a_build_v1_agent_card(
+        A2aCardMetadata {
+            name: b.options.app_name.clone()
+            description: "BAdk Agent Server"
+            url: "http://127.0.0.1:8080"
+            version: package_version()
+        },
+        [],
+        A2aAgentCapabilities.default(),
+    )
+    let a2a_handler = b.a2a_handler ?? A2aV1RequestHandler.new(move default_card)
+    let agent_engine = b.agent_engine ?? AgentEngineState.new(b.options.app_name, b.options.app_name)
+    let registry = b.registry ?? InMemoryAgentRegistryStore.new()
+    let webhooks = b.webhooks ?? WebhookIngress.new(badk_core.InMemoryRunStore.new())
+    TrackAServerApp {
+        options: b.options
+        a2a_handler
+        agent_engine
+        registry
+        webhooks
+        ui_features: b.ui_features
+        requests_total: 0
+        sse_streams_total: 0
+        detached_fds: []
+    }
+}
+
+/// Dispatches an HTTP request across all Track A surfaces with `SecurityConfig` Host/Origin/body guards.
+pub fn TrackAServerApp.dispatch_http(
+    mut app: TrackAServerApp,
+    method: view str,
+    raw_target: view str,
+    headers: Vec<SecHeader>,
+    body: view str,
+    caller: AuthenticatedCaller,
+    now_secs: i64,
+) -> A2aHttpReply {
+    app.requests_total += 1
+    let q_pos = try { raw_target.find("?")? } catch { std.NotFound { .. } => raw_target.len() }
+    let path: view str = raw_target[0..q_pos]
+
+    // Public AgentCard discovery is exempt from CORS/version rejection and serves ETag + 304 + public CORS.
+    if path == "/.well-known/agent-card.json" || path == "/.well-known/agent.json" {
+        let card_reply = a2a_serve_cached_card(app.a2a_handler.cached_card, method, headers)
+        return A2aHttpReply {
+            status: card_reply.status
+            content_type: card_reply.content_type
+            body: card_reply.body
+            is_sse: false
+            headers: card_reply.headers
+        }
+    }
+
+    // Apply SecurityConfig Host/Origin/body checks.
+    let host_hdr = auth_header_lookup(headers, "host")
+    let origin_hdr = auth_header_lookup(headers, "origin")
+    let guard = sec_validate_request(app.options.security, method, host_hdr, origin_hdr, body.len())
+    let sec_headers: Vec<SecHeader> = match guard {
+        .Allow { cors_origin } => sec_default_response_headers(cors_origin)
+        .Preflight { cors_origin, allow_methods, allow_headers, max_age_secs } => {
+            let hdrs = sec_default_response_headers(cors_origin)
+            hdrs.push(SecHeader { name: "Access-Control-Allow-Methods", value: allow_methods })
+            hdrs.push(SecHeader { name: "Access-Control-Allow-Headers", value: allow_headers })
+            hdrs.push(SecHeader { name: "Access-Control-Max-Age", value: "${max_age_secs}" })
+            return A2aHttpReply { status: 204, content_type: "text/plain", body: "", is_sse: false, headers: hdrs }
+        }
+        .Reject { status, code, message } => {
+            let err_body = badk_core.JsonValue.from_entries(
+                ["error", "message"],
+                [badk_core.JsonValue.from_str(code), badk_core.JsonValue.from_str(message)],
+            ).encode()
+            return A2aHttpReply { status, content_type: "application/json", body: err_body, is_sse: false, headers: sec_default_response_headers(.None) }
+        }
+    }
+
+    if method == "GET" && path == "/health" {
+        return A2aHttpReply { status: 200, content_type: "application/json", body: "{\"status\":\"ok\"}", is_sse: false, headers: sec_headers }
+    }
+    if method == "GET" && path == "/api/ui/capabilities" {
+        let cap_json = ui_capabilities_json(app.ui_features).encode()
+        return A2aHttpReply { status: 200, content_type: "application/json", body: cap_json, is_sse: false, headers: sec_headers }
+    }
+    if path == "/a2a" {
+        let reply = a2a_v03_dispatch_jsonrpc(mut app.a2a_handler, body, caller)
+        if reply.is_sse { app.sse_streams_total += 1 }
+        return reply
+    }
+    if path == "/a2a/v1" || path == "/a2a/v1/rpc" {
+        let reply = a2a_v1_dispatch_jsonrpc(mut app.a2a_handler, method, raw_target, headers, body, caller)
+        if reply.is_sse { app.sse_streams_total += 1 }
+        return reply
+    }
+    if path.starts_with("/a2a/v1/") || path.starts_with("/v1/") {
+        let reply = a2a_v1_dispatch_rest(mut app.a2a_handler, method, raw_target, headers, body, caller)
+        if reply.is_sse { app.sse_streams_total += 1 }
+        return reply
+    }
+    if path == "/api/reasoning_engine" || path == "/api/stream_reasoning_engine" {
+        let r = ae_dispatch_http(mut app.agent_engine, method, path, body)
+        return A2aHttpReply { status: r.status, content_type: r.content_type, body: r.body, is_sse: r.is_sse, headers: sec_headers }
+    }
+    if path == "/api/agents" || path.starts_with("/api/agents/") {
+        let r = reg_dispatch_http(mut app.registry, method, raw_target, body, caller, "2026-01-01T00:00:00Z")
+        return A2aHttpReply { status: r.status, content_type: r.content_type, body: r.body, is_sse: false, headers: sec_headers }
+    }
+    if method == "POST" && path.starts_with("/hooks/") {
+        let hook_name: view str = path[7..path.len()]
+        let r = app.webhooks.receive_at(hook_name, headers, body, now_secs)
+        let hdrs = sec_headers
+        if r.retry_after_secs is .Some(ra) {
+            hdrs.push(SecHeader { name: "Retry-After", value: "${ra}" })
+        }
+        return A2aHttpReply { status: r.status, content_type: r.content_type, body: r.body, is_sse: false, headers: hdrs }
+    }
+
+    A2aHttpReply { status: 404, content_type: "application/json", body: "{\"error\":\"not_found\"}", is_sse: false, headers: sec_headers }
+}
+
+priv struct TrackAStreamHandler {
+    priv app: TrackAServerApp
+}
+
+priv fn write_track_a_http_response(mut tx: std.bytes.Bytes, reply: A2aHttpReply) {
+    let reason: view str = if reply.status == 200 {
+        "OK"
+    } else if reply.status == 201 {
+        "Created"
+    } else if reply.status == 202 {
+        "Accepted"
+    } else if reply.status == 204 {
+        "No Content"
+    } else if reply.status == 304 {
+        "Not Modified"
+    } else if reply.status == 400 {
+        "Bad Request"
+    } else if reply.status == 401 {
+        "Unauthorized"
+    } else if reply.status == 403 {
+        "Forbidden"
+    } else if reply.status == 404 {
+        "Not Found"
+    } else if reply.status == 409 {
+        "Conflict"
+    } else {
+        "Error"
+    }
+    tx.push_str("HTTP/1.1 ${reply.status} ${reason}\r\nContent-Type: ${reply.content_type}\r\nContent-Length: ${reply.body.len()}\r\n")
+    for h in reply.headers {
+        tx.push_str("${h.name}: ${h.value}\r\n")
+    }
+    tx.push_str("Connection: close\r\n\r\n")
+    tx.push_str(reply.body)
+}
+
+priv fn extract_raw_request_headers(rx: [u8]) -> Vec<SecHeader> {
+    let raw = std.bytes.to_str(rx) ?? ""
+    let hdr_end = try { raw.find("\r\n\r\n")? } catch { std.NotFound { .. } => raw.len() }
+    let head_v: view str = raw[0..hdr_end]
+    let out: Vec<SecHeader> = []
+    let first = true
+    for line in head_v.lines() {
+        if first {
+            first = false
+            continue
+        }
+        let clean = if line.ends_with("\r") {
+            let v: view str = line[0..(line.len() - 1)]
+            v.to_owned()
+        } else {
+            line.clone()
+        }
+        let colon = try { clean.find(":")? } catch { std.NotFound { .. } => clean.len() }
+        if colon < clean.len() {
+            let k_v: view str = clean[0..colon]
+            let v_v: view str = clean[(colon + 1)..clean.len()]
+            out.push(SecHeader { name: k_v.trim(), value: v_v.trim() })
+        }
+    }
+    out
+}
+
+impl http.StreamHandler for TrackAStreamHandler {
+    fn check_head(mut _h: TrackAStreamHandler, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(
+        mut h: TrackAStreamHandler,
+        _id: http.ConnId,
+        req: http.WireRequest,
+        rx: [u8],
+        _date: [u8],
+        _close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        let method = http.method_name(req.head.method)
+        let t_off = req.head.target.off.to_u64()
+        let t_end = t_off + req.head.target.len.to_u64()
+        let target_bytes: [u8] = if t_end <= rx.len() { rx[t_off..t_end] } else { [] }
+        let target = std.bytes.to_str(target_bytes) ?? "/"
+        let b_off = req.body.off.to_u64()
+        let b_end = b_off + req.body.len.to_u64()
+        let body_bytes: [u8] = if b_end <= rx.len() { rx[b_off..b_end] } else { [] }
+        let body = std.bytes.to_str(body_bytes) ?? ""
+        let hdrs = extract_raw_request_headers(rx)
+
+        let reply = h.app.dispatch_http(method, target, hdrs, body, AuthenticatedCaller.anonymous(), 1700000000)
+        write_track_a_http_response(mut tx, reply)
+        .Respond
+    }
+
+    fn on_stream_close(mut _h: TrackAStreamHandler, _id: http.ConnId, _reason: http.StreamCloseReason) {}
+    fn on_upgrade_detach(mut h: TrackAStreamHandler, move detached: http.DetachedConn) {
+        let (_cid, raw_fd, _buf) = detached.into_raw()
+        h.app.detached_fds.push(raw_fd)
+    }
+}
+
+/// Runs a live loopback HTTP/SSE reactor serving all Track A routes until `shutdown` triggers.
+pub fn run_track_a_reactor_until_stop(
+    lraw: i32,
+    move app: TrackAServerApp,
+    max_conns: u64,
+    move shutdown: ShutdownHandle,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = try http.Reactor.open(http.Config {}, lraw, max_conns)
+    let reactor = match move rx {
+        .Ok(r) => move r
+        .Err(err) => {
+            shutdown.close()
+            fail err
+        }
+    }
+    let handler = TrackAStreamHandler { app }
+    let transport = http.SocketTransport { listener: lraw }
+    loop {
+        let ns = std.sys.Clock.now()
+        let now_ms = ns / 1000000
+        let now = http.Now { ms: now_ms, date: http.date_header(std.time.Timestamp { ns: ns.to_i64() }) }
+        let disp_res = try reactor.dispatch_stream_sockets(transport, mut handler, now)
+        let _ = disp_res.is_ok()
+        if shutdown.is_triggered() {
+            if !reactor.is_draining() {
+                reactor.begin_drain_sockets(transport, now_ms, 200)
+            }
+            if reactor.is_drained() {
+                break
+            }
+        }
+        let wait_res = try reactor.wait_until(now_ms, .Some(20))
+        let _ = wait_res.is_ok()
+    }
+    reactor.close_sockets(transport)
+    for dfd in handler.app.detached_fds {
+        let tmp = std.os.from_raw(dfd)
+        std.sys.Net.close_quiet(move tmp)
+    }
+    shutdown.close()
+}

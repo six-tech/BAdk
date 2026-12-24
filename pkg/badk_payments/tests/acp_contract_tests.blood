@@ -1,0 +1,298 @@
+/// ACP stable `2026-01-30` contract tests: wire JSON codecs, canonical mappers,
+/// PII minimization, header/timestamp/signature/idempotency verification, and service seam.
+namespace badk_payments
+
+priv fn make_test_acp_context(tx_id: view str) -> CommerceContext {
+    CommerceContext {
+        transaction_id: TransactionId.new(tx_id)
+        session_identity: .None
+        actor: CommerceActor {
+            actor_id: "shopper-agent"
+            role: .AgentSurface
+            display_name: .Some("shopper")
+            tenant_id: .Some("tenant-1")
+            extensions: ProtocolExtensions.empty()
+        }
+        merchant_of_record: MerchantRef {
+            merchant_id: "merchant-123"
+            legal_name: "Merchant Example LLC"
+            display_name: .Some("Merchant Example")
+            statement_descriptor: .Some("MERCHANT*EXAMPLE")
+            country_code: .Some("US")
+            website: .Some("https://merchant.example")
+            extensions: ProtocolExtensions.empty()
+        }
+        payment_processor: .None
+        mode: .HumanPresent
+        protocol: ProtocolDescriptor.acp(ACP_STABLE_BASELINE)
+        extensions: ProtocolExtensions.empty()
+    }
+}
+
+priv fn make_acp_headers(api_ver: view str) -> Map<str, str> {
+    let h: Map<str, str> = Map.new()
+    h.insert("API-Version", api_ver.to_owned())
+    h
+}
+
+priv layer TestAcceptSigLayer : AcpDetachedSignatureVerifierService {
+    fn verify(
+        signature: str,
+        timestamp: Option<badk_core.UtcTimestamp>,
+        method: str,
+        path: str,
+        body: [u8],
+    ) -> () fails { badk_core.AdkError } {
+        let _ = (timestamp, method.len(), path.len(), body.len)
+        if signature != "valid-layer-sig" {
+            fail badk_core.AdkError.new(.Server, .Forbidden, "test.bad_sig", "rejected by layer")
+        }
+    }
+}
+
+test "acp mapper minimizes billing PII and card metadata on delegate_payment" {
+    let req = AcpDelegatePaymentRequest {
+        payment_method: AcpPaymentMethodCard {
+            kind_type: "card"
+            card_number_type: "fpan"
+            number: "4242424242424242"
+            exp_month: .Some("11")
+            exp_year: .Some("2028")
+            name: .Some("Jane Doe")
+            cvc: .Some("223")
+            cryptogram: .None
+            eci_value: .None
+            checks_performed: ["avs", "cvv"]
+            iin: .Some("424242")
+            display_card_funding_type: "credit"
+            display_wallet_type: .Some("apple_pay")
+            display_brand: .Some("visa")
+            display_last4: .Some("4242")
+            metadata: Map.new()
+            is_virtual: .Some(false)
+        }
+        allowance: AcpAllowance {
+            reason: "one_time"
+            max_amount: 2000
+            currency: "usd"
+            checkout_session_id: "csn_1"
+            merchant_id: "acme_store"
+            expires_at: badk_core.UtcTimestamp.from_secs(1800000000)
+        }
+        billing_address: .Some(AcpAddress {
+            name: .Some("Ada Lovelace")
+            line_one: .Some("1234 Chat Road")
+            line_two: .None
+            city: .Some("San Francisco")
+            state: .Some("CA")
+            country: .Some("US")
+            postal_code: .Some("94131")
+        })
+        risk_signals: [AcpRiskSignal { kind_type: "card_testing", score: 10, action: "manual_review" }]
+        metadata: Map.new()
+    }
+
+    let roundtrip = AcpDelegatePaymentRequest.from_json_value(req.to_json_value())?
+    assert roundtrip == req
+
+    let cmd = acp_delegate_payment_command(req, make_test_acp_context("csn_1"))
+    assert cmd.allowance.max_amount == PaymentMoney.new("usd", 2000, 2u32)
+    assert cmd.risk_signals.len() == 1
+    // Billing address minimized to country only (no street/name/postal PII).
+    let .Some(ba) = cmd.billing_address else { assert false; return }
+    assert payments_json_opt_str(ba, "country") == .Some("US")
+    assert payments_json_opt_str(ba, "line_one").is_none()
+    assert payments_json_opt_str(ba, "postal_code").is_none()
+
+    // Selected payment method carries display metadata only (no PAN or CVC).
+    let .Some(sel) = cmd.selected_payment_method else { assert false; return }
+    assert sel.selection_kind == "card"
+    assert sel.reference == .Some("4242")
+    assert sel.display_hint == .Some("visa")
+    let sel_json = sel.extensions.to_json_value().encode()
+    assert !sel_json.contains("4242424242424242")
+    assert !sel_json.contains("223")
+}
+
+test "acp mapper projects all canonical transaction states and interventions" {
+    let now = badk_core.UtcTimestamp.from_secs(1774173600)
+    let ctx = make_test_acp_context("tx_map_1")
+    let cart = Cart {
+        cart_id: .Some("c_1")
+        lines: [
+            CartLine {
+                line_id: "li_1"
+                merchant_sku: .Some("sku_1")
+                title: "Widget"
+                quantity: 2u32
+                unit_price: PaymentMoney.new("USD", 500, 2u32)
+                total_price: PaymentMoney.new("USD", 1000, 2u32)
+                product_class: .None
+                extensions: ProtocolExtensions.empty()
+            }
+        ]
+        subtotal: .Some(PaymentMoney.new("USD", 1000, 2u32))
+        adjustments: [
+            PriceAdjustment {
+                adjustment_id: "tax_1"
+                kind: .Tax
+                label: "Tax"
+                amount: PaymentMoney.new("USD", 80, 2u32)
+                extensions: ProtocolExtensions.empty()
+            }
+        ]
+        total: PaymentMoney.new("USD", 1080, 2u32)
+        affiliate_attribution: .None
+        extensions: ProtocolExtensions.empty()
+    }
+    let rec = TransactionRecord.new(ctx.transaction_id, ctx.actor, ctx.merchant_of_record, .HumanPresent, move cart, now)
+    assert acp_checkout_status(rec) == "incomplete"
+
+    rec.state = .AwaitingUserAuthorization
+    assert acp_checkout_status(rec) == "pending_approval"
+
+    rec.state = .AwaitingPaymentMethod
+    assert acp_checkout_status(rec) == "ready_for_payment"
+
+    rec.state = .InterventionRequired {
+        intervention: InterventionState {
+            intervention_id: "iv_3ds"
+            kind: .ThreeDsChallenge
+            status: .Pending
+            instructions: .Some("Complete 3DS challenge")
+            continuation_token: .Some("tok_3ds")
+            requested_by: .None
+            expires_at: .None
+            extensions: ProtocolExtensions.empty()
+        }
+    }
+    let s_3ds = acp_checkout_session_from_record(rec, false)
+    assert s_3ds.status == "authentication_required"
+    assert s_3ds.capabilities.interventions.required.len() == 1
+    assert s_3ds.capabilities.interventions.required[0] == "3ds"
+    assert s_3ds.messages.len() == 1 && s_3ds.messages[0].kind_type == "warning"
+
+    rec.state = .Authorized
+    assert acp_checkout_status(rec) == "complete_in_progress"
+
+    rec.state = .Completed
+    let s_done = acp_checkout_session_from_record(rec, true)
+    assert s_done.status == "completed"
+    assert s_done.currency == "usd"
+    let .Some(ord) = s_done.order else { assert false; return }
+    assert ord.id == "ord_tx_map_1"
+    assert ord.permalink_url == .Some("https://merchant.example/orders/ord_tx_map_1")
+
+    let rt = AcpCheckoutSession.from_json_value(s_done.to_json_value())?
+    assert rt.id == s_done.id && rt.status == "completed" && rt.totals.len() == 4
+}
+
+test "acp verification enforces strict profile, timestamp skew, hmac sig, and idempotency" {
+    // Strict without signature verifier fails validation.
+    let bad_strict = try {
+        AcpVerificationConfig.strict().validate()?
+        false
+    } catch { err => err.code == "payments.acp.signature_verifier_not_configured" }
+    assert bad_strict
+
+    let secret = std.bytes.of_str("acp-test-secret")
+    let cfg = AcpVerificationConfig.strict()
+        .with_signature_verifier(.HmacSha256 { secret: secret.clone() })
+    cfg.validate()?
+
+    let verifier = AcpRequestVerifier.new(move cfg)
+    let now = badk_core.UtcTimestamp.from_secs(1774173600)
+    let body = std.bytes.of_str("{\"currency\":\"usd\"}")
+
+    // Missing API-Version -> MissingApiVersion (400)
+    let miss_ver = try {
+        let _ = verifier.verify("GET", "/checkout_sessions/cs_1", Map.new(), [], now)?
+        false
+    } catch { err => err == .MissingApiVersion && err.status_code() == 400u16 }
+    assert miss_ver
+
+    // Unsupported API-Version -> UnsupportedApiVersion (400)
+    let bad_ver = try {
+        let _ = verifier.verify("GET", "/checkout_sessions/cs_1", make_acp_headers("2025-01-01"), [], now)?
+        false
+    } catch { err => err is .UnsupportedApiVersion { .. } && err.status_code() == 400u16 }
+    assert bad_ver
+
+    // Stale Timestamp (>300s skew) -> TimestampSkew
+    let h_stale = make_acp_headers(ACP_STABLE_BASELINE)
+    let stale_ts = badk_core.UtcTimestamp.from_secs(1774173600 - 600)
+    h_stale.insert("Timestamp", stale_ts.to_rfc3339())
+    h_stale.insert("Signature", acp_sign_detached_hmac_hex(secret.view_of(), .Some(stale_ts), "GET", "/checkout_sessions/cs_1", []))
+    let skew_err = try {
+        let _ = verifier.verify("GET", "/checkout_sessions/cs_1", h_stale, [], now)?
+        false
+    } catch { err => err == .TimestampSkew }
+    assert skew_err
+
+    // Valid HMAC-signed POST without Idempotency-Key -> MissingIdempotencyKey
+    let h_no_idem = make_acp_headers(ACP_STABLE_BASELINE)
+    h_no_idem.insert("Timestamp", now.to_rfc3339())
+    h_no_idem.insert("Signature", acp_sign_detached_hmac_hex(secret.view_of(), .Some(now), "POST", "/checkout_sessions", body.view_of()))
+    let miss_idem = try {
+        let _ = verifier.verify("POST", "/checkout_sessions", h_no_idem, body.view_of(), now)?
+        false
+    } catch { err => err == .MissingIdempotencyKey }
+    assert miss_idem
+
+    // Valid POST with Idempotency-Key -> Proceed, then InFlight, then finish -> Replay, different body -> Conflict (409).
+    let h_ok = h_no_idem.clone()
+    h_ok.insert("Idempotency-Key", "idem-1")
+    let v1 = verifier.verify("POST", "/checkout_sessions", h_ok, body.view_of(), now)?
+    assert v1.replay.is_none() && v1.headers.signature_present
+
+    let inflight = try {
+        let _ = verifier.verify("POST", "/checkout_sessions", h_ok, body.view_of(), now)?
+        false
+    } catch { err => err == .IdempotencyInFlight && err.status_code() == 409u16 }
+    assert inflight
+
+    verifier.finalize("POST", "/checkout_sessions", .Some("idem-1"), body.view_of(), AcpStoredIdempotentResponse {
+        status: 201u16
+        body: std.bytes.of_str("{\"id\":\"cs_1\"}")
+        headers: Map.new()
+    })
+
+    let v2 = verifier.verify("POST", "/checkout_sessions", h_ok, body.view_of(), now)?
+    let .Some(rep) = v2.replay else { assert false; return }
+    assert rep.status == 201u16
+
+    let other_body = std.bytes.of_str("{\"currency\":\"eur\"}")
+    let h_conflict = make_acp_headers(ACP_STABLE_BASELINE)
+    h_conflict.insert("Timestamp", now.to_rfc3339())
+    h_conflict.insert("Idempotency-Key", "idem-1")
+    h_conflict.insert("Signature", acp_sign_detached_hmac_hex(secret.view_of(), .Some(now), "POST", "/checkout_sessions", other_body.view_of()))
+    let conflict = try {
+        let _ = verifier.verify("POST", "/checkout_sessions", h_conflict, other_body.view_of(), now)?
+        false
+    } catch { err => err == .IdempotencyConflict && err.status_code() == 409u16 }
+    assert conflict
+}
+
+test "acp verification delegates detached signature check to AcpDetachedSignatureVerifierService" {
+    let now = badk_core.UtcTimestamp.from_secs(1774173600)
+    let cfg = AcpVerificationConfig.permissive()
+        .with_signature_verifier(.ServiceBacked)
+        .with_require_signature(true)
+    let verifier = AcpRequestVerifier.new(move cfg)
+
+    let h_good = make_acp_headers(ACP_STABLE_BASELINE)
+    h_good.insert("Signature", "valid-layer-sig")
+    let h_bad = make_acp_headers(ACP_STABLE_BASELINE)
+    h_bad.insert("Signature", "forged-sig")
+
+    provide { TestAcceptSigLayer } {
+        let ok = verifier.verify_with_service("GET", "/checkout_sessions/cs_1", h_good, [], now)?
+        assert ok.headers.signature_present
+
+        let rejected = try {
+            let _ = verifier.verify_with_service("GET", "/checkout_sessions/cs_1", h_bad, [], now)?
+            false
+        } catch { err => err == .InvalidSignature }
+        assert rejected
+    }
+}

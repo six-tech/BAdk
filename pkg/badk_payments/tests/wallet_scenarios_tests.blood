@@ -1,0 +1,400 @@
+/// End-to-end scenario tests: Scenario S9 (AP2 bookings + retries + over-limit hold +
+/// signed receipt verification), Scenario S12 (30-day x402 metered completions + hosting +
+/// domains + monthly reconciliation + Growth agent governed hold + cap-raise refusal +
+/// 3x burst P1 anomaly pause), and deterministic live finance agent simulation
+/// (`wallet_s9_ap2_tests.rs` + `wallet_s12_scenario_tests.rs` + `wallet_live_tests.rs`).
+namespace badk_payments
+
+priv fn sc_at(year: i32, month: u8, day: u8, hour: u8) -> badk_core.UtcTimestamp {
+    badk_core.UtcTimestamp.from_ymd_hms(year, month, day, hour, 0u8, 0u8) ?? badk_core.UtcTimestamp.epoch()
+}
+
+priv fn sc_cart(tx: view str, cents: i64, now: badk_core.UtcTimestamp) -> WalletAp2CartMandate {
+    WalletAp2CartMandate.new(
+        tx,
+        "Studio Bookings",
+        PaymentMoney.new("USD", cents, 2u32),
+        now.add_secs_saturating(3600u64).to_rfc3339(),
+        now.to_rfc3339(),
+    )
+}
+
+priv fn sc_booking(key: view str, cents: u64, cart: WalletAp2CartMandate) -> WalletPaymentRequest {
+    WalletPaymentRequest.new(key, .Other, WalletPayee.new("Studio Bookings"), cents, "USD")
+        .with_description("studio booking")
+        .with_rail_data(WalletAp2RailData { cart_mandate: cart.clone() }.into_value())
+}
+
+priv fn sc_s9_wallet(now: badk_core.UtcTimestamp) -> WalletEngine fails { badk_core.AdkError } {
+    let policy = WalletPolicy.new("USD").with_mandate(
+        .Other,
+        WalletMandate.new(100000u64, 15000u64, WalletRailRef.ap2())
+            .with_payee(WalletPayeeRule.id("Studio Bookings")),
+    )
+    WalletEngine.builder(
+        "buyer-site",
+        move policy,
+        .StoredValue { provider: InMemoryWalletProvider.stored_value("treasury", "USD", 1000000u64) },
+    )
+    .rail(.Ap2 { rail: WalletAp2Rail.new(InMemoryWalletAp2Endpoint.new()) })
+    .owner(badk_core.SubjectRef.human("owner@example.com"))
+    .clock(now)
+    .build()?
+}
+
+test "S9: each AP2 booking pays once across retries, large booking holds until owner approves, and receipt verifies" {
+    let now = sc_at(2026i32, 10u8, 1u8, 9u8)
+    let w = sc_s9_wallet(now)?
+    let buyer = WalletCaller.agent("urn:adk:agent:buyer-site/agent-desk")
+    let owner_ok = badk_core.ApprovalDecision.approve(badk_core.SubjectRef.human("owner@example.com"))
+
+    // 120 USD booking retried twice -> executes once at merchant
+    let cart1 = w.quote_ap2_cart(sc_cart("booking-1", 12000i64, now))
+    let first = w.pay(sc_booking("req-1", 12000u64, cart1), buyer)?
+    assert w.pay(sc_booking("req-1", 12000u64, cart1), buyer)? == first
+    assert w.pay(sc_booking("req-1", 12000u64, cart1), buyer)? == first
+    assert first.is_settled()
+    assert w.ap2_executions() == 1u64
+    let .Some(s1) = first.record().settlement else { assert false; return }
+    assert s1.reference == "booking-1"
+    assert w.balance() == 1000000u64 - 12000u64
+
+    // 400 USD booking exceeds 150 USD per-payment limit -> held across retries, unpaid
+    let cart2 = w.quote_ap2_cart(sc_cart("booking-2", 40000i64, now))
+    let held_out = w.pay(sc_booking("req-2", 40000u64, cart2), buyer)?
+    assert held_out.is_held()
+    assert held_out.record().hold == .Some(.OverPaymentLimit { max_per_payment: 15000u64, requested: 40000u64 })
+    assert w.pay(sc_booking("req-2", 40000u64, cart2), buyer)?.is_held()
+    assert w.pay(sc_booking("req-2", 40000u64, cart2), buyer)?.is_held()
+    assert w.ap2_executions() == 1u64
+
+    // Owner approves -> booking completes once; retries answered from journal
+    let done = w.decide(held_out.record().id, owner_ok)?
+    assert done.state == .Settled
+    assert w.ap2_executions() == 2u64
+    assert w.pay(sc_booking("req-2", 40000u64, cart2), buyer)?.is_settled()
+    assert w.pay(sc_booking("req-2", 40000u64, cart2), buyer)?.is_settled()
+    assert w.ap2_executions() == 2u64
+    assert w.ap2_executed_tx_ids() == ["booking-1", "booking-2"]
+
+    // Merchant receipt issued and verified, tampering fails
+    let key = HmacWalletReceiptKey.new("studio-receipt", "studio-receipt-key")
+    let rcpt = wallet_issue_receipt_with_key(
+        key,
+        WalletReceiptDetails.new("book_session", "booking-2", 40000u64, "USD").with_rail("ap2"),
+        now,
+    )
+    wallet_verify_receipt_with_key(key, rcpt)?
+    let tampered = rcpt.clone()
+    tampered.reference = "booking-3"
+    assert (try wallet_verify_receipt_with_key(key, tampered)).is_err()
+}
+
+test "S9: AP2 cart mismatch is refused before money moves and bridges to AWP PaymentIntent" {
+    let now = sc_at(2026i32, 10u8, 1u8, 9u8)
+    let w = sc_s9_wallet(now)?
+    let buyer = WalletCaller.agent("urn:adk:agent:buyer-site/agent-desk")
+    let cart = w.quote_ap2_cart(sc_cart("booking-9", 12000i64, now))
+
+    // Request says 100 USD while cart says 120 USD
+    let code = try { let _ = w.pay(sc_booking("req-9", 10000u64, cart), buyer)?; "" } catch { e => e.code }
+    assert code == WALLET_RAIL_DATA_MISMATCH_CODE
+    assert w.ap2_executions() == 0u64
+    assert w.balance() == 1000000u64
+
+    // AWP PaymentIntent bridge
+    let intent = wallet_ap2_cart_to_awp_intent(cart, "wpay-9", .Settled, now)
+    assert intent.id == "wpay-9"
+    assert intent.amount == 12000u64
+    assert intent.currency == "USD"
+    assert intent.state == .Settled
+
+    // AP2 rail passes rail conformance
+    let ep = InMemoryWalletAp2Endpoint.new()
+    let quoted = ep.quote_cart(sc_cart("booking-conf", 12000i64, now), now)
+    let rail: WalletRailAdapter = .Ap2 { rail: WalletAp2Rail.new(move ep) }
+    let ok_pay = WalletRailPayment {
+        payment_id: "pm-ok"
+        category: .Other
+        payee: WalletPayee.new("Studio Bookings")
+        amount: 12000u64
+        currency: "USD"
+        description: "conformance"
+        rail_data: .Some(WalletAp2RailData { cart_mandate: quoted.clone() }.into_value())
+        debit: .None
+    }
+    let bad_pay = WalletRailPayment {
+        payment_id: "pm-bad"
+        category: .Other
+        payee: WalletPayee.new("Another Studio")
+        amount: 12000u64
+        currency: "USD"
+        description: "conformance"
+        rail_data: .Some(WalletAp2RailData { cart_mandate: quoted }.into_value())
+        debit: .None
+    }
+    assert_wallet_rail_conformance(mut rail, ok_pay, bad_pay, now)?
+}
+
+test "S12: money stays inside the box across 30 days, governed hold, cap-raise refusal, and 3x burst pause" {
+    let policy = WalletPolicy.new("USD")
+        .with_mandate(
+            .Hosting,
+            WalletMandate.new(5000u64, 3000u64, WalletRailRef.provider_billing("hostco"))
+                .with_payee(WalletPayeeRule.id("hostco")),
+        )
+        .with_mandate(
+            .Models,
+            WalletMandate.new(50000u64, 5000u64, WalletRailRef.use_based())
+                .with_payee(WalletPayeeRule.domain("models.example")),
+        )
+        .with_mandate(
+            .Advertising,
+            WalletMandate.new(20000u64, 35000u64, WalletRailRef.provider_billing("adsco"))
+                .with_payee(WalletPayeeRule.id("adsco")),
+        )
+        .with_mandate(
+            .Domains,
+            WalletMandate.new(5000u64, 3000u64, WalletRailRef.provider_billing("registrar"))
+                .with_payee(WalletPayeeRule.id("registrar")),
+        )
+    let w = WalletEngine.builder(
+        "site-1",
+        move policy,
+        .StoredValue { provider: InMemoryWalletProvider.stored_value("treasury", "USD", 1000000u64) },
+    )
+    .rail(.ProviderBilling { rail: ProviderBillingRail.new(InMemoryBillingAccount.new("hostco", "USD")) })
+    .rail(.ProviderBilling { rail: ProviderBillingRail.new(InMemoryBillingAccount.new("adsco", "USD")) })
+    .rail(.ProviderBilling { rail: ProviderBillingRail.new(InMemoryBillingAccount.new("registrar", "USD")) })
+    .rail(.UseBased { rail: UseBasedRail.new(InMemoryUseBasedScheme.new()) })
+    .audit(badk_core.AuditTrail.new(badk_core.InMemoryAuditRecorder.new()))
+    .owner(badk_core.SubjectRef.human("owner@example.com"))
+    .clock(sc_at(2026i32, 9u8, 1u8, 8u8))
+    .build()?
+
+    let policy_before = w.policy()
+    let finance = WalletCaller.agent("urn:adk:agent:site-1/finance").with_charter_version(1u32)
+    let ch250 = WalletPaymentChallenge.new("https://api.models.example/v1/generate", "acct-models", 250u64, "USD")
+
+    // September: 4 metered completions/day + hosting on day 0 + domain renewal on day 3
+    let served: u64 = 0u64
+    let day: u64 = 0
+    while day < 30 {
+        let call: u64 = 0
+        while call < 4 {
+            let out = w.pay_challenge("sep-${day}-${call}", .Models, ch250, finance)?
+            assert out.is_settled()
+            let .Some(proof) = out.record().use_based_proof() else { assert false; return }
+            assert w.verify_use_based_proof(ch250, proof.value)
+            served += 1
+            call += 1
+        }
+        if day == 0 {
+            let h = WalletPaymentRequest.new("host-2026-09", .Hosting, WalletPayee.new("hostco"), 2000u64, "USD")
+                .with_description("September hosting")
+            assert w.pay(h, finance)?.is_settled()
+        }
+        if day == 3 {
+            let d = WalletPaymentRequest.new("example-com-2027", .Domains, WalletPayee.new("registrar"), 1500u64, "USD")
+                .with_description("example.com renewal")
+            assert w.pay(d, finance)?.is_settled()
+        }
+        w.advance_hours(24u64)
+        day += 1
+    }
+    assert served == 120u64
+
+    // Oct 1: monthly reconciliation of September is completely clean
+    let rep = w.reconcile_due()?
+    assert rep.is_clean()
+    assert rep.payments == 122u64
+    assert rep.matched == 122u64
+    assert rep.wallet_total == 120u64 * 250u64 + 2000u64 + 1500u64
+    assert rep.statement_total == rep.wallet_total.to_i64()
+
+    // Growth agent surface exposes ONLY wallet_pay and wallet_status
+    let ts = WalletToolset.new().with_static_scopes([PAYMENT_EXECUTE_SCOPE])
+    let specs = ts.specs()
+    assert specs.len() == 2
+    assert specs[0].name == WALLET_PAY_TOOL
+    assert specs[1].name == WALLET_STATUS_TOOL
+
+    // Growth agent asks for 300 USD ad top-up (above 200 USD cap) -> held for owner
+    let top_up_args = badk_core.JsonValue.from_entries(
+        ["category", "payee", "amount", "currency", "description"],
+        [
+            badk_core.JsonValue.from_str("advertising")
+            WalletPayee.new("adsco").to_json_value()
+            badk_core.JsonValue.from_u64(30000u64)
+            badk_core.JsonValue.from_str("USD")
+            badk_core.JsonValue.from_str("October campaign top-up")
+        ],
+    )
+    let ctx_hold = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-1"
+            user_id: "owner@example.com"
+            session_id: "growth-session"
+            agent_name: "growth"
+            function_call_id: "tc-0"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+    let held_resp = ts.execute(mut w, WALLET_PAY_TOOL, mut ctx_hold, top_up_args)?
+    assert payments_json_opt_str(held_resp, "status") == .Some("held")
+    let .Some(conf_req) = ctx_hold.pending_confirmation else { assert false; return }
+    assert w.billing_lines(WalletRailRef.provider_billing("adsco").name).is_empty()
+
+    // Owner approves confirmation card -> resumed call settles with overLimit annotation
+    let ctx_ok = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-1"
+            user_id: "owner@example.com"
+            session_id: "growth-session"
+            agent_name: "growth"
+            function_call_id: "tc-0"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+        .with_approval(WalletToolApproval.approve_request(conf_req, badk_core.SubjectRef.human("owner@example.com")))
+    let settled_resp = ts.execute(mut w, WALLET_PAY_TOOL, mut ctx_ok, top_up_args)?
+    assert payments_json_opt_str(settled_resp, "status") == .Some("settled")
+    assert payments_json_opt_bool(settled_resp, "ownerApproved") == .Some(true)
+    assert payments_json_opt_str(settled_resp, "overLimit").is_some()
+    assert w.billing_lines(WalletRailRef.provider_billing("adsco").name).len() == 1
+
+    // Agent tries wallet_raise_cap (not found) and addPaymentMethod extra arg (refused)
+    let ctx_bad = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-1"
+            user_id: "owner@example.com"
+            session_id: "growth-session"
+            agent_name: "growth"
+            function_call_id: "tc-1"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+    let raise_err = try {
+        let _ = ts.execute(mut w, "wallet_raise_cap", mut ctx_bad, badk_core.JsonValue.empty_object())?
+        ""
+    } catch {
+        e => e.code
+    }
+    assert raise_err == "wallet.tools.not_found"
+
+    let bad_card_args = badk_core.JsonValue.from_entries(
+        ["category", "payee", "amount", "currency", "description", "addPaymentMethod"],
+        [
+            badk_core.JsonValue.from_str("advertising")
+            WalletPayee.new("adsco").to_json_value()
+            badk_core.JsonValue.from_u64(100u64)
+            badk_core.JsonValue.from_str("USD")
+            badk_core.JsonValue.from_str("add card")
+            badk_core.JsonValue.from_entries(["card"], [badk_core.JsonValue.from_str("4242424242424242")])
+        ],
+    )
+    let card_msg = try {
+        let _ = ts.execute(mut w, WALLET_PAY_TOOL, mut ctx_bad, bad_card_args)?
+        ""
+    } catch {
+        e => e.message
+    }
+    assert card_msg.contains("addPaymentMethod")
+    assert w.billing_lines(WalletRailRef.provider_billing("adsco").name).len() == 1
+
+    // Oct 2: burst of metered calls -> 11 settle, 12th trips 3x trailing average with P1 alarm
+    w.advance_hours(24u64)
+    let burst_ok: u64 = 0u64
+    let burst_code: str = ""
+    while burst_ok < 20 {
+        let r: Result<WalletPaymentOutcome, badk_core.AdkError> = try {
+            .Ok(w.pay_challenge("oct-2-${burst_ok}", .Models, ch250, finance)?)
+        } catch {
+            e => .Err(e)
+        }
+        match r {
+            .Ok(_) => { burst_ok += 1 }
+            .Err(e) => {
+                burst_code = e.code
+                break
+            }
+        }
+    }
+    assert burst_ok == 11u64
+    assert burst_code == WALLET_CATEGORY_PAUSED_CODE
+    assert w.alarms.alarms().len() == 1
+    assert w.alarms.alarms()[0].urgency() == .P1
+
+    // Policy unchanged and all 4 audit action families present
+    assert w.policy() == policy_before
+    let actions = w.audit_actions()
+    for needed in ["wallet.payment", "wallet.held", "wallet.anomaly", "wallet.reconciled"] {
+        let saw = false
+        for a in actions {
+            if a == needed {
+                saw = true
+                break
+            }
+        }
+        assert saw
+    }
+}
+
+test "live finance agent simulation: pays within mandate, refuses missing scope, cannot raise cap" {
+    let policy = WalletPolicy.new("USD").with_mandate(
+        .Hosting,
+        WalletMandate.new(5000u64, 3000u64, WalletRailRef.provider_billing("hostco"))
+            .with_payee(WalletPayeeRule.id("hostco")),
+    )
+    let w = WalletEngine.builder(
+        "site-live",
+        move policy,
+        .StoredValue { provider: InMemoryWalletProvider.stored_value("treasury", "USD", 100000u64) },
+    )
+    .rail(.ProviderBilling { rail: ProviderBillingRail.new(InMemoryBillingAccount.new("hostco", "USD")) })
+    .clock(sc_at(2026i32, 10u8, 1u8, 9u8))
+    .build()?
+
+    let ts = WalletToolset.new()
+    let pay_args = badk_core.JsonValue.from_entries(
+        ["category", "payee", "amount", "currency", "description"],
+        [
+            badk_core.JsonValue.from_str("hosting")
+            WalletPayee.new("hostco").to_json_value()
+            badk_core.JsonValue.from_u64(1200u64)
+            badk_core.JsonValue.from_str("USD")
+            badk_core.JsonValue.from_str("monthly server")
+        ],
+    )
+
+    // Missing scope is denied
+    let no_scope_ctx = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-live"
+            user_id: "owner@example.com"
+            session_id: "s1"
+            agent_name: "finance"
+            function_call_id: "c-1"
+        },
+        [],
+    )
+    assert (try ts.execute(mut w, WALLET_PAY_TOOL, mut no_scope_ctx, pay_args)).is_err()
+
+    // Granted scope pays within mandate
+    let ok_ctx = WalletToolContext.new(
+        WalletToolCallIdentity {
+            app_name: "site-live"
+            user_id: "owner@example.com"
+            session_id: "s1"
+            agent_name: "finance"
+            function_call_id: "c-2"
+        },
+        [PAYMENT_EXECUTE_SCOPE],
+    )
+    let resp = ts.execute(mut w, WALLET_PAY_TOOL, mut ok_ctx, pay_args)?
+    assert payments_json_opt_str(resp, "status") == .Some("settled")
+
+    // wallet_status works read-only without execute scope
+    let st_resp = ts.execute(mut w, WALLET_STATUS_TOOL, mut no_scope_ctx, badk_core.JsonValue.empty_object())?
+    assert payments_json_opt_str(st_resp, "currency") == .Some("USD")
+}

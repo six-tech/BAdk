@@ -1,0 +1,550 @@
+/// Agent-facing payment toolset (`payments_checkout_create`, `payments_checkout_update`,
+/// `payments_checkout_complete`, `payments_checkout_cancel`, `payments_status_lookup`,
+/// `payments_intervention_continue`) with scope enforcement, idempotency derivation,
+/// escalation confirmation / edited-args re-issue, and automatic response redaction.
+namespace badk_payments
+
+/// Stable tool names exposed by `PaymentToolset`.
+pub const TOOL_CHECKOUT_CREATE: str = "payments_checkout_create"
+pub const TOOL_CHECKOUT_UPDATE: str = "payments_checkout_update"
+pub const TOOL_CHECKOUT_COMPLETE: str = "payments_checkout_complete"
+pub const TOOL_CHECKOUT_CANCEL: str = "payments_checkout_cancel"
+pub const TOOL_STATUS_LOOKUP: str = "payments_status_lookup"
+pub const TOOL_INTERVENTION_CONTINUE: str = "payments_intervention_continue"
+pub const TOOL_AP2_PAYMENT_SUBMIT: str = "payments_ap2_payment_submit"
+
+/// Metadata describing one payment tool for agent tool declarations.
+@derive(Eq)
+pub struct PaymentToolSpec {
+    pub name: str
+    pub description: str
+    pub required_scopes: Vec<str>
+    pub effect: badk_core.ToolEffect
+    pub is_long_running: bool
+    pub parameters_schema: badk_core.JsonValue
+}
+
+/// Invocation context supplied when executing a payment tool.
+@derive(Eq)
+pub struct PaymentToolContext {
+    pub app_name: str
+    pub user_id: str
+    pub session_id: str
+    pub agent_name: str
+    pub function_call_id: str
+    pub idempotency_key: str
+    pub user_scopes: Vec<str>
+    pub approver: CallerApprover
+    pub timestamp: badk_core.UtcTimestamp
+}
+
+/// Session triple identifying the calling app, user, and session for a payment tool call.
+@derive(Eq)
+pub struct PaymentToolSession {
+    pub app_name: str
+    pub user_id: str
+    pub session_id: str
+}
+
+/// Constructs a `PaymentToolContext` for deterministic tool execution.
+pub fn PaymentToolContext.new(
+    session: PaymentToolSession,
+    agent_name: view str,
+    function_call_id: view str,
+    move user_scopes: Vec<str>,
+) -> PaymentToolContext {
+    PaymentToolContext {
+        app_name: session.app_name.clone()
+        user_id: session.user_id.clone()
+        session_id: session.session_id.clone()
+        agent_name: agent_name.to_owned()
+        function_call_id: function_call_id.to_owned()
+        idempotency_key: "${session.app_name}:${session.session_id}:${function_call_id}"
+        user_scopes
+        approver: .None
+        timestamp: badk_core.UtcTimestamp.from_secs(1774173600)
+    }
+}
+
+/// Overrides the caller's explicit idempotency key.
+pub fn PaymentToolContext.with_idempotency_key(
+    move me: PaymentToolContext,
+    key: view str,
+) -> PaymentToolContext {
+    PaymentToolContext {
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        agent_name: me.agent_name
+        function_call_id: me.function_call_id
+        idempotency_key: key.to_owned()
+        user_scopes: me.user_scopes
+        approver: me.approver
+        timestamp: me.timestamp
+    }
+}
+
+/// Attaches a `PaymentDecision` for escalated tool calls (supports approval, denial, or edited args).
+pub fn PaymentToolContext.with_decision(
+    move me: PaymentToolContext,
+    move decision: PaymentDecision,
+) -> PaymentToolContext {
+    PaymentToolContext {
+        app_name: me.app_name
+        user_id: me.user_id
+        session_id: me.session_id
+        agent_name: me.agent_name
+        function_call_id: me.function_call_id
+        idempotency_key: me.idempotency_key
+        user_scopes: me.user_scopes
+        approver: .Static { decision }
+        timestamp: me.timestamp
+    }
+}
+
+priv fn tool_session_identity(ctx: PaymentToolContext) -> Option<badk_core.AdkIdentity> {
+    let res: Result<badk_core.AdkIdentity, badk_core.IdentityError> = try {
+        .Ok(badk_core.AdkIdentity.from_parts(ctx.app_name, ctx.user_id, ctx.session_id)?)
+    } catch {
+        err => .Err(err)
+    }
+    res.ok()
+}
+
+priv fn tool_calling_actor(ctx: PaymentToolContext) -> CommerceActor {
+    CommerceActor {
+        actor_id: ctx.agent_name.clone()
+        role: .AgentSurface
+        display_name: .Some(ctx.agent_name.clone())
+        tenant_id: .None
+        extensions: ProtocolExtensions.empty()
+    }
+}
+
+priv fn build_tool_commerce_context(
+    ctx: PaymentToolContext,
+    transaction_id: view str,
+    merchant_id: view str,
+    merchant_name: view str,
+    mode: Option<CommerceMode>,
+) -> CommerceContext {
+    let protocol = ProtocolDescriptor.new("adk-tool", .Some("1.0"))
+    let idemp = ProtocolExtensionEnvelope.new(protocol.clone())
+        .with_field("idempotency_key", badk_core.JsonValue.from_str(ctx.idempotency_key))
+    CommerceContext {
+        transaction_id: TransactionId.new(transaction_id)
+        session_identity: tool_session_identity(ctx)
+        actor: tool_calling_actor(ctx)
+        merchant_of_record: MerchantRef {
+            merchant_id: merchant_id.to_owned()
+            legal_name: merchant_name.to_owned()
+            display_name: .Some(merchant_name.to_owned())
+            statement_descriptor: .None
+            country_code: .None
+            website: .None
+            extensions: ProtocolExtensions.empty()
+        }
+        payment_processor: .None
+        mode: mode ?? .HumanPresent
+        protocol
+        extensions: ProtocolExtensions.from_vec([move idemp])
+    }
+}
+
+priv fn derive_tool_tx_id(idempotency_key: view str) -> str {
+    let hex = payments_sha256_str_hex(idempotency_key)
+    let short = if hex.len() >= 16 { hex[0..16].clone() } else { hex }
+    "tool_tx_${short}"
+}
+
+priv fn masked_tool_response(summary: SafeTransactionSummary) -> badk_core.JsonValue {
+    let raw = badk_core.JsonValue.from_entries(
+        ["status", "summary"],
+        [
+            badk_core.JsonValue.from_str("ok")
+            summary.to_json_value()
+        ],
+    )
+    redact_tool_output(raw)
+}
+
+priv fn tool_caller_for(ctx: PaymentToolContext, move approver: CallerApprover) -> PaymentCaller {
+    PaymentCaller {
+        org: .Some(ctx.app_name.clone())
+        agent: .Some(ctx.agent_name.clone())
+        approver
+        timestamp: ctx.timestamp
+    }
+}
+
+/// Scope-protected, governed payment toolset backed by `GovernedCheckoutService`.
+pub struct PaymentToolset {
+    pub checkout: GovernedCheckoutService
+    pub include_intervention: bool
+    pub static_scopes_override: Option<Vec<str>>
+}
+
+/// Builder for `PaymentToolset`.
+pub struct PaymentToolsetBuilder {
+    priv inner: InMemoryMerchantCheckout
+    priv policies: PaymentPolicySet
+    priv spend_ledger: Option<badk_core.InMemorySpendLedger>
+    priv auditor: Option<InMemoryPaymentAuditor>
+    priv include_intervention: bool
+    priv static_scopes_override: Option<Vec<str>>
+}
+
+/// Creates a new `PaymentToolsetBuilder` backed by `inner`.
+pub fn PaymentToolsetBuilder.new(move inner: InMemoryMerchantCheckout) -> PaymentToolsetBuilder {
+    PaymentToolsetBuilder {
+        inner
+        policies: PaymentPolicySet.new()
+        spend_ledger: .None
+        auditor: .None
+        include_intervention: false
+        static_scopes_override: .None
+    }
+}
+
+/// Enables the `payments_intervention_continue` tool.
+pub fn PaymentToolsetBuilder.with_intervention_enabled(
+    move me: PaymentToolsetBuilder,
+) -> PaymentToolsetBuilder {
+    PaymentToolsetBuilder {
+        inner: me.inner
+        policies: me.policies
+        spend_ledger: me.spend_ledger
+        auditor: me.auditor
+        include_intervention: true
+        static_scopes_override: me.static_scopes_override
+    }
+}
+
+/// Configures payment policies evaluated on checkout creation and completion.
+pub fn PaymentToolsetBuilder.with_payment_policies(
+    move me: PaymentToolsetBuilder,
+    move policies: PaymentPolicySet,
+) -> PaymentToolsetBuilder {
+    PaymentToolsetBuilder {
+        inner: me.inner
+        policies
+        spend_ledger: me.spend_ledger
+        auditor: me.auditor
+        include_intervention: me.include_intervention
+        static_scopes_override: me.static_scopes_override
+    }
+}
+
+/// Attaches a spend ledger enforced on money-moving operations.
+pub fn PaymentToolsetBuilder.with_spend_ledger(
+    move me: PaymentToolsetBuilder,
+    move ledger: badk_core.InMemorySpendLedger,
+) -> PaymentToolsetBuilder {
+    PaymentToolsetBuilder {
+        inner: me.inner
+        policies: me.policies
+        spend_ledger: .Some(ledger)
+        auditor: me.auditor
+        include_intervention: me.include_intervention
+        static_scopes_override: me.static_scopes_override
+    }
+}
+
+/// Attaches a fail-closed payment auditor.
+pub fn PaymentToolsetBuilder.with_auditor(
+    move me: PaymentToolsetBuilder,
+    move auditor: InMemoryPaymentAuditor,
+) -> PaymentToolsetBuilder {
+    PaymentToolsetBuilder {
+        inner: me.inner
+        policies: me.policies
+        spend_ledger: me.spend_ledger
+        auditor: .Some(auditor)
+        include_intervention: me.include_intervention
+        static_scopes_override: me.static_scopes_override
+    }
+}
+
+/// Overrides the caller scopes resolver with a static scope set (analogous to `StaticScopeResolver`).
+pub fn PaymentToolsetBuilder.with_static_scopes(
+    move me: PaymentToolsetBuilder,
+    move scopes: Vec<str>,
+) -> PaymentToolsetBuilder {
+    PaymentToolsetBuilder {
+        inner: me.inner
+        policies: me.policies
+        spend_ledger: me.spend_ledger
+        auditor: me.auditor
+        include_intervention: me.include_intervention
+        static_scopes_override: .Some(scopes)
+    }
+}
+
+/// Builds the configured `PaymentToolset`.
+pub fn PaymentToolsetBuilder.build(move me: PaymentToolsetBuilder) -> PaymentToolset {
+    let governed = GovernedCheckoutService.new(me.inner, with_default_spend_limit(me.policies))
+    if me.spend_ledger is .Some(l) {
+        governed = governed.with_spend_ledger(move l)
+    }
+    if me.auditor is .Some(a) {
+        governed = governed.with_auditor(move a)
+    }
+    PaymentToolset {
+        checkout: governed
+        include_intervention: me.include_intervention
+        static_scopes_override: me.static_scopes_override
+    }
+}
+
+/// Returns the tool declarations exposed by this `PaymentToolset`.
+pub fn PaymentToolset.specs(ts: PaymentToolset) -> Vec<PaymentToolSpec> {
+    let empty_obj = badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("object")])
+    let out: Vec<PaymentToolSpec> = [
+        PaymentToolSpec {
+            name: TOOL_CHECKOUT_CREATE
+            description: "Create a new merchant-backed checkout session. Returns a masked transaction summary."
+            required_scopes: [PAYMENT_CHECKOUT_CREATE_SCOPE]
+            effect: .NonIdempotent
+            is_long_running: false
+            parameters_schema: empty_obj.clone()
+        }
+        PaymentToolSpec {
+            name: TOOL_CHECKOUT_UPDATE
+            description: "Update cart or fulfillment details on an existing checkout session."
+            required_scopes: [PAYMENT_CHECKOUT_UPDATE_SCOPE]
+            effect: .Idempotent
+            is_long_running: false
+            parameters_schema: empty_obj.clone()
+        }
+        PaymentToolSpec {
+            name: TOOL_CHECKOUT_COMPLETE
+            description: "Finalize a checkout session and produce an order."
+            required_scopes: [PAYMENT_CHECKOUT_COMPLETE_SCOPE]
+            effect: .NonIdempotent
+            is_long_running: false
+            parameters_schema: empty_obj.clone()
+        }
+        PaymentToolSpec {
+            name: TOOL_CHECKOUT_CANCEL
+            description: "Cancel an active checkout session or transaction."
+            required_scopes: [PAYMENT_CHECKOUT_CANCEL_SCOPE]
+            effect: .Idempotent
+            is_long_running: false
+            parameters_schema: empty_obj.clone()
+        }
+        PaymentToolSpec {
+            name: TOOL_STATUS_LOOKUP
+            description: "Look up the current status of a payment transaction by its identifier. Returns a masked summary."
+            required_scopes: [PAYMENT_CHECKOUT_CREATE_SCOPE]
+            effect: .ReadOnly
+            is_long_running: false
+            parameters_schema: empty_obj.clone()
+        }
+    ]
+    if ts.include_intervention {
+        out.push(PaymentToolSpec {
+            name: TOOL_INTERVENTION_CONTINUE
+            description: "Resume or complete a payment intervention such as 3DS or buyer reconfirmation."
+            required_scopes: [PAYMENT_INTERVENTION_CONTINUE_SCOPE]
+            effect: .NonIdempotent
+            is_long_running: true
+            parameters_schema: empty_obj
+        })
+    }
+    out
+}
+
+priv fn enforce_tool_scopes(
+    ts: PaymentToolset,
+    ctx: PaymentToolContext,
+    required: [str],
+) -> () fails { badk_core.AdkError } {
+    let granted: Vec<str> = match ts.static_scopes_override {
+        .Some(s) => s.clone()
+        .None => ctx.user_scopes.clone()
+    }
+    try {
+        badk_auth.check_scopes(required, granted.view_of())?
+    } catch {
+        denied => fail denied.to_adk_error()
+    }
+}
+
+priv fn exec_create_once(
+    mut ts: PaymentToolset,
+    ctx: PaymentToolContext,
+    tx_id: view str,
+    args: badk_core.JsonValue,
+    caller: PaymentCaller,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    let merchant_id = payments_json_req_str(args, "merchantId", "payments.tools.invalid_args")?
+    let merchant_name = payments_json_req_str(args, "merchantName", "payments.tools.invalid_args")?
+    let .Some(cv) = args.get_cloned("cart") else {
+        fail badk_core.AdkError.invalid_input(.Tool, "payments.tools.invalid_args", "missing cart")
+    }
+    let cart = Cart.from_json_value(cv)?
+    let fulfillment: Option<FulfillmentSelection> = match args.get_cloned("fulfillment") {
+        .Some(fv) => .Some(FulfillmentSelection.from_json_value(fv)?)
+        .None => .None
+    }
+    let mode: Option<CommerceMode> = match payments_json_opt_str(args, "mode") {
+        .Some(ms) => CommerceMode.from_str(ms)
+        .None => .None
+    }
+    let cctx = build_tool_commerce_context(ctx, tx_id, merchant_id, merchant_name, mode)
+    ts.checkout.create_checkout_as(
+        CreateCheckoutCommand { context: cctx, cart, fulfillment },
+        caller,
+    )?
+}
+
+priv fn exec_complete_once(
+    mut ts: PaymentToolset,
+    ctx: PaymentToolContext,
+    args: badk_core.JsonValue,
+    caller: PaymentCaller,
+) -> TransactionRecord fails { badk_core.AdkError } {
+    let tx_id = payments_json_req_str(args, "transactionId", "payments.tools.invalid_args")?
+    let selected_payment_method: Option<PaymentMethodSelection> = match args.get_cloned("selectedPaymentMethod") {
+        .Some(pmv) => .Some(PaymentMethodSelection.from_json_value(pmv)?)
+        .None => .None
+    }
+    let cctx = build_tool_commerce_context(ctx, tx_id, "", "unknown", .None)
+    ts.checkout.complete_checkout_as(
+        CompleteCheckoutCommand {
+            context: cctx
+            selected_payment_method
+            extensions: ProtocolExtensions.empty()
+        },
+        caller,
+    )?
+}
+
+/// Executes one named payment tool under scope checks, governance, edited-args re-issue, and redaction.
+pub fn PaymentToolset.execute(
+    mut ts: PaymentToolset,
+    tool_name: view str,
+    ctx: PaymentToolContext,
+    args: badk_core.JsonValue,
+) -> badk_core.JsonValue fails { badk_core.AdkError } {
+    match tool_name {
+        "payments_checkout_create" => {
+            enforce_tool_scopes(ts, ctx, [PAYMENT_CHECKOUT_CREATE_SCOPE])?
+            let tx_id = derive_tool_tx_id(ctx.idempotency_key)
+            let caller = tool_caller_for(ctx, ctx.approver.clone())
+            let first: Result<TransactionRecord, badk_core.AdkError> = try {
+                .Ok(exec_create_once(mut ts, ctx, tx_id, args, caller)?)
+            } catch {
+                err => .Err(err)
+            }
+            let rec = match first {
+                .Ok(r) => r
+                .Err(err) => {
+                    if err.code == PAYMENT_APPROVAL_EDITED_CODE {
+                        let edited_opt = err.details.metadata.get_cloned("editedArgs")
+                        if edited_opt is .Some(edited) {
+                            let preapproved = tool_caller_for(ctx, .Static { decision: PaymentDecision.new(.Approved) })
+                            exec_create_once(mut ts, ctx, tx_id, edited, preapproved)?
+                        } else {
+                            fail err
+                        }
+                    } else {
+                        fail err
+                    }
+                }
+            }
+            masked_tool_response(rec.safe_summary)
+        }
+        "payments_checkout_update" => {
+            enforce_tool_scopes(ts, ctx, [PAYMENT_CHECKOUT_UPDATE_SCOPE])?
+            let tx_id = payments_json_req_str(args, "transactionId", "payments.tools.invalid_args")?
+            let cart: Option<Cart> = match args.get_cloned("cart") {
+                .Some(cv) => .Some(Cart.from_json_value(cv)?)
+                .None => .None
+            }
+            let fulfillment: Option<FulfillmentSelection> = match args.get_cloned("fulfillment") {
+                .Some(fv) => .Some(FulfillmentSelection.from_json_value(fv)?)
+                .None => .None
+            }
+            let cctx = build_tool_commerce_context(ctx, tx_id, "", "unknown", .None)
+            let rec = ts.checkout.update_checkout(UpdateCheckoutCommand { context: cctx, cart, fulfillment })?
+            masked_tool_response(rec.safe_summary)
+        }
+        "payments_checkout_complete" => {
+            enforce_tool_scopes(ts, ctx, [PAYMENT_CHECKOUT_COMPLETE_SCOPE])?
+            let caller = tool_caller_for(ctx, ctx.approver.clone())
+            let first: Result<TransactionRecord, badk_core.AdkError> = try {
+                .Ok(exec_complete_once(mut ts, ctx, args, caller)?)
+            } catch {
+                err => .Err(err)
+            }
+            let rec = match first {
+                .Ok(r) => r
+                .Err(err) => {
+                    if err.code == PAYMENT_APPROVAL_EDITED_CODE {
+                        let edited_opt = err.details.metadata.get_cloned("editedArgs")
+                        if edited_opt is .Some(edited) {
+                            let preapproved = tool_caller_for(ctx, .Static { decision: PaymentDecision.new(.Approved) })
+                            exec_complete_once(mut ts, ctx, edited, preapproved)?
+                        } else {
+                            fail err
+                        }
+                    } else {
+                        fail err
+                    }
+                }
+            }
+            masked_tool_response(rec.safe_summary)
+        }
+        "payments_checkout_cancel" => {
+            enforce_tool_scopes(ts, ctx, [PAYMENT_CHECKOUT_CANCEL_SCOPE])?
+            let tx_id = payments_json_req_str(args, "transactionId", "payments.tools.invalid_args")?
+            let reason = payments_json_opt_str(args, "reason")
+            let cctx = build_tool_commerce_context(ctx, tx_id, "", "unknown", .None)
+            let rec = ts.checkout.cancel_checkout(CancelCheckoutCommand {
+                context: cctx
+                reason
+                extensions: ProtocolExtensions.empty()
+            })?
+            masked_tool_response(rec.safe_summary)
+        }
+        "payments_status_lookup" => {
+            enforce_tool_scopes(ts, ctx, [PAYMENT_CHECKOUT_CREATE_SCOPE])?
+            let tx_id = payments_json_req_str(args, "transactionId", "payments.tools.status_lookup.invalid_args")?
+            let found = ts.checkout.get_checkout(TransactionLookup {
+                transaction_id: TransactionId.new(tx_id)
+                session_identity: tool_session_identity(ctx)
+            })
+            let ks: Vec<str> = ["status", "found"]
+            let vs: Vec<badk_core.JsonValue> = [
+                badk_core.JsonValue.from_str("ok")
+                badk_core.JsonValue.from_bool(found.is_some())
+            ]
+            if found is .Some(rec) {
+                ks.push("summary")
+                vs.push(rec.safe_summary.to_json_value())
+            }
+            redact_tool_output(badk_core.JsonValue.from_entries(move ks, move vs))
+        }
+        "payments_intervention_continue" => {
+            if !ts.include_intervention {
+                fail badk_core.AdkError.not_found(.Tool, "payments.tools.unknown", "intervention tool not enabled")
+            }
+            enforce_tool_scopes(ts, ctx, [PAYMENT_INTERVENTION_CONTINUE_SCOPE])?
+            let tx_id = payments_json_req_str(args, "transactionId", "payments.tools.intervention_continue.invalid_args")?
+            let intervention_id = payments_json_req_str(args, "interventionId", "payments.tools.intervention_continue.invalid_args")?
+            let continuation_token = payments_json_opt_str(args, "continuationToken")
+            let result_summary = payments_json_opt_str(args, "resultSummary")
+            let cctx = build_tool_commerce_context(ctx, tx_id, "", "unknown", .None)
+            let rec = ts.checkout.inner.continue_intervention(ContinueInterventionCommand {
+                context: cctx
+                intervention_id
+                continuation_token
+                result_summary
+                extensions: ProtocolExtensions.empty()
+            })?
+            masked_tool_response(rec.safe_summary)
+        }
+        _ => fail badk_core.AdkError.not_found(.Tool, "payments.tools.unknown", "unknown payment tool `${tool_name}`")
+    }
+}

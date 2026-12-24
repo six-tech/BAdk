@@ -1,0 +1,433 @@
+/// The governed path a capability call enters from every binding (`v2/executor.rs` parity;
+/// spec 3.5 §7.4, A-I7, A-I8; AWP 2.0 §7.5).
+namespace badk_awp
+
+/// The binding a capability call arrived over (changes only wire representation, never governance).
+@derive(Copy, Eq, Hash)
+pub enum Binding {
+    Http
+    A2a
+    Mcp
+}
+
+/// One capability call as it enters the governed path (spec 3.5 §7.4).
+@derive(Eq)
+pub struct Invocation {
+    pub capability: str
+    pub input: std.json.Value
+    pub tier: badk_awp_types.TrustTier
+    pub requester: Option<badk_awp_types.RequesterId>
+    pub idempotency_key: Option<str>
+    pub consent: Vec<str>
+    pub binding: Binding
+}
+
+/// Creates a `Public` invocation over `binding` with no key and no consent references.
+pub fn Invocation.new(
+    capability: view str,
+    move input: std.json.Value,
+    binding: Binding,
+) -> Invocation {
+    Invocation {
+        capability: capability.to_owned()
+        input
+        tier: .Public
+        requester: .None
+        idempotency_key: .None
+        consent: []
+        binding
+    }
+}
+
+/// How a capability call ended (spec 3.5 §7.4).
+@derive(Eq)
+pub enum InvocationOutcome {
+    Completed { output: std.json.Value }
+    Held { call: badk_awp_types.HeldCall }
+    Failed { error: badk_awp_types.ErrorBody }
+}
+
+/// The owner's decision on a held call (spec 3.5 §7.4).
+@derive(Eq)
+pub enum HeldDecision {
+    Approve
+    Reject { message: str }
+}
+
+/// Tool context metadata constructed for an edge capability call (`EdgeToolContext` parity).
+@derive(Eq)
+pub struct EdgeToolContext {
+    pub app_name: str
+    pub user_id: str
+    pub call_id: str
+    pub idempotency_key: str
+    pub metadata: Map<str, std.json.Value>
+}
+
+/// Builds an `EdgeToolContext` for `tool`, `invocation`, and `call_id`.
+pub fn EdgeToolContext.new<H>(
+    tool: CapabilityTool<H>,
+    invocation: Invocation,
+    call_id: view str,
+) -> EdgeToolContext {
+    let metadata: Map<str, std.json.Value> = Map.new()
+    if invocation.requester is .Some(req) {
+        metadata.insert(META_REQUESTER.clone(), .Str { value: req.to_str() })
+    }
+    metadata.insert(META_TIER.clone(), invocation.tier.to_json_value())
+    let cons_buf: buf<std.json.Value> = std.buf.new()
+    for cid in invocation.consent {
+        std.buf.push(mut cons_buf, .Str { value: cid.clone() })
+    }
+    metadata.insert(META_CONSENT.clone(), .List { items: cons_buf })
+    let idem_key = invocation.idempotency_key.clone() ?? call_id.to_owned()
+    let user_id = match invocation.requester {
+        .Some(r) => r.to_str()
+        .None => "public"
+    }
+    EdgeToolContext {
+        app_name: tool.origin().to_owned()
+        user_id
+        call_id: call_id.to_owned()
+        idempotency_key: idem_key
+        metadata
+    }
+}
+
+/// The built-in governed `DirectExecutor<H>` (spec 3.5 §7.4, A-I7, A-I8).
+///
+/// Enforces in exact order:
+/// 1. Tier visibility (hidden == absent)
+/// 2. Sunset deprecation check
+/// 3. Input JSON Schema validation
+/// 4. Idempotency key requirement for `NonIdempotent` capabilities
+/// 5. Live consent receipt verification
+/// 6. Idempotency begin / replay / in-flight / conflict
+/// 7. Approval hold vs execution + write-once idempotency outcome recording
+pub struct DirectExecutor<H> {
+    pub registry: CapabilityRegistry<H>
+    pub stores: MemoryEdgeStores
+    priv hold_expiry_secs: Option<i64>
+    priv call_seq: u64
+    priv clock: badk_core.ManualClock
+}
+
+/// Creates a `DirectExecutor` over `registry` and `stores`.
+pub fn DirectExecutor.new<H>(
+    move registry: CapabilityRegistry<H>,
+    move stores: MemoryEdgeStores,
+) -> DirectExecutor<H> {
+    let default_now = badk_core.UtcTimestamp.from_ymd_hms(2026, 10, 25, 9, 0, 0)
+        ?? badk_core.UtcTimestamp.from_secs(1_792_918_800)
+    DirectExecutor {
+        registry
+        stores
+        hold_expiry_secs: .None
+        call_seq: 0
+        clock: badk_core.ManualClock.new(default_now)
+    }
+}
+
+/// Configures a hold expiry duration in seconds for newly held calls.
+pub fn DirectExecutor.with_hold_expiry_secs<H>(
+    move me: DirectExecutor<H>,
+    secs: i64,
+) -> DirectExecutor<H> {
+    me.hold_expiry_secs = .Some(secs)
+    me
+}
+
+/// Sets a hold expiry duration in seconds in place for newly held calls.
+pub fn DirectExecutor.set_hold_expiry_secs<H>(
+    mut me: DirectExecutor<H>,
+    secs: i64,
+) {
+    me.hold_expiry_secs = .Some(secs)
+}
+
+/// Sets the executor's clock timestamp (for deterministic sunset/expiry/consent tests).
+pub fn DirectExecutor.set_now<H>(me: DirectExecutor<H>, at: std.time.Timestamp) {
+    me.clock.set(timestamp_to_utc(at))
+}
+
+/// Returns the executor's current timestamp.
+pub fn DirectExecutor.now<H>(me: DirectExecutor<H>) -> std.time.Timestamp {
+    utc_to_timestamp(me.clock.now())
+}
+
+priv fn executor_refused(
+    move code: badk_awp_types.ErrorCode,
+    message: view str,
+) -> InvocationOutcome {
+    .Failed { error: badk_awp_types.ErrorBody.new(move code, message) }
+}
+
+priv fn idempotency_scope(invocation: Invocation, key: view str) -> str {
+    let req_str = match invocation.requester {
+        .Some(r) => r.to_str()
+        .None => ""
+    }
+    "${invocation.capability}\u{001f}${req_str}\u{001f}${key}"
+}
+
+priv fn DirectExecutor.next_call_id<H>(mut me: DirectExecutor<H>) -> str {
+    me.call_seq += 1
+    let uuid = format_uuid(0x018f_ca11_0000_7000u64, me.call_seq)
+    "call_${uuid_simple(uuid)}"
+}
+
+priv fn DirectExecutor.replay_recorded<H>(
+    me: DirectExecutor<H>,
+    outcome: RecordedOutcome,
+) -> InvocationOutcome {
+    match outcome {
+        .Completed { output } => .Completed { output: output.clone() }
+        .Failed { error } => .Failed { error: error.clone() }
+        .Held { call_id } => {
+            let got = try { me.stores.held_calls.get(call_id)? }
+            match got {
+                .Ok(.Some(rec)) => .Held { call: rec.call }
+                .Ok(.None) => executor_refused(.InternalError, "the held call was not found")
+                .Err(_) => executor_refused(.InternalError, "the site could not record the call")
+            }
+        }
+    }
+}
+
+priv fn DirectExecutor.record_outcome<H>(
+    mut me: DirectExecutor<H>,
+    scope_opt: Option<str>,
+    outcome: InvocationOutcome,
+) {
+    let .Some(scope) = scope_opt else { return }
+    let recorded: RecordedOutcome = match outcome {
+        .Completed { output } => .Completed { output: output.clone() }
+        .Held { call } => .Held { call_id: call.id.clone() }
+        .Failed { error } => .Failed { error: error.clone() }
+    }
+    if (try me.stores.idempotency.complete(scope, move recorded)) is .Err(_) {
+        // Outcome was already recorded or store failed; caller still receives computed outcome.
+    }
+}
+
+priv fn run_tool_invocation<H: CapabilityHandler>(
+    tool: CapabilityTool<H>,
+    invocation: Invocation,
+    call_id: view str,
+) -> InvocationOutcome {
+    let ctx = EdgeToolContext.new(tool, invocation, call_id)
+    let call = CapabilityCall {
+        capability: tool.name().to_owned()
+        input: invocation.input.clone()
+        tier: invocation.tier
+        requester: invocation.requester.clone()
+        idempotency_key: ctx.idempotency_key
+        consent: invocation.consent.clone()
+    }
+    let res = try { tool.invoke(call)? }
+    match res {
+        .Ok(output) => .Completed { output }
+        .Err(err) => .Failed { error: adk_error_to_body(capability_error_to_adk(err)) }
+    }
+}
+
+/// Executes, holds, or refuses `invocation` at the executor's current clock time.
+pub fn DirectExecutor.invoke<H: CapabilityHandler>(
+    mut me: DirectExecutor<H>,
+    invocation: Invocation,
+) -> InvocationOutcome {
+    let now = me.now()
+    me.invoke_at(invocation, now)
+}
+
+/// Executes, holds, or refuses `invocation` at explicit timestamp `now`.
+pub fn DirectExecutor.invoke_at<H: CapabilityHandler>(
+    mut me: DirectExecutor<H>,
+    invocation: Invocation,
+    now: std.time.Timestamp,
+) -> InvocationOutcome {
+    // 1. Visibility by tier
+    let tool = match me.registry.visible_view(invocation.capability, invocation.tier) {
+        .Some(t) => t
+        .None => return executor_refused(.CapabilityNotFound, "no such capability")
+    }
+    let decl = tool.declaration()
+
+    // 2. Deprecation sunset
+    if decl.deprecated is .Some(dep) {
+        if dep.sunset is .Some(sunset) {
+            if sunset.ns <= now.ns {
+                return executor_refused(.CapabilityNotFound, "no such capability")
+            }
+        }
+    }
+
+    // 3. Input schema validation
+    if tool.validate_input(invocation.input) is .Some(err_msg) {
+        return executor_refused(
+            .SchemaValidationFailed,
+            "the input does not match the input schema: ${err_msg}",
+        )
+    }
+
+    // 4. Idempotency key requirement
+    if decl.requires_idempotency() && invocation.idempotency_key.is_none() {
+        return executor_refused(
+            .IdempotencyKeyRequired,
+            "this capability needs an idempotency key on every call",
+        )
+    }
+
+    // 5. Consent requirement
+    if decl.consent is .Some(req) {
+        let live_res = try { has_live_receipt(me.stores.consent, invocation.consent.view_of(), req.clone(), now)? }
+        match live_res {
+            .Ok(true) => ()
+            .Ok(false) => return executor_refused(
+                .ConsentRequired,
+                "this capability needs a live consent receipt for ${req.scope.as_str_view()} under policy ${req.policy_version}",
+            )
+            .Err(_) => return executor_refused(.InternalError, "the site could not record the call")
+        }
+    }
+
+    // 6. Idempotency begin / replay / conflict
+    let scope_opt: Option<str> = match invocation.idempotency_key {
+        .Some(k) => .Some(idempotency_scope(invocation, k))
+        .None => .None
+    }
+    if scope_opt is .Some(scope) {
+        let digest = badk_core.digest_json(badk_core.JsonValue.from_raw(invocation.input.clone()))
+        let begin_res = try { me.stores.idempotency.begin(scope, digest, now)? }
+        match begin_res {
+            .Ok(.Started) => ()
+            .Ok(.Recorded { outcome }) => return me.replay_recorded(outcome)
+            .Ok(.InFlight) => {
+                let body = badk_awp_types.ErrorBody.new(
+                    .IdempotencyConflict,
+                    "a call with this idempotency key is still executing",
+                )
+                body.retryable = true
+                body.retry_after = .Some(1)
+                return .Failed { error: body }
+            }
+            .Ok(.Conflict) => return executor_refused(
+                .IdempotencyConflict,
+                "the idempotency key was used with a different input",
+            )
+            .Err(_) => return executor_refused(.InternalError, "the site could not record the call")
+        }
+    }
+
+    // 7. Approval hold vs immediate execution
+    let call_id = me.next_call_id()
+    let amount: Option<u64> = match me.registry.get_view(invocation.capability) {
+        .Some(t) => t.amount(invocation.input)
+        .None => .None
+    }
+    let outcome: InvocationOutcome = if decl.approval.holds(amount) {
+        let call = badk_awp_types.HeldCall.pending(call_id, decl.name, now)
+        if me.hold_expiry_secs is .Some(exp_secs) {
+            call.expires_at = .Some(awp_timestamp_add_secs(now, exp_secs))
+        }
+        let rec = HeldCallRecord {
+            call: call.clone()
+            requester: invocation.requester.clone()
+            tier: invocation.tier
+            input: invocation.input.clone()
+            idempotency_key: invocation.idempotency_key.clone()
+            consent: invocation.consent.clone()
+        }
+        let created = try { me.stores.held_calls.create(move rec)? }
+        match created {
+            .Ok(_) => .Held { call }
+            .Err(_) => executor_refused(.InternalError, "the site could not record the call")
+        }
+    } else {
+        match me.registry.get_view(invocation.capability) {
+            .Some(t) => run_tool_invocation(t, invocation, call_id)
+            .None => executor_refused(.CapabilityNotFound, "no such capability")
+        }
+    }
+
+    me.record_outcome(scope_opt, outcome.clone())
+    outcome
+}
+
+/// Resolves held call `id` with the owner's `decision`: approved calls run and complete
+/// with their output or error; rejected calls end `Rejected` (spec 3.5 §7.4).
+pub fn DirectExecutor.decide<H: CapabilityHandler>(
+    mut me: DirectExecutor<H>,
+    id: view str,
+    decision: HeldDecision,
+) -> badk_awp_types.HeldCall fails { StoreError } {
+    let record = me.stores.held_calls.get(id)? ?? fail .NotFound { what: "held call ${id}" }
+    match decision {
+        .Reject { message } => {
+            let rejected = me.stores.held_calls.transition(
+                id,
+                HeldCallTransition {
+                    to: .Rejected
+                    result: .None
+                    error: .Some(badk_awp_types.ErrorBody.new(.Forbidden, message))
+                },
+            )?
+            rejected.call
+        }
+        .Approve => {
+            let _ = me.stores.held_calls.transition(
+                id,
+                HeldCallTransition { to: .Approved, result: .None, error: .None },
+            )?
+            let inv = Invocation {
+                capability: record.call.capability.clone()
+                input: record.input.clone()
+                tier: record.tier
+                requester: record.requester.clone()
+                idempotency_key: record.idempotency_key.clone()
+                consent: record.consent.clone()
+                binding: .Http
+            }
+            let outcome = match me.registry.get_view(record.call.capability) {
+                .Some(tool) => run_tool_invocation(tool, inv, id)
+                .None => fail .Conflict { reason: "capability ${record.call.capability} is no longer declared" }
+            }
+            let tr: HeldCallTransition = match outcome {
+                .Completed { output } => HeldCallTransition { to: .Completed, result: .Some(output), error: .None }
+                .Failed { error } => HeldCallTransition { to: .Completed, result: .None, error: .Some(error) }
+                .Held { .. } => HeldCallTransition {
+                    to: .Completed
+                    result: .None
+                    error: .Some(badk_awp_types.ErrorBody.new(.InternalError, "the call was held again"))
+                }
+            }
+            let done = me.stores.held_calls.transition(id, move tr)?
+            done.call
+        }
+    }
+}
+
+/// Expires every pending held call whose `expires_at <= now`; returns their ids.
+pub fn DirectExecutor.expire_due<H>(
+    mut me: DirectExecutor<H>,
+    now: std.time.Timestamp,
+) -> Vec<str> fails { StoreError } {
+    let expired: Vec<str> = []
+    let pend = me.stores.held_calls.pending()?
+    for rec in pend {
+        if rec.call.expires_at is .Some(exp) {
+            if exp.ns <= now.ns {
+                let _ = me.stores.held_calls.transition(
+                    rec.call.id,
+                    HeldCallTransition {
+                        to: .Expired
+                        result: .None
+                        error: .Some(badk_awp_types.ErrorBody.new(.Forbidden, "the owner did not decide in time"))
+                    },
+                )?
+                expired.push(rec.call.id.clone())
+            }
+        }
+    }
+    expired
+}

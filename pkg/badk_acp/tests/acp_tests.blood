@@ -1,4 +1,4 @@
-/// ACP JSON-RPC 2.0 initialize, session/new, session/prompt, and session/cancel tests.
+/// Core ACP JSON-RPC 2.0, error, status, usage, permission, framing, relay, routing, and tool tests.
 namespace badk_acp
 
 test "ACP JSON-RPC server handles full session lifecycle and rejects unknown methods" {
@@ -22,4 +22,297 @@ test "ACP JSON-RPC server handles full session lifecycle and rejects unknown met
     let bad_req = encode_acp_request(5, "session/unknown", "{}")?
     let bad_resp = srv.handle_jsonrpc(bad_req) { _sid, _p => "" }
     assert bad_resp is .Some(body) && body.contains("-32601")
+}
+
+test "AcpError and AcpServerError map to exact error codes and client-safe messages" {
+    let e1 = AcpError.timeout(5000)
+    assert e1.message().contains("5000ms")
+    let adk_err = e1.to_adk_error()
+    assert adk_err.category == .Timeout
+
+    let internal_err: AcpServerError = .Internal { message: "secret db password" }
+    assert internal_err.error_code() == "internal_error"
+    assert internal_err.client_message() == "internal server error"
+    assert !internal_err.client_message().contains("secret")
+    let resp = internal_err.to_error_response()
+    let encoded = resp.to_json_value()
+    let decoded = ErrorResponse.from_json_value(encoded)?
+    assert decoded == resp
+
+    let nf: AcpServerError = .SessionNotFound { session_id: "sess-99" }
+    let rpc_nf = to_protocol_error(nf)
+    assert rpc_nf.code == ACP_ERR_SESSION_NOT_FOUND
+    let auth_rpc = to_protocol_error(.AuthRequired)
+    assert auth_rpc.code == ACP_ERR_AUTH_REQUIRED
+    let max_rpc = to_protocol_error(.MaxSessionsReached { limit: 4 })
+    assert max_rpc.code == ACP_ERR_INVALID_PARAMS
+}
+
+test "StatusTracker and AtomicStatusTracker track full agent lifecycle" {
+    let tracker = StatusTracker.new()
+    assert tracker.get() == .Starting
+    tracker.set(.Idle)
+    assert tracker.is_idle()
+    tracker.set(.Running)
+    assert tracker.is_running()
+    tracker.set(.WaitingPermission)
+    assert tracker.is_waiting_permission()
+    tracker.set(.Stopped)
+    assert tracker.is_done()
+    assert AgentStatus.WaitingPermission.as_str_view() == "waiting_permission"
+
+    let atomic = AtomicStatusTracker.new()
+    let shared = atomic.share()
+    atomic.set(.Running)
+    assert shared.is_running()
+    shared.set(.Error)
+    assert atomic.is_done()
+    shared.release()
+    atomic.release()
+}
+
+test "UsageTracker aggregates and resets invocation statistics" {
+    let tracker = UsageTracker.new()
+    tracker.record(AcpUsage {
+        tool_name: "coder"
+        prompt_chars: 100
+        response_chars: 250
+        duration_ms: 40
+        success: true
+        permission_requests: 2
+        permissions_denied: 1
+    })
+    tracker.record(AcpUsage {
+        tool_name: "coder"
+        prompt_chars: 50
+        response_chars: 0
+        duration_ms: 10
+        success: false
+        permission_requests: 1
+        permissions_denied: 1
+    })
+    let s = tracker.stats()
+    assert s.total_calls == 2
+    assert s.successful_calls == 1
+    assert s.failed_calls == 1
+    assert s.total_prompt_chars == 150
+    assert s.total_response_chars == 250
+    assert s.total_duration_ms == 50
+    assert s.total_permission_requests == 3
+    assert s.total_permissions_denied == 2
+    tracker.reset()
+    assert tracker.stats() == AcpUsageStats.zero()
+}
+
+test "PermissionPolicy and outcome_for respect option kinds and cancel fabricated ids" {
+    let req = PermissionRequest {
+        session_id: "session-1"
+        tool_call_id: "tool-1"
+        title: "Delete generated file"
+        kind: .Delete
+        raw_input: .Some(badk_core.JsonValue.from_entries(["path"], [badk_core.JsonValue.from_str("generated.rs")]))
+        options: [
+            PermissionOption.new("no", "Reject once", .RejectOnce)
+            PermissionOption.new("yes-once", "Allow once", .AllowOnce)
+            PermissionOption.new("never", "Reject always", .RejectAlways)
+        ]
+    }
+    let out_auto = outcome_for(req, PermissionPolicy.AutoApprove.decide(req))
+    assert out_auto == .Selected { option_id: "yes-once" }
+    assert permission_approved(req, out_auto)
+
+    let out_deny = outcome_for(req, PermissionPolicy.DenyAll.decide(req))
+    assert out_deny == .Selected { option_id: "no" }
+    assert !permission_approved(req, out_deny)
+
+    let req_always_reject = PermissionRequest {
+        session_id: "session-1"
+        tool_call_id: "tool-1"
+        title: "Delete"
+        kind: .Delete
+        raw_input: .None
+        options: [
+            PermissionOption.new("allow", "Allow", .AllowOnce)
+            PermissionOption.new("never", "Never", .RejectAlways)
+        ]
+    }
+    assert outcome_for(req_always_reject, .Deny) == .Selected { option_id: "never" }
+
+    // Fabricated option IDs must map to Cancelled.
+    assert outcome_for(req, PermissionDecision.select("made-up")) == .Cancelled
+}
+
+test "FrameBuffer decodes incremental NDJSON and Content-Length frames" {
+    let nd = FrameBuffer.new(.Ndjson)
+    let f1 = encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1}", .Ndjson)
+    let f2 = encode_frame("{\"jsonrpc\":\"2.0\",\"id\":2}", .Ndjson)
+    nd.push_str("\n  \n")
+    nd.push_str(f1)
+    nd.push_str(f2)
+    let frames = nd.drain_frames()?
+    assert frames.len() == 2
+    assert frames[0] == "{\"jsonrpc\":\"2.0\",\"id\":1}"
+    assert frames[1] == "{\"jsonrpc\":\"2.0\",\"id\":2}"
+
+    let cl = FrameBuffer.new(.ContentLength)
+    let payload = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"
+    let wire = encode_frame(payload, .ContentLength)
+    // Feed in two partial chunks to test incremental buffering.
+    let half = wire.len() / 2
+    let p1: view str = wire[0..half]
+    let p2: view str = wire[half..wire.len()]
+    cl.push_str(p1)
+    assert cl.next_frame()?.is_none()
+    cl.push_str(p2)
+    assert cl.next_frame()? == .Some(payload)
+}
+
+test "FrameRelay forwards queued client frames on stop then drains agent responses" {
+    let relay = FrameRelay.new()
+    assert relay.client_to_relay.push("{\"id\":1}")
+    relay.request_stop()
+    let _ = relay.pump()
+    // Queued frame reaches agent, then agent's input closes.
+    assert relay.relay_to_agent.pop() == .Some("{\"id\":1}")
+    assert relay.relay_to_agent.is_eof()
+    // Agent answers what it received, then closes.
+    assert relay.agent_to_relay.push("{\"id\":1,\"result\":{}}")
+    relay.agent_to_relay.close()
+    let _ = relay.pump()
+    assert relay.relay_to_client.pop() == .Some("{\"id\":1,\"result\":{}}")
+    assert relay.relay_to_client.is_eof()
+    assert relay.is_finished()
+
+    // Client closing ends the relay cleanly.
+    let relay2 = FrameRelay.new()
+    relay2.client_to_relay.close()
+    let _ = relay2.pump()
+    assert relay2.relay_to_agent.is_eof()
+}
+
+test "AcpAgentConfig redacts env secrets and preserves single-quoted Windows backslashes" {
+    let drive = "D"
+    let cfg = AcpAgentConfig.new("python3 '${drive}:\\a\\agent.py' normal")
+        .with_env("API_TOKEN", "top-secret-agent-token")
+        .with_mcp_server(.Stdio {
+            name: "private-tools"
+            command: "/bin/echo"
+            args: []
+            env: [EnvVariable.new("MCP_SECRET", "top-secret-mcp-token")]
+        })
+    let dbg = cfg.debug_redacted()
+    assert dbg.contains("API_TOKEN")
+    assert dbg.contains("private-tools")
+    assert !dbg.contains("top-secret-agent-token")
+    assert !dbg.contains("top-secret-mcp-token")
+
+    let parsed = parse_agent_command(cfg)?
+    assert parsed.program == "python3"
+    assert parsed.arguments.len() == 2
+    assert parsed.arguments[0] == "${drive}:\\a\\agent.py"
+    assert parsed.arguments[1] == "normal"
+}
+
+test "RouteTable parks early updates up to MAX_PARKED_UPDATES and routes subagent updates" {
+    let rt = RouteTable.new()
+    rt.deliver(SessionNotification.new("s1", .AgentMessageChunk { chunk: ContentChunk { content: ContentBlock.text("early") } }))
+    rt.deliver(SessionNotification.new("other", .AgentMessageChunk { chunk: ContentChunk { content: ContentBlock.text("not mine") } }))
+    rt.register("s1")
+    let drained = rt.drain("s1")
+    assert drained.len() == 1
+    assert drained[0].session_id == "s1"
+    assert rt.parked_len() == 1
+
+    // Verify parked bound.
+    let bounded = RouteTable.new()
+    let i: u64 = 0
+    while i < MAX_PARKED_UPDATES + 10 {
+        bounded.deliver(SessionNotification.new("u-${i}", .AgentMessageChunk { chunk: ContentChunk { content: ContentBlock.text("x") } }))
+        i += 1
+    }
+    assert bounded.parked_len() == MAX_PARKED_UPDATES
+
+    // Subagent routing & parent cleanup.
+    let sub_rt = RouteTable.new()
+    sub_rt.register("parent")
+    sub_rt.deliver(SessionNotification.new("child", .AgentMessageChunk { chunk: ContentChunk { content: ContentBlock.text("before") } }))
+    sub_rt.deliver(SessionNotification.new("parent", .SubagentUpdate { subagent: SubagentUpdate { session_id: "child", title: .None, status: .None } }))
+    sub_rt.deliver(SessionNotification.new("child", .AgentMessageChunk { chunk: ContentChunk { content: ContentBlock.text("after") } }))
+    let got = sub_rt.drain("parent")
+    assert got.len() == 3
+    assert got[0].session_id == "child"
+    assert got[1].session_id == "parent"
+    assert got[2].session_id == "child"
+    sub_rt.remove("parent")
+    assert sub_rt.session_count() == 0
+    assert sub_rt.subagent_count() == 0
+}
+
+test "AcpAgentTool and AcpToolset expose ADK tool descriptors and record usage" {
+    let tool = AcpAgentTool.new("review-agent --acp")
+        .with_name("reviewer")
+        .with_description("Review changes")
+        .with_working_dir("/repo")
+        .with_permission_policy(.AutoApprove)
+    let desc = tool.descriptor()
+    assert desc.name == "reviewer"
+    assert desc.description == "Review changes"
+    let args = badk_core.JsonValue.from_entries(["prompt"], [badk_core.JsonValue.from_str("check diff")])
+    let res = tool.execute_with(args, 25) { _cfg, p, _pol => .Ok("reviewed: ${p}") }?
+    assert res.get_raw_view("response").is_some()
+    assert tool.usage_tracker.stats().successful_calls == 1
+
+    let ts = AcpToolset.new("coding-agents").with_agent(move tool)
+    assert ts.descriptors().len() == 1
+    assert ts.descriptors()[0].name == "reviewer"
+}
+
+test "AcpSessionHandler.dispatch_wire_frame serves full JSON-RPC 2.0 lifecycle over NDJSON and Content-Length" {
+    let handler = AcpSessionHandler.new(
+        AcpServerConfigBuilder.new().agent_name("wire-agent").build()?
+    )
+    provide { AllowConfiguredAuth } {
+        let init_frames = handler.dispatch_wire_frame(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}",
+            1000,
+        ) { _req, _ids => .Ok([]) }
+        assert init_frames.len() == 1
+        assert init_frames[0].contains("\"protocolVersion\":1") && init_frames[0].contains("wire-agent")
+
+        // Round-trip through Content-Length framing
+        let fb = FrameBuffer.new(.ContentLength)
+        fb.push_str(encode_frame(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work/repo\"}}",
+            .ContentLength,
+        ))
+        let decoded_req = fb.next_frame()? ?? ""
+        let new_frames = handler.dispatch_wire_frame(decoded_req, 1000) { _req, _ids => .Ok([]) }
+        assert new_frames.len() == 1 && new_frames[0].contains("acp-session-1")
+
+        let prompt_frames = handler.dispatch_wire_frame(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"acp-session-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hello wire\"}]}}",
+            1000,
+        ) { _req, _ids =>
+            let resp = badk_core.LlmResponse.from_content(badk_core.Content.with_text(.Model, "wire reply"))
+            .Ok([badk_core.Event.new("ev-w", 1000, "inv-w", "", "wire-agent", move resp)])
+        }
+        assert prompt_frames.len() == 2
+        assert prompt_frames[0].contains("session/update") && prompt_frames[0].contains("wire reply")
+        assert prompt_frames[1].contains("\"stopReason\":\"end_turn\"")
+
+        let status_frames = handler.dispatch_wire_frame(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/status\",\"params\":{\"sessionId\":\"acp-session-1\"}}",
+            1000,
+        ) { _req, _ids => .Ok([]) }
+        assert status_frames.len() == 1 && status_frames[0].contains("\"open\"")
+
+        let bad_frames = handler.dispatch_wire_frame(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tool_call/cancel\",\"params\":{\"sessionId\":\"acp-session-1\",\"toolCallId\":\"c1\"}}",
+            1000,
+        ) { _req, _ids => .Ok([]) }
+        assert bad_frames.len() == 1 && bad_frames[0].contains("-32602")
+
+        let parse_err_frames = handler.dispatch_wire_frame("{not-json", 1000) { _req, _ids => .Ok([]) }
+        assert parse_err_frames.len() == 1 && parse_err_frames[0].contains("-32700")
+    }
 }

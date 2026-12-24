@@ -1,0 +1,357 @@
+/// Agent Engine container entrypoint, HTTP route dispatcher, and RemoteReasoningEngineAgent SSE client/parser.
+namespace badk_server
+
+/// Default container listening port when neither override nor `$PORT` is set.
+pub const AE_DEFAULT_PORT: u16 = 8080
+
+/// Default primary class method for remote ReasoningEngine invocation.
+pub const AE_DEFAULT_REMOTE_CLASS_METHOD: str = "streaming_agent_run_with_events"
+
+/// Default one-shot fallback class method when primary is rejected by an older engine.
+pub const AE_FALLBACK_REMOTE_CLASS_METHOD: str = "stream_query"
+
+/// Agent Registry attribute key holding the Vertex ReasoningEngine runtime reference.
+pub const AE_RUNTIME_REFERENCE_ATTRIBUTE: str = "agentregistry.googleapis.com/system/RuntimeReference"
+
+/// Container configuration options for Agent Engine BYOC servers.
+@derive(Eq)
+pub struct AgentEngineOptions {
+    pub app_name: Option<str>
+    pub port_override: Option<u16>
+}
+
+/// Creates default `AgentEngineOptions`.
+pub fn AgentEngineOptions.new() -> AgentEngineOptions {
+    AgentEngineOptions { app_name: .None, port_override: .None }
+}
+
+/// Overrides the session-scoping application name.
+pub fn AgentEngineOptions.with_app_name(move options: AgentEngineOptions, name: view str) -> AgentEngineOptions {
+    options.app_name = .Some(name.to_owned())
+    options
+}
+
+/// Overrides the container serving port, taking precedence over `$PORT`.
+pub fn AgentEngineOptions.with_port(move options: AgentEngineOptions, port: u16) -> AgentEngineOptions {
+    options.port_override = .Some(port)
+    options
+}
+
+/// Platform environment metadata populated by Vertex Agent Engine inside managed containers.
+@derive(Eq)
+pub struct AePlatformEnv {
+    pub project: Option<str>
+    pub location: Option<str>
+    pub engine_id: Option<str>
+}
+
+/// Reads `AePlatformEnv` from an explicit key-value map (pure and deterministic for testing).
+pub fn AePlatformEnv.from_env_map(env_map: std.SecureMap<str, str>) -> AePlatformEnv {
+    let project = ae_env_non_empty(env_map, "GOOGLE_CLOUD_PROJECT")
+    let location = ae_env_non_empty(env_map, "GOOGLE_CLOUD_LOCATION")
+    let engine_id = ae_env_non_empty(env_map, "GOOGLE_CLOUD_AGENT_ENGINE_ID")
+    AePlatformEnv { project, location, engine_id }
+}
+
+/// Returns `true` when `GOOGLE_CLOUD_AGENT_ENGINE_ID` is present.
+pub fn AePlatformEnv.is_managed(env: AePlatformEnv) -> bool {
+    env.engine_id.is_some()
+}
+
+priv fn ae_env_non_empty(env_map: std.SecureMap<str, str>, key: view str) -> Option<str> {
+    let raw = env_map.get_view(key) ?? return .None
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// Resolves the serving port: explicit override -> `PORT` env value -> `8080`.
+pub fn ae_resolve_port(port_override: Option<u16>, env_port: Option<view str>) -> u16 fails { badk_core.AdkError } {
+    if port_override is .Some(p) {
+        return p
+    }
+    let raw = env_port ?? return AE_DEFAULT_PORT
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return AE_DEFAULT_PORT
+    }
+    let parsed = try { std.num.parse_u64(trimmed)? } catch {
+        _ => fail badk_core.AdkError.invalid_input(
+            .Server,
+            "agent_engine.invalid_port",
+            "PORT must be a port number in 1-65535, got '${trimmed}'",
+        )
+    }
+    if parsed == 0 || parsed > 65535 {
+        fail badk_core.AdkError.invalid_input(
+            .Server,
+            "agent_engine.invalid_port",
+            "PORT must be a port number in 1-65535, got '${trimmed}'",
+        )
+    }
+    parsed.to_u16()
+}
+
+/// Pure HTTP dispatcher for Agent Engine routes (`GET /health`, `POST /api/reasoning_engine`,
+/// `POST /api/stream_reasoning_engine`).
+pub fn ae_dispatch_http(
+    mut state: AgentEngineState,
+    method: view str,
+    path: view str,
+    body: view str,
+) -> RouteReply {
+    if method == "GET" && path == "/health" {
+        return RouteReply { status: 200, content_type: "text/plain", body: "ok", is_sse: false }
+    }
+    if method == "POST" && (path == "/api/reasoning_engine" || path == "/api/stream_reasoning_engine") {
+        let req_res = try AeDispatchRequest.parse_json(body)
+        let req = match req_res {
+            .Ok(r) => r
+            .Err(err) => {
+                let err_body = badk_core.JsonValue.from_entries(
+                    ["code", "message"],
+                    [badk_core.JsonValue.from_str(err.code), badk_core.JsonValue.from_str(err.message)],
+                ).encode()
+                return RouteReply { status: err.http_status_code(), content_type: "application/json", body: err_body, is_sse: false }
+            }
+        }
+        let disp_res = try state.dispatch(req)
+        return match disp_res {
+            .Ok(.Unary { output }) => RouteReply {
+                status: 200
+                content_type: "application/json"
+                body: ae_unary_response(move output).encode()
+                is_sse: false
+            }
+            .Ok(.Stream { events }) => {
+                if path == "/api/stream_reasoning_engine" {
+                    let ndjson: str = ""
+                    for ev in events {
+                        ndjson.push(ev.to_json_value().encode())
+                        ndjson.push("\n")
+                    }
+                    RouteReply { status: 200, content_type: "application/x-ndjson", body: ndjson, is_sse: false }
+                } else {
+                    let items: Vec<badk_core.JsonValue> = []
+                    for ev in events {
+                        items.push(ev.to_json_value())
+                    }
+                    RouteReply {
+                        status: 200
+                        content_type: "application/json"
+                        body: ae_unary_response(badk_core.JsonValue.from_list(move items)).encode()
+                        is_sse: false
+                    }
+                }
+            }
+            .Err(err) => {
+                let err_body = badk_core.JsonValue.from_entries(
+                    ["code", "message"],
+                    [badk_core.JsonValue.from_str(err.code), badk_core.JsonValue.from_str(err.message)],
+                ).encode()
+                RouteReply { status: err.http_status_code(), content_type: "application/json", body: err_body, is_sse: false }
+            }
+        }
+    }
+    RouteReply { status: 404, content_type: "application/json", body: "{\"error\":\"not_found\"}", is_sse: false }
+}
+
+/// Extracts the GCP location segment from a `projects/*/locations/*/reasoningEngines/*` resource name.
+pub fn ae_location_of(resource_name: view str) -> Option<str> {
+    let owned = resource_name.to_owned()
+    let segs = owned.split("/")
+    if segs.len() != 6 {
+        return .None
+    }
+    if segs[0] != "projects" || segs[2] != "locations" || segs[4] != "reasoningEngines" {
+        return .None
+    }
+    if segs[1].is_empty() || segs[3].is_empty() || segs[5].is_empty() {
+        return .None
+    }
+    .Some(segs[3].clone())
+}
+
+/// Configuration for calling a deployed remote Vertex Agent Engine over public `:streamQuery?alt=sse`.
+@derive(Eq)
+pub struct RemoteReasoningEngineConfig {
+    pub name: str
+    pub description: str
+    pub resource_name: str
+    pub endpoint: str
+    pub class_method: str
+    pub fallback_class_method: Option<str>
+}
+
+/// Builds and validates a `RemoteReasoningEngineConfig` for `resource_name`.
+pub fn RemoteReasoningEngineConfig.new(
+    name: view str,
+    resource_name: view str,
+    custom_endpoint: Option<str>,
+) -> RemoteReasoningEngineConfig fails { badk_core.AdkError } {
+    let loc = ae_location_of(resource_name) ?? fail badk_core.AdkError.invalid_input(
+        .Server,
+        "server.remote_engine.invalid_input",
+        "'${resource_name}' is not a projects/*/locations/*/reasoningEngines/* resource name",
+    )
+    let endpoint: str = match custom_endpoint {
+        .Some(ep) => ep.clone()
+        .None => "https://${loc}-aiplatform.googleapis.com"
+    }
+    RemoteReasoningEngineConfig {
+        name: name.to_owned()
+        description: "Remote Agent Engine agent"
+        resource_name: resource_name.to_owned()
+        endpoint
+        class_method: AE_DEFAULT_REMOTE_CLASS_METHOD
+        fallback_class_method: .Some(AE_FALLBACK_REMOTE_CLASS_METHOD)
+    }
+}
+
+/// Input parameters for constructing a remote ReasoningEngine `:streamQuery` request.
+@derive(Eq)
+pub struct AeRemoteTurnInput {
+    pub class_method: str
+    pub app_name: str
+    pub user_id: str
+    pub session_id: str
+    pub message_text: str
+}
+
+/// Builds the camelCase public API request body (`{"classMethod": ..., "input": ...}`) for `:streamQuery`.
+pub fn RemoteReasoningEngineConfig.build_public_request(
+    config: RemoteReasoningEngineConfig,
+    turn: AeRemoteTurnInput,
+) -> badk_core.JsonValue {
+    let input_val: badk_core.JsonValue = if turn.class_method == AE_DEFAULT_REMOTE_CLASS_METHOD {
+        let part = badk_core.JsonValue.from_entries(["text"], [badk_core.JsonValue.from_str(turn.message_text)])
+        let new_msg = badk_core.JsonValue.from_entries(
+            ["role", "parts"],
+            [badk_core.JsonValue.from_str("user"), badk_core.JsonValue.from_list([part])],
+        )
+        let inner = badk_core.JsonValue.from_entries(
+            ["appName", "userId", "sessionId", "newMessage", "streaming"],
+            [
+                badk_core.JsonValue.from_str(turn.app_name),
+                badk_core.JsonValue.from_str(turn.user_id),
+                badk_core.JsonValue.from_str(turn.session_id),
+                new_msg,
+                badk_core.JsonValue.from_bool(true),
+            ],
+        )
+        badk_core.JsonValue.from_entries(["request_json"], [badk_core.JsonValue.from_str(inner.encode())])
+    } else {
+        badk_core.JsonValue.from_entries(
+            ["user_id", "session_id", "message"],
+            [
+                badk_core.JsonValue.from_str(turn.user_id),
+                badk_core.JsonValue.from_str(turn.session_id),
+                badk_core.JsonValue.from_str(turn.message_text),
+            ],
+        )
+    }
+    let _ = config.name.len()
+    badk_core.JsonValue.from_entries(
+        ["classMethod", "input"],
+        [badk_core.JsonValue.from_str(turn.class_method), input_val],
+    )
+}
+
+/// Returns whether a remote upstream HTTP status should trigger fallback from primary to `stream_query`.
+pub fn ae_should_fallback_status(status: u16) -> bool {
+    status == 400 || status == 404 || status == 422 || status == 501
+}
+
+/// Incremental SSE frame parser buffering across arbitrary chunk boundaries and tolerating bare NDJSON lines.
+pub struct AeSseFrameParser {
+    priv buffer: str
+}
+
+/// Creates an empty `AeSseFrameParser`.
+pub fn AeSseFrameParser.new() -> AeSseFrameParser {
+    AeSseFrameParser { buffer: "" }
+}
+
+priv fn ae_frame_payload(frame: view str) -> Option<str> {
+    let lines = frame.lines()
+    let data_lines: Vec<str> = []
+    for raw_line in lines {
+        let line = if raw_line.ends_with("\r") {
+            let v: view str = raw_line[0..(raw_line.len() - 1)]
+            v.to_owned()
+        } else {
+            raw_line.clone()
+        }
+        if line.starts_with("data:") {
+            let rest_v: view str = line[5..line.len()]
+            if rest_v.starts_with(" ") {
+                let trimmed_v: view str = rest_v[1..rest_v.len()]
+                data_lines.push(trimmed_v.to_owned())
+            } else {
+                data_lines.push(rest_v.to_owned())
+            }
+        } else if !line.is_empty() && !line.starts_with(":") && !line.contains(":") {
+            data_lines.push(line)
+        }
+    }
+    if data_lines.is_empty() {
+        let trimmed = frame.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        return .Some(trimmed)
+    }
+    .Some(std.text.join(data_lines, "\n"))
+}
+
+/// Feeds an incoming UTF-8 chunk and returns all complete SSE/NDJSON frame payloads extracted so far.
+pub fn AeSseFrameParser.push_str(mut parser: AeSseFrameParser, chunk: view str) -> Vec<str> {
+    parser.buffer.push(chunk)
+    let out: Vec<str> = []
+    loop {
+        let lf: Option<u64> = try { .Some(parser.buffer.find("\n\n")?) } catch { std.NotFound { .. } => .None }
+        let crlf: Option<u64> = try { .Some(parser.buffer.find("\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
+        let split_opt: Option<(u64, u64)> = match (lf, crlf) {
+            (.Some(a), .Some(b)) => if a <= b { .Some((a, 2)) } else { .Some((b, 4)) }
+            (.Some(a), .None) => .Some((a, 2))
+            (.None, .Some(b)) => .Some((b, 4))
+            (.None, .None) => .None
+        }
+        let (pos, sep_len) = split_opt ?? break
+        let frame_v: view str = parser.buffer[0..pos]
+        let frame_owned = frame_v.to_owned()
+        let tail_v: view str = parser.buffer[(pos + sep_len)..parser.buffer.len()]
+        parser.buffer = tail_v.to_owned()
+        if ae_frame_payload(frame_owned) is .Some(payload) {
+            out.push(payload)
+        }
+    }
+    out
+}
+
+/// Flushes any trailing partial frame remaining at EOF.
+pub fn AeSseFrameParser.finish(mut parser: AeSseFrameParser) -> Vec<str> {
+    let rest = std.mem.replace(mut parser.buffer, "")
+    match ae_frame_payload(rest) {
+        .Some(p) => [p]
+        .None => []
+    }
+}
+
+/// Parses one streamed JSON event payload from a remote ReasoningEngine, rejecting mid-stream `{"error": ...}`.
+pub fn ae_parse_remote_event(payload: view str) -> badk_core.Event fails { badk_core.AdkError } {
+    let val = try { badk_core.JsonValue.parse(payload)? } catch {
+        _ => fail badk_core.AdkError.invalid_input(
+            .Server,
+            "server.remote_engine.invalid_response",
+            "failed to parse remote reasoning engine event JSON",
+        )
+    }
+    if val.get_cloned("error") is .Some(err_v) {
+        fail badk_core.AdkError.unavailable(
+            .Server,
+            "server.remote_engine.upstream_error",
+            "remote reasoning engine reported an error mid-stream: ${err_v.encode()}",
+        )
+    }
+    badk_core.Event.from_json_value(val)?
+}

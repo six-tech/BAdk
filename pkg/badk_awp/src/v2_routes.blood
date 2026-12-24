@@ -1,0 +1,256 @@
+/// The AWP 2.0 routes under `/awp/v2/` (`v2/routes.rs` parity; spec 3.5 §7.9; AWP 2.0 §3.7).
+///
+/// - `GET  /awp/v2/manifest` — capability manifest filtered for caller's tier
+/// - `GET  /awp/v2/trust` — published trust rules
+/// - `GET  /awp/v2/status` — signed site status
+/// - `POST /awp/v2/capabilities/{name}` — capability invocation (`200`, `202` + `Location`, or error envelope)
+/// - `GET  /awp/v2/calls/{id}` — held call status (owner-scoped from `Known` up; `Retry-After: 30` when pending)
+namespace badk_awp
+
+/// Largest capability call body the `/awp/v2/` routes read (64 KiB).
+pub const MAX_CALL_BODY: u64 = 64 * 1024
+
+/// The `Idempotency-Key` request header name (AWP 2.0 §7.4.1).
+pub const IDEMPOTENCY_KEY_HEADER: str = "Idempotency-Key"
+
+/// The `AWP-Consent` request header name: consent receipt ids (AWP 2.0 §7.4.1, C12).
+pub const CONSENT_HEADER: str = "AWP-Consent"
+
+/// Seconds a requester waits before polling a pending held call again (`30`).
+pub const HELD_CALL_RETRY_AFTER: u64 = 30
+
+/// Shared state of the `/awp/v2/` routes (spec 3.5 §7.9).
+pub struct EdgeState<H, T> {
+    pub executor: DirectExecutor<H>
+    pub tiers: T
+    pub trust_rules: badk_awp_types.TrustRules
+    priv read_only_flag: bool
+}
+
+/// Creates a new `EdgeState` with `registry`, `tiers`, `stores`, and `trust_rules`.
+pub fn EdgeState.new<H, T>(
+    move registry: CapabilityRegistry<H>,
+    move tiers: T,
+    move stores: MemoryEdgeStores,
+    move trust_rules: badk_awp_types.TrustRules,
+) -> EdgeState<H, T> {
+    EdgeState {
+        executor: DirectExecutor.new(move registry, move stores)
+        tiers
+        trust_rules
+        read_only_flag: false
+    }
+}
+
+/// Creates an `EdgeState` with the fail-closed `PublicTierAssigner` and empty stores/trust rules.
+pub fn EdgeState.with_defaults<H>(
+    move registry: CapabilityRegistry<H>,
+) -> EdgeState<H, PublicTierAssigner> {
+    EdgeState.new(
+        move registry,
+        PublicTierAssigner.new(),
+        MemoryEdgeStores.new(),
+        badk_awp_types.TrustRules.default(),
+    )
+}
+
+/// Switches the edge's read-only mode: every non-`ReadOnly` capability answers `503 read_only`
+/// with the signed status document (spec 3.5 §7.9, A-I11).
+pub fn EdgeState.set_read_only<H, T>(mut me: EdgeState<H, T>, read_only: bool) {
+    me.read_only_flag = read_only
+}
+
+/// Returns `true` when in read-only mode (either flag set or current status is `.ReadOnly`).
+pub fn EdgeState.is_read_only<H, T>(me: EdgeState<H, T>) -> bool {
+    if me.read_only_flag {
+        return true
+    }
+    let cur = try { me.executor.stores.status.current()? }
+    match cur {
+        .Ok(.Some(st)) => st.state == .ReadOnly
+        _ => false
+    }
+}
+
+priv fn strip_optional_dquotes(raw: view str) -> str {
+    let trimmed = raw.to_owned().trim()
+    if trimmed.len() >= 2 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        let inner: view str = trimmed[1..(trimmed.len() - 1)]
+        inner.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+priv fn parse_idempotency_key_header(headers: HttpHeaders) -> Result<Option<str>, str> {
+    let .Some(raw) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
+        return .Ok(.None)
+    }
+    let key = strip_optional_dquotes(raw)
+    if key.is_empty() || key.len() > 255 {
+        return .Err("Idempotency-Key must hold 1 to 255 characters")
+    }
+    .Ok(.Some(key))
+}
+
+priv fn parse_consent_header(headers: HttpHeaders) -> Result<Vec<str>, str> {
+    let ids: Vec<str> = []
+    for raw in headers.get_all(CONSENT_HEADER) {
+        for member in raw.split(",") {
+            let trimmed = member.trim()
+            if trimmed.is_empty() {
+                continue
+            }
+            let unquoted = strip_optional_dquotes(trimmed)
+            match parse_uuid_str(unquoted) {
+                .Some(norm) => ids.push(norm)
+                .None => return .Err("AWP-Consent must list consent receipt ids")
+            }
+        }
+    }
+    .Ok(ids)
+}
+
+priv fn dispatch_v2_inner<H: CapabilityHandler, T: TierAssigner>(
+    mut state: EdgeState<H, T>,
+    req: HttpRequest,
+) -> HttpResponse {
+    let method = req.head.method
+    let path = req.head.path
+
+    // GET /awp/v2/manifest
+    if method == "GET" && path == "/awp/v2/manifest" {
+        let assignment = TierAssigner.assign(state.tiers, req.head)
+        let manifest = state.executor.registry.manifest_for(assignment.tier)
+        return awp_json_response(200, manifest.to_json_value())
+    }
+
+    // GET /awp/v2/trust
+    if method == "GET" && path == "/awp/v2/trust" {
+        return awp_json_response(200, state.trust_rules.to_json_value())
+    }
+
+    // GET /awp/v2/status
+    if method == "GET" && path == "/awp/v2/status" {
+        let st_res = try { state.executor.stores.status.current()? }
+        return match st_res {
+            .Ok(.Some(st)) => awp_json_response(200, st.to_json_value())
+            .Ok(.None) => error_response(.ResourceNotFound, "no status is published", .None)
+            .Err(_) => error_response(.InternalError, "the status could not be read", .None)
+        }
+    }
+
+    // POST /awp/v2/capabilities/{name}
+    let cap_prefix = "/awp/v2/capabilities/"
+    if method == "POST" && path.starts_with(cap_prefix) {
+        let name: view str = path[cap_prefix.len()..path.len()]
+        if name.is_empty() || name.contains("/") {
+            return error_response(.ResourceNotFound, "no such route", .None)
+        }
+        let assignment = TierAssigner.assign(state.tiers, req.head)
+        let is_read_only_cap = match state.executor.registry.visible_view(name, assignment.tier) {
+            .Some(tool) => tool.is_read_only()
+            .None => return error_response(.CapabilityNotFound, "no such capability", .None)
+        }
+        if !is_read_only_cap && state.is_read_only() {
+            let st_res = try { state.executor.stores.status.current()? }
+            return match st_res {
+                .Ok(.Some(st)) => read_only_response(move st)
+                _ => error_response(.ReadOnly, "the site is read-only", .None)
+            }
+        }
+        let idem_key = match parse_idempotency_key_header(req.head.headers) {
+            .Ok(k) => k
+            .Err(msg) => return error_response(.InvalidRequest, msg, .None)
+        }
+        let consent = match parse_consent_header(req.head.headers) {
+            .Ok(c) => c
+            .Err(msg) => return error_response(.InvalidRequest, msg, .None)
+        }
+        if req.body.len() > MAX_CALL_BODY {
+            return error_response(.InvalidRequest, "the body is too large", .None)
+        }
+        let input: std.json.Value = if req.body.is_empty() {
+            awp_obj_finish(awp_obj_new())
+        } else {
+            let parsed = try { std.json.Value.parse_bytes(req.body.view_of())? }
+            match parsed {
+                .Ok(v) => v
+                .Err(_) => return error_response(.InvalidRequest, "the body must be JSON", .None)
+            }
+        }
+        let inv = Invocation {
+            capability: name.to_owned()
+            input
+            tier: assignment.tier
+            requester: assignment.requester
+            idempotency_key: idem_key
+            consent
+            binding: .Http
+        }
+        return match state.executor.invoke(inv) {
+            .Completed { output } => HttpResponse.json(200, output.encode())
+            .Held { call } => {
+                let loc = call.status.clone()
+                let resp = awp_json_response(202, call.to_json_value())
+                resp.headers.insert("location", loc)
+                resp
+            }
+            .Failed { error } => envelope_response(badk_awp_types.ErrorEnvelope {
+                awp: badk_awp_types.VERSION_2_0
+                error
+                status: .None
+            })
+        }
+    }
+
+    // GET /awp/v2/calls/{id}
+    let call_prefix = "/awp/v2/calls/"
+    if method == "GET" && path.starts_with(call_prefix) {
+        let id: view str = path[call_prefix.len()..path.len()]
+        if id.is_empty() || id.contains("/") {
+            return error_response(.ResourceNotFound, "no such call", .None)
+        }
+        let assignment = TierAssigner.assign(state.tiers, req.head)
+        let rec_res = try { state.executor.stores.held_calls.get(id)? }
+        let record = match rec_res {
+            .Ok(.Some(r)) => r
+            .Ok(.None) => return error_response(.ResourceNotFound, "no such call", .None)
+            .Err(_) => return error_response(.InternalError, "the call could not be read", .None)
+        }
+        let visible = record.requester.is_none() || record.requester == assignment.requester
+        if !visible {
+            return error_response(.ResourceNotFound, "no such call", .None)
+        }
+        let resp = awp_json_response(200, record.call.to_json_value())
+        if record.call.state == .Pending {
+            resp.headers.insert("retry-after", "${HELD_CALL_RETRY_AFTER}")
+        }
+        return resp
+    }
+
+    error_response(.ResourceNotFound, "no such route", .None)
+}
+
+/// Dispatches an AWP 2.0 request over `/awp/v2/*` with `AWP-Version` negotiation and `Vary: AWP-Version`.
+///
+/// No route changes the site, its content, its policies, or its keys (AWP 2.0 §19.6).
+pub fn awp_v2_dispatch<H: CapabilityHandler, T: TierAssigner>(
+    mut state: EdgeState<H, T>,
+    req: HttpRequest,
+) -> HttpResponse {
+    let supported: [badk_awp_types.AwpVersion; 1] = [badk_awp_types.VERSION_2_0]
+    let neg_res = try { negotiate_version(req.head.headers, supported)? }
+    let resp = match neg_res {
+        .Ok(_) => dispatch_v2_inner(mut state, req)
+        .Err(.Malformed) => error_response(.InvalidRequest, NegotiationError.Malformed.to_str(), .None)
+        .Err(err) => {
+            let r = error_response(.VersionNotSupported, err.to_str(), .None)
+            r.status = 406
+            r
+        }
+    }
+    resp.headers.insert(AWP_VERSION_HEADER, badk_awp_types.VERSION_2_0.to_str())
+    resp.headers.append("vary", AWP_VERSION_HEADER)
+    resp
+}

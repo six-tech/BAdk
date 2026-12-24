@@ -1,0 +1,654 @@
+/// ACP request header verification: API-Version, Timestamp skew, detached Signature
+/// verification behind swappable `service` seam, and POST Idempotency-Key replay/conflict store.
+namespace badk_payments
+
+/// Default strict clock-skew window in seconds (5 minutes).
+pub const ACP_STRICT_MAX_TIMESTAMP_SKEW_SECS: u64 = 300
+
+/// Replay policy for ACP POST operations.
+@derive(Copy, Eq, Hash)
+pub enum AcpIdempotencyMode {
+    Optional
+    RequireForPost
+}
+
+/// Cached ACP HTTP response used for deterministic idempotent replay.
+@derive(Eq)
+pub struct AcpStoredIdempotentResponse {
+    pub status: u16
+    pub body: Vec<u8>
+    pub headers: Map<str, str>
+}
+
+/// Idempotency store decision for one ACP POST request.
+@derive(Eq)
+pub enum AcpIdempotencyDecision {
+    Proceed
+    Replay { response: AcpStoredIdempotentResponse }
+    Conflict
+    InFlight
+}
+
+@derive(Eq)
+priv enum AcpIdempotencyEntry {
+    InFlight { fingerprint: str }
+    Complete { fingerprint: str, response: AcpStoredIdempotentResponse }
+}
+
+/// HashDoS-safe in-memory ACP idempotency store backed by `std.SecureMap`.
+pub struct AcpInMemoryIdempotencyStore {
+    priv entries: std.SecureMap<str, AcpIdempotencyEntry>
+}
+
+/// Creates a new empty `AcpInMemoryIdempotencyStore`.
+pub fn AcpInMemoryIdempotencyStore.new() -> AcpInMemoryIdempotencyStore {
+    AcpInMemoryIdempotencyStore {
+        entries: std.SecureMap.with_key(std.crypto.SipKey.from_bytes([41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56]))
+    }
+}
+
+priv fn acp_idemp_entry_key(scope: view str, idempotency_key: view str) -> str {
+    "${scope}:${idempotency_key}"
+}
+
+/// Begins an idempotency attempt for `(scope, idempotency_key, fingerprint)`.
+pub fn AcpInMemoryIdempotencyStore.begin_request(
+    mut store: AcpInMemoryIdempotencyStore,
+    scope: view str,
+    idempotency_key: view str,
+    fingerprint: view str,
+) -> AcpIdempotencyDecision {
+    let key = acp_idemp_entry_key(scope, idempotency_key)
+    match store.entries.get_cloned(key.clone()) {
+        .Some(.InFlight { fingerprint: stored }) => {
+            if stored == fingerprint { .InFlight } else { .Conflict }
+        }
+        .Some(.Complete { fingerprint: stored, response }) => {
+            if stored == fingerprint { .Replay { response } } else { .Conflict }
+        }
+        .None => {
+            store.entries.insert(move key, .InFlight { fingerprint: fingerprint.to_owned() })
+            .Proceed
+        }
+    }
+}
+
+/// Marks an idempotent request complete and caches its response for deterministic replay.
+pub fn AcpInMemoryIdempotencyStore.finish_request(
+    mut store: AcpInMemoryIdempotencyStore,
+    scope: view str,
+    idempotency_key: view str,
+    fingerprint: view str,
+    move response: AcpStoredIdempotentResponse,
+) {
+    let key = acp_idemp_entry_key(scope, idempotency_key)
+    store.entries.insert(move key, .Complete { fingerprint: fingerprint.to_owned(), response })
+}
+
+/// Releases an in-flight reservation after a non-cacheable 5xx failure.
+pub fn AcpInMemoryIdempotencyStore.abort_request(
+    mut store: AcpInMemoryIdempotencyStore,
+    scope: view str,
+    idempotency_key: view str,
+    fingerprint: view str,
+) {
+    let key = acp_idemp_entry_key(scope, idempotency_key)
+    let should_remove = match store.entries.get_cloned(key.clone()) {
+        .Some(.InFlight { fingerprint: stored }) => stored == fingerprint
+        _ => false
+    }
+    if should_remove {
+        let _ = store.entries.remove(key)
+    }
+}
+
+/// Swappable service seam for detached ACP request signature verification.
+///
+/// Security caveat: callers supplying audited cryptography should provide a layer
+/// implementing `AcpDetachedSignatureVerifierService` instead of relying on pre-alpha
+/// `std.crypto`.
+pub service AcpDetachedSignatureVerifierService {
+    fn verify(
+        signature: str,
+        timestamp: Option<badk_core.UtcTimestamp>,
+        method: str,
+        path: str,
+        body: [u8],
+    ) -> () fails { badk_core.AdkError }
+}
+
+/// Built-in detached signature verification mode for `AcpVerificationConfig`.
+@derive(Eq)
+pub enum AcpSignatureVerifier {
+    None
+    Fixed { accept: bool }
+    HmacSha256 { secret: Vec<u8> }
+    ServiceBacked
+}
+
+/// ACP request verification profile.
+pub struct AcpVerificationConfig {
+    pub supported_api_versions: Vec<str>
+    pub idempotency_mode: AcpIdempotencyMode
+    pub require_timestamp: bool
+    pub max_timestamp_skew_secs: Option<u64>
+    pub require_signature: bool
+    pub signature_verifier: AcpSignatureVerifier
+}
+
+/// Creates a permissive ACP verification profile (only `API-Version` is enforced).
+pub fn AcpVerificationConfig.permissive() -> AcpVerificationConfig {
+    AcpVerificationConfig {
+        supported_api_versions: [ACP_STABLE_BASELINE]
+        idempotency_mode: .Optional
+        require_timestamp: false
+        max_timestamp_skew_secs: .None
+        require_signature: false
+        signature_verifier: .None
+    }
+}
+
+/// Creates a strict production ACP verification profile (requires `Idempotency-Key` on POST,
+/// `Timestamp` within 300s, and a verified `Signature`).
+pub fn AcpVerificationConfig.strict() -> AcpVerificationConfig {
+    AcpVerificationConfig.permissive()
+        .with_idempotency_mode(.RequireForPost)
+        .with_max_timestamp_skew_secs(ACP_STRICT_MAX_TIMESTAMP_SKEW_SECS)
+        .with_require_signature(true)
+}
+
+/// Replaces the supported `API-Version` set.
+pub fn AcpVerificationConfig.with_supported_api_versions(
+    move me: AcpVerificationConfig,
+    move versions: Vec<str>,
+) -> AcpVerificationConfig {
+    AcpVerificationConfig {
+        supported_api_versions: versions
+        idempotency_mode: me.idempotency_mode
+        require_timestamp: me.require_timestamp
+        max_timestamp_skew_secs: me.max_timestamp_skew_secs
+        require_signature: me.require_signature
+        signature_verifier: me.signature_verifier
+    }
+}
+
+/// Sets the ACP POST idempotency policy.
+pub fn AcpVerificationConfig.with_idempotency_mode(
+    move me: AcpVerificationConfig,
+    mode: AcpIdempotencyMode,
+) -> AcpVerificationConfig {
+    AcpVerificationConfig {
+        supported_api_versions: me.supported_api_versions
+        idempotency_mode: mode
+        require_timestamp: me.require_timestamp
+        max_timestamp_skew_secs: me.max_timestamp_skew_secs
+        require_signature: me.require_signature
+        signature_verifier: me.signature_verifier
+    }
+}
+
+/// Requires `Timestamp` and enforces a maximum clock skew in seconds.
+pub fn AcpVerificationConfig.with_max_timestamp_skew_secs(
+    move me: AcpVerificationConfig,
+    max_skew_secs: u64,
+) -> AcpVerificationConfig {
+    AcpVerificationConfig {
+        supported_api_versions: me.supported_api_versions
+        idempotency_mode: me.idempotency_mode
+        require_timestamp: true
+        max_timestamp_skew_secs: .Some(max_skew_secs)
+        require_signature: me.require_signature
+        signature_verifier: me.signature_verifier
+    }
+}
+
+/// Forces `Timestamp` header presence even when skew checking is disabled.
+pub fn AcpVerificationConfig.with_require_timestamp(
+    move me: AcpVerificationConfig,
+    require_timestamp: bool,
+) -> AcpVerificationConfig {
+    AcpVerificationConfig {
+        supported_api_versions: me.supported_api_versions
+        idempotency_mode: me.idempotency_mode
+        require_timestamp
+        max_timestamp_skew_secs: me.max_timestamp_skew_secs
+        require_signature: me.require_signature
+        signature_verifier: me.signature_verifier
+    }
+}
+
+/// Configures the detached signature verifier.
+pub fn AcpVerificationConfig.with_signature_verifier(
+    move me: AcpVerificationConfig,
+    move verifier: AcpSignatureVerifier,
+) -> AcpVerificationConfig {
+    AcpVerificationConfig {
+        supported_api_versions: me.supported_api_versions
+        idempotency_mode: me.idempotency_mode
+        require_timestamp: me.require_timestamp
+        max_timestamp_skew_secs: me.max_timestamp_skew_secs
+        require_signature: me.require_signature
+        signature_verifier: verifier
+    }
+}
+
+/// Requires a verified `Signature` header on every request.
+pub fn AcpVerificationConfig.with_require_signature(
+    move me: AcpVerificationConfig,
+    require_signature: bool,
+) -> AcpVerificationConfig {
+    AcpVerificationConfig {
+        supported_api_versions: me.supported_api_versions
+        idempotency_mode: me.idempotency_mode
+        require_timestamp: me.require_timestamp
+        max_timestamp_skew_secs: me.max_timestamp_skew_secs
+        require_signature
+        signature_verifier: me.signature_verifier
+    }
+}
+
+/// Validates that signature enforcement has a configured verifier.
+pub fn AcpVerificationConfig.validate(config: AcpVerificationConfig) -> () fails { badk_core.AdkError } {
+    if config.require_signature && config.signature_verifier is .None {
+        fail AcpVerificationError.SignatureVerifierNotConfigured.to_adk_error()
+    }
+}
+
+/// Verified ACP request headers extracted during verification.
+@derive(Eq)
+pub struct AcpVerifiedRequestHeaders {
+    pub api_version: str
+    pub request_id: Option<str>
+    pub idempotency_key: Option<str>
+    pub timestamp: Option<badk_core.UtcTimestamp>
+    pub signature_present: bool
+}
+
+/// Outcome of verifying one ACP HTTP request.
+@derive(Eq)
+pub struct AcpVerifiedRequest {
+    pub headers: AcpVerifiedRequestHeaders
+    pub replay: Option<AcpStoredIdempotentResponse>
+}
+
+/// Errors returned by ACP request header and idempotency verification.
+@derive(Eq)
+pub enum AcpVerificationError {
+    MissingApiVersion
+    UnsupportedApiVersion { version: str, supported: Vec<str> }
+    MissingTimestamp
+    InvalidTimestamp { value: str }
+    TimestampSkew
+    MissingSignature
+    InvalidSignature
+    SignatureVerifierNotConfigured
+    MissingIdempotencyKey
+    IdempotencyConflict
+    IdempotencyInFlight
+    Internal { error: badk_core.AdkError }
+}
+
+/// Returns the HTTP status code for `AcpVerificationError`.
+pub fn AcpVerificationError.status_code(err: AcpVerificationError) -> u16 {
+    match err {
+        .MissingApiVersion
+        | .UnsupportedApiVersion { .. }
+        | .MissingTimestamp
+        | .InvalidTimestamp { .. }
+        | .TimestampSkew
+        | .MissingSignature
+        | .InvalidSignature
+        | .MissingIdempotencyKey => 400u16
+        .IdempotencyConflict | .IdempotencyInFlight => 409u16
+        .SignatureVerifierNotConfigured => 500u16
+        .Internal { error } => acp_adk_status_code(error.category)
+    }
+}
+
+/// Maps `badk_core.ErrorCategory` to HTTP status code.
+pub fn acp_adk_status_code(cat: badk_core.ErrorCategory) -> u16 {
+    match cat {
+        .InvalidInput => 400u16
+        .Unauthorized => 401u16
+        .Forbidden => 403u16
+        .NotFound => 404u16
+        .Conflict => 409u16
+        .RateLimited | .ResourceExhausted => 429u16
+        .Unsupported => 501u16
+        .Unavailable => 503u16
+        .Timeout => 504u16
+        .Cancelled => 499u16
+        .Internal => 500u16
+    }
+}
+
+/// Returns the ACP error `type` string for `AcpVerificationError`.
+pub fn AcpVerificationError.response_type(err: AcpVerificationError) -> view str {
+    match err {
+        .Internal { error } => match error.category {
+            .RateLimited => "rate_limit_exceeded"
+            .Unavailable | .Timeout => "service_unavailable"
+            _ => "invalid_request"
+        }
+        .SignatureVerifierNotConfigured => "processing_error"
+        _ => "invalid_request"
+    }
+}
+
+/// Returns the ACP error `code` string for `AcpVerificationError`.
+pub fn AcpVerificationError.code(err: AcpVerificationError) -> view str {
+    match err {
+        .MissingApiVersion => "api_version_required"
+        .UnsupportedApiVersion { .. } => "unsupported_api_version"
+        .MissingTimestamp => "timestamp_required"
+        .InvalidTimestamp { .. } => "invalid_timestamp"
+        .TimestampSkew => "timestamp_out_of_range"
+        .MissingSignature => "signature_required"
+        .InvalidSignature => "invalid_signature"
+        .SignatureVerifierNotConfigured => "signature_verifier_not_configured"
+        .MissingIdempotencyKey => "idempotency_key_required"
+        .IdempotencyConflict => "idempotency_conflict"
+        .IdempotencyInFlight => "idempotency_in_flight"
+        .Internal { error } => match error.category {
+            .RateLimited => "too_many_requests"
+            .Unavailable | .Timeout => "service_unavailable"
+            .Unauthorized => "unauthorized"
+            .NotFound => "not_found"
+            _ => "processing_error"
+        }
+    }
+}
+
+/// Formats a human-readable diagnostic message for `AcpVerificationError`.
+pub fn AcpVerificationError.message(err: AcpVerificationError) -> str {
+    match err {
+        .MissingApiVersion => "API-Version header is required"
+        .UnsupportedApiVersion { version, .. } => "unsupported API-Version `${version}`"
+        .MissingTimestamp => "Timestamp header is required"
+        .InvalidTimestamp { value } => "invalid Timestamp header value `${value}`"
+        .TimestampSkew => "Timestamp header is outside the allowed clock skew window"
+        .MissingSignature => "Signature header is required"
+        .InvalidSignature => "detached request signature verification failed"
+        .SignatureVerifierNotConfigured =>
+            "Signature is required but no signature verifier is configured. Add one with `AcpVerificationConfig.with_signature_verifier`."
+        .MissingIdempotencyKey => "Idempotency-Key header is required on all POST requests"
+        .IdempotencyConflict => "Idempotency-Key has already been used with a different request body"
+        .IdempotencyInFlight => "A request with this Idempotency-Key is currently being processed"
+        .Internal { error } => error.clone().message.clone()
+    }
+}
+
+/// Converts `AcpVerificationError` into `badk_core.AdkError`.
+pub fn AcpVerificationError.to_adk_error(err: AcpVerificationError) -> badk_core.AdkError {
+    match err {
+        .MissingApiVersion => badk_core.AdkError.new(.Server, .InvalidInput, "payments.acp.api_version_required", err.message())
+        .UnsupportedApiVersion { version, supported } => {
+            let sup = std.text.join(supported, ", ")
+            badk_core.AdkError.new(.Server, .Unsupported, "payments.acp.unsupported_api_version", "unsupported ACP API-Version `${version}`. Supported versions: ${sup}")
+        }
+        .MissingTimestamp => badk_core.AdkError.new(.Server, .InvalidInput, "payments.acp.timestamp_required", err.message())
+        .InvalidTimestamp { .. } => badk_core.AdkError.new(.Server, .InvalidInput, "payments.acp.invalid_timestamp", err.message())
+        .TimestampSkew => badk_core.AdkError.new(.Server, .InvalidInput, "payments.acp.timestamp_out_of_range", err.message())
+        .MissingSignature => badk_core.AdkError.new(.Server, .InvalidInput, "payments.acp.signature_required", err.message())
+        .InvalidSignature => badk_core.AdkError.new(.Server, .Forbidden, "payments.acp.invalid_signature", err.message())
+        .SignatureVerifierNotConfigured => badk_core.AdkError.new(.Server, .Internal, "payments.acp.signature_verifier_not_configured", err.message())
+        .MissingIdempotencyKey => badk_core.AdkError.new(.Server, .InvalidInput, "payments.acp.idempotency_required", err.message())
+        .IdempotencyConflict => badk_core.AdkError.new(.Server, .InvalidInput, "payments.acp.idempotency_conflict", err.message())
+        .IdempotencyInFlight => badk_core.AdkError.new(.Server, .InvalidInput, "payments.acp.idempotency_in_flight", err.message())
+        .Internal { error } => error.clone()
+    }
+}
+
+/// Computes the canonical SHA-256 request fingerprint (`method:path:body`).
+pub fn acp_request_fingerprint(method: view str, path: view str, body: [u8]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(method.len() + path.len() + body.len + 2)
+    buf.push_str(method)
+    buf.push_byte(58u8)
+    buf.push_str(path)
+    buf.push_byte(58u8)
+    buf.push_bytes(body)
+    payments_sha256_hex(buf.view_of())
+}
+
+/// Case-insensitive HTTP header lookup.
+pub fn acp_header_value(headers: Map<str, str>, name: view str) -> Option<str> {
+    let found: Option<str> = .None
+    headers.for_each { k, v =>
+        if found.is_none() && payments_eq_ignore_ascii_case(k, name) {
+            found = .Some(v.clone())
+        }
+    }
+    found
+}
+
+/// Computes canonical HMAC-SHA256 hex detached signature over `method\npath\ntimestamp\nbody`.
+pub fn acp_sign_detached_hmac_hex(
+    secret: [u8],
+    timestamp: Option<badk_core.UtcTimestamp>,
+    method: view str,
+    path: view str,
+    body: [u8],
+) -> str {
+    let msg = std.bytes.Bytes.with_capacity(method.len() + path.len() + body.len + 40)
+    msg.push_str(method)
+    msg.push_byte(10u8)
+    msg.push_str(path)
+    msg.push_byte(10u8)
+    if timestamp is .Some(ts) {
+        msg.push_str(ts.to_rfc3339())
+    }
+    msg.push_byte(10u8)
+    msg.push_bytes(body)
+    payments_hmac_sha256_hex(secret, msg.view_of())
+}
+
+priv fn acp_verify_hmac_sig(
+    secret: [u8],
+    signature: view str,
+    timestamp: Option<badk_core.UtcTimestamp>,
+    method: view str,
+    path: view str,
+    body: [u8],
+) -> bool {
+    let msg = std.bytes.Bytes.with_capacity(method.len() + path.len() + body.len + 40)
+    msg.push_str(method)
+    msg.push_byte(10u8)
+    msg.push_str(path)
+    msg.push_byte(10u8)
+    if timestamp is .Some(ts) {
+        msg.push_str(ts.to_rfc3339())
+    }
+    msg.push_byte(10u8)
+    msg.push_bytes(body)
+    payments_hmac_sha256_verify_hex(secret, msg.view_of(), signature)
+}
+
+/// Stateful ACP request verifier combining header checks, detached signatures, and idempotency.
+pub struct AcpRequestVerifier {
+    pub config: AcpVerificationConfig
+    pub idempotency_store: AcpInMemoryIdempotencyStore
+}
+
+/// Creates a new `AcpRequestVerifier` with an empty in-memory idempotency store.
+pub fn AcpRequestVerifier.new(move config: AcpVerificationConfig) -> AcpRequestVerifier {
+    AcpRequestVerifier {
+        config
+        idempotency_store: AcpInMemoryIdempotencyStore.new()
+    }
+}
+
+priv fn acp_abs_diff_secs(a: i64, b: i64) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn acp_verify_headers_and_idemp(
+    mut verifier: AcpRequestVerifier,
+    method: view str,
+    path: view str,
+    headers: Map<str, str>,
+    body: [u8],
+    now: badk_core.UtcTimestamp,
+    sig_ok: bool,
+) -> AcpVerifiedRequest fails { AcpVerificationError } {
+    let .Some(api_version) = acp_header_value(headers, "API-Version") else {
+        fail .MissingApiVersion
+    }
+    let supported = false
+    for v in verifier.config.supported_api_versions {
+        if v == api_version { supported = true }
+    }
+    if !supported {
+        fail .UnsupportedApiVersion {
+            version: api_version
+            supported: verifier.config.supported_api_versions.clone()
+        }
+    }
+
+    let timestamp: Option<badk_core.UtcTimestamp> = match acp_header_value(headers, "Timestamp") {
+        .Some(raw) => match badk_core.UtcTimestamp.parse_rfc3339(raw) {
+            .Some(ts) => .Some(ts)
+            .None => fail .InvalidTimestamp { value: raw }
+        }
+        .None => {
+            if verifier.config.require_timestamp || verifier.config.max_timestamp_skew_secs.is_some() {
+                fail .MissingTimestamp
+            }
+            .None
+        }
+    }
+
+    if timestamp is .Some(ts) {
+        if verifier.config.max_timestamp_skew_secs is .Some(max_skew) {
+            let skew = acp_abs_diff_secs(now.as_secs(), ts.as_secs())
+            if skew > max_skew {
+                fail .TimestampSkew
+            }
+        }
+    }
+
+    let sig = acp_header_value(headers, "Signature")
+    match verifier.config.signature_verifier {
+        .None => {
+            if verifier.config.require_signature {
+                fail .SignatureVerifierNotConfigured
+            }
+        }
+        .Fixed { accept } => {
+            if sig.is_some() {
+                if !accept { fail .InvalidSignature }
+            } else if verifier.config.require_signature {
+                fail .MissingSignature
+            }
+        }
+        .HmacSha256 { secret } => {
+            if sig is .Some(s) {
+                if !acp_verify_hmac_sig(secret.view_of(), s, timestamp, method, path, body) {
+                    fail .InvalidSignature
+                }
+            } else if verifier.config.require_signature {
+                fail .MissingSignature
+            }
+        }
+        .ServiceBacked => {
+            if sig.is_some() {
+                if !sig_ok { fail .InvalidSignature }
+            } else if verifier.config.require_signature {
+                fail .MissingSignature
+            }
+        }
+    }
+
+    let idempotency_key = acp_header_value(headers, "Idempotency-Key")
+    let is_post = payments_eq_ignore_ascii_case(method, "POST")
+    if is_post && verifier.config.idempotency_mode == .RequireForPost && idempotency_key.is_none() {
+        fail .MissingIdempotencyKey
+    }
+
+    let replay: Option<AcpStoredIdempotentResponse> = if is_post {
+        match idempotency_key {
+            .Some(ik) => {
+                let fp = acp_request_fingerprint(method, path, body)
+                match verifier.idempotency_store.begin_request(path, ik, fp) {
+                    .Proceed => .None
+                    .Replay { response } => .Some(response)
+                    .Conflict => fail .IdempotencyConflict
+                    .InFlight => fail .IdempotencyInFlight
+                }
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    AcpVerifiedRequest {
+        headers: AcpVerifiedRequestHeaders {
+            api_version
+            request_id: acp_header_value(headers, "Request-Id")
+            idempotency_key
+            timestamp
+            signature_present: sig.is_some()
+        }
+        replay
+    }
+}
+
+/// Verifies an ACP HTTP request using built-in verifier configuration (`Fixed` / `HmacSha256` / `None`).
+pub fn AcpRequestVerifier.verify(
+    mut verifier: AcpRequestVerifier,
+    method: view str,
+    path: view str,
+    headers: Map<str, str>,
+    body: [u8],
+    now: badk_core.UtcTimestamp,
+) -> AcpVerifiedRequest fails { AcpVerificationError } {
+    acp_verify_headers_and_idemp(mut verifier, method, path, headers, body, now, false)?
+}
+
+/// Verifies an ACP HTTP request delegating detached signature validation to `AcpDetachedSignatureVerifierService`.
+pub fn AcpRequestVerifier.verify_with_service(
+    mut verifier: AcpRequestVerifier,
+    method: view str,
+    path: view str,
+    headers: Map<str, str>,
+    body: [u8],
+    now: badk_core.UtcTimestamp,
+) -> AcpVerifiedRequest needs { AcpDetachedSignatureVerifierService } fails { AcpVerificationError } {
+    let sig_ok = match acp_header_value(headers, "Signature") {
+        .Some(s) => {
+            let ts: Option<badk_core.UtcTimestamp> = match acp_header_value(headers, "Timestamp") {
+                .Some(raw) => badk_core.UtcTimestamp.parse_rfc3339(raw)
+                .None => .None
+            }
+            try {
+                AcpDetachedSignatureVerifierService.verify(s, ts, method.to_owned(), path.to_owned(), body)?
+                true
+            } catch {
+                badk_core.AdkError { .. } => false
+            }
+        }
+        .None => false
+    }
+    acp_verify_headers_and_idemp(mut verifier, method, path, headers, body, now, sig_ok)?
+}
+
+/// Finalizes an idempotent POST request: caches `< 500` responses and aborts `>= 500` reservations.
+pub fn AcpRequestVerifier.finalize(
+    mut verifier: AcpRequestVerifier,
+    method: view str,
+    path: view str,
+    idempotency_key: Option<str>,
+    body: [u8],
+    response: AcpStoredIdempotentResponse,
+) {
+    if !payments_eq_ignore_ascii_case(method, "POST") {
+        return
+    }
+    let .Some(ik) = idempotency_key else { return }
+    let fp = acp_request_fingerprint(method, path, body)
+    if response.status >= 500u16 {
+        verifier.idempotency_store.abort_request(path, ik, fp)
+    } else {
+        verifier.idempotency_store.finish_request(path, ik, fp, response.clone())
+    }
+}

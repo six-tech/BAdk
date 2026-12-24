@@ -1,0 +1,175 @@
+/// Comprehensive Track B background runs, cron parser/scheduler, fenced durable worker, live AgentTable, and subagents tests.
+namespace badk_server
+
+test "background cron expression parser supports 5, 6, and 7 fields and computes next fire times" {
+    assert bg_validate_cron_expression("*/5 * * * *") is .Ok(())
+    assert bg_validate_cron_expression("0 30 9 * * 1-5") is .Ok(())
+    assert bg_validate_cron_expression("0 0 0 29 2 * 2028") is .Ok(())
+    assert bg_validate_cron_expression("not cron") is .Err(_)
+    assert bg_validate_cron_expression("60 * * * *") is .Err(_)
+    assert bg_validate_cron_expression("5-2 * * * *") is .Err(_)
+
+    let expr = match BgCronExpr.parse("*/5 * * * *") {
+        .Ok(e) => e
+        .Err(_) => { assert false; return }
+    }
+    // 2026-01-01T00:01:00Z = 1767225660 -> next fire at :05 = 1767225900
+    let next = expr.next_after_secs(1767225660)
+    assert next == .Some(1767225900)
+}
+
+test "background durable scheduler fires once, advances revision CAS, respects concurrency skip and freeze" {
+    let schedules = BgScheduleStore.new()
+    let runs = BgRunStore.new()
+    let _ = schedules.upsert(BgScheduleRecord {
+        id: "probe"
+        name: "probe"
+        owner: .None
+        workflow_id: "probe_wf"
+        cron_expression: "*/5 * * * *"
+        timezone: "UTC"
+        input_json: "{}"
+        concurrency_policy: .Skip
+        missed_fire_policy: .Skip
+        paused: false
+        next_fire_secs: .Some(1767225900)
+        revision: 1
+    })
+
+    // Frozen governance skips everything
+    let gov = badk_core.GovernanceControl.new()
+    gov.freeze("maintenance")
+    let t_frozen = bg_scheduler_tick(mut schedules, mut runs, .Some(gov.clone()), 1767225900, 0)
+    assert t_frozen.frozen && t_frozen.enqueued == 0
+
+    // Unfrozen fires once and advances past fire time
+    gov.unfreeze()
+    let t1 = bg_scheduler_tick(mut schedules, mut runs, .Some(gov.clone()), 1767225900, 10)
+    assert !t1.frozen && t1.enqueued == 1 && t1.advanced == 1
+    let t2 = bg_scheduler_tick(mut schedules, mut runs, .Some(gov), 1767225905, 10)
+    assert t2.enqueued == 0
+
+    // Next fire while previous run is still queued -> rejected by concurrency Skip
+    let t3 = bg_scheduler_tick(mut schedules, mut runs, .None, 1767226200, 0)
+    assert t3.rejected == 1 && t3.advanced == 1
+}
+
+test "background durable worker fencing, retries, live AgentTable hand-back, freeze-park, and subagents" {
+    let store = BgRunStore.new()
+    let worker = BgDurableWorker.new("default")
+    worker.table.expect("finance")
+    worker.workflows.insert("invoice_wf")
+
+    // 1. Expected-but-not-built target is handed back (Waiting) instead of failing
+    let e1 = store.enqueue(BgNewRun {
+        queue: "default"
+        app_name: "ops"
+        user_id: "alice"
+        authenticated: true
+        target: "finance"
+        input_json: "{}"
+        max_attempts: 2
+        session_id: .None
+        idempotency_key: .None
+        concurrency_key: .None
+        on_conflict: .Enqueue
+        not_before_secs: .None
+    }, 1000)
+    assert e1 is .Created { .. }
+    let r_hb = worker.step_once(mut store, 1000) { _t, _i => .Ok("{}") }
+    assert r_hb is .Some(rec) && rec.state == .Waiting
+
+    // Build target in table, advance past poll_interval -> succeeds
+    let _ = worker.table.insert("finance")
+    let r_ok = worker.step_once(mut store, 1010) { t, _i => .Ok("{\"target\":\"${t}\"}") }
+    assert r_ok is .Some(rec) && rec.state == .Completed
+
+    // 2. Retryable failure backs off, then succeeds on retry; stale epoch is rejected
+    let e2 = store.enqueue(BgNewRun {
+        queue: "default"
+        app_name: "ops"
+        user_id: "alice"
+        authenticated: true
+        target: "invoice_wf"
+        input_json: "{}"
+        max_attempts: 3
+        session_id: .None
+        idempotency_key: .Some("inv-1")
+        concurrency_key: .None
+        on_conflict: .Enqueue
+        not_before_secs: .None
+    }, 2000)
+    let rid2 = match e2 { .Created { run_id } => run_id, _ => "" }
+    let r_fail1 = worker.step_once(mut store, 2000) { _t, _i => .Err(("transient", true)) }
+    assert r_fail1 is .Some(rec) && rec.state == .Queued && rec.attempt == 1
+    assert store.heartbeat(rid2, 999, 2001, 30) is .Err(_)
+    let r_retry_ok = worker.step_once(mut store, 2010) { _t, _i => .Ok("{\"paid\":true}") }
+    assert r_retry_ok is .Some(rec) && rec.state == .Completed && rec.attempt == 2
+
+    // 3. Freeze-park & wake_frozen
+    let e3 = store.enqueue(BgNewRun {
+        queue: "default"
+        app_name: "ops"
+        user_id: "alice"
+        authenticated: true
+        target: "finance"
+        input_json: "{}"
+        max_attempts: 2
+        session_id: .None
+        idempotency_key: .None
+        concurrency_key: .None
+        on_conflict: .Enqueue
+        not_before_secs: .None
+    }, 3000)
+    let rid3 = match e3 { .Created { run_id } => run_id, _ => "" }
+    let claimed3 = store.claim("default", 3000, 30)
+    assert claimed3 is .Some(c) && worker.freeze_park_run(mut store, rid3, c.epoch, 3005) is .Ok(())
+    assert worker.wake_frozen(mut store, 3010) == 1
+    assert store.get(rid3) is .Some(r) && r.wake_pending
+
+    // 4. Subagents: depth/max_active enforcement + finish notice + cancel
+    let sub_cfg = BgSubagentConfig { max_depth: 1, max_active: 1, notice_chars: 4000, max_attempts: 2 }
+    let subagents = BgDurableSubagents.new(sub_cfg)
+    assert subagents.start(mut store, "parent-1", 1, "alice", "finance", "too deep", 4000) is .Err(_)
+    let s1 = subagents.start(mut store, "parent-1", 0, "alice", "finance", "research", 4000)
+    assert s1 is .Ok(_)
+    assert subagents.start(mut store, "parent-1", 0, "alice", "finance", "over limit", 4001) is .Err(_)
+    if s1 is .Ok(rec) {
+        let child_id = rec.run_ids[0].clone()
+        if store.get(child_id) is .Some(cr) {
+            let notice = subagents.on_run_finished(mut store, cr, 4010)
+            assert notice is .Some(_)
+        }
+        assert subagents.cancel(mut store, rec.subagent_id, 4020)
+    }
+}
+
+test "background REST endpoints enforce owner isolation for runs and cron jobs" {
+    let st = BgRestState.new()
+    let alice = badk_core.RequestContext.new("alice")
+    let bob = badk_core.RequestContext.new("bob")
+
+    let r1 = st.handle(RestHttpRequest.new("POST", "/api/runs", "{\"target\":\"support\",\"idempotencyKey\":\"k1\"}").with_caller(alice.clone()))
+    assert r1.status == 202
+    let rid = ((r1.body_json()?).get_cloned("runId") ?? badk_core.JsonValue.null()).as_str() ?? ""
+    // Replay returns 200 existing:true
+    let r1_dup = st.handle(RestHttpRequest.new("POST", "/api/runs", "{\"target\":\"support\",\"idempotencyKey\":\"k1\"}").with_caller(alice.clone()))
+    assert r1_dup.status == 200 && r1_dup.body.contains("\"existing\":true")
+    // Bob cannot see Alice's run
+    assert st.handle(RestHttpRequest.new("GET", "/api/runs/${rid}", "").with_caller(bob.clone())).status == 404
+    assert st.handle(RestHttpRequest.new("GET", "/api/runs/${rid}/logs", "").with_caller(alice.clone())).status == 200
+    assert st.handle(RestHttpRequest.new("DELETE", "/api/runs/${rid}", "").with_caller(alice.clone())).status == 204
+
+    // Two owners may create cron jobs with the same name
+    let c_a = st.handle(RestHttpRequest.new("POST", "/api/cron", "{\"name\":\"nightly\",\"workflowId\":\"wf1\",\"cronExpression\":\"0 0 * * *\"}").with_caller(alice.clone()))
+    assert c_a.status == 201
+    let c_b = st.handle(RestHttpRequest.new("POST", "/api/cron", "{\"name\":\"nightly\",\"workflowId\":\"wf2\",\"cronExpression\":\"0 0 * * *\"}").with_caller(bob.clone()))
+    assert c_b.status == 201
+    let c_pause = st.handle(RestHttpRequest.new("PATCH", "/api/cron/nightly", "{\"status\":\"paused\"}").with_caller(alice.clone()))
+    assert c_pause.status == 200 && c_pause.body.contains("\"paused\"")
+    let c_now = st.handle(RestHttpRequest.new("POST", "/api/cron/nightly/run", "").with_caller(alice.clone()).with_header("Idempotency-Key", "manual-1"))
+    assert c_now.status == 202 && st.audit_log.len() == 1
+    assert st.handle(RestHttpRequest.new("DELETE", "/api/cron/nightly", "").with_caller(alice.clone())).status == 204
+    // Bob's job still exists
+    assert st.handle(RestHttpRequest.new("GET", "/api/cron/nightly", "").with_caller(bob.clone())).status == 200
+}

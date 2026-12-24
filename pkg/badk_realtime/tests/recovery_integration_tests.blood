@@ -1,0 +1,190 @@
+/// Comprehensive tests for RecoveryPolicy, SupervisorCore state machine, CallLedger,
+/// GeminiLiveRecovery, LiveSidebandRecovery, TranscriptAggregator, held calls, guardrails,
+/// and memory injection.
+namespace badk_realtime
+
+test "RecoveryPolicy exponential backoff, ceiling clamping, and jitter bounds" {
+    let p = RecoveryPolicy.default().with_backoff_ms(100, 500)
+    assert p.backoff_ms(1) == 100
+    assert p.backoff_ms(2) == 200
+    assert p.backoff_ms(3) == 400
+    assert p.backoff_ms(4) == 500
+    assert p.backoff_ms(5) == 500
+    assert p.backoff_ms(100) == 500
+
+    // Ceiling below initial is raised to initial
+    let p2 = RecoveryPolicy.default().with_backoff_ms(2000, 1000)
+    assert p2.max_backoff_ms == 2000
+
+    // Jitter always stays in [delay/2, delay]
+    let r: u64 = 0
+    while r < 64 {
+        let j = recovery_jittered_ms(500, r * 17 + 3)
+        assert j >= 250 && j <= 500
+        r += 1
+    }
+}
+
+test "SupervisorCore: recovery, stale generation, exhaustion, calls-in-flight, rotation, and freeze" {
+    // Recoverable loss -> queue control / drop media -> CandidateReady -> gen 2 Open
+    let core = SupervisorCore.new(RecoveryPolicy.default(), false, 1)
+    let ef1 = core.apply(.ReaderEnded { generation: 1, decision: .Recover })
+    assert ef1.len() == 2
+    assert core.admit_write(.Control) == .Queue
+    assert core.admit_write(.Media) == .Drop
+    let ef2 = core.apply(.CandidateReady)
+    assert ef2.len() == 3
+    assert core.generation == 2 && core.phase == .Open && core.recoveries == 1
+
+    // Stale generation end is ignored
+    let ep_before = core.epoch
+    let ef_stale = core.apply(.ReaderEnded { generation: 1, decision: .Terminal })
+    assert ef_stale.is_empty() && core.epoch == ep_before && core.phase == .Open
+
+    // Attempts stop at max_attempts
+    let c2 = SupervisorCore.new(RecoveryPolicy.default().with_max_attempts(2), false, 1)
+    let _ = c2.apply(.ReaderEnded { generation: 1, decision: .Recover })
+    let e_retry = c2.apply(.AttemptFailed { decision: .Recover })
+    assert e_retry.len() == 2
+    let e_exh = c2.apply(.AttemptFailed { decision: .Recover })
+    assert c2.stopped() == .Some(.Exhausted)
+    assert e_exh.len() == 2
+    let e_retire = c2.apply(.CandidateReady)
+    assert e_retire.len() == 1 && e_retire[0] == .RetireCandidate
+
+    // Calls in flight recovered ONLY when preserves_calls == true
+    let c_no = SupervisorCore.new(RecoveryPolicy.default(), false, 1)
+    assert c_no.admit_call("call-1") == .Deliver
+    let _ = c_no.apply(.ReaderEnded { generation: 1, decision: .Recover })
+    assert c_no.stopped() == .Some(.CallsInFlight)
+
+    let c_yes = SupervisorCore.new(RecoveryPolicy.default(), true, 1)
+    assert c_yes.admit_call("call-1") == .Deliver
+    assert c_yes.admit_call("call-1") == .Duplicate
+    let _ = c_yes.apply(.ReaderEnded { generation: 1, decision: .Recover })
+    assert c_yes.stopped().is_none()
+    let _ = c_yes.apply(.CandidateReady)
+    let ans_out = badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_bool(true)])
+    let _ = c_yes.apply(.CallAnswered { call_id: "call-1", output: ans_out.clone() })
+    assert c_yes.admit_call("call-1") == .Reanswer { output: ans_out }
+
+    // Planned rotation waits while busy, starts when idle, and does not increment recoveries
+    let c_rot = SupervisorCore.new(RecoveryPolicy.default(), true, 1)
+    let _ = c_rot.apply(.Activity)
+    let _ = c_rot.apply(.RotationRequested)
+    assert c_rot.activity == .RotationPlanned
+    let e_idle = c_rot.apply(.ResponseDone)
+    assert c_rot.activity == .Rotating && e_idle.len() == 2
+    let _ = c_rot.apply(.CandidateReady)
+    assert c_rot.generation == 2 && c_rot.recoveries == 0
+
+    // Freeze stops recovering supervisor
+    let c_frz = SupervisorCore.new(RecoveryPolicy.default(), true, 1)
+    let _ = c_frz.apply(.ReaderEnded { generation: 1, decision: .Recover })
+    let _ = c_frz.apply(.Frozen)
+    assert c_frz.stopped() == .Some(.Frozen)
+
+    // CallLedger bounded at CALL_MEMORY (128), evicting answered calls first
+    let ledger = CallLedger.new()
+    assert ledger.admit("running") == .Deliver
+    let idx: u64 = 0
+    while idx < CALL_MEMORY * 2 {
+        let id = "call-${idx}"
+        let _ = ledger.admit(id)
+        ledger.answer(id, badk_core.JsonValue.from_u64(idx))
+        idx += 1
+    }
+    assert ledger.len() == CALL_MEMORY
+    assert ledger.admit("running") == .Duplicate
+}
+
+test "GeminiLiveRecovery and LiveSidebandRecovery classification, goAway, and redaction" {
+    let hook = GeminiLiveRecovery.new()
+    assert hook.classify(.Closed { reason: .None }) == .Terminal
+    assert hook.classify(.Error { error: RealtimeError.connection("reset") }) == .Terminal
+
+    let tok_json = badk_core.JsonValue.parse("{\"resumeToken\":\"secret-handle-1\"}")?
+    assert hook.observe_session_json(tok_json).is_none()
+    assert hook.has_handle()
+    let summary = hook.diagnostic_summary()
+    assert !summary.contains("secret-handle-1") && summary.contains("has_handle: true")
+
+    assert hook.classify(.Closed { reason: .None }) == .Recover
+    assert hook.classify(.Closed { reason: .Some(DisconnectReason { code: .Some(1000), reason: "" }) }) == .Terminal
+    assert hook.classify(.Closed { reason: .Some(DisconnectReason { code: .Some(1001), reason: "" }) }) == .Recover
+    assert hook.classify(.Closed { reason: .Some(DisconnectReason { code: .Some(1006), reason: "" }) }) == .Recover
+    assert hook.classify(.Closed { reason: .Some(DisconnectReason { code: .Some(1007), reason: "" }) }) == .Terminal
+    assert hook.classify(.Closed { reason: .Some(DisconnectReason { code: .Some(1011), reason: "" }) }) == .Recover
+
+    let ga_json = badk_core.JsonValue.parse("{\"goAway\":{\"timeLeft\":\"9.5s\"}}")?
+    assert hook.observe_session_json(ga_json) == .Some(.RotationRequested { time_left_ms: .Some(9500) })
+    assert hook.classify(.Closed { reason: .Some(DisconnectReason { code: .Some(1000), reason: "" }) }) == .Recover
+    assert parse_gemini_time_left_ms("abc").is_none()
+    assert parse_gemini_time_left_ms("-1s").is_none()
+    assert parse_gemini_time_left_ms("30s") == .Some(30000)
+
+    let sb = LiveSidebandRecovery.new("live_web1")
+    assert sb.classify(.Closed { reason: .Some(DisconnectReason { code: .None, reason: "connection_lost" }) }) == .Recover
+    assert sb.classify(.Closed { reason: .Some(DisconnectReason { code: .None, reason: "remote_hangup" }) }) == .Terminal
+    assert sb.classify(.Closed { reason: .Some(DisconnectReason { code: .None, reason: "expired" }) }) == .Terminal
+    assert sb.classify(.Error { error: RealtimeError.connection("reset") }) == .Recover
+    assert sb.classify(.Error { error: RealtimeError.server("expired", "gone") }) == .Terminal
+}
+
+test "TranscriptAggregator and IntegratedRealtimeState: turns, held calls, guardrails, and memory" {
+    let agg = TranscriptAggregator.new()
+    // Opens on first delta without ResponseCreated
+    assert agg.process(.TextDelta { response_id: .Some("r"), delta: "hel" }).is_none()
+    assert agg.process(.TextDelta { response_id: .Some("r"), delta: "lo" }).is_none()
+    let done1 = agg.process(.ResponseDone { response_id: .Some("r"), status: .Some("completed"), usage: .None })
+    assert done1 is .Some(.TurnComplete { text, interrupted, .. }) && text == "hello" && !interrupted
+
+    // Streamed unkeyed user input transcript completes when model turn starts
+    assert agg.process(.InputAudioTranscriptDelta { item_id: .None, delta: "yes " }).is_none()
+    assert agg.process(.InputAudioTranscriptDelta { item_id: .None, delta: "please" }).is_none()
+    let u1 = agg.process(.TextDelta { response_id: .None, delta: "ok" })
+    assert u1 is .Some(.UserUtteranceComplete { transcript }) && transcript == "yes please"
+
+    // Interrupted turn queues user utterance behind interrupted TurnComplete
+    assert agg.process(.InputAudioTranscriptDelta { item_id: .None, delta: "stop" }).is_none()
+    let intr = agg.process(.ResponseCreated { response_id: "r2" })
+    assert intr is .Some(.TurnComplete { interrupted, .. }) && interrupted
+    let pend = agg.take_pending()
+    assert pend.len() == 1 && pend[0] == .UserUtteranceComplete { transcript: "stop" }
+
+    // IntegratedRealtimeState: held calls, approval/denial, output guardrails, audio storage, memory injection
+    let id = SessionIdentity.new("voice-app", "alice", "sess-1")?
+    let icfg = IntegrationConfig.default()
+    icfg.persist_audio_artifacts = true
+    let st = IntegratedRealtimeState.new(move id, move icfg)
+    st.add_guardrail(KeywordOutputGuardrail { name: "secret-blocker", blocked_terms: ["SECRET_KEY"], reason: "sensitive leak" })
+
+    let fp = st.hold_tool_call("c1", "wire_transfer", badk_core.JsonValue.from_entries(["amount"], [badk_core.JsonValue.from_u64(500)]), "requires approval")
+    assert st.held_calls.len() == 1
+    let resumed = st.resolve_held_call(fp, true, badk_core.JsonValue.from_entries(["ok"], [badk_core.JsonValue.from_bool(true)]))
+    assert resumed is .Some(rc) && rc.approved && rc.call_id == "c1"
+    assert st.held_calls.is_empty()
+
+    st.observe_event(.ResponseCreated { response_id: "resp-42" })?
+    st.observe_event(.AudioDelta { response_id: .Some("resp-42"), item_id: .None, audio: [1, 2, 3, 4], format: AudioFormat.pcm16_24k_mono() })?
+    st.observe_event(.InputAudioTranscriptDone { item_id: .Some("in-1"), transcript: "Hello" })?
+    st.observe_event(.TextDelta { response_id: .Some("resp-42"), delta: "Hi there!" })?
+    st.observe_event(.ResponseDone { response_id: .Some("resp-42"), status: .Some("completed"), usage: .None })?
+    assert st.reply_ids.len() == 1 && st.reply_ids[0] == "resp-42"
+    assert st.user_turns.len() == 1 && st.user_turns[0] == "Hello"
+    assert st.stored_audio_chunks.len() == 1
+
+    // Guardrail blocks forbidden text on turn completion
+    st.observe_event(.ResponseCreated { response_id: "resp-bad" })?
+    st.observe_event(.TextDelta { response_id: .Some("resp-bad"), delta: "Here is SECRET_KEY" })?
+    let blocked = try st.observe_event(.ResponseDone { response_id: .Some("resp-bad"), status: .Some("completed"), usage: .None })
+    assert blocked.is_err()
+
+    // Memory injection + tool bridge error redaction
+    let injected = format_memory_injection("Be concise.", ["User prefers metric units.", "User lives in Berlin."], 2)
+    assert injected.contains("Relevant memory context:") && injected.contains("Berlin")
+    let redacted = format_tool_bridge_error("db", badk_core.AdkError.new(.Tool, .Internal, "db.fail", "raw sql error"), false)
+    assert !redacted.encode().contains("raw sql error")
+    let exposed = format_tool_bridge_error("db", badk_core.AdkError.new(.Tool, .Internal, "db.fail", "raw sql error"), true)
+    assert exposed.encode().contains("raw sql error")
+}

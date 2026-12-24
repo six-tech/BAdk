@@ -1,0 +1,439 @@
+/// Comprehensive Track B REST server tests: error details, middleware, apps, artifacts, memory, debug, governance, sessions/history, ALL 6 upstream fixtures, AG-UI decisions, and live loopback 127.0.0.1:0 HTTP/SSE reactor.
+namespace badk_server
+
+priv fn rest_test_loopback_exchange(port: u16, raw_req: view str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port)
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let bytes = std.bytes.of_str(raw_req.to_owned())
+    let _ = std.sys.Net.send(fd, bytes.view_of())?
+    let out = std.bytes.Bytes.new()
+    loop {
+        let before = out.len()
+        let n = try { std.sys.Net.recv_upto(fd, mut out, 16384)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 || out.len() == before { break }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv layer RestTestAuthLayer(): badk_core.RequestContextExtractor {
+    fn extract(parts: badk_core.RequestParts) -> badk_core.RequestContext fails { badk_core.RequestContextError } {
+        let auth = match parts.headers.get_view("authorization") {
+            .Some(v) => v.to_owned()
+            .None => fail .MissingAuth
+        }
+        if auth == "Bearer alice-admin" {
+            return badk_core.RequestContext { user_id: "alice", scopes: ["admin", "read"], metadata: Map.new() }
+        }
+        if auth == "Bearer bob-user" {
+            return badk_core.RequestContext { user_id: "bob", scopes: ["read"], metadata: Map.new() }
+        }
+        if auth == "Bearer boom" {
+            fail .ExtractionFailed { reason: "idp timeout" }
+        }
+        fail .InvalidToken { reason: "unknown token" }
+    }
+}
+
+test "rest error details keeps server request rejections and withholds failures and upstream details" {
+    let kept = badk_core.AdkError.new(.Server, .InvalidInput, "test.code", "unknown app 'x'")
+    assert rest_error_describes_request(kept)
+    assert rest_error_display(kept, false) == "server.invalid_input: unknown app 'x'"
+    assert rest_error_problem_json(kept, false).encode().contains("unknown app 'x'")
+
+    let kept_guard = badk_core.AdkError.new(.Guardrail, .InvalidInput, "g.1", "input blocked")
+    assert rest_error_display(kept_guard, false) == "guardrail.invalid_input: input blocked"
+
+    let driver = "connect to 10.0.4.12:5432 refused (role adk_ops)"
+    let db_err = badk_core.AdkError.new(.Session, .Unavailable, "db.down", driver)
+    assert !rest_error_describes_request(db_err)
+    assert rest_error_display(db_err, false) == "session.unavailable: A service the server depends on is unavailable; retry later"
+    assert rest_error_display(db_err, true).contains("10.0.4.12")
+
+    let model_err = badk_core.AdkError.new(.Model, .RateLimited, "model.anthropic.api_error", "quota for org-7731 exceeded")
+        .with_upstream_status(429)
+        .with_provider("anthropic")
+        .with_request_id("req_011")
+    model_err.retry.retry_after_ms = .Some(5000)
+    let prob = rest_error_problem_json(model_err, false)
+    let err_obj = prob.get_cloned("error") ?? badk_core.JsonValue.null()
+    assert err_obj.get_cloned("code") == .Some(badk_core.JsonValue.from_str("model.anthropic.api_error"))
+    assert err_obj.get_cloned("message") == .Some(badk_core.JsonValue.from_str("Too many requests; retry later"))
+    assert err_obj.get_cloned("requestId") == .Some(badk_core.JsonValue.from_str("req_011"))
+    assert err_obj.get_cloned("retryAfter") == .Some(badk_core.JsonValue.from_u64(5000))
+    assert err_obj.get_cloned("upstreamStatusCode") == .Some(badk_core.JsonValue.from_u64(429))
+    assert rest_error_problem_json(model_err, true).encode().contains("org-7731")
+}
+
+test "rest security guards, agent-card CORS, request-id validation, and auth middleware" {
+    let sec = RestSecurityConfig.default()
+    assert rest_runs_an_agent("/api/run") && rest_runs_an_agent("/api/run_sse") && rest_runs_an_agent("/api/run/a/b/c")
+    assert !rest_runs_an_agent("/api/health")
+    assert rest_timeout_for_path(sec, "/api/run") == 300000
+    assert rest_timeout_for_path(sec, "/api/health") == 30000
+
+    let bad_host = RestHttpRequest.new("GET", "/api/health", "").with_header("Host", "evil.example:8080")
+    assert rest_host_guard(sec, bad_host) is .Some(r) && r.status == 403
+
+    let ok_host = RestHttpRequest.new("GET", "/api/health", "").with_header("Host", "127.0.0.1:8080")
+    assert rest_host_guard(sec, ok_host) is .None
+
+    let cross_origin = RestHttpRequest.new("POST", "/api/run", "{}")
+        .with_header("Host", "127.0.0.1:8080")
+        .with_header("Origin", "https://attacker.example")
+    assert rest_origin_guard(sec, cross_origin) is .Some(r) && r.status == 403
+
+    let card_cross = RestHttpRequest.new("GET", "/.well-known/agent-card.json", "")
+        .with_header("Host", "127.0.0.1:8080")
+        .with_header("Origin", "https://browser.example")
+    assert rest_origin_guard(sec, card_cross) is .None
+    let card_resp = RestHttpResponse.json_text(200, "{}")
+    rest_apply_cors_headers(sec, card_cross, mut card_resp)
+    assert card_resp.header("access-control-allow-origin") == .Some("https://browser.example")
+    assert card_resp.header("access-control-allow-credentials") == .Some("true")
+
+    let valid_uuid = "550e8400-e29b-41d4-a716-446655440000"
+    assert rest_is_valid_uuid(valid_uuid)
+    assert !rest_is_valid_uuid("not-a-uuid")
+    assert rest_is_valid_uuid(rest_generate_request_id(42))
+
+    provide { RestTestAuthLayer() } {
+        let missing = rest_auth_middleware(RestHttpRequest.new("GET", "/api/sessions", ""))
+        assert missing is .Err(r) && r.status == 401
+        let bad = rest_auth_middleware(RestHttpRequest.new("GET", "/api/sessions", "").with_header("Authorization", "Bearer nope"))
+        assert bad is .Err(r) && r.status == 401
+        let boom = rest_auth_middleware(RestHttpRequest.new("GET", "/api/sessions", "").with_header("Authorization", "Bearer boom"))
+        assert boom is .Err(r) && r.status == 500
+        let ok = rest_auth_middleware(RestHttpRequest.new("GET", "/api/sessions", "").with_header("Authorization", "Bearer alice-admin"))
+        assert ok is .Ok(ctx) && ctx.user_id == "alice" && ctx.has_scope("admin")
+    }
+}
+
+test "rest apps, artifacts, memory, debug traces, governance, and sessions history CRUD" {
+    let router = RestRouter.new()
+    router.apps.register(RestAgentDescriptor {
+        name: "planner"
+        description: "Plans tasks"
+        is_realtime: false
+        has_flow_topology: true
+        has_team_topology: false
+        children: [RestAgentChild { name: "step1", description: "First step" }]
+    })
+    router.artifacts.put(RestArtifactEntry {
+        app_name: "planner"
+        user_id: "alice"
+        session_id: "s1"
+        file_name: "report.json"
+        mime_type: ""
+        content: "{\"ok\":true}"
+    })
+    router.debug.record(
+        RestSpanRecord.new("s1")
+            .with_attr("gcp.vertex.agent.event_id", "ev-1")
+            .with_attr("gcp.vertex.agent.invocation_id", "inv-1")
+            .with_attr("adk.user_id", "alice")
+            .with_attr("span_name", "call_llm")
+            .with_attr("start_time", "100")
+            .with_attr("end_time", "250"),
+    )
+
+    let alice = badk_core.RequestContext { user_id: "alice", scopes: ["admin"], metadata: Map.new() }
+    let bob = badk_core.RequestContext { user_id: "bob", scopes: ["read"], metadata: Map.new() }
+
+    let r_apps = router.handle(RestHttpRequest.new("GET", "/api/apps", ""))
+    assert r_apps.status == 200 && r_apps.body.contains("planner")
+    assert r_apps.header("x-content-type-options") == .Some("nosniff")
+    assert r_apps.header("x-frame-options") == .Some("DENY")
+
+    let r_det = router.handle(RestHttpRequest.new("GET", "/api/ui/agents/planner", ""))
+    assert r_det.status == 200 && r_det.body.contains("\"kind\":\"workflow\"")
+
+    let r_art_ok = router.handle(RestHttpRequest.new("GET", "/api/sessions/planner/alice/s1/artifacts/report.json", "").with_caller(alice.clone()))
+    assert r_art_ok.status == 200 && r_art_ok.content_type == "application/json"
+    let r_art_forbid = router.handle(RestHttpRequest.new("GET", "/api/sessions/planner/alice/s1/artifacts/report.json", "").with_caller(bob.clone()))
+    assert r_art_forbid.status == 403
+
+    // Debug trace auth gating
+    let r_trace_hidden = router.handle(RestHttpRequest.new("GET", "/api/debug/trace/ev-1", "").with_caller(alice.clone()))
+    assert r_trace_hidden.status == 404
+    router.debug.expose_admin_debug = true
+    let r_trace_bob = router.handle(RestHttpRequest.new("GET", "/api/debug/trace/ev-1", "").with_caller(bob.clone()))
+    assert r_trace_bob.status == 403
+    let r_trace_alice = router.handle(RestHttpRequest.new("GET", "/api/debug/trace/ev-1", "").with_caller(alice.clone()))
+    assert r_trace_alice.status == 200 && r_trace_alice.body.contains("call_llm")
+    let r_eval = router.handle(RestHttpRequest.new("GET", "/api/apps/planner/eval_sets", ""))
+    assert r_eval.status == 501
+
+    // Governance admin endpoints
+    let r_unauth_freeze = router.handle(RestHttpRequest.new("POST", "/api/admin/freeze", "{\"reason\":\"drill\"}"))
+    assert r_unauth_freeze.status == 401
+    let r_forbid_freeze = router.handle(RestHttpRequest.new("POST", "/api/admin/freeze", "{\"reason\":\"drill\"}").with_caller(bob.clone()))
+    assert r_forbid_freeze.status == 403
+    router.governance.has_freeze_delegate = true
+    router.governance.simulated_running_runs = 4
+    let r_freeze = router.handle(RestHttpRequest.new("POST", "/api/admin/freeze", "{\"reason\":\"incident 7\"}").with_caller(alice.clone()))
+    assert r_freeze.status == 200 && r_freeze.body.contains("\"frozen\":true") && r_freeze.body.contains("\"parkedRuns\":4")
+    let r_run_frozen = router.handle(RestHttpRequest.new("POST", "/api/run", "{\"new_message\":\"hi\"}"))
+    assert r_run_frozen.status == 403 && r_run_frozen.body.contains("governance.frozen")
+    let r_unfreeze = router.handle(RestHttpRequest.new("POST", "/api/admin/unfreeze", "").with_caller(alice.clone()))
+    assert r_unfreeze.status == 200 && r_unfreeze.body.contains("\"frozen\":false")
+
+    // Sessions CRUD + History (fork, rewind, edit)
+    let r_cs = router.handle(RestHttpRequest.new("POST", "/api/apps/planner/users/alice/sessions/s1", "{\"state\":{\"k\":1}}").with_caller(alice.clone()))
+    assert r_cs.status == 200
+    assert router.sessions.append_event("planner", "alice", "s1", RestSessionEvent { id: "e1", invocation_id: "i1", author: "user", text: "first", raw: badk_core.JsonValue.null() })
+    assert router.sessions.append_event("planner", "alice", "s1", RestSessionEvent { id: "e2", invocation_id: "i1", author: "model", text: "second", raw: badk_core.JsonValue.null() })
+    assert router.sessions.append_event("planner", "alice", "s1", RestSessionEvent { id: "e3", invocation_id: "i2", author: "user", text: "third", raw: badk_core.JsonValue.null() })
+
+    let r_hist = router.handle(RestHttpRequest.new("GET", "/api/apps/planner/users/alice/sessions/s1/history", "").with_caller(alice.clone()))
+    assert r_hist.status == 200 && r_hist.body.contains("\"version\":")
+
+    let r_fork = router.handle(RestHttpRequest.new("POST", "/api/apps/planner/users/alice/sessions/s1/fork", "{\"eventId\":\"e2\",\"sessionId\":\"s1-fork\"}").with_caller(alice.clone()))
+    assert r_fork.status == 201 && r_fork.body.contains("s1-fork")
+
+    let r_rw_bad = router.handle(RestHttpRequest.new("POST", "/api/apps/planner/users/alice/sessions/s1/rewind", "{}").with_caller(alice.clone()))
+    assert r_rw_bad.status == 400 && r_rw_bad.body.contains("session.rewind.target_required")
+
+    let r_rw = router.handle(RestHttpRequest.new("POST", "/api/apps/planner/users/alice/sessions/s1/rewind", "{\"steps\":1}").with_caller(alice.clone()))
+    assert r_rw.status == 200 && r_rw.body.contains("\"e3\"")
+
+    let r_ed = router.handle(
+        RestHttpRequest.new("POST", "/api/apps/planner/users/alice/sessions/s1/history/edit", "{\"edits\":[{\"op\":\"replace\",\"event\":{\"id\":\"e2\",\"text\":\"updated\"}}]}")
+            .with_caller(alice.clone()),
+    )
+    assert r_ed.status == 200 && r_ed.body.contains("updated")
+
+    let r_del = router.handle(RestHttpRequest.new("DELETE", "/api/apps/planner/users/alice/sessions/s1-fork", "").with_caller(alice.clone()))
+    assert r_del.status == 204
+}
+
+priv fn rest_test_read_fixture(name: view str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let p1 = "pkg/badk_server/tests/fixtures/${name}"
+    if std.sys.Fs.exists(p1)? {
+        return std.sys.Fs.read_text(p1)?
+    }
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+test "rest exercises ALL 6 upstream adk-server JSON fixtures with exact parity" {
+    provide { std.sys.Host } {
+        // Fixture 1: ui_capabilities_summary.json
+        let f_caps_text = rest_test_read_fixture("ui_capabilities_summary.json")?
+        let f_caps = badk_core.JsonValue.parse(f_caps_text)?
+        let got_caps = rest_ui_capabilities_json(false, [])
+        assert got_caps == f_caps
+
+        // Fixture 2: mcp_ui_notifications_summary.json
+        let f_mcp_text = rest_test_read_fixture("mcp_ui_notifications_summary.json")?
+        let f_mcp = badk_core.JsonValue.parse(f_mcp_text)?
+        let ui = RestUiBridgeState.new()
+        let r_init = rest_handle_ui_initialize(mut ui, "app", "u1", "s1", .None)
+        assert r_init.body_json()? == (f_mcp.get_cloned("initialize") ?? badk_core.JsonValue.null())
+        let r_rc = rest_handle_ui_notify_resources_changed(mut ui, "app", "u1", "s1")
+        assert r_rc.body_json()? == (f_mcp.get_cloned("resourceChange") ?? badk_core.JsonValue.null())
+        let r_tc = rest_handle_ui_notify_tools_changed(mut ui, "app", "u1", "s1")
+        assert r_tc.body_json()? == (f_mcp.get_cloned("toolChange") ?? badk_core.JsonValue.null())
+        let r_keep = rest_handle_ui_poll_notifications(mut ui, "app", "u1", "s1", false)
+        assert r_keep.body_json()? == (f_mcp.get_cloned("pollKeep") ?? badk_core.JsonValue.null())
+        let r_drain = rest_handle_ui_poll_notifications(mut ui, "app", "u1", "s1", true)
+        let drain_notifs = (r_drain.body_json()?).get_cloned("notifications") ?? badk_core.JsonValue.null()
+        let exp_drain = (f_mcp.get_cloned("pollDrain") ?? badk_core.JsonValue.null()).get_cloned("notifications") ?? badk_core.JsonValue.null()
+        assert drain_notifs == exp_drain
+        let r_after = rest_handle_ui_poll_notifications(mut ui, "app", "u1", "s1", false)
+        let after_notifs = (r_after.body_json()?).get_cloned("notifications") ?? badk_core.JsonValue.null()
+        assert after_notifs == badk_core.JsonValue.empty_array()
+
+        // Fixture 3: ag_ui_protocol_native_summary.json
+        let f_ag1 = badk_core.JsonValue.parse(rest_test_read_fixture("ag_ui_protocol_native_summary.json")?)?
+        let snap = badk_core.JsonValue.parse("{\"app:mode\":\"inspect\",\"count\":2}")?
+        let act_content = badk_core.JsonValue.parse("{\"label\":\"Prompt queued\",\"status\":\"queued\"}")?
+        let act_patch = badk_core.JsonValue.parse("[{\"op\":\"replace\",\"path\":\"/status\",\"value\":\"streaming\"},{\"op\":\"add\",\"path\":\"/transport\",\"value\":\"protocol_native\"}]")?
+        let got_ag1 = badk_core.JsonValue.from_list(rest_translate_ag_ui_stream(RestAgUiStreamInput {
+            thread_id: "thread-native"
+            run_id: "run-native"
+            forwarded_source: .Some("test-suite")
+            state_snapshot: .Some(move snap)
+            message_count: 2
+            first_role: "user"
+            first_text: "hello native"
+            activity_id: .Some("activity-native-1")
+            activity_type: .Some("PROMPT_CONTEXT")
+            activity_content: .Some(move act_content)
+            activity_patch: .Some(move act_patch)
+            reasoning_chunks: []
+            text_chunks: ["hello from stream"]
+            use_chunk_events: false
+            stream_prefix: "stream-001"
+            tool_call_id: .None
+            tool_call_name: .None
+            tool_call_arg_chunks: []
+        }))
+        assert got_ag1 == f_ag1
+
+        // Fixture 4: ag_ui_protocol_native_partial_reasoning_summary.json
+        let f_ag2 = badk_core.JsonValue.parse(rest_test_read_fixture("ag_ui_protocol_native_partial_reasoning_summary.json")?)?
+        let got_ag2 = badk_core.JsonValue.from_list(rest_translate_ag_ui_stream(RestAgUiStreamInput {
+            thread_id: "thread-partial"
+            run_id: "run-partial"
+            forwarded_source: .Some("partial-suite")
+            state_snapshot: .None
+            message_count: 1
+            first_role: "user"
+            first_text: "stream partial output"
+            activity_id: .None
+            activity_type: .None
+            activity_content: .None
+            activity_patch: .None
+            reasoning_chunks: ["Thinking step 1", "Thinking step 2"]
+            text_chunks: ["Hello ", "world"]
+            use_chunk_events: true
+            stream_prefix: "stream-001"
+            tool_call_id: .None
+            tool_call_name: .None
+            tool_call_arg_chunks: []
+        }))
+        assert got_ag2 == f_ag2
+
+        // Fixture 5: ag_ui_protocol_native_partial_tool_call_summary.json
+        let f_ag3 = badk_core.JsonValue.parse(rest_test_read_fixture("ag_ui_protocol_native_partial_tool_call_summary.json")?)?
+        let got_ag3 = badk_core.JsonValue.from_list(rest_translate_ag_ui_stream(RestAgUiStreamInput {
+            thread_id: "thread-tool-chunk"
+            run_id: "run-tool-chunk"
+            forwarded_source: .Some("tool-chunk-suite")
+            state_snapshot: .None
+            message_count: 1
+            first_role: "user"
+            first_text: "stream chunked tool args"
+            activity_id: .None
+            activity_type: .None
+            activity_content: .None
+            activity_patch: .None
+            reasoning_chunks: []
+            text_chunks: []
+            use_chunk_events: true
+            stream_prefix: "stream-001"
+            tool_call_id: .Some("tool-call-001")
+            tool_call_name: .Some("render_screen")
+            tool_call_arg_chunks: [
+                "{\"surface\":{\"surfaceId\":\"chunk-main\",\"catalogId\":\"catalog\",\"components\":[",
+                "{\"id\":\"root\",\"component\":\"Column\",\"children\":[]}],\"dataModel\":{\"mode\":\"chunked\"}}}",
+            ]
+        }))
+        assert got_ag3 == f_ag3
+
+        // Fixture 6: agent_engine_wire.json
+        let f_ae = badk_core.JsonValue.parse(rest_test_read_fixture("agent_engine_wire.json")?)?
+        let exp_ops = f_ae.get_cloned("register_operations_output") ?? badk_core.JsonValue.null()
+        assert rest_agent_engine_register_operations() == exp_ops
+        let reqs = f_ae.get_cloned("requests") ?? badk_core.JsonValue.null()
+        let sessions = RestSessionState.new()
+        let mem = RestMemoryState.new()
+        let r_reg = rest_dispatch_agent_engine_envelope(mut sessions, mut mem, reqs.get_cloned("register_operations") ?? badk_core.JsonValue.null(), "test-app")
+        assert r_reg.status == 200 && r_reg.body_json()? == exp_ops
+        let r_c1 = rest_dispatch_agent_engine_envelope(mut sessions, mut mem, reqs.get_cloned("create_session") ?? badk_core.JsonValue.null(), "test-app")
+        assert r_c1.status == 200 && r_c1.body.contains("s-fixture")
+        let r_g1 = rest_dispatch_agent_engine_envelope(mut sessions, mut mem, reqs.get_cloned("get_session") ?? badk_core.JsonValue.null(), "test-app")
+        assert r_g1.status == 200 && r_g1.body.contains("s-fixture")
+        let r_l1 = rest_dispatch_agent_engine_envelope(mut sessions, mut mem, reqs.get_cloned("list_sessions") ?? badk_core.JsonValue.null(), "test-app")
+        assert r_l1.status == 200 && r_l1.body.contains("s-fixture")
+        let r_d1 = rest_dispatch_agent_engine_envelope(mut sessions, mut mem, reqs.get_cloned("delete_session") ?? badk_core.JsonValue.null(), "test-app")
+        assert r_d1.status == 204
+        let r_m1 = rest_dispatch_agent_engine_envelope(mut sessions, mut mem, reqs.get_cloned("async_add_session_to_memory") ?? badk_core.JsonValue.null(), "test-app")
+        assert r_m1.status == 200
+        let r_m2 = rest_dispatch_agent_engine_envelope(mut sessions, mut mem, reqs.get_cloned("async_search_memory") ?? badk_core.JsonValue.null(), "test-app")
+        assert r_m2.status == 200 && r_m2.body.contains("s-stream")
+        let r_sq = rest_dispatch_agent_engine_envelope(mut sessions, mut mem, reqs.get_cloned("stream_query") ?? badk_core.JsonValue.null(), "test-app")
+        assert r_sq.status == 200 && r_sq.is_sse && r_sq.body.contains("echo: hi")
+        let streamed_ev = f_ae.get_cloned("streamed_events") ?? badk_core.JsonValue.null()
+        assert streamed_ev.is_array() && streamed_ev.len() == 1
+    }
+}
+
+test "rest AG-UI decisions presence rules, interrupt schema, and double-resume guard" {
+    assert rest_agui_needs_presence(.High, "read_file")
+    assert rest_agui_needs_presence(.Low, "payments_charge")
+    assert !rest_agui_needs_presence(.Low, "send_email")
+
+    let intr = rest_agui_interrupt_json(RestAgUiInterruptSpec {
+        interrupt_id: "apr_1"
+        tool_call_id: "call_1"
+        tool_name: "payments_charge"
+        agent_name: "billing"
+        summary: "Charge card"
+        risk: .Medium
+        version: 2
+        answerable: true
+    })
+    let schema = intr.get_cloned("responseSchema") ?? badk_core.JsonValue.null()
+    // payments_* cannot be approved over AG-UI -> approved.const == false
+    assert schema.encode().contains("\"const\":false")
+
+    let resumes = RestResumesInProgress.new()
+    assert resumes.begin("app:u:s")
+    assert !resumes.begin("app:u:s")
+    resumes.end("app:u:s")
+    assert resumes.begin("app:u:s")
+}
+
+test "rest live loopback 127.0.0.1:0 HTTP and protocol-native AG-UI SSE reactor" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_server_listener(0x7f000001, 0)?
+        let lraw = std.os.into_raw(move listener)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+
+        let health_resp: str = ""
+        let version_resp: str = ""
+        let sse_resp: str = ""
+        let req_err: Option<std.sys.IoError> = .None
+
+        scope {
+            let srv = fork {
+                let router = RestRouter.new()
+                router.apps.register(RestAgentDescriptor {
+                    name: "echo"
+                    description: "Echo test agent"
+                    is_realtime: false
+                    has_flow_topology: false
+                    has_team_topology: false
+                    children: []
+                })
+                let sw = stop_flag.share()
+                let _ = try rest_serve_loopback_until_stop(lraw, move router, 64, move sw)
+            }
+            let r1 = try rest_test_loopback_exchange(port, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            if r1 is .Ok(v) { health_resp = v.clone() } else if r1 is .Err(e) { req_err = .Some(e) }
+            let r2 = try rest_test_loopback_exchange(port, "GET /api/version HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            if r2 is .Ok(v) { version_resp = v.clone() } else if r2 is .Err(e) { req_err = .Some(e) }
+            let body = "{\"new_message\":\"live loopback\"}"
+            let r3 = try rest_test_loopback_exchange(
+                port,
+                "POST /api/run_sse HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nx-adk-ui-protocol: ag_ui\r\nx-adk-ui-transport: protocol_native\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}",
+            )
+            if r3 is .Ok(v) { sse_resp = v.clone() } else if r3 is .Err(e) { req_err = .Some(e) }
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop_flag) { a => a.store(true, .Release) }
+            let wake_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port)
+            if (try std.sys.Net.connect(wake_addr, .None)) is .Ok(wfd) {
+                std.sys.Net.close_quiet(move wfd)
+            }
+            srv.join_ok()
+        }
+        std.sync.Shared.release_atomic(move stop_flag)
+        let fd_done = std.os.from_raw(lraw)
+        std.sys.Net.close_quiet(move fd_done)
+        if req_err is .Some(e) {
+            fail e
+        }
+        assert health_resp.contains("200 OK") && health_resp.contains("\"status\":\"healthy\"")
+        assert version_resp.contains("\"language\":\"blood\"")
+        assert sse_resp.contains("text/event-stream") && sse_resp.contains("RUN_STARTED") && sse_resp.contains("RUN_FINISHED")
+        let sep = try { sse_resp.find("\r\n\r\n")? } catch { std.NotFound { .. } => sse_resp.len() }
+        assert sep + 4 < sse_resp.len()
+        let sse_body_v: view str = sse_resp[(sep + 4)..sse_resp.len()]
+        let sse_bytes = std.bytes.of_str(sse_body_v.to_owned())
+        let parser = http.SseParser.new()
+        let at: u64 = 0
+        let ev1 = try { parser.step(sse_bytes.view_of(), mut at)? } catch { http.BadReply { .. } => .None }
+        assert ev1 is .Some(_)
+    }
+}

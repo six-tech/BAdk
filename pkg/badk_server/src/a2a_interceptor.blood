@@ -1,0 +1,261 @@
+/// A2A interceptor framework, bearer auth, per-caller rate limiting, and structured audit log
+/// (`a2a/interceptor.rs`, `a2a/bearer_auth.rs`, `a2a/rate_limit.rs`, `a2a/audit_log.rs`).
+namespace badk_server
+
+/// Metadata key storing request start time in nanoseconds for audit duration tracking.
+pub const A2A_AUDIT_START_KEY: str = "__audit_start_ns"
+
+/// Global bucket key used when an A2A request carries no `caller_id`.
+pub const A2A_GLOBAL_RATE_LIMIT_KEY: str = "__global__"
+
+/// Delegation context passed through A2A interceptors before and after execution.
+@derive(Eq)
+pub struct A2aDelegationContext {
+    pub method: str
+    pub params: badk_core.JsonValue
+    pub caller_id: Option<str>
+    pub metadata: Map<str, str>
+}
+
+/// Creates a new `A2aDelegationContext`.
+pub fn A2aDelegationContext.new(method: view str, move params: badk_core.JsonValue) -> A2aDelegationContext {
+    A2aDelegationContext {
+        method: method.to_owned()
+        params
+        caller_id: .None
+        metadata: Map.new()
+    }
+}
+
+/// Decision returned by an interceptor's `before_delegation` stage.
+@derive(Eq)
+pub enum A2aInterceptorDecision {
+    Continue
+    ShortCircuit { response: badk_core.JsonValue }
+    Reject { code: i32, message: str }
+}
+
+/// Captured structured audit record emitted by `A2aAuditLog`.
+@derive(Eq)
+pub struct A2aAuditRecord {
+    pub phase: str
+    pub method: str
+    pub caller_id: str
+    pub duration_ms: Option<f64>
+    pub response_json: Option<str>
+}
+
+/// Audit log interceptor state capturing start/completion events and optional response JSON.
+@derive(Eq)
+pub struct A2aAuditLog {
+    pub include_response: bool
+    pub records: Vec<A2aAuditRecord>
+}
+
+/// Creates an `A2aAuditLog`.
+pub fn A2aAuditLog.new(include_response: bool) -> A2aAuditLog {
+    A2aAuditLog { include_response, records: [] }
+}
+
+/// Returns `ctx.caller_id` or `"anonymous"`.
+pub fn a2a_caller_or_anonymous(ctx: A2aDelegationContext) -> str {
+    match ctx.caller_id {
+        .Some(c) => c.clone()
+        .None => "anonymous"
+    }
+}
+
+/// Static token map for `A2aBearerAuth` (maps valid token -> optional `caller_id`).
+@derive(Eq)
+pub struct A2aBearerAuth {
+    pub valid_tokens: Map<str, Option<str>>
+}
+
+/// Creates an empty `A2aBearerAuth` validator.
+pub fn A2aBearerAuth.new() -> A2aBearerAuth {
+    A2aBearerAuth { valid_tokens: Map.new() }
+}
+
+/// Registers an accepted bearer token mapping to `caller_id`.
+pub fn A2aBearerAuth.with_token(move auth: A2aBearerAuth, token: view str, move caller_id: Option<str>) -> A2aBearerAuth {
+    auth.valid_tokens.insert(token.to_owned(), move caller_id)
+    auth
+}
+
+/// Validates `ctx.metadata["authorization"]` using `"Bearer "` prefix (case-insensitive).
+pub fn A2aBearerAuth.before_delegation(
+    auth: A2aBearerAuth,
+    mut ctx: A2aDelegationContext,
+) -> A2aInterceptorDecision {
+    let header_val = match ctx.metadata.get_view("authorization") {
+        .Some(v) => v.to_owned()
+        .None => return .Reject { code: -32001, message: "missing authorization header" }
+    }
+    let token = match auth_extract_bearer_token(header_val) {
+        .Some(t) => t
+        .None => return .Reject { code: -32001, message: "invalid authorization header: expected Bearer scheme" }
+    }
+    match auth.valid_tokens.get_view(token) {
+        .Some(caller_opt) => {
+            ctx.caller_id = caller_opt.to_owned()
+            .Continue
+        }
+        .None => .Reject { code: -32001, message: "invalid bearer token" }
+    }
+}
+
+/// Defunctionalized Blood-native A2A interceptor step (zero heap boxing, full onion order).
+pub enum A2aInterceptorStep {
+    BearerAuth { auth: A2aBearerAuth }
+    RateLimit { limiter: SecRateLimiter }
+    AuditLog { log: A2aAuditLog }
+    EnrichMetadata { key: str, value: str }
+    ShortCircuit { response: badk_core.JsonValue }
+    RejectAll { code: i32, message: str }
+    TraceTag { id: u64 }
+}
+
+/// Ordered middleware chain executing `before_delegation` forward and `after_delegation` in reverse.
+pub struct A2aInterceptorChain {
+    pub steps: Vec<A2aInterceptorStep>
+    pub trace_log: Vec<(u64, str)>
+}
+
+/// Creates an empty `A2aInterceptorChain`.
+pub fn A2aInterceptorChain.new() -> A2aInterceptorChain {
+    A2aInterceptorChain { steps: [], trace_log: [] }
+}
+
+/// Appends an interceptor step to the chain.
+pub fn A2aInterceptorChain.add(mut chain: A2aInterceptorChain, move step: A2aInterceptorStep) {
+    chain.steps.push(move step)
+}
+
+/// Returns the number of interceptors in `chain`.
+pub fn A2aInterceptorChain.len(chain: A2aInterceptorChain) -> u64 {
+    chain.steps.len()
+}
+
+/// Returns `true` when `chain` has no interceptors.
+pub fn A2aInterceptorChain.is_empty(chain: A2aInterceptorChain) -> bool {
+    chain.steps.is_empty()
+}
+
+priv fn a2a_restore_step(mut steps: Vec<A2aInterceptorStep>, i: u64, move step: A2aInterceptorStep) {
+    let res = try steps.replace(i, move step)
+    let _ = res.is_ok()
+}
+
+/// Executes `before_delegation` in registration order at timestamp `now_ns`.
+/// Stops immediately on `.ShortCircuit` or `.Reject`.
+pub fn A2aInterceptorChain.run_before_at(
+    mut chain: A2aInterceptorChain,
+    mut ctx: A2aDelegationContext,
+    now_ns: u64,
+) -> A2aInterceptorDecision {
+    let i: u64 = 0
+    while i < chain.steps.len() {
+        let step = try { chain.steps.replace(i, .TraceTag { id: 0 })? } catch { std.NotFound { .. } => break }
+        let decision: A2aInterceptorDecision = match move step {
+            .BearerAuth { auth } => {
+                let d = auth.before_delegation(mut ctx)
+                a2a_restore_step(mut chain.steps, i, .BearerAuth { auth })
+                d
+            }
+            .RateLimit { limiter } => {
+                let key = match ctx.caller_id {
+                    .Some(c) => c.clone()
+                    .None => A2A_GLOBAL_RATE_LIMIT_KEY
+                }
+                let ok = limiter.try_consume_at(key, now_ns / 1000000)
+                a2a_restore_step(mut chain.steps, i, .RateLimit { limiter })
+                if ok { .Continue } else { .Reject { code: -32002, message: "rate limit exceeded" } }
+            }
+            .AuditLog { log } => {
+                ctx.metadata.insert(A2A_AUDIT_START_KEY.clone(), "${now_ns}")
+                log.records.push(A2aAuditRecord {
+                    phase: "before"
+                    method: ctx.method.clone()
+                    caller_id: a2a_caller_or_anonymous(ctx)
+                    duration_ms: .None
+                    response_json: .None
+                })
+                a2a_restore_step(mut chain.steps, i, .AuditLog { log })
+                .Continue
+            }
+            .EnrichMetadata { key, value } => {
+                ctx.metadata.insert(key.clone(), value.clone())
+                a2a_restore_step(mut chain.steps, i, .EnrichMetadata { key, value })
+                .Continue
+            }
+            .ShortCircuit { response } => {
+                let out = response.clone()
+                a2a_restore_step(mut chain.steps, i, .ShortCircuit { response })
+                .ShortCircuit { response: out }
+            }
+            .RejectAll { code, message } => {
+                let msg = message.clone()
+                a2a_restore_step(mut chain.steps, i, .RejectAll { code, message })
+                .Reject { code, message: msg }
+            }
+            .TraceTag { id } => {
+                chain.trace_log.push((id, "before"))
+                a2a_restore_step(mut chain.steps, i, .TraceTag { id })
+                .Continue
+            }
+        }
+        if !(decision is .Continue) {
+            return decision
+        }
+        i += 1
+    }
+    .Continue
+}
+
+/// Executes `after_delegation` in reverse registration order at timestamp `now_ns`.
+pub fn A2aInterceptorChain.run_after_at(
+    mut chain: A2aInterceptorChain,
+    ctx: A2aDelegationContext,
+    mut response: badk_core.JsonValue,
+    now_ns: u64,
+) {
+    let i = chain.steps.len()
+    while i > 0 {
+        i -= 1
+        let step = try { chain.steps.replace(i, .TraceTag { id: 0 })? } catch { std.NotFound { .. } => continue }
+        match move step {
+            .AuditLog { log } => {
+                let dur_ms: f64 = match ctx.metadata.get_view(A2A_AUDIT_START_KEY) {
+                    .Some(s) => {
+                        let parsed_u: Option<u64> = try std.num.parse_u64(s)
+                        match parsed_u {
+                            .Some(start_ns) => {
+                                let diff = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+                                diff.to_f64() / 1000000.0
+                            }
+                            .None => 0.0
+                        }
+                    }
+                    .None => 0.0
+                }
+                let resp_str: Option<str> = if log.include_response { .Some(response.encode()) } else { .None }
+                log.records.push(A2aAuditRecord {
+                    phase: "after"
+                    method: ctx.method.clone()
+                    caller_id: a2a_caller_or_anonymous(ctx)
+                    duration_ms: .Some(dur_ms)
+                    response_json: resp_str
+                })
+                a2a_restore_step(mut chain.steps, i, .AuditLog { log })
+            }
+            .TraceTag { id } => {
+                chain.trace_log.push((id, "after"))
+                a2a_restore_step(mut chain.steps, i, .TraceTag { id })
+            }
+            other => {
+                a2a_restore_step(mut chain.steps, i, move other)
+            }
+        }
+    }
+    let _ = response.is_null()
+}

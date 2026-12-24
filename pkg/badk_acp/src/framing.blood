@@ -1,0 +1,391 @@
+/// Pure transport framing (NDJSON & Content-Length), `AcpTransport` service seam,
+/// and deterministic duplex frame relay (`relay_frames`).
+namespace badk_acp
+
+/// Maximum allowed framed JSON-RPC message size (32 MiB) to bound memory use.
+pub const MAX_FRAME_BYTES: u64 = 33554432
+
+/// Wire framing mode for ACP JSON-RPC 2.0 messages.
+@derive(Copy, Eq, Hash)
+pub enum FramingMode {
+    /// Newline-delimited JSON (`{...}\n`), ACP's standard stdio wire format.
+    Ndjson
+    /// LSP-style `Content-Length: <N>\r\n\r\n<payload>` framing.
+    ContentLength
+}
+
+/// Encodes a single JSON-RPC payload string using `mode` into `out`.
+pub fn encode_frame_into(payload: view str, mode: FramingMode, mut out: std.bytes.Bytes) {
+    match mode {
+        .Ndjson => {
+            out.push_str(payload.to_owned())
+            out.push_byte('\n')
+        }
+        .ContentLength => {
+            out.push_str("Content-Length: ")
+            out.push_u64(payload.len())
+            out.push_str("\r\n\r\n")
+            out.push_str(payload.to_owned())
+        }
+    }
+}
+
+/// Encodes a single JSON-RPC payload string using `mode`.
+pub fn encode_frame(payload: view str, mode: FramingMode) -> str {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 32)
+    encode_frame_into(payload, mode, mut out)
+    out.to_str() ?? ""
+}
+
+/// Incremental frame decoder supporting both NDJSON and `Content-Length` wire formats.
+pub struct FrameBuffer {
+    pub mode: FramingMode
+    priv buf: std.bytes.Bytes
+    priv read_pos: u64
+}
+
+/// Creates a new empty `FrameBuffer` using `mode`.
+pub fn FrameBuffer.new(mode: FramingMode) -> FrameBuffer {
+    FrameBuffer { mode, buf: std.bytes.Bytes.new(), read_pos: 0 }
+}
+
+/// Appends raw wire bytes into the frame buffer.
+pub fn FrameBuffer.push_bytes(mut fb: FrameBuffer, data: [u8]) {
+    fb.buf.push_bytes(data)
+}
+
+/// Appends raw wire UTF-8 text into the frame buffer.
+pub fn FrameBuffer.push_str(mut fb: FrameBuffer, text: view str) {
+    fb.buf.push_str(text.to_owned())
+}
+
+/// Returns the number of unread buffered bytes.
+pub fn FrameBuffer.buffered_len(fb: FrameBuffer) -> u64 {
+    if fb.read_pos >= fb.buf.len() { 0 } else { fb.buf.len() - fb.read_pos }
+}
+
+priv fn compact_frame_buf(mut fb: FrameBuffer) {
+    let total = fb.buf.len()
+    if fb.read_pos == 0 {
+        return
+    }
+    if fb.read_pos >= total {
+        fb.buf.clear()
+        fb.read_pos = 0
+        return
+    }
+    if fb.read_pos >= 4096 || fb.read_pos * 2 >= total {
+        let rem_len = total - fb.read_pos
+        let next = std.bytes.Bytes.with_capacity(rem_len)
+        let view_b = fb.buf.view_of()
+        let i = fb.read_pos
+        while i < total {
+            next.push_byte(view_b[i])
+            i += 1
+        }
+        fb.buf = next
+        fb.read_pos = 0
+    }
+}
+
+priv fn find_byte_from(bs: [u8], needle: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < bs.len {
+        if bs[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_header_end(bs: [u8], start: u64) -> Option<(u64, u64)> {
+    // Look for \r\n\r\n or \n\n
+    let i = start
+    while i + 1 < bs.len {
+        if i + 3 < bs.len && bs[i] == '\r' && bs[i + 1] == '\n' && bs[i + 2] == '\r' && bs[i + 3] == '\n' {
+            return .Some((i, 4))
+        }
+        if bs[i] == '\n' && bs[i + 1] == '\n' {
+            return .Some((i, 2))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn parse_content_length_header(header_text: view str) -> u64 fails { AcpError } {
+    let lines = header_text.to_owned().split("\n")
+    let found: Option<u64> = .None
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let colon = try { line.find(":")? } catch { NotFound { .. } => continue }
+        let name_v: view str = line[0..colon]
+        let lower_name = std.bytes.Bytes.with_capacity(name_v.len())
+        let k: u64 = 0
+        while k < name_v.len() {
+            lower_name.push_byte(ascii_lower_byte(name_v.byte(k)))
+            k += 1
+        }
+        let key_str = (lower_name.to_str() ?? "").trim()
+        if key_str == "content-length" {
+            let val_v: view str = line[(colon + 1)..line.len()]
+            let val_str = val_v.to_owned().trim()
+            let parsed = try { std.num.parse_u64(val_str)? } catch {
+                std.Malformed { .. } => fail AcpError.protocol("invalid Content-Length header")
+                std.Overflow { .. } => fail AcpError.protocol("Content-Length overflow")
+            }
+            if parsed > MAX_FRAME_BYTES {
+                fail AcpError.protocol("Content-Length exceeds maximum frame size")
+            }
+            found = .Some(parsed)
+        }
+    }
+    match found {
+        .Some(n) => n
+        .None => fail AcpError.protocol("missing Content-Length header")
+    }
+}
+
+/// Attempts to decode the next complete JSON-RPC message frame from the buffer.
+/// Returns `.None` if more bytes are needed.
+pub fn FrameBuffer.next_frame(mut fb: FrameBuffer) -> Option<str> fails { AcpError } {
+    match fb.mode {
+        .Ndjson => {
+            loop () {
+                let bs = fb.buf.view_of()
+                if fb.read_pos >= bs.len {
+                    return .None
+                }
+                let nl = match find_byte_from(bs, '\n', fb.read_pos) {
+                    .Some(pos) => pos
+                    .None => return .None
+                }
+                let start = fb.read_pos
+                let end = nl
+                if end > start && bs[end - 1] == '\r' {
+                    end -= 1
+                }
+                let slice_len = end - start
+                if slice_len > MAX_FRAME_BYTES {
+                    fail AcpError.protocol("NDJSON frame exceeds maximum frame size")
+                }
+                let line_bytes: Vec<u8> = Vec.with_capacity(slice_len)
+                let i = start
+                while i < end {
+                    line_bytes.push(bs[i])
+                    i += 1
+                }
+                fb.read_pos = nl + 1
+                compact_frame_buf(mut fb)
+                let text = try { std.text.from_utf8(line_bytes)? } catch {
+                    std.Malformed { .. } => fail AcpError.protocol("invalid UTF-8 in NDJSON frame")
+                }
+                let trimmed = text.trim()
+                if !trimmed.is_empty() {
+                    return .Some(trimmed)
+                }
+            }
+        }
+        .ContentLength => {
+            let bs = fb.buf.view_of()
+            if fb.read_pos >= bs.len {
+                return .None
+            }
+            let (hdr_end, sep_len) = match find_header_end(bs, fb.read_pos) {
+                .Some(pair) => pair
+                .None => return .None
+            }
+            let hdr_bytes: Vec<u8> = Vec.with_capacity(hdr_end - fb.read_pos)
+            let i = fb.read_pos
+            while i < hdr_end {
+                hdr_bytes.push(bs[i])
+                i += 1
+            }
+            let hdr_text = try { std.text.from_utf8(hdr_bytes)? } catch {
+                std.Malformed { .. } => fail AcpError.protocol("invalid UTF-8 in frame header")
+            }
+            let content_len = parse_content_length_header(hdr_text)?
+            let body_start = hdr_end + sep_len
+            let body_end = body_start + content_len
+            if body_end > bs.len {
+                return .None
+            }
+            let body_bytes: Vec<u8> = Vec.with_capacity(content_len)
+            let j = body_start
+            while j < body_end {
+                body_bytes.push(bs[j])
+                j += 1
+            }
+            fb.read_pos = body_end
+            compact_frame_buf(mut fb)
+            let body = try { std.text.from_utf8(body_bytes)? } catch {
+                std.Malformed { .. } => fail AcpError.protocol("invalid UTF-8 in Content-Length body")
+            }
+            .Some(body)
+        }
+    }
+}
+
+/// Drains all complete frames currently available in the buffer.
+pub fn FrameBuffer.drain_frames(mut fb: FrameBuffer) -> Vec<str> fails { AcpError } {
+    let out: Vec<str> = []
+    while true {
+        match fb.next_frame()? {
+            .Some(frame) => out.push(move frame)
+            .None => break
+        }
+    }
+    out
+}
+
+/// Pure transport service seam decouples ACP protocol logic from OS stdio/sockets/pipes.
+pub shareable service AcpTransport {
+    /// Sends one JSON-RPC message frame to the remote peer.
+    fn send_frame(frame: str) fails { AcpError }
+    /// Receives the next JSON-RPC message frame from the remote peer, or `.None` on EOF.
+    fn recv_frame() -> Option<str> fails { AcpError }
+    /// Closes the local write half, signaling EOF to the remote peer.
+    fn close_write()
+    /// Returns true if the remote peer has closed its write half.
+    fn is_closed() -> bool
+}
+
+/// Deterministic in-memory FIFO frame queue pairing client and agent sides for relay and testing.
+@derive(Eq)
+pub struct FrameQueue {
+    priv frames: Vec<str>
+    priv head: u64
+    priv closed: bool
+}
+
+/// Creates a new open `FrameQueue`.
+pub fn FrameQueue.new() -> FrameQueue {
+    FrameQueue { frames: [], head: 0, closed: false }
+}
+
+/// Pushes a frame onto the queue if open; returns false if closed.
+pub fn FrameQueue.push(mut q: FrameQueue, move frame: str) -> bool {
+    if q.closed {
+        return false
+    }
+    q.frames.push(move frame)
+    true
+}
+
+/// Pops the oldest unread frame, or `.None` if empty.
+pub fn FrameQueue.pop(mut q: FrameQueue) -> Option<str> {
+    if q.head >= q.frames.len() {
+        return .None
+    }
+    let item = q.frames[q.head].clone()
+    q.head += 1
+    if q.head == q.frames.len() {
+        q.frames.clear()
+        q.head = 0
+    }
+    .Some(move item)
+}
+
+/// Closes the queue (no more frames can be pushed; queued frames remain readable).
+pub fn FrameQueue.close(mut q: FrameQueue) {
+    q.closed = true
+}
+
+/// Returns true when the queue is closed and all queued frames have been consumed.
+pub fn FrameQueue.is_eof(q: FrameQueue) -> bool {
+    q.closed && q.head >= q.frames.len()
+}
+
+/// Returns true if the queue has been closed.
+pub fn FrameQueue.is_closed(q: FrameQueue) -> bool {
+    q.closed
+}
+
+/// Returns the number of unread frames currently queued.
+pub fn FrameQueue.len(q: FrameQueue) -> u64 {
+    if q.head >= q.frames.len() { 0 } else { q.frames.len() - q.head }
+}
+
+/// Pure frame relay modeling upstream `relay.rs`:
+/// forwards queued client frames to the agent until `stopped` or EOF, closes the agent's
+/// input, and drains every remaining agent frame back to the client before closing.
+@derive(Eq)
+pub struct FrameRelay {
+    pub client_to_relay: FrameQueue
+    pub relay_to_agent: FrameQueue
+    pub agent_to_relay: FrameQueue
+    pub relay_to_client: FrameQueue
+    pub stopped: bool
+}
+
+/// Creates an open `FrameRelay`.
+pub fn FrameRelay.new() -> FrameRelay {
+    FrameRelay {
+        client_to_relay: FrameQueue.new()
+        relay_to_agent: FrameQueue.new()
+        agent_to_relay: FrameQueue.new()
+        relay_to_client: FrameQueue.new()
+        stopped: false
+    }
+}
+
+/// Signals a local stop on the relay: already-queued client frames are still forwarded
+/// to the agent before the agent's input is closed.
+pub fn FrameRelay.request_stop(mut relay: FrameRelay) {
+    relay.stopped = true
+}
+
+/// Advances the relay by one deterministic step, returning total frames moved.
+pub fn FrameRelay.pump(mut relay: FrameRelay) -> u64 {
+    let moved: u64 = 0
+    // 1. Forward all currently queued client frames to agent (even if stopped, queued frames go first).
+    while true {
+        if relay.relay_to_agent.is_closed() {
+            break
+        }
+        match relay.client_to_relay.pop() {
+            .Some(frame) => {
+                if relay.relay_to_agent.push(move frame) {
+                    moved += 1
+                }
+            }
+            .None => break
+        }
+    }
+    // 2. If stopped, client reached EOF, or agent closed, close the agent's input.
+    if relay.stopped || relay.client_to_relay.is_eof() || relay.agent_to_relay.is_eof() {
+        relay.relay_to_agent.close()
+    }
+    // 3. Forward all currently queued agent frames to client.
+    while true {
+        if relay.relay_to_client.is_closed() {
+            break
+        }
+        match relay.agent_to_relay.pop() {
+            .Some(frame) => {
+                if relay.relay_to_client.push(move frame) {
+                    moved += 1
+                }
+            }
+            .None => break
+        }
+    }
+    // 4. Once agent's output reaches EOF, close the client's input.
+    if relay.agent_to_relay.is_eof() {
+        relay.relay_to_client.close()
+    }
+    moved
+}
+
+/// Returns true when both directions of the relay have finished cleanly.
+pub fn FrameRelay.is_finished(relay: FrameRelay) -> bool {
+    relay.relay_to_agent.is_closed() && relay.relay_to_client.is_closed()
+}

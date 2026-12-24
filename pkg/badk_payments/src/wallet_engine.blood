@@ -1,0 +1,2486 @@
+/// Owner-funded wallet engine: mandate enforcement, pre-execution spend-ledger caps,
+/// idempotency, uncertain-outcome state machine, clash/MayRepeat guards, anomaly auto-pause,
+/// owner-only decisions, and reconciliation (spec 3.5 §7.14, D-10, A-I16).
+namespace badk_payments
+
+/// Default execution duration before an in-flight payment is treated as interrupted (15 minutes).
+pub const WALLET_INTERRUPTED_AFTER_MS: u64 = 900000
+
+/// Clock-skew margin across processes sharing a wallet journal (3 seconds).
+pub const WALLET_CLOCK_MARGIN_MS: i64 = 3000
+
+/// Days after confirmation that a restarted process remembers late-confirmed payments.
+pub const WALLET_CONFIRMED_DAYS: i64 = 31
+
+/// Window after settlement during which a caller may give up (15 minutes).
+pub const WALLET_GIVES_UP_WITHIN_MS: i64 = 900000
+
+/// Payment request submitted to `WalletEngine.pay`.
+@derive(Eq)
+pub struct WalletPaymentRequest {
+    pub key: str
+    pub category: badk_awp_types.SpendCategory
+    pub payee: WalletPayee
+    pub amount: u64
+    pub currency: str
+    pub description: str
+    pub rail_data: Option<badk_core.JsonValue>
+}
+
+/// Creates a `WalletPaymentRequest`.
+pub fn WalletPaymentRequest.new(
+    key: view str,
+    category: badk_awp_types.SpendCategory,
+    move payee: WalletPayee,
+    amount: u64,
+    currency: view str,
+) -> WalletPaymentRequest {
+    WalletPaymentRequest {
+        key: key.to_owned()
+        category
+        payee
+        amount
+        currency: payments_to_ascii_upper(currency)
+        description: ""
+        rail_data: .None
+    }
+}
+
+/// Sets the payment description.
+pub fn WalletPaymentRequest.with_description(
+    move me: WalletPaymentRequest,
+    description: view str,
+) -> WalletPaymentRequest {
+    WalletPaymentRequest {
+        key: me.key
+        category: me.category
+        payee: me.payee
+        amount: me.amount
+        currency: me.currency
+        description: description.to_owned()
+        rail_data: me.rail_data
+    }
+}
+
+/// Attaches rail-specific payload data (e.g. AP2 cart mandate or x402 payment challenge).
+pub fn WalletPaymentRequest.with_rail_data(
+    move me: WalletPaymentRequest,
+    move data: badk_core.JsonValue,
+) -> WalletPaymentRequest {
+    WalletPaymentRequest {
+        key: me.key
+        category: me.category
+        payee: me.payee
+        amount: me.amount
+        currency: me.currency
+        description: me.description
+        rail_data: .Some(data)
+    }
+}
+
+/// Computes the canonical digest of every payment field except the idempotency `key`.
+pub fn WalletPaymentRequest.digest(req: WalletPaymentRequest) -> str {
+    let rd = match req.rail_data {
+        .Some(v) => v.clone()
+        .None => badk_core.JsonValue.null()
+    }
+    let body = badk_core.JsonValue.from_entries(
+        ["category", "payee", "amount", "currency", "description", "railData"],
+        [
+            badk_core.JsonValue.from_str(req.category.as_str_view())
+            req.payee.to_json_value()
+            badk_core.JsonValue.from_u64(req.amount)
+            badk_core.JsonValue.from_str(payments_to_ascii_upper(req.currency))
+            badk_core.JsonValue.from_str(req.description)
+            rd
+        ],
+    )
+    badk_core.digest_json(body)
+}
+
+/// Outcome of an accepted payment call.
+@derive(Eq)
+pub enum WalletPaymentOutcome {
+    Settled { record: WalletPaymentRecord }
+    Held { record: WalletPaymentRecord }
+}
+
+/// Returns a cloned copy of the payment record.
+pub fn WalletPaymentOutcome.record(o: WalletPaymentOutcome) -> WalletPaymentRecord {
+    match o {
+        .Settled { record } => record.clone()
+        .Held { record } => record.clone()
+    }
+}
+
+/// Returns true when the payment settled immediately.
+pub fn WalletPaymentOutcome.is_settled(o: WalletPaymentOutcome) -> bool {
+    o is .Settled { .. }
+}
+
+/// Returns true when the payment is held waiting for owner approval.
+pub fn WalletPaymentOutcome.is_held(o: WalletPaymentOutcome) -> bool {
+    o is .Held { .. }
+}
+
+/// Resolution supplied by an owner after checking an uncertain payment with the payee.
+@derive(Eq)
+pub enum WalletUncertainOutcome {
+    Paid { reference: str }
+    NotPaid
+}
+
+/// Caller identity and charter context attached to wallet operations (spec 3.5 §9.3).
+@derive(Eq)
+pub struct WalletCaller {
+    pub agent: Option<str>
+    pub actor: badk_core.AuditActor
+    pub charter_version: Option<u32>
+}
+
+/// Creates a default empty `WalletCaller`.
+pub fn WalletCaller.default() -> WalletCaller {
+    WalletCaller {
+        agent: .None
+        actor: badk_core.AuditActor.default()
+        charter_version: .None
+    }
+}
+
+/// Creates a `WalletCaller` representing agent `id`.
+pub fn WalletCaller.agent(id: view str) -> WalletCaller {
+    let agent_id_opt: Option<badk_core.AgentId> = (try badk_core.AgentId.new(id)).ok()
+    let actor = badk_core.AuditActor {
+        agent: agent_id_opt
+        tenant: .None
+        instance: .None
+        on_behalf_of: .None
+        delegation_chain: []
+        invocation_id: .None
+    }
+    WalletCaller {
+        agent: .Some(id.to_owned())
+        actor
+        charter_version: .None
+    }
+}
+
+/// Attaches the charter version under which this call executes.
+pub fn WalletCaller.with_charter_version(move me: WalletCaller, version: u32) -> WalletCaller {
+    WalletCaller {
+        agent: me.agent
+        actor: me.actor
+        charter_version: .Some(version)
+    }
+}
+
+/// Current period status for one mandated spending category.
+@derive(Eq)
+pub struct WalletCategoryStatus {
+    pub category: badk_awp_types.SpendCategory
+    pub cap_per_period: u64
+    pub max_per_payment: u64
+    pub spent: u64
+    pub remaining: u64
+    pub rail: WalletRailRef
+    pub payees: Vec<WalletPayeeRule>
+    pub paused: Option<str>
+}
+
+/// Encodes `WalletCategoryStatus` to camelCase JSON.
+pub fn WalletCategoryStatus.to_json_value(s: WalletCategoryStatus) -> badk_core.JsonValue {
+    let ps: Vec<badk_core.JsonValue> = Vec.with_capacity(s.payees.len())
+    for rule in s.payees {
+        ps.push(rule.to_json_value())
+    }
+    let ks: Vec<str> = ["category", "capPerPeriod", "maxPerPayment", "spent", "remaining", "rail", "payees"]
+    let vs: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(s.category.as_str_view())
+        badk_core.JsonValue.from_u64(s.cap_per_period)
+        badk_core.JsonValue.from_u64(s.max_per_payment)
+        badk_core.JsonValue.from_u64(s.spent)
+        badk_core.JsonValue.from_u64(s.remaining)
+        s.rail.to_json_value()
+        badk_core.JsonValue.from_list(move ps)
+    ]
+    if s.paused is .Some(reason) {
+        ks.push("paused")
+        vs.push(badk_core.JsonValue.from_str(reason))
+    }
+    badk_core.JsonValue.from_entries(move ks, move vs)
+}
+
+@derive(Eq)
+priv struct WalletReservedEntry {
+    priv category: badk_awp_types.SpendCategory
+    priv reservation: badk_core.ReservationId
+    priv units: u64
+    priv autonomous: bool
+    priv uncertain: bool
+}
+
+priv enum WalletClash {
+    Refused { error: badk_core.AdkError }
+    MayRepeat { open: Vec<WalletPaymentRecord> }
+}
+
+priv struct WalletUnsettledSnapshot {
+    priv executing: Vec<WalletPaymentRecord>
+    priv uncertain: Vec<WalletPaymentRecord>
+    priv settled: Vec<WalletPaymentRecord>
+    priv confirmed: Vec<WalletPaymentRecord>
+}
+
+/// Builder for constructing a validated `WalletEngine` (owner setup act, A-I16).
+pub struct WalletEngineBuilder {
+    priv id: str
+    priv policy: WalletPolicy
+    priv provider: WalletProviderAdapter
+    priv rails: Vec<WalletRailAdapter>
+    priv ledger: Option<badk_core.InMemorySpendLedger>
+    priv store: Option<WalletStoreBackend>
+    priv audit: Option<badk_core.AuditTrail>
+    priv owners: Vec<badk_core.SubjectRef>
+    priv now: badk_core.UtcTimestamp
+    priv interrupted_after_ms: u64
+}
+
+/// Starts building a `WalletEngine` with `id`, `policy`, and `provider`.
+pub fn WalletEngineBuilder.new(
+    id: view str,
+    move policy: WalletPolicy,
+    move provider: WalletProviderAdapter,
+) -> WalletEngineBuilder {
+    WalletEngineBuilder {
+        id: id.to_owned()
+        policy
+        provider
+        rails: []
+        ledger: .None
+        store: .None
+        audit: .None
+        owners: []
+        now: badk_core.UtcTimestamp.epoch()
+        interrupted_after_ms: WALLET_INTERRUPTED_AFTER_MS
+    }
+}
+
+/// Registers a payment rail adapter on the wallet.
+pub fn WalletEngineBuilder.rail(
+    move me: WalletEngineBuilder,
+    move rail: WalletRailAdapter,
+) -> WalletEngineBuilder {
+    let rs = me.rails
+    rs.push(move rail)
+    WalletEngineBuilder {
+        id: me.id
+        policy: me.policy
+        provider: me.provider
+        rails: rs
+        ledger: me.ledger
+        store: me.store
+        audit: me.audit
+        owners: me.owners
+        now: me.now
+        interrupted_after_ms: me.interrupted_after_ms
+    }
+}
+
+/// Supplies an explicit spend ledger (built with `policy.spend_limits(id)`).
+pub fn WalletEngineBuilder.spend_ledger(
+    move me: WalletEngineBuilder,
+    move ledger: badk_core.InMemorySpendLedger,
+) -> WalletEngineBuilder {
+    WalletEngineBuilder {
+        id: me.id
+        policy: me.policy
+        provider: me.provider
+        rails: me.rails
+        ledger: .Some(ledger)
+        store: me.store
+        audit: me.audit
+        owners: me.owners
+        now: me.now
+        interrupted_after_ms: me.interrupted_after_ms
+    }
+}
+
+/// Configures the backing journal store (`InMemory`, `Sql`, or `Redis`).
+pub fn WalletEngineBuilder.store(
+    move me: WalletEngineBuilder,
+    move store: WalletStoreBackend,
+) -> WalletEngineBuilder {
+    WalletEngineBuilder {
+        id: me.id
+        policy: me.policy
+        provider: me.provider
+        rails: me.rails
+        ledger: me.ledger
+        store: .Some(store)
+        audit: me.audit
+        owners: me.owners
+        now: me.now
+        interrupted_after_ms: me.interrupted_after_ms
+    }
+}
+
+/// Attaches a `badk_core.AuditTrail` recording `wallet.payment`, `wallet.held`, `wallet.anomaly`,
+/// and `wallet.reconciled` events.
+pub fn WalletEngineBuilder.audit(
+    move me: WalletEngineBuilder,
+    move trail: badk_core.AuditTrail,
+) -> WalletEngineBuilder {
+    WalletEngineBuilder {
+        id: me.id
+        policy: me.policy
+        provider: me.provider
+        rails: me.rails
+        ledger: me.ledger
+        store: me.store
+        audit: .Some(trail)
+        owners: me.owners
+        now: me.now
+        interrupted_after_ms: me.interrupted_after_ms
+    }
+}
+
+/// Registers an explicit human owner allowed to decide held payments and resume pauses.
+pub fn WalletEngineBuilder.owner(
+    move me: WalletEngineBuilder,
+    move owner: badk_core.SubjectRef,
+) -> WalletEngineBuilder {
+    let os = me.owners
+    os.push(move owner)
+    WalletEngineBuilder {
+        id: me.id
+        policy: me.policy
+        provider: me.provider
+        rails: me.rails
+        ledger: me.ledger
+        store: me.store
+        audit: me.audit
+        owners: os
+        now: me.now
+        interrupted_after_ms: me.interrupted_after_ms
+    }
+}
+
+/// Sets the initial UTC timestamp for the wallet's clock.
+pub fn WalletEngineBuilder.clock(
+    move me: WalletEngineBuilder,
+    at: badk_core.UtcTimestamp,
+) -> WalletEngineBuilder {
+    WalletEngineBuilder {
+        id: me.id
+        policy: me.policy
+        provider: me.provider
+        rails: me.rails
+        ledger: me.ledger
+        store: me.store
+        audit: me.audit
+        owners: me.owners
+        now: at
+        interrupted_after_ms: me.interrupted_after_ms
+    }
+}
+
+/// Overrides the timeout after which an executing payment is recovered as `Uncertain`.
+pub fn WalletEngineBuilder.interrupted_after_ms(
+    move me: WalletEngineBuilder,
+    ms: u64,
+) -> WalletEngineBuilder {
+    WalletEngineBuilder {
+        id: me.id
+        policy: me.policy
+        provider: me.provider
+        rails: me.rails
+        ledger: me.ledger
+        store: me.store
+        audit: me.audit
+        owners: me.owners
+        now: me.now
+        interrupted_after_ms: ms
+    }
+}
+
+/// Validates and builds the `WalletEngine`.
+pub fn WalletEngineBuilder.build(move me: WalletEngineBuilder) -> WalletEngine fails { badk_core.AdkError } {
+    me.policy.validate()?
+    if !payments_eq_ignore_ascii_case(me.provider.currency_str(), me.policy.currency) {
+        fail wallet_invalid(
+            WALLET_INVALID_POLICY_CODE,
+            "the policy is in ${me.policy.currency} but ${me.provider.name_str()} holds ${me.provider.currency_str()}",
+        )
+    }
+    let rail_map: Map<str, WalletRailAdapter> = Map.new()
+    while (try me.rails.pop()).ok() is .Some(rail) {
+        let name = rail.rail().name
+        if rail_map.contains(name) {
+            fail wallet_invalid(WALLET_INVALID_POLICY_CODE, "two rails are named ${name}")
+        }
+        rail_map.insert(move name, move rail)
+    }
+    for cat in wallet_all_categories() {
+        if me.policy.categories.get_view(cat) is .Some(mandate) {
+            if !rail_map.contains(mandate.rail.name) {
+                fail wallet_invalid(
+                    WALLET_INVALID_POLICY_CODE,
+                    "the ${cat.as_str_view()} mandate pays through ${mandate.rail.name}, which the wallet does not hold; add the rail",
+                )
+            }
+        }
+    }
+    let ledger = match me.ledger {
+        .Some(l) => l
+        .None => badk_core.InMemorySpendLedger.new(me.policy.spend_limits(me.id)?).at(me.now)
+    }
+    let store: WalletStoreBackend = match me.store {
+        .Some(s) => s
+        .None => .InMemory { store: InMemoryWalletStore.new() }
+    }
+    let prov = me.provider
+    prov.set_clock(me.now)
+    WalletEngine {
+        id: me.id
+        policy_val: me.policy
+        provider: prov
+        rails: rail_map
+        ledger
+        store
+        alarms: InMemoryWalletAlarmHook.new()
+        audit: me.audit
+        owners: me.owners
+        now: me.now
+        interrupted_after_ms: me.interrupted_after_ms
+        open_reservations: Map.new()
+        live_attempts: Set.new()
+        made_recently: Map.new()
+        unheard_ids: Set.new()
+        confirmed_cache: []
+        best_effort_errors: 0u64
+    }
+}
+
+/// Owner-funded wallet engine enforcing mandates, spend caps, idempotency, uncertain-payment
+/// recovery, anomaly auto-pause, and reconciliation (spec 3.5 §7.14, D-10, A-I16).
+pub struct WalletEngine {
+    priv id: str
+    priv policy_val: WalletPolicy
+    pub provider: WalletProviderAdapter
+    priv rails: Map<str, WalletRailAdapter>
+    pub ledger: badk_core.InMemorySpendLedger
+    pub store: WalletStoreBackend
+    pub alarms: InMemoryWalletAlarmHook
+    pub audit: Option<badk_core.AuditTrail>
+    priv owners: Vec<badk_core.SubjectRef>
+    pub now: badk_core.UtcTimestamp
+    pub interrupted_after_ms: u64
+    priv open_reservations: Map<str, WalletReservedEntry>
+    priv live_attempts: Set<str>
+    priv made_recently: Map<str, badk_core.UtcTimestamp>
+    priv unheard_ids: Set<str>
+    priv confirmed_cache: Vec<WalletPaymentRecord>
+    pub best_effort_errors: u64
+}
+
+/// Starts a `WalletEngineBuilder` for `id`, `policy`, and `provider`.
+pub fn WalletEngine.builder(
+    id: view str,
+    move policy: WalletPolicy,
+    move provider: WalletProviderAdapter,
+) -> WalletEngineBuilder {
+    WalletEngineBuilder.new(id, move policy, move provider)
+}
+
+/// Returns the wallet's identifier.
+pub fn WalletEngine.id_view(w: WalletEngine) -> view str {
+    w.id
+}
+
+/// Returns a read-only clone of the wallet's immutable policy (A-I16: mutating the returned
+/// value never alters the wallet's enforced policy).
+pub fn WalletEngine.policy(w: WalletEngine) -> WalletPolicy {
+    w.policy_val.clone()
+}
+
+/// Returns the provider's currently available balance in minor units.
+pub fn WalletEngine.balance(w: WalletEngine) -> u64 {
+    w.provider.balance()
+}
+
+/// Sets the clock timestamp across the engine, spend ledger, and provider.
+pub fn WalletEngine.set_clock(mut w: WalletEngine, at: badk_core.UtcTimestamp) {
+    w.now = at
+    w.ledger.set_clock(at)
+    w.provider.set_clock(at)
+}
+
+/// Advances the wallet clock by `secs` seconds.
+pub fn WalletEngine.advance_secs(mut w: WalletEngine, secs: u64) {
+    let next = w.now.add_secs_saturating(secs)
+    w.set_clock(next)
+}
+
+/// Advances the wallet clock by `hours` hours.
+pub fn WalletEngine.advance_hours(mut w: WalletEngine, hours: u64) {
+    w.advance_secs(hours * 3600u64)
+}
+
+/// Advances the wallet clock by `ms` milliseconds.
+pub fn WalletEngine.advance_ms(mut w: WalletEngine, ms: u64) {
+    let next = w.now.add_millis_saturating(ms)
+    w.set_clock(next)
+}
+
+/// Returns all recorded audit drafts when an audit trail is attached.
+pub fn WalletEngine.audit_records(w: WalletEngine) -> Vec<badk_core.AuditRecordDraft> {
+    match w.audit {
+        .Some(trail) => trail.records()
+        .None => []
+    }
+}
+
+/// Returns the action names of every recorded audit draft.
+pub fn WalletEngine.audit_actions(w: WalletEngine) -> Vec<str> {
+    let out: Vec<str> = []
+    for rec in w.audit_records() {
+        out.push(rec.action.clone())
+    }
+    out
+}
+
+/// Updates the scripted answer of a registered `ScriptedWalletRail` named `rail_name`.
+pub fn WalletEngine.set_scripted_rail_answer(
+    mut w: WalletEngine,
+    rail_name: view str,
+    move answer: ScriptedRailAnswer,
+) {
+    let k = rail_name.to_owned()
+    if w.rails.remove(k) is .Some(adapter) {
+        match move adapter {
+            .Scripted { rail } => {
+                rail.set_answer(move answer)
+                w.rails.insert(k, .Scripted { rail })
+            }
+            other => {
+                w.rails.insert(k, move other)
+            }
+        }
+    }
+}
+
+/// Appends a statement debit directly to a registered `ScriptedWalletRail`.
+pub fn WalletEngine.push_scripted_rail_statement(
+    mut w: WalletEngine,
+    rail_name: view str,
+    payment_id: view str,
+    payee_id: view str,
+    amount: u64,
+    at: badk_core.UtcTimestamp,
+) {
+    let k = rail_name.to_owned()
+    if w.rails.remove(k) is .Some(adapter) {
+        match move adapter {
+            .Scripted { rail } => {
+                rail.record_statement_debit(payment_id, payee_id, amount, at)
+                w.rails.insert(k, .Scripted { rail })
+            }
+            other => {
+                w.rails.insert(k, move other)
+            }
+        }
+    }
+}
+
+/// Returns the call count of a registered `ScriptedWalletRail`.
+pub fn WalletEngine.scripted_rail_calls(w: WalletEngine, rail_name: view str) -> u64 {
+    match w.rails.get_view(rail_name.to_owned()) {
+        .Some(v) => match v {
+            .Scripted { rail } => rail.calls
+            _ => 0u64
+        }
+        .None => 0u64
+    }
+}
+
+/// Returns invoice lines recorded on a registered `ProviderBillingRail`.
+pub fn WalletEngine.billing_lines(w: WalletEngine, rail_name: view str) -> Vec<WalletStatementEntry> {
+    match w.rails.get_view(rail_name.to_owned()) {
+        .Some(v) => match v {
+            .ProviderBilling { rail } => rail.account.lines_cloned()
+            _ => []
+        }
+        .None => []
+    }
+}
+
+/// Verifies and consumes a one-time x402 proof on the registered `use_based` rail.
+pub fn WalletEngine.verify_use_based_proof(
+    mut w: WalletEngine,
+    challenge: WalletPaymentChallenge,
+    value: view str,
+) -> bool {
+    let k = WalletRailRef.use_based().name
+    let .Some(adapter) = w.rails.remove(k) else { return false }
+    let ok = match move adapter {
+        .UseBased { rail } => {
+            let res = rail.scheme.verify(challenge, value)
+            w.rails.insert(k, .UseBased { rail })
+            res
+        }
+        other => {
+            w.rails.insert(k, move other)
+            false
+        }
+    }
+    ok
+}
+
+/// Registers a merchant-quoted AP2 cart on the wallet's `ap2` rail endpoint.
+pub fn WalletEngine.quote_ap2_cart(
+    mut w: WalletEngine,
+    cart: WalletAp2CartMandate,
+) -> WalletAp2CartMandate {
+    let k = WalletRailRef.ap2().name
+    let .Some(adapter) = w.rails.remove(k) else { return cart.clone() }
+    match move adapter {
+        .Ap2 { rail } => {
+            let quoted = rail.endpoint.quote_cart(cart, w.now)
+            w.rails.insert(k, .Ap2 { rail })
+            quoted
+        }
+        other => {
+            w.rails.insert(k, move other)
+            cart.clone()
+        }
+    }
+}
+
+/// Returns execution count recorded on the wallet's `ap2` rail endpoint.
+pub fn WalletEngine.ap2_executions(w: WalletEngine) -> u64 {
+    match w.rails.get_view(WalletRailRef.ap2().name) {
+        .Some(v) => match v {
+            .Ap2 { rail } => rail.endpoint.executions()
+            _ => 0u64
+        }
+        .None => 0u64
+    }
+}
+
+/// Returns the list of transaction IDs executed on the wallet's `ap2` rail endpoint.
+pub fn WalletEngine.ap2_executed_tx_ids(w: WalletEngine) -> Vec<str> {
+    match w.rails.get_view(WalletRailRef.ap2().name) {
+        .Some(v) => match v {
+            .Ap2 { rail } => rail.endpoint.executed_tx_ids.clone()
+            _ => []
+        }
+        .None => []
+    }
+}
+
+// ----- Private helpers -----
+
+priv fn wallet_settled_amount(record: WalletPaymentRecord) -> u64 {
+    match record.settlement {
+        .Some(s) => s.amount
+        .None => record.amount
+    }
+}
+
+priv fn wallet_started_at(record: WalletPaymentRecord) -> badk_core.UtcTimestamp {
+    match record.decision {
+        .Some(d) => if d.decided_at.millis > record.created_at.millis { d.decided_at } else { record.created_at }
+        .None => record.created_at
+    }
+}
+
+priv fn wallet_confirmed_late(record: WalletPaymentRecord) -> WalletPaymentRecord {
+    let out = record.clone()
+    if out.state == .Settled && out.error.is_none() {
+        out.error = .Some("its caller may not have heard that it was made")
+    }
+    out
+}
+
+priv fn wallet_may_repeat_reason(
+    open: [WalletPaymentRecord],
+    since: badk_core.UtcTimestamp,
+) -> WalletHoldReason {
+    let ids: Vec<str> = Vec.with_capacity(open.len)
+    let i: u64 = 0
+    while i < open.len {
+        ids.push(open[i].id.clone())
+        i += 1
+    }
+    .MayRepeat { payment_ids: ids, since }
+}
+
+priv fn wallet_debit_request_for(record: WalletPaymentRecord) -> WalletDebitRequest {
+    WalletDebitRequest {
+        reference: record.id.clone()
+        payee: record.payee.clone()
+        amount: record.amount
+        currency: record.currency.clone()
+        description: record.description.clone()
+    }
+}
+
+priv fn wallet_rail_payment_for(record: WalletPaymentRecord) -> WalletRailPayment {
+    WalletRailPayment {
+        payment_id: record.id.clone()
+        category: record.category
+        payee: record.payee.clone()
+        amount: record.amount
+        currency: record.currency.clone()
+        description: record.description.clone()
+        rail_data: record.rail_data.clone()
+        debit: record.debit.clone()
+    }
+}
+
+priv fn wallet_being_paid_error(open: WalletPaymentRecord) -> badk_core.AdkError {
+    wallet_conflict(
+        WALLET_PAYMENT_IN_PROGRESS_CODE,
+        "payment ${open.id} of ${open.amount} to ${open.payee.id} is still being made. Do not pay it again; if a second one is meant, ask for it once this one settles",
+    )
+}
+
+priv fn wallet_may_be_paid_error(open: WalletPaymentRecord) -> badk_core.AdkError {
+    let reason = open.error ?? "no answer came"
+    wallet_conflict(
+        WALLET_PAYMENT_UNCERTAIN_CODE,
+        "payment ${open.id} of ${open.amount} to ${open.payee.id} may already have been made: ${reason}. Do not pay it again under another key until the owner or the rail's statement settles it. If it was not made, ask for it again then; if it was, a second one waits for the owner",
+    )
+}
+
+priv fn wallet_replay(
+    existing: WalletPaymentRecord,
+    digest: view str,
+) -> WalletPaymentOutcome fails { badk_core.AdkError } {
+    if existing.request_digest != digest {
+        fail wallet_conflict(
+            WALLET_KEY_REUSED_CODE,
+            "key ${existing.key} already paid payment ${existing.id}; a different payment needs a new key",
+        )
+    }
+    match existing.state {
+        .Settled => .Settled { record: existing.clone() }
+        .Held => .Held { record: existing.clone() }
+        .Executing => fail wallet_being_paid_error(existing)
+        .Uncertain => fail wallet_may_be_paid_error(existing)
+        .Rejected => fail wallet_refused(
+            WALLET_PAYMENT_REJECTED_CODE,
+            "the owner refused payment ${existing.id}",
+        )
+        .Failed => {
+            let reason = existing.error ?? "no reason recorded"
+            fail badk_core.AdkError.new(
+                .Guardrail,
+                .Unavailable,
+                WALLET_PAYMENT_FAILED_CODE,
+                "payment ${existing.id} failed: ${reason}; a new attempt needs a new key",
+            )
+        }
+    }
+}
+
+priv fn wallet_norm_payee_id(payee_id: view str) -> str {
+    let trimmed = payee_id.to_owned().trim()
+    payments_to_ascii_lower(trimmed)
+}
+
+priv fn wallet_same_money(open: WalletPaymentRecord, asked: WalletPaymentRecord) -> bool {
+    open.id != asked.id
+        && open.key != asked.key
+        && wallet_norm_payee_id(open.payee.id) == wallet_norm_payee_id(asked.payee.id)
+        && open.amount == asked.amount
+        && payments_eq_ignore_ascii_case(open.currency, asked.currency)
+}
+
+priv fn wallet_shown_paid(
+    record: WalletPaymentRecord,
+    entries: [WalletStatementEntry],
+) -> Option<WalletRailSettlement> {
+    let net: i64 = 0i64
+    let first_charge_id: Option<str> = .None
+    let first_charge_at: Option<badk_core.UtcTimestamp> = .None
+    let i: u64 = 0
+    while i < entries.len {
+        let line = entries[i]
+        if line.reference is .Some(ref_id) {
+            if ref_id == record.id {
+                match line.kind {
+                    .Debit => {
+                        net += line.amount.to_i64()
+                        if first_charge_id.is_none() {
+                            first_charge_id = .Some(line.id.clone())
+                            first_charge_at = .Some(line.at)
+                        }
+                    }
+                    .Reversal => {
+                        net -= line.amount.to_i64()
+                    }
+                    .Funding => {}
+                }
+            }
+        }
+        i += 1
+    }
+    if net <= 0i64 {
+        return .None
+    }
+    let .Some(ref_id) = first_charge_id else { return .None }
+    let .Some(at) = first_charge_at else { return .None }
+    .Some(WalletRailSettlement {
+        reference: ref_id
+        amount: net.to_u64()
+        settled_at: at
+        proof: .None
+    })
+}
+
+priv fn engine_spend_key(w: WalletEngine, record: WalletPaymentRecord) -> badk_core.SpendKey {
+    let scope = if record.owner_approved() {
+        wallet_owner_approved_scope(w.id, record.category)
+    } else {
+        wallet_category_scope(w.id, record.category)
+    }
+    let k = badk_core.SpendKey.org(scope).with_vendor(record.payee.id)
+    match record.agent {
+        .Some(a) => k.with_agent(a)
+        .None => k
+    }
+}
+
+priv fn engine_in_flight_units(w: WalletEngine, category: badk_awp_types.SpendCategory) -> u64 {
+    let total: u64 = 0u64
+    w.open_reservations.for_each { _, entry =>
+        if entry.category == category && entry.autonomous && !entry.uncertain {
+            total = badk_core.spend_sat_add_u64(total, entry.units)
+        }
+    }
+    total
+}
+
+priv fn engine_held_units(w: WalletEngine, payments: [WalletPaymentRecord]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0
+    while i < payments.len {
+        let u = w.policy_val.to_ledger_units(payments[i].amount) ?? std.u64.MAX
+        total = badk_core.spend_sat_add_u64(total, u)
+        i += 1
+    }
+    total
+}
+
+priv fn engine_period_spend_units(
+    w: WalletEngine,
+    category: badk_awp_types.SpendCategory,
+) -> u64 {
+    let p = w.policy_val.period
+    let own = w.ledger.spent(badk_core.SpendKey.org(wallet_category_scope(w.id, category)), p)
+    let approved = w.ledger.spent(badk_core.SpendKey.org(wallet_owner_approved_scope(w.id, category)), p)
+    badk_core.spend_sat_add_u64(own, approved)
+}
+
+priv fn engine_check_owner(
+    w: WalletEngine,
+    approver: badk_core.SubjectRef,
+    via: Option<badk_core.SubjectRef>,
+) -> () fails { badk_core.AdkError } {
+    let is_person = approver.kind == .Human
+        && !approver.id.trim().is_empty()
+        && !approver.id.starts_with(badk_awp_types.AGENT_PRINCIPAL_PREFIX)
+    if !is_person {
+        fail wallet_owner_required(
+            "${approver.id} is not a person: only an owner decides held payments and resumes spending (A-I16)",
+        )
+    }
+    if !w.owners.is_empty() {
+        let matched = for o in w.owners {
+            if o == approver {
+                break true
+            }
+            if via is .Some(delegator) {
+                if o == delegator {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !matched {
+            fail wallet_owner_required("${approver.id} is not an owner of wallet ${w.id}")
+        }
+    }
+}
+
+priv fn engine_audit(
+    mut w: WalletEngine,
+    action: view str,
+    record: WalletPaymentRecord,
+    caller: WalletCaller,
+    decision: Option<badk_core.AuditDecision>,
+    outcome: Option<badk_core.AuditRecordOutcome>,
+    extra_keys: [str],
+    extra_vals: [badk_core.JsonValue],
+) -> () fails { badk_core.AdkError } {
+    let taken = std.mem.take(mut w.audit)
+    let .Some(trail) = taken else {
+        return
+    }
+    let draft = badk_core.AuditRecordDraft.new(.Payment, action)
+        .actor(caller.actor.clone())
+        .args_digest(record.request_digest)
+        .policy_ref("wallet_policy")
+    draft.ext.insert("wallet", badk_core.JsonValue.from_str(w.id))
+    draft.ext.insert("paymentId", badk_core.JsonValue.from_str(record.id))
+    draft.ext.insert("category", badk_core.JsonValue.from_str(record.category.as_str_view()))
+    draft.ext.insert("payee", badk_core.JsonValue.from_str(record.payee.id))
+    draft.ext.insert("amountMinor", badk_core.JsonValue.from_u64(record.amount))
+    draft.ext.insert("currency", badk_core.JsonValue.from_str(record.currency))
+    draft.ext.insert("rail", badk_core.JsonValue.from_str(record.rail.name))
+    if caller.charter_version is .Some(ver) {
+        draft.ext.insert("charterVersion", badk_core.JsonValue.from_u64(ver.to_u64()))
+    }
+    if record.owner_approved() {
+        draft.ext.insert("ownerApproved", badk_core.JsonValue.from_bool(true))
+    }
+    let i: u64 = 0
+    while i < extra_keys.len && i < extra_vals.len {
+        draft.ext.insert(extra_keys[i].clone(), extra_vals[i].clone())
+        i += 1
+    }
+    if decision is .Some(d) {
+        draft = draft.decision(d)
+    }
+    if outcome is .Some(o) {
+        draft = draft.outcome(o)
+    }
+    let res: Result<(), badk_core.AdkError> = try {
+        trail.record(move draft)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    w.audit = .Some(trail)
+    match res {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn engine_audit_custom(
+    mut w: WalletEngine,
+    move draft: badk_core.AuditRecordDraft,
+) -> () fails { badk_core.AdkError } {
+    let taken = std.mem.take(mut w.audit)
+    let .Some(trail) = taken else {
+        return
+    }
+    let res: Result<(), badk_core.AdkError> = try {
+        trail.record(move draft)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    w.audit = .Some(trail)
+    match res {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn engine_refuse(
+    mut w: WalletEngine,
+    record: WalletPaymentRecord,
+    caller: WalletCaller,
+    error: badk_core.AdkError,
+) -> badk_core.AdkError {
+    if (try engine_audit(
+        mut w,
+        "wallet.payment",
+        record,
+        caller,
+        .Some(.Denied),
+        .Some(.NotRun),
+        ["refusal"],
+        [badk_core.JsonValue.from_str(error.code)],
+    )).is_err() {
+        w.best_effort_errors += 1
+    }
+    error.clone()
+}
+
+priv fn engine_report_uncertain(
+    mut w: WalletEngine,
+    record: WalletPaymentRecord,
+    why: view str,
+    caller: WalletCaller,
+) {
+    if (try engine_audit(
+        mut w,
+        "wallet.payment",
+        record,
+        caller,
+        .None,
+        .Some(.OutcomeUnknown),
+        ["error"],
+        [badk_core.JsonValue.from_str(why)],
+    )).is_err() {
+        w.best_effort_errors += 1
+    }
+    w.alarms.raise(WalletAlarm {
+        wallet: w.id.clone()
+        kind: .UncertainPayment {
+            payment_id: record.id.clone()
+            category: record.category
+            amount: record.amount
+        }
+        raised_at: w.now
+    })
+}
+
+priv fn engine_unsettled(
+    mut w: WalletEngine,
+    asked_at: badk_core.UtcTimestamp,
+) -> WalletUnsettledSnapshot fails { badk_core.AdkError } {
+    let executing = w.store.list(WalletPaymentQuery.new(w.id).with_state(.Executing))?
+    let uncertain = w.store.list(WalletPaymentQuery.new(w.id).with_state(.Uncertain))?
+    let all_settled = w.store.list(WalletPaymentQuery.new(w.id).with_state(.Settled))?
+
+    // Promote any unheard settled payments to late-confirmed markers
+    let settled_marked: Vec<WalletPaymentRecord> = Vec.with_capacity(all_settled.len())
+    for rec in all_settled {
+        let cur = if w.unheard_ids.contains(rec.id) {
+            wallet_confirmed_late(rec)
+        } else {
+            rec.clone()
+        }
+        if cur.error.is_some() {
+            let exists = for known in w.confirmed_cache {
+                if known.id == cur.id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                w.confirmed_cache.push(cur.clone())
+            }
+        }
+        settled_marked.push(move cur)
+    }
+
+    // Remove confirmed payments that were explicitly superseded by a subsequent owner-approved repeat
+    let kept_confirmed: Vec<WalletPaymentRecord> = []
+    for paid in w.confirmed_cache {
+        let superseded = for later in settled_marked {
+            if later.owner_approved() && later.rail_data == paid.rail_data {
+                if later.hold is .Some(h) {
+                    if h.names([paid.clone()]) {
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if !superseded {
+            kept_confirmed.push(paid.clone())
+        }
+    }
+    w.confirmed_cache = kept_confirmed
+
+    let recent_settled: Vec<WalletPaymentRecord> = []
+    for paid in settled_marked {
+        let margin: i64 = if w.made_recently.contains(paid.id) { 0i64 } else { WALLET_CLOCK_MARGIN_MS }
+        if paid.error.is_none() {
+            if paid.settled_at is .Some(sa) {
+                if sa.millis > asked_at.millis - margin {
+                    recent_settled.push(paid.clone())
+                }
+            }
+        }
+    }
+
+    WalletUnsettledSnapshot {
+        executing
+        uncertain
+        settled: recent_settled
+        confirmed: w.confirmed_cache.clone()
+    }
+}
+
+priv fn engine_clash(
+    w: WalletEngine,
+    unsettled: WalletUnsettledSnapshot,
+    asked: WalletPaymentRecord,
+) -> Option<WalletClash> {
+    // 1. Uncertain with same rail_data -> refused
+    for open in unsettled.uncertain {
+        if wallet_same_money(open, asked) && open.rail_data == asked.rail_data {
+            return .Some(.Refused { error: wallet_may_be_paid_error(open) })
+        }
+    }
+    // 2. Executing with same rail_data (or not live in this process) -> refused
+    for open in unsettled.executing {
+        if wallet_same_money(open, asked) {
+            if open.rail_data == asked.rail_data || !w.live_attempts.contains(open.id) {
+                return .Some(.Refused { error: wallet_being_paid_error(open) })
+            }
+        }
+    }
+    // 3. Recently settled within CLOCK_MARGIN with same rail_data -> refused with retry_after_ms
+    for paid in unsettled.settled {
+        if wallet_same_money(paid, asked) && paid.rail_data == asked.rail_data {
+            let err = wallet_conflict(
+                WALLET_PAYMENT_IN_PROGRESS_CODE,
+                "payment ${paid.id} of ${paid.amount} to ${paid.payee.id} was being made when this one was asked for, or a moment before, and has settled; if a second one is meant, ask again in 3 seconds",
+            )
+            let hint = err.retry.with_retry_after_ms(WALLET_CLOCK_MARGIN_MS.to_u64())
+            return .Some(.Refused { error: err.with_retry(hint) })
+        }
+    }
+    // 4. Uncertain (any rail_data) or confirmed-late (same rail_data) -> MayRepeat hold
+    let open_list: Vec<WalletPaymentRecord> = []
+    for open in unsettled.uncertain {
+        if wallet_same_money(open, asked) {
+            open_list.push(open.clone())
+        }
+    }
+    for paid in unsettled.confirmed {
+        if wallet_same_money(paid, asked) && paid.rail_data == asked.rail_data {
+            open_list.push(paid.clone())
+        }
+    }
+    if open_list.is_empty() {
+        return .None
+    }
+    // Owner approval given at or after `since` naming all of `open_list` clears the hold.
+    let approved_for_all = match asked.hold {
+        .Some(hold) => match hold {
+            .MayRepeat { since, .. } => match asked.decision {
+                .Some(dec) => hold.names(open_list.view_of()) && dec.decided_at.millis >= since.millis
+                .None => false
+            }
+            _ => false
+        }
+        .None => false
+    }
+    if approved_for_all {
+        .None
+    } else {
+        .Some(.MayRepeat { open: open_list })
+    }
+}
+
+priv fn engine_return_debit(
+    mut w: WalletEngine,
+    mut record: WalletPaymentRecord,
+) -> bool {
+    let debit_res: Result<WalletDebit, badk_core.AdkError> = match record.debit {
+        .Some(d) => .Ok(d.clone())
+        .None => try { .Ok(w.provider.debit(wallet_debit_request_for(record))?) } catch { err => .Err(err) }
+    }
+    let returned: Result<(), badk_core.AdkError> = match debit_res {
+        .Ok(debit) => {
+            let void_res: Result<(), badk_core.AdkError> = try {
+                w.provider.void(debit.clone())?
+                .Ok(())
+            } catch {
+                err => .Err(err)
+            }
+            record.debit = .Some(debit)
+            void_res
+        }
+        .Err(err) => {
+            if err.code == WALLET_INSUFFICIENT_FUNDS_CODE {
+                .Ok(())
+            } else {
+                .Err(err)
+            }
+        }
+    }
+    match returned {
+        .Ok(_) => {
+            record.debit_outstanding = false
+            true
+        }
+        .Err(_) => {
+            record.debit_outstanding = true
+            false
+        }
+    }
+}
+
+priv fn engine_commit_ledger(
+    mut w: WalletEngine,
+    record: WalletPaymentRecord,
+    reservation: Option<badk_core.ReservationId>,
+    units: u64,
+) {
+    match reservation {
+        .Some(res_id) => {
+            if (try w.ledger.commit(res_id, units)).is_err() {
+                w.best_effort_errors += 1
+            }
+        }
+        .None => {
+            w.ledger.commit_unreserved(engine_spend_key(w, record), units)
+        }
+    }
+}
+
+priv fn engine_check_anomaly(
+    w: WalletEngine,
+    category: badk_awp_types.SpendCategory,
+    requested: u64,
+    in_flight_units: u64,
+) -> Option<WalletAnomalyFinding> fails { badk_core.AdkError } {
+    let rule = w.policy_val.anomaly
+    let today_idx = w.now.utc_day_index()
+    let win_days = std.num.max(rule.trailing_days.to_i64(), rule.min_history_days.to_i64())
+    let since = badk_core.UtcTimestamp.from_millis((today_idx - win_days) * badk_core.MILLIS_PER_DAY)
+    let until = w.now.add_secs_saturating(1u64)
+    let query = WalletPaymentQuery.new(w.id)
+        .with_category(category)
+        .with_state(.Settled)
+        .between(since, until)
+    let daily: Map<i64, u64> = Map.new()
+    for rec in w.store.list(query)? {
+        if rec.owner_approved() {
+            continue
+        }
+        let day_idx = (rec.settled_at ?? rec.created_at).utc_day_index()
+        let prev = daily.get_cloned(day_idx) ?? 0u64
+        daily.insert(day_idx, badk_core.spend_sat_add_u64(prev, wallet_settled_amount(rec)))
+    }
+    if in_flight_units > 0 {
+        let prev = daily.get_cloned(today_idx) ?? 0u64
+        daily.insert(today_idx, badk_core.spend_sat_add_u64(prev, w.policy_val.minor_from_ledger(in_flight_units)))
+    }
+    wallet_judge_anomaly(rule, daily, today_idx, requested)
+}
+
+priv fn engine_pause_for_anomaly(
+    mut w: WalletEngine,
+    category: badk_awp_types.SpendCategory,
+    requested: u64,
+    finding: WalletAnomalyFinding,
+    caller: WalletCaller,
+) -> badk_core.AdkError {
+    let multiple = w.policy_val.anomaly.multiple
+    let alarm = WalletAlarm {
+        wallet: w.id.clone()
+        kind: .Anomaly {
+            category
+            today: finding.today
+            requested
+            trailing_average: finding.trailing_average
+            multiple
+        }
+        raised_at: w.now
+    }
+    let reason = alarm.summary()
+    if (try w.store.pause(WalletCategoryPause {
+        wallet: w.id.clone()
+        category
+        reason: reason.clone()
+        paused_at: w.now
+    })).is_err() {
+        w.best_effort_errors += 1
+    }
+    let draft = badk_core.AuditRecordDraft.new(.Payment, "wallet.anomaly")
+        .actor(caller.actor.clone())
+        .decision(.Denied)
+        .outcome(.NotRun)
+        .policy_ref("wallet_policy")
+    draft.ext.insert("wallet", badk_core.JsonValue.from_str(w.id))
+    draft.ext.insert("category", badk_core.JsonValue.from_str(category.as_str_view()))
+    draft.ext.insert("todayMinor", badk_core.JsonValue.from_u64(finding.today))
+    draft.ext.insert("requestedMinor", badk_core.JsonValue.from_u64(requested))
+    draft.ext.insert("trailingAverageMinor", badk_core.JsonValue.from_f64(finding.trailing_average))
+    draft.ext.insert("multiple", badk_core.JsonValue.from_f64(multiple))
+    if (try engine_audit_custom(mut w, move draft)).is_err() {
+        w.best_effort_errors += 1
+    }
+    w.alarms.raise(move alarm)
+    wallet_refused(WALLET_CATEGORY_PAUSED_CODE, "${reason}; this payment was not made")
+}
+
+priv fn engine_hold(
+    mut w: WalletEngine,
+    move record: WalletPaymentRecord,
+    move reason: WalletHoldReason,
+    caller: WalletCaller,
+) -> WalletPaymentOutcome fails { badk_core.AdkError } {
+    record.state = .Held
+    record.hold = .Some(reason)
+    let digest = record.request_digest.clone()
+    let (stored, inserted) = w.store.insert(move record)?
+    if !inserted {
+        return wallet_replay(stored, digest)?
+    }
+    let hold_str = match stored.hold {
+        .Some(h) => h.to_display_str()
+        .None => ""
+    }
+    engine_audit(
+        mut w,
+        "wallet.held",
+        stored,
+        caller,
+        .Some(.ApprovalRequired),
+        .Some(.NotRun),
+        ["holdReason"],
+        [badk_core.JsonValue.from_str(hold_str)],
+    )?
+    .Held { record: stored }
+}
+
+priv fn engine_proposed(
+    w: WalletEngine,
+    request: WalletPaymentRequest,
+    digest: view str,
+    move rail: WalletRailRef,
+    caller: WalletCaller,
+) -> WalletPaymentRecord {
+    let seq = std.sync.next_unique_id()
+    WalletPaymentRecord {
+        id: "wpay_${seq}"
+        wallet: w.id.clone()
+        key: request.key.clone()
+        request_digest: digest.to_owned()
+        category: request.category
+        payee: request.payee.clone()
+        amount: request.amount
+        currency: payments_to_ascii_upper(request.currency)
+        rail
+        description: request.description.clone()
+        rail_data: request.rail_data.clone()
+        state: .Executing
+        hold: .None
+        agent: caller.agent.clone()
+        decision: .None
+        debit: .None
+        debit_outstanding: false
+        settlement: .None
+        error: .None
+        created_at: w.now
+        settled_at: .None
+    }
+}
+
+priv fn engine_validate_stateless(
+    w: WalletEngine,
+    request: WalletPaymentRequest,
+    mandate: WalletMandate,
+    record: WalletPaymentRecord,
+) -> u64 fails { badk_core.AdkError } {
+    if !payments_eq_ignore_ascii_case(request.currency, w.policy_val.currency) {
+        fail wallet_refused(
+            WALLET_CURRENCY_MISMATCH_CODE,
+            "the wallet pays in ${w.policy_val.currency}, not ${request.currency}",
+        )
+    }
+    let units = match w.policy_val.to_ledger_units(request.amount) {
+        .Some(u) => if request.amount > 0 { u } else {
+            fail wallet_invalid(WALLET_INVALID_AMOUNT_CODE, "${request.amount} is not an amount the wallet can pay")
+        }
+        .None => fail wallet_invalid(WALLET_INVALID_AMOUNT_CODE, "${request.amount} is not an amount the wallet can pay")
+    }
+    if !mandate.allows_payee(request.payee) {
+        fail wallet_refused(
+            WALLET_PAYEE_OUTSIDE_MANDATE_CODE,
+            "payee ${request.payee.id} is outside the ${request.category.as_str_view()} mandate; only the owner adds payees",
+        )
+    }
+    let .Some(rail_view) = w.rails.get_view(mandate.rail.name) else {
+        fail wallet_refused(WALLET_RAIL_UNAVAILABLE_CODE, "the wallet holds no ${mandate.rail.name} rail")
+    }
+    rail_view.check(wallet_rail_payment_for(record))?
+    units
+}
+
+priv fn engine_execute_rail_step(
+    mut w: WalletEngine,
+    move record: WalletPaymentRecord,
+    units: u64,
+    caller: WalletCaller,
+) -> WalletPaymentRecord fails { badk_core.AdkError } {
+    let rail_name = record.rail.name.clone()
+    let .Some(rail_adapter) = w.rails.remove(rail_name) else {
+        fail wallet_refused(WALLET_RAIL_UNAVAILABLE_CODE, "the wallet holds no ${rail_name} rail")
+    }
+    let rail_funding = rail_adapter.funding()
+
+    if rail_funding == .Wallet {
+        let debit_res: Result<WalletDebit, badk_core.AdkError> = try {
+            .Ok(w.provider.debit(wallet_debit_request_for(record))?)
+        } catch {
+            err => .Err(err)
+        }
+        match debit_res {
+            .Ok(debit) => {
+                record.debit = .Some(debit)
+            }
+            .Err(err) => {
+                w.rails.insert(rail_name, move rail_adapter)
+                engine_not_settled(mut w, move record, err, caller)
+                fail err
+            }
+        }
+    }
+
+    let exec_res: Result<WalletRailSettlement, badk_core.AdkError> = try {
+        .Ok(rail_adapter.execute_at(wallet_rail_payment_for(record), w.now)?)
+    } catch {
+        err => .Err(err)
+    }
+    w.rails.insert(rail_name, move rail_adapter)
+
+    match exec_res {
+        .Ok(settlement) => {
+            let final_units = w.policy_val.to_ledger_units(settlement.amount) ?? units
+            record.state = .Settled
+            record.settlement = .Some(settlement)
+            record.settled_at = .Some(w.now)
+            let first_ok = (try w.store.update_if(record, .Executing)).ok() ?? false
+            let updated_ok = if first_ok {
+                true
+            } else {
+                (try w.store.update_if(wallet_confirmed_late(record), .Uncertain)).ok() ?? false
+            }
+            let _ = w.live_attempts.remove(record.id)
+            if updated_ok {
+                let res_opt: Option<badk_core.ReservationId> = match w.open_reservations.remove(record.id) {
+                    .Some(h) => .Some(h.reservation)
+                    .None => .None
+                }
+                engine_commit_ledger(mut w, record, res_opt, final_units)
+                w.made_recently.insert(record.id.clone(), w.now)
+            } else {
+                // Store failed to persist settlement: check if already stored, otherwise commit once
+                let res_opt: Option<badk_core.ReservationId> = match w.open_reservations.remove(record.id) {
+                    .Some(h) => .Some(h.reservation)
+                    .None => .None
+                }
+                engine_commit_ledger(mut w, record, res_opt, final_units)
+                if (try w.store.update(record)).is_err() {
+                    w.best_effort_errors += 1
+                }
+                w.made_recently.insert(record.id.clone(), w.now)
+            }
+            if (try engine_audit(mut w, "wallet.payment", record, caller, .None, .Some(.Succeeded), [], [])).is_err() {
+                w.best_effort_errors += 1
+            }
+            record
+        }
+        .Err(err) => {
+            engine_not_settled(mut w, move record, err, caller)
+            fail err
+        }
+    }
+}
+
+priv fn engine_not_settled(
+    mut w: WalletEngine,
+    move record: WalletPaymentRecord,
+    error: badk_core.AdkError,
+    caller: WalletCaller,
+) {
+    record.error = .Some(error.message.clone())
+    let _ = w.live_attempts.remove(record.id)
+    if wallet_outcome_unknown(error) {
+        record.state = .Uncertain
+        let taken = (try w.store.update_if(record, .Executing)).ok() ?? false
+        if taken {
+            if w.open_reservations.get_cloned(record.id) is .Some(entry) {
+                w.open_reservations.insert(
+                    record.id.clone(),
+                    WalletReservedEntry {
+                        category: entry.category
+                        reservation: entry.reservation
+                        units: entry.units
+                        autonomous: entry.autonomous
+                        uncertain: true
+                    },
+                )
+            }
+            engine_report_uncertain(mut w, record, error.code, caller)
+        }
+        return
+    }
+    if record.debit.is_some() {
+        let _ = engine_return_debit(mut w, mut record)
+    }
+    record.state = .Failed
+    let cas_exec = (try w.store.update_if(record, .Executing)).ok() ?? false
+    if !cas_exec {
+        if (try w.store.update_if(record, .Uncertain)).is_err() {
+            w.best_effort_errors += 1
+        }
+    }
+    if w.open_reservations.remove(record.id) is .Some(entry) {
+        if (try w.ledger.release(entry.reservation)).is_err() {
+            w.best_effort_errors += 1
+        }
+    }
+    if (try engine_audit(
+        mut w,
+        "wallet.payment",
+        record,
+        caller,
+        .None,
+        .Some(.Failed),
+        ["error"],
+        [badk_core.JsonValue.from_str(error.code)],
+    )).is_err() {
+        w.best_effort_errors += 1
+    }
+}
+
+/// Recovers any payment stuck in `Executing` past `interrupted_after_ms` into `Uncertain`,
+/// keeping its budget reservation and raising a P2 alarm.
+pub fn WalletEngine.recover_interrupted(mut w: WalletEngine) -> () fails { badk_core.AdkError } {
+    let executing = w.store.list(WalletPaymentQuery.new(w.id).with_state(.Executing))?
+    for rec in executing {
+        let elapsed = w.now.millis - wallet_started_at(rec).millis
+        if elapsed >= w.interrupted_after_ms.to_i64() {
+            let updated = rec.clone()
+            updated.state = .Uncertain
+            updated.error = .Some("the payment was interrupted while it was being made")
+            if w.store.update_if(updated, .Executing)? {
+                let _ = w.live_attempts.remove(rec.id)
+                if w.open_reservations.get_cloned(rec.id) is .Some(entry) {
+                    w.open_reservations.insert(
+                        rec.id.clone(),
+                        WalletReservedEntry {
+                            category: entry.category
+                            reservation: entry.reservation
+                            units: entry.units
+                            autonomous: entry.autonomous
+                            uncertain: true
+                        },
+                    )
+                }
+                engine_report_uncertain(mut w, updated, "interrupted", WalletCaller.default())
+            }
+        }
+    }
+}
+
+/// Pays `request` for `caller` if within mandate, holds for owner if over limit/cap or `MayRepeat`,
+/// and refuses otherwise (spec 3.5 §7.14).
+pub fn WalletEngine.pay(
+    mut w: WalletEngine,
+    request: WalletPaymentRequest,
+    caller: WalletCaller,
+) -> WalletPaymentOutcome fails { badk_core.AdkError } {
+    let asked_at = w.now
+    if request.key.trim().is_empty() {
+        fail wallet_invalid(WALLET_INVALID_AMOUNT_CODE, "a payment needs an idempotency key")
+    }
+    let digest = request.digest()
+    if w.store.by_key(w.id, request.key)? is .Some(existing) {
+        if existing.state != .Executing {
+            return wallet_replay(existing, digest)?
+        }
+    }
+    let mandate_opt = w.policy_val.mandate(request.category)
+    let rail_ref = match mandate_opt {
+        .Some(m) => m.rail.clone()
+        .None => WalletRailRef.new("none")
+    }
+    let record = engine_proposed(w, request, digest, move rail_ref, caller)
+    let .Some(mandate) = mandate_opt else {
+        let err = wallet_refused(
+            WALLET_NO_MANDATE_CODE,
+            "the owner gave no mandate for ${request.category.as_str_view()} spending, so the site cannot pay in it",
+        )
+        fail engine_refuse(mut w, record, caller, err)
+    }
+    let units_res: Result<u64, badk_core.AdkError> = try {
+        .Ok(engine_validate_stateless(w, request, mandate, record)?)
+    } catch {
+        err => .Err(err)
+    }
+    let units = match units_res {
+        .Ok(u) => u
+        .Err(err) => fail engine_refuse(mut w, record, caller, err)
+    }
+
+    w.recover_interrupted()?
+    if w.store.by_key(w.id, request.key)? is .Some(existing) {
+        return wallet_replay(existing, digest)?
+    }
+
+    let unsettled = engine_unsettled(mut w, asked_at)?
+    let may_repeat: Option<WalletHoldReason> = match engine_clash(w, unsettled, record) {
+        .Some(.Refused { error }) => fail engine_refuse(mut w, record, caller, error)
+        .Some(.MayRepeat { open }) => .Some(wallet_may_repeat_reason(open.view_of(), w.now))
+        .None => .None
+    }
+
+    // Filter uncertain payments to this category for cap & anomaly math
+    let cat_uncertain: Vec<WalletPaymentRecord> = []
+    for u in w.store.list(WalletPaymentQuery.new(w.id).with_state(.Uncertain))? {
+        if u.category == request.category {
+            cat_uncertain.push(u.clone())
+        }
+    }
+
+    // Check category pause
+    for p in w.store.pauses(w.id)? {
+        if p.category == request.category {
+            let err = wallet_refused(
+                WALLET_CATEGORY_PAUSED_CODE,
+                "${request.category.as_str_view()} spending is paused until the owner resumes it: ${p.reason}",
+            )
+            fail engine_refuse(mut w, record, caller, err)
+        }
+    }
+
+    if may_repeat is .Some(reason) {
+        return engine_hold(mut w, move record, move reason, caller)?
+    }
+
+    if request.amount > mandate.max_per_payment {
+        return engine_hold(
+            mut w,
+            move record,
+            .OverPaymentLimit {
+                max_per_payment: mandate.max_per_payment
+                requested: request.amount
+            },
+            caller,
+        )?
+    }
+
+    let in_flight = engine_in_flight_units(w, request.category)
+    let spent_units = badk_core.spend_sat_add_u64(
+        badk_core.spend_sat_add_u64(engine_period_spend_units(w, request.category), in_flight),
+        engine_held_units(w, cat_uncertain.view_of()),
+    )
+    let cap_units = w.policy_val.to_ledger_units(mandate.cap_per_period) ?? std.u64.MAX
+    if badk_core.spend_sat_add_u64(spent_units, units) > cap_units {
+        return engine_hold(
+            mut w,
+            move record,
+            .OverCategoryCap {
+                cap: mandate.cap_per_period
+                spent: w.policy_val.minor_from_ledger(spent_units)
+                requested: request.amount
+            },
+            caller,
+        )?
+    }
+
+    let today_idx = w.now.utc_day_index()
+    let today_uncertain: Vec<WalletPaymentRecord> = []
+    for u in cat_uncertain {
+        if !u.owner_approved() && u.created_at.utc_day_index() == today_idx {
+            today_uncertain.push(u.clone())
+        }
+    }
+    let open_today = badk_core.spend_sat_add_u64(in_flight, engine_held_units(w, today_uncertain.view_of()))
+    if engine_check_anomaly(w, request.category, request.amount, open_today)? is .Some(finding) {
+        let err = engine_pause_for_anomaly(mut w, request.category, request.amount, finding, caller)
+        fail engine_refuse(mut w, record, caller, err)
+    }
+
+    let reserve_res: Result<badk_core.ReservationId, badk_core.AdkError> = try {
+        .Ok(w.ledger.reserve(engine_spend_key(w, record), units)?)
+    } catch {
+        err => .Err(err)
+    }
+    let reservation = match reserve_res {
+        .Ok(rid) => rid
+        .Err(err) => {
+            if err.code == badk_core.SPEND_LIMIT_EXCEEDED_CODE {
+                return engine_hold(
+                    mut w,
+                    move record,
+                    .OverCategoryCap {
+                        cap: mandate.cap_per_period
+                        spent: w.policy_val.minor_from_ledger(spent_units)
+                        requested: request.amount
+                    },
+                    caller,
+                )?
+            }
+            fail err
+        }
+    }
+
+    record.state = .Executing
+    let _ = w.live_attempts.insert(record.id.clone())
+    w.open_reservations.insert(
+        record.id.clone(),
+        WalletReservedEntry {
+            category: request.category
+            reservation: reservation.clone()
+            units
+            autonomous: true
+            uncertain: false
+        },
+    )
+
+    let (stored, inserted) = w.store.insert(record.clone())?
+    if !inserted {
+        let _ = w.live_attempts.remove(record.id)
+        if w.open_reservations.remove(record.id) is .Some(h) {
+            if (try w.ledger.release(h.reservation)).is_err() {
+                w.best_effort_errors += 1
+            }
+        }
+        return wallet_replay(stored, digest)?
+    }
+
+    let audit_res: Result<(), badk_core.AdkError> = try engine_audit(
+        mut w,
+        "wallet.payment",
+        record,
+        caller,
+        .Some(.Allowed),
+        .None,
+        [],
+        [],
+    )
+    if audit_res is .Err(err) {
+        record.state = .Failed
+        record.error = .Some(err.message.clone())
+        let _ = w.live_attempts.remove(record.id)
+        if (try w.store.update_if(record, .Executing)).is_err() {
+            w.best_effort_errors += 1
+        }
+        if w.open_reservations.remove(record.id) is .Some(h) {
+            if (try w.ledger.release(h.reservation)).is_err() {
+                w.best_effort_errors += 1
+            }
+        }
+        fail err
+    }
+
+    let settled = engine_execute_rail_step(mut w, move record, units, caller)?
+    .Settled { record: settled }
+}
+
+/// Pays a use-based `WalletPaymentChallenge` in `category` through `pay`.
+pub fn WalletEngine.pay_challenge(
+    mut w: WalletEngine,
+    key: view str,
+    category: badk_awp_types.SpendCategory,
+    challenge: WalletPaymentChallenge,
+    caller: WalletCaller,
+) -> WalletPaymentOutcome fails { badk_core.AdkError } {
+    let desc = challenge.description ?? "metered use of ${challenge.resource}"
+    let req = WalletPaymentRequest.new(
+        key,
+        category,
+        challenge.payee(),
+        challenge.amount,
+        challenge.currency,
+    )
+    .with_description(desc)
+    .with_rail_data(challenge.to_json_value())
+    w.pay(req, caller)?
+}
+
+priv fn engine_settle_held(
+    mut w: WalletEngine,
+    payment_id: view str,
+    move decision: WalletOwnerDecisionRecord,
+    caller: WalletCaller,
+) -> WalletPaymentRecord fails { badk_core.AdkError } {
+    let asked_at = w.now
+    w.recover_interrupted()?
+    let .Some(record) = w.store.get(w.id, payment_id)? else {
+        fail wallet_not_found(
+            WALLET_PAYMENT_NOT_FOUND_CODE,
+            "wallet ${w.id} has no payment ${payment_id}",
+        )
+    }
+    if record.state != .Held {
+        fail wallet_conflict(
+            WALLET_NOT_HELD_CODE,
+            "payment ${payment_id} is not held; it is ${record.state.as_str_view()}",
+        )
+    }
+    let approved = decision.approved
+    let decided_at = decision.decided_at
+    record.decision = .Some(decision)
+    if !approved {
+        record.state = .Rejected
+        if !w.store.update_if(record, .Held)? {
+            fail wallet_conflict(
+                WALLET_NOT_HELD_CODE,
+                "payment ${payment_id} is not held; another decision settled it",
+            )
+        }
+        engine_audit(
+            mut w,
+            "wallet.held",
+            record,
+            caller,
+            .Some(.Rejected),
+            .Some(.NotRun),
+            [],
+            [],
+        )?
+        return record
+    }
+
+    let unsettled = engine_unsettled(mut w, asked_at)?
+    match engine_clash(w, unsettled, record) {
+        .Some(.Refused { error }) => fail error
+        .Some(.MayRepeat { open }) => {
+            record.decision = .None
+            let already_named = match record.hold {
+                .Some(h) => h.names(open.view_of())
+                .None => false
+            }
+            if !already_named {
+                record.hold = .Some(wallet_may_repeat_reason(open.view_of(), w.now))
+            }
+            let reason_str = match record.hold {
+                .Some(h) => h.to_display_str()
+                .None => ""
+            }
+            if !w.store.update_if(record, .Held)? {
+                fail wallet_conflict(
+                    WALLET_NOT_HELD_CODE,
+                    "payment ${payment_id} is not held; another decision settled it",
+                )
+            }
+            engine_audit(
+                mut w,
+                "wallet.held",
+                record,
+                caller,
+                .Some(.ApprovalRequired),
+                .Some(.NotRun),
+                ["holdReason"],
+                [badk_core.JsonValue.from_str(reason_str)],
+            )?
+            fail wallet_conflict(
+                WALLET_PAYMENT_UNCERTAIN_CODE,
+                "payment ${payment_id} waits for a decision that takes into account that ${reason_str}",
+            )
+        }
+        .None => {}
+    }
+
+    // Execution starts at `w.now`, so an old approval does not make it look interrupted.
+    let prev_decision = std.mem.take(mut record.decision)
+    if prev_decision is .Some(d) {
+        record.decision = .Some(WalletOwnerDecisionRecord {
+            decided_by: d.decided_by.clone()
+            approved: d.approved
+            source: d.source.clone()
+            message: d.message.clone()
+            decided_at: w.now
+        })
+    }
+
+    if !w.rails.contains(record.rail.name) {
+        fail wallet_refused(WALLET_RAIL_UNAVAILABLE_CODE, "the wallet holds no ${record.rail.name} rail")
+    }
+    let .Some(units) = w.policy_val.to_ledger_units(record.amount) else {
+        fail wallet_invalid(WALLET_INVALID_AMOUNT_CODE, "the amount does not fit the spend ledger")
+    }
+    let reservation = w.ledger.reserve(engine_spend_key(w, record), units)?
+    record.state = .Executing
+    let _ = w.live_attempts.insert(record.id.clone())
+    w.open_reservations.insert(
+        record.id.clone(),
+        WalletReservedEntry {
+            category: record.category
+            reservation: reservation.clone()
+            units
+            autonomous: false
+            uncertain: false
+        },
+    )
+    if !w.store.update_if(record, .Held)? {
+        let _ = w.live_attempts.remove(record.id)
+        if w.open_reservations.remove(record.id) is .Some(h) {
+            if (try w.ledger.release(h.reservation)).is_err() {
+                w.best_effort_errors += 1
+            }
+        }
+        fail wallet_conflict(
+            WALLET_NOT_HELD_CODE,
+            "payment ${payment_id} is not held; another decision settled it",
+        )
+    }
+
+    let audit_res: Result<(), badk_core.AdkError> = try engine_audit(
+        mut w,
+        "wallet.held",
+        record,
+        caller,
+        .Some(.Approved),
+        .None,
+        ["decidedAt"],
+        [badk_core.JsonValue.from_str(decided_at.to_rfc3339())],
+    )
+    if audit_res is .Err(err) {
+        record.state = .Failed
+        record.error = .Some(err.message.clone())
+        let _ = w.live_attempts.remove(record.id)
+        if (try w.store.update_if(record, .Executing)).is_err() {
+            w.best_effort_errors += 1
+        }
+        if w.open_reservations.remove(record.id) is .Some(h) {
+            if (try w.ledger.release(h.reservation)).is_err() {
+                w.best_effort_errors += 1
+            }
+        }
+        fail err
+    }
+
+    engine_execute_rail_step(mut w, move record, units, caller)?
+}
+
+/// Decides a held payment by a human owner's `ApprovalDecision` (spec 3.5 §7.14, A-I16).
+pub fn WalletEngine.decide(
+    mut w: WalletEngine,
+    payment_id: view str,
+    decision: badk_core.ApprovalDecision,
+) -> WalletPaymentRecord fails { badk_core.AdkError } {
+    engine_check_owner(w, decision.approver, decision.via)?
+    let approved = match decision.action {
+        .Approve => true
+        .Reject => false
+        .Edit | .Respond => fail wallet_invalid(
+            WALLET_UNSUPPORTED_DECISION_CODE,
+            "a held payment is approved or rejected; to pay a different amount, reject it and ask for a new payment",
+        )
+    }
+    let decided_ts = if decision.decided_at_ms > 0 {
+        badk_core.UtcTimestamp.from_millis(decision.decided_at_ms)
+    } else {
+        w.now
+    }
+    let rec = WalletOwnerDecisionRecord {
+        decided_by: decision.approver.clone()
+        approved
+        source: "owner"
+        message: decision.reason.clone()
+        decided_at: decided_ts
+    }
+    let caller = WalletCaller {
+        agent: .None
+        actor: badk_core.AuditActor.subject(decision.approver.clone())
+        charter_version: .None
+    }
+    engine_settle_held(mut w, payment_id, move rec, caller)?
+}
+
+/// Decides a held payment via the governed tool confirmation path.
+pub fn WalletEngine.decide_governed(
+    mut w: WalletEngine,
+    payment_id: view str,
+    approved: bool,
+    move subject: badk_core.SubjectRef,
+    move message: Option<str>,
+    caller: WalletCaller,
+) -> WalletPaymentRecord fails { badk_core.AdkError } {
+    let rec = WalletOwnerDecisionRecord {
+        decided_by: subject
+        approved
+        source: "governed_path"
+        message
+        decided_at: w.now
+    }
+    engine_settle_held(mut w, payment_id, move rec, caller)?
+}
+
+priv fn engine_settle_uncertain(
+    mut w: WalletEngine,
+    move record: WalletPaymentRecord,
+    move settlement: Option<WalletRailSettlement>,
+    source: view str,
+    caller: WalletCaller,
+) -> WalletPaymentRecord fails { badk_core.AdkError } {
+    if record.state != .Uncertain {
+        fail wallet_conflict(
+            WALLET_NOT_UNCERTAIN_CODE,
+            "payment ${record.id} is not uncertain; it is ${record.state.as_str_view()}",
+        )
+    }
+    let paid = settlement.is_some()
+    match settlement {
+        .Some(st) => {
+            let started = wallet_started_at(record)
+            let settled_ts = if st.settled_at.millis > started.millis { st.settled_at } else { started }
+            record.settled_at = .Some(settled_ts)
+            record.settlement = .Some(st)
+            record.state = .Settled
+            record = wallet_confirmed_late(record)
+        }
+        .None => {
+            record.state = .Failed
+            let is_wallet_funded = match w.rails.get_view(record.rail.name) {
+                .Some(r) => r.funding() == .Wallet
+                .None => false
+            }
+            record.debit_outstanding = record.debit.is_some() || is_wallet_funded
+        }
+    }
+    if !w.store.update_if(record, .Uncertain)? {
+        fail wallet_conflict(
+            WALLET_NOT_UNCERTAIN_CODE,
+            "payment ${record.id} is not uncertain; it was settled meanwhile",
+        )
+    }
+    let res_opt: Option<badk_core.ReservationId> = match w.open_reservations.remove(record.id) {
+        .Some(h) => .Some(h.reservation)
+        .None => .None
+    }
+    if paid {
+        let units = w.policy_val.to_ledger_units(wallet_settled_amount(record)) ?? std.u64.MAX
+        engine_commit_ledger(mut w, record, res_opt, units)
+    } else if res_opt is .Some(rid) {
+        if (try w.ledger.release(rid)).is_err() {
+            w.best_effort_errors += 1
+        }
+    }
+    if record.debit_outstanding {
+        let _ = engine_return_debit(mut w, mut record)
+        if !w.store.update_if(record, .Failed)? {
+            fail wallet_conflict(
+                WALLET_NOT_UNCERTAIN_CODE,
+                "payment ${record.id} is not uncertain; it was settled meanwhile",
+            )
+        }
+    }
+    let out_kind: badk_core.AuditRecordOutcome = if paid { .Succeeded } else { .Failed }
+    engine_audit(
+        mut w,
+        "wallet.payment",
+        record,
+        caller,
+        .None,
+        .Some(out_kind),
+        ["resolvedBy"],
+        [badk_core.JsonValue.from_str(source)],
+    )?
+    record
+}
+
+/// Settles an uncertain payment based on the owner's verification with the payee or rail.
+pub fn WalletEngine.resolve_uncertain(
+    mut w: WalletEngine,
+    payment_id: view str,
+    move outcome: WalletUncertainOutcome,
+    decision: badk_core.ApprovalDecision,
+) -> WalletPaymentRecord fails { badk_core.AdkError } {
+    engine_check_owner(w, decision.approver, decision.via)?
+    let .Some(record) = w.store.get(w.id, payment_id)? else {
+        fail wallet_not_found(
+            WALLET_PAYMENT_NOT_FOUND_CODE,
+            "wallet ${w.id} has no payment ${payment_id}",
+        )
+    }
+    let caller = WalletCaller {
+        agent: .None
+        actor: badk_core.AuditActor.subject(decision.approver.clone())
+        charter_version: .None
+    }
+    let settlement: Option<WalletRailSettlement> = match outcome {
+        .Paid { reference } => .Some(WalletRailSettlement {
+            reference
+            amount: record.amount
+            settled_at: w.now
+            proof: .None
+        })
+        .NotPaid => {
+            if w.live_attempts.contains(payment_id.to_owned()) {
+                fail wallet_conflict(
+                    WALLET_PAYMENT_IN_PROGRESS_CODE,
+                    "payment ${payment_id} is still being made: the rail has not answered yet and may still pay it. Settle it once the call that makes it has ended",
+                )
+            }
+            .None
+        }
+    }
+    engine_settle_uncertain(mut w, move record, move settlement, "owner", caller)?
+}
+
+/// Lifts an anomaly pause on `category` by a human owner's `ApprovalDecision`.
+pub fn WalletEngine.resume_category(
+    mut w: WalletEngine,
+    category: badk_awp_types.SpendCategory,
+    decision: badk_core.ApprovalDecision,
+) -> bool fails { badk_core.AdkError } {
+    engine_check_owner(w, decision.approver, decision.via)?
+    let .Some(pause) = w.store.resume(w.id, category)? else {
+        return false
+    }
+    let draft = badk_core.AuditRecordDraft.new(.Payment, "wallet.anomaly")
+        .actor(badk_core.AuditActor.subject(decision.approver.clone()))
+        .decision(.Approved)
+        .policy_ref("wallet_policy")
+    draft.ext.insert("wallet", badk_core.JsonValue.from_str(w.id))
+    draft.ext.insert("category", badk_core.JsonValue.from_str(category.as_str_view()))
+    draft.ext.insert("resolution", badk_core.JsonValue.from_str("resumed"))
+    draft.ext.insert("pausedAt", badk_core.JsonValue.from_str(pause.paused_at.to_rfc3339()))
+    engine_audit_custom(mut w, move draft)?
+    true
+}
+
+/// Starts a payment up through reservation, provider debit (if wallet-funded), and journal
+/// `Executing` insertion without invoking the rail yet — enabling deterministic testing of
+/// caller cancellation, crash interruption, in-progress races, and late rail responses.
+pub fn WalletEngine.begin_in_flight_payment(
+    mut w: WalletEngine,
+    request: WalletPaymentRequest,
+    caller: WalletCaller,
+) -> WalletPaymentRecord fails { badk_core.AdkError } {
+    let digest = request.digest()
+    let .Some(mandate) = w.policy_val.mandate(request.category) else {
+        fail wallet_refused(WALLET_NO_MANDATE_CODE, "no mandate for category")
+    }
+    let record = engine_proposed(w, request, digest, mandate.rail.clone(), caller)
+    let units = engine_validate_stateless(w, request, mandate, record)?
+    let reservation = w.ledger.reserve(engine_spend_key(w, record), units)?
+    let is_wallet_funded = match w.rails.get_view(mandate.rail.name) {
+        .Some(r) => r.funding() == .Wallet
+        .None => false
+    }
+    if is_wallet_funded {
+        let debit = w.provider.debit(wallet_debit_request_for(record))?
+        record.debit = .Some(debit)
+    }
+    record.state = .Executing
+    let _ = w.live_attempts.insert(record.id.clone())
+    w.open_reservations.insert(
+        record.id.clone(),
+        WalletReservedEntry {
+            category: request.category
+            reservation
+            units
+            autonomous: true
+            uncertain: false
+        },
+    )
+    let (stored, _) = w.store.insert(record)?
+    stored
+}
+
+/// Simulates a caller dropping/cancelling an in-flight payment immediately, moving it to
+/// `Uncertain` with its reservation & debit held and raising a P2 alarm.
+pub fn WalletEngine.drop_in_flight_as_uncertain(
+    mut w: WalletEngine,
+    payment_id: view str,
+) -> () fails { badk_core.AdkError } {
+    let .Some(record) = w.store.get(w.id, payment_id)? else { return }
+    if record.state == .Executing {
+        let updated = record.clone()
+        updated.state = .Uncertain
+        updated.error = .Some("the payment was interrupted while it was being made")
+        if w.store.update_if(updated, .Executing)? {
+            let _ = w.live_attempts.remove(payment_id.to_owned())
+            if w.open_reservations.get_cloned(payment_id.to_owned()) is .Some(entry) {
+                w.open_reservations.insert(
+                    payment_id.to_owned(),
+                    WalletReservedEntry {
+                        category: entry.category
+                        reservation: entry.reservation
+                        units: entry.units
+                        autonomous: entry.autonomous
+                        uncertain: true
+                    },
+                )
+            }
+            engine_report_uncertain(mut w, updated, "interrupted", WalletCaller.default())
+        }
+    }
+}
+
+/// Simulates a late rail settlement arriving after the payment was marked `Uncertain` or even
+/// prematurely resolved as `NotPaid` (`Failed`), recording the late confirmation in the journal.
+pub fn WalletEngine.deliver_late_rail_settlement(
+    mut w: WalletEngine,
+    payment_id: view str,
+    move settlement: WalletRailSettlement,
+) -> WalletPaymentRecord fails { badk_core.AdkError } {
+    let .Some(record) = w.store.get(w.id, payment_id)? else {
+        fail wallet_not_found(WALLET_PAYMENT_NOT_FOUND_CODE, "wallet ${w.id} has no payment ${payment_id}")
+    }
+    let units = w.policy_val.to_ledger_units(settlement.amount) ?? std.u64.MAX
+    record.state = .Settled
+    record.settlement = .Some(settlement)
+    record.settled_at = .Some(w.now)
+    let late = wallet_confirmed_late(record)
+    let took_exec = w.store.update_if(record, .Executing)?
+    if !took_exec {
+        let took_unc = w.store.update_if(late, .Uncertain)?
+        if !took_unc {
+            // Even if resolved as Failed, the rail knows it paid: update record as late-confirmed.
+            w.store.update(late)?
+        }
+    }
+    let _ = w.live_attempts.remove(payment_id.to_owned())
+    let res_opt: Option<badk_core.ReservationId> = match w.open_reservations.remove(payment_id.to_owned()) {
+        .Some(h) => .Some(h.reservation)
+        .None => .None
+    }
+    engine_commit_ledger(mut w, late, res_opt, units)
+    if took_exec { record } else { late }
+}
+
+/// Marks a settled payment as unheard by its caller (simulating caller drop right after rail
+/// answered), persisting the late-confirmed error tag so retries are held with `MayRepeat`.
+pub fn WalletEngine.mark_caller_gave_up_after_settled(
+    mut w: WalletEngine,
+    payment_id: view str,
+) -> () fails { badk_core.AdkError } {
+    let _ = w.unheard_ids.insert(payment_id.to_owned())
+    if w.store.get(w.id, payment_id)? is .Some(paid) {
+        if paid.state == .Settled && paid.error.is_none() {
+            let marked = wallet_confirmed_late(paid)
+            let _ = w.store.update_if(marked, .Settled)?
+            let _ = w.unheard_ids.remove(payment_id.to_owned())
+        }
+    }
+}
+
+/// Returns all uncertain payments (after recovering interrupted executing payments).
+pub fn WalletEngine.uncertain(mut w: WalletEngine) -> Vec<WalletPaymentRecord> fails { badk_core.AdkError } {
+    w.recover_interrupted()?
+    w.store.list(WalletPaymentQuery.new(w.id).with_state(.Uncertain))?
+}
+
+/// Returns all held payments waiting for owner approval, oldest first.
+pub fn WalletEngine.held(w: WalletEngine) -> Vec<WalletPaymentRecord> fails { badk_core.AdkError } {
+    w.store.list(WalletPaymentQuery.new(w.id).with_state(.Held))?
+}
+
+/// Returns payments that settled without their caller hearing of it (late-confirmed).
+pub fn WalletEngine.confirmed(mut w: WalletEngine) -> Vec<WalletPaymentRecord> fails { badk_core.AdkError } {
+    engine_unsettled(mut w, w.now)?.confirmed
+}
+
+/// Returns payment `id` of this wallet, if stored.
+pub fn WalletEngine.payment(w: WalletEngine, id: view str) -> Option<WalletPaymentRecord> fails { badk_core.AdkError } {
+    w.store.get(w.id, id)?
+}
+
+/// Returns the payment associated with idempotency `key`, if stored.
+pub fn WalletEngine.payment_by_key(w: WalletEngine, key: view str) -> Option<WalletPaymentRecord> fails { badk_core.AdkError } {
+    w.store.by_key(w.id, key)?
+}
+
+/// Lists payments matching `query`, scoped strictly to this wallet (A-I22).
+pub fn WalletEngine.payments(
+    w: WalletEngine,
+    query: WalletPaymentQuery,
+) -> Vec<WalletPaymentRecord> fails { badk_core.AdkError } {
+    let scoped = WalletPaymentQuery {
+        wallet: w.id.clone()
+        category: query.category
+        state: query.state
+        from: query.from
+        to: query.to
+    }
+    w.store.list(scoped)?
+}
+
+/// Returns per-category spend, cap, remaining budget (subtracting uncertain holds), and pause status.
+pub fn WalletEngine.status(mut w: WalletEngine) -> Vec<WalletCategoryStatus> fails { badk_core.AdkError } {
+    let pauses = w.store.pauses(w.id)?
+    let uncertain = w.uncertain()?
+    let out: Vec<WalletCategoryStatus> = []
+    for cat in wallet_all_categories() {
+        if w.policy_val.categories.get_cloned(cat) is .Some(mandate) {
+            let spent = w.policy_val.minor_from_ledger(engine_period_spend_units(w, cat))
+            let held_unc: u64 = 0u64
+            for u in uncertain {
+                if u.category == cat {
+                    held_unc = badk_core.spend_sat_add_u64(held_unc, u.amount)
+                }
+            }
+            let paused_reason: Option<str> = .None
+            for p in pauses {
+                if p.category == cat {
+                    paused_reason = .Some(p.reason.clone())
+                    break
+                }
+            }
+            let rem1 = badk_core.spend_sat_sub_u64(mandate.cap_per_period, spent)
+            let rem = badk_core.spend_sat_sub_u64(rem1, held_unc)
+            out.push(WalletCategoryStatus {
+                category: cat
+                cap_per_period: mandate.cap_per_period
+                max_per_payment: mandate.max_per_payment
+                spent
+                remaining: rem
+                rail: mandate.rail.clone()
+                payees: mandate.payees.clone()
+                paused: paused_reason
+            })
+        }
+    }
+    out
+}
+
+/// Returns total settled spend in `[from, to)`, optionally filtered to `category`.
+pub fn WalletEngine.spent_between(
+    w: WalletEngine,
+    category: Option<badk_awp_types.SpendCategory>,
+    from: badk_core.UtcTimestamp,
+    to: badk_core.UtcTimestamp,
+) -> u64 fails { badk_core.AdkError } {
+    let q = WalletPaymentQuery {
+        wallet: w.id.clone()
+        category
+        state: .Some(.Settled)
+        from: .Some(from)
+        to: .Some(to)
+    }
+    let total: u64 = 0u64
+    for rec in w.store.list(q)? {
+        total = badk_core.spend_sat_add_u64(total, wallet_settled_amount(rec))
+    }
+    total
+}
+
+/// Reconciles `[from, to)` against provider and rail statements, retries outstanding debits,
+/// settles uncertain payments confirmed by rail statements, audits `wallet.reconciled`, and
+/// raises a P2 alarm if discrepancies remain (spec 3.5 §7.14).
+pub fn WalletEngine.reconcile(
+    mut w: WalletEngine,
+    from: badk_core.UtcTimestamp,
+    to: badk_core.UtcTimestamp,
+) -> WalletReconciliationReport fails { badk_core.AdkError } {
+    // 1. Retry returning outstanding debits on failed payments across all windows
+    let failed_all = w.store.list(WalletPaymentQuery.new(w.id).with_state(.Failed))?
+    let outstanding: Vec<WalletPaymentRecord> = []
+    for rec in failed_all {
+        if rec.debit_outstanding {
+            let cur = rec.clone()
+            if engine_return_debit(mut w, mut cur) {
+                let _ = w.store.update_if(cur, .Failed)?
+            }
+            if cur.debit_outstanding {
+                outstanding.push(move cur)
+            }
+        }
+    }
+
+    // 2. Gather provider & rail statements
+    let provider_source = "provider:${w.provider.name_str()}"
+    let statements = WalletStatements.new()
+    statements.insert(provider_source, w.provider.statement(from, to))
+    let billing_rails: Set<str> = Set.new()
+    let rail_names: Vec<str> = []
+    w.rails.for_each { k, _ => rail_names.push(k.clone()) }
+    for rname in rail_names {
+        if w.rails.get_view(rname) is .Some(rail) {
+            if rail.statement(from, to) is .Some(entries) {
+                statements.insert(rname, move entries)
+            }
+            if rail.funding() == .ProviderBilling {
+                let _ = billing_rails.insert(rname.clone())
+            }
+        }
+    }
+
+    // 3. Resolve uncertain payments proven by their rail's own statement (never provider debit alone)
+    for rec in w.uncertain()? {
+        if statements.by_source.get_cloned(rec.rail.name) is .Some(entries) {
+            if wallet_shown_paid(rec, entries.view_of()) is .Some(settlement) {
+                let owned_rec = rec.clone()
+                let res: Result<WalletPaymentRecord, badk_core.AdkError> = try {
+                    .Ok(engine_settle_uncertain(mut w, move owned_rec, .Some(settlement), "statement", WalletCaller.default())?)
+                } catch {
+                    err => .Err(err)
+                }
+                if res is .Err(err) {
+                    if err.code != WALLET_NOT_UNCERTAIN_CODE {
+                        fail err
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Collect window payments plus any still-outstanding failed debits from outside the window
+    let window = WalletPaymentQuery.new(w.id).between(from, to)
+    let payments = w.store.list(window)?
+    for out_rec in outstanding {
+        if !window.matches(out_rec) {
+            payments.push(out_rec.clone())
+        }
+    }
+
+    // 5. Identify statement references settled outside this window (boundary straddlers)
+    let in_window: Set<str> = Set.new()
+    for p in payments {
+        let _ = in_window.insert(p.id.clone())
+    }
+    let known_elsewhere: Set<str> = Set.new()
+    statements.by_source.for_each { _, entries =>
+        for entry in entries {
+            if entry.reference is .Some(ref_id) {
+                if !in_window.contains(ref_id) {
+                    if ((try w.store.get(w.id, ref_id)).ok() ?? .None) is .Some(found) {
+                        if found.state == .Settled {
+                            let _ = known_elsewhere.insert(ref_id.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let report = wallet_reconcile_compare(
+        w.id,
+        from,
+        to,
+        payments.view_of(),
+        statements,
+        billing_rails,
+        provider_source,
+        known_elsewhere,
+    )
+
+    // 6. Audit wallet.reconciled
+    let draft = badk_core.AuditRecordDraft.new(.Payment, "wallet.reconciled")
+        .decision(.Allowed)
+        .outcome(if report.is_clean() { .Succeeded } else { .Failed })
+        .policy_ref("wallet_policy")
+    draft.ext.insert("wallet", badk_core.JsonValue.from_str(w.id))
+    draft.ext.insert("from", badk_core.JsonValue.from_str(from.to_rfc3339()))
+    draft.ext.insert("to", badk_core.JsonValue.from_str(to.to_rfc3339()))
+    draft.ext.insert("payments", badk_core.JsonValue.from_u64(report.payments))
+    draft.ext.insert("matched", badk_core.JsonValue.from_u64(report.matched))
+    draft.ext.insert("discrepancies", badk_core.JsonValue.from_u64(report.discrepancies.len()))
+    engine_audit_custom(mut w, move draft)?
+
+    if !report.is_clean() {
+        w.alarms.raise(WalletAlarm {
+            wallet: w.id.clone()
+            kind: .ReconciliationMismatch {
+                from
+                to
+                discrepancies: report.discrepancies.len()
+            }
+            raised_at: w.now
+        })
+    }
+
+    report
+}
+
+/// Reconciles the last full UTC calendar window of the policy's reconciliation cadence.
+pub fn WalletEngine.reconcile_due(
+    mut w: WalletEngine,
+) -> WalletReconciliationReport fails { badk_core.AdkError } {
+    let (from, to) = wallet_previous_window(w.policy_val.reconciliation, w.now)
+    w.reconcile(from, to)?
+}

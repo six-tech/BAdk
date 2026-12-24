@@ -1,0 +1,1190 @@
+/// Background durable runs, fenced lease store, live AgentTable, DurableWorker, DurableSubagents, and REST routes (`background/mod.rs`, `table.rs`, `worker.rs`, `subagents.rs` parity).
+namespace badk_server
+
+/// Notice appended when a worker freeze-parks a running agent run.
+pub const BG_FREEZE_PAUSED_NOTICE: str = "Execution was paused by an administrator freeze."
+/// Notice appended when a freeze-parked run resumes after unfreeze.
+pub const BG_FREEZE_RESUMED_NOTICE: str = "Administrator freeze lifted; execution resumed."
+/// Audit action recorded on freeze resume.
+pub const BG_FREEZE_RESUMED_ACTION: str = "governance.freeze_resumed"
+
+/// What a durable worker does when governance refuses an in-flight run (`GovernanceRefusal` parity).
+@derive(Copy, Eq, Hash)
+pub enum BgGovernanceRefusal {
+    Park
+    Fail
+}
+
+/// Why a worker parked a run in `Waiting` state (`ParkReason` parity).
+@derive(Copy, Eq, Hash)
+pub enum BgParkReason {
+    AwaitingApproval
+    Suspended
+    Frozen
+    HandedBack
+}
+
+/// Live agent target table supporting hot insert/remove and `expected` hand-back targets (`AgentTable` parity).
+pub struct BgAgentTable {
+    pub hosted: Set<str>
+    pub expected: Set<str>
+}
+
+/// Creates an empty `BgAgentTable`.
+pub fn BgAgentTable.new() -> BgAgentTable {
+    BgAgentTable { hosted: Set.new(), expected: Set.new() }
+}
+
+/// Registers `target` as hosted.
+pub fn BgAgentTable.insert(mut t: BgAgentTable, target: view str) -> bool {
+    t.hosted.insert(target.to_owned())
+}
+
+/// Stops hosting `target` (keeps it in `expected` if already expected).
+pub fn BgAgentTable.remove(mut t: BgAgentTable, target: view str) -> bool {
+    t.hosted.remove(target.to_owned())
+}
+
+/// Returns true if `target` is currently hosted.
+pub fn BgAgentTable.contains(t: BgAgentTable, target: view str) -> bool {
+    t.hosted.contains(target.to_owned())
+}
+
+/// Marks `target` as expected so claims before build hand back instead of failing.
+pub fn BgAgentTable.expect(mut t: BgAgentTable, target: view str) {
+    let _ = t.expected.insert(target.to_owned())
+}
+
+/// Removes `target` from the expected set.
+pub fn BgAgentTable.forget(mut t: BgAgentTable, target: view str) -> bool {
+    t.expected.remove(target.to_owned())
+}
+
+/// Returns true if `target` is expected.
+pub fn BgAgentTable.is_expected(t: BgAgentTable, target: view str) -> bool {
+    t.expected.contains(target.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Fenced Durable Run Store
+// ---------------------------------------------------------------------------
+
+/// Result of enqueueing a run (`Enqueued` parity).
+@derive(Eq)
+pub enum BgEnqueueResult {
+    Created { run_id: str }
+    Existing { run_id: str }
+    Rejected { blocking_run_id: str }
+}
+
+/// Checkpoint descriptor persisted on a durable run.
+@derive(Eq)
+pub enum BgCheckpoint {
+    None
+    Session { session_id: str, invocation_id: str }
+    Graph { thread_id: str, checkpoint_id: Option<str> }
+    AwaitingApproval { session_id: str, fingerprints: Vec<str> }
+}
+
+/// Durable background run record stored in `BgRunStore`.
+@derive(Eq)
+pub struct BgRunRecord {
+    pub run_id: str
+    pub queue: str
+    pub app_name: str
+    pub user_id: str
+    pub authenticated: bool
+    pub target: str
+    pub input_json: str
+    pub state: badk_core.RunState
+    pub epoch: u64
+    pub lease_expires_secs: i64
+    pub attempt: u32
+    pub max_attempts: u32
+    pub cancel_requested: bool
+    pub wake_pending: bool
+    pub not_before_secs: Option<i64>
+    pub idempotency_key: Option<str>
+    pub concurrency_key: Option<str>
+    pub on_conflict: badk_core.OnConflict
+    pub session_id: Option<str>
+    pub checkpoint: BgCheckpoint
+    pub result_json: Option<str>
+    pub error: Option<str>
+    pub logs: Vec<str>
+    pub created_at_secs: i64
+    pub updated_at_secs: i64
+}
+
+/// Encodes `BgRunRecord` into the camelCase `RunStatusResponse` JSON.
+pub fn BgRunRecord.to_json_value(r: BgRunRecord) -> badk_core.JsonValue {
+    let retry_count: u32 = if r.attempt > 0 { r.attempt - 1 } else { 0 }
+    let retries_rem: u32 = if r.max_attempts > r.attempt { r.max_attempts - r.attempt } else { 0 }
+    let keys: Vec<str> = [
+        "runId",
+        "target",
+        "status",
+        "createdAt",
+        "updatedAt",
+        "attempt",
+        "maxAttempts",
+        "retryCount",
+        "retriesRemaining",
+        "cancelRequested",
+    ]
+    let vals: Vec<badk_core.JsonValue> = [
+        badk_core.JsonValue.from_str(r.run_id),
+        badk_core.JsonValue.from_str(r.target),
+        badk_core.JsonValue.from_str(r.state.as_str_view()),
+        badk_core.JsonValue.from_i64(r.created_at_secs),
+        badk_core.JsonValue.from_i64(r.updated_at_secs),
+        badk_core.JsonValue.from_u64(r.attempt.to_u64()),
+        badk_core.JsonValue.from_u64(r.max_attempts.to_u64()),
+        badk_core.JsonValue.from_u64(retry_count.to_u64()),
+        badk_core.JsonValue.from_u64(retries_rem.to_u64()),
+        badk_core.JsonValue.from_bool(r.cancel_requested),
+    ]
+    if r.result_json is .Some(res) {
+        keys.push("result")
+        vals.push(badk_core.JsonValue.from_str(res))
+    }
+    if r.error is .Some(err) {
+        keys.push("error")
+        vals.push(badk_core.JsonValue.from_str(err))
+    }
+    if r.session_id is .Some(sid) {
+        keys.push("sessionId")
+        vals.push(badk_core.JsonValue.from_str(sid))
+    }
+    badk_core.JsonValue.from_entries(move keys, move vals)
+}
+
+/// Submission descriptor for `BgRunStore.enqueue`.
+@derive(Eq)
+pub struct BgNewRun {
+    pub queue: str
+    pub app_name: str
+    pub user_id: str
+    pub authenticated: bool
+    pub target: str
+    pub input_json: str
+    pub max_attempts: u32
+    pub session_id: Option<str>
+    pub idempotency_key: Option<str>
+    pub concurrency_key: Option<str>
+    pub on_conflict: badk_core.OnConflict
+    pub not_before_secs: Option<i64>
+}
+
+/// Fenced in-memory durable run store backing background workers, cron scheduler, subagents, and MCP host.
+pub struct BgRunStore {
+    pub runs: Vec<BgRunRecord>
+    pub next_seq: u64
+    pub retry_base_secs: i64
+}
+
+/// Creates an empty `BgRunStore`.
+pub fn BgRunStore.new() -> BgRunStore {
+    BgRunStore { runs: [], next_seq: 1, retry_base_secs: 2 }
+}
+
+/// Computes exponential retry backoff delay (`base * 2^(attempt - 1)` capped at 300s).
+pub fn bg_retry_backoff_secs(base_secs: i64, attempt: u32) -> i64 {
+    let shift: u32 = if attempt > 1 { attempt - 1 } else { 0 }
+    let capped: u32 = if shift > 8 { 8 } else { shift }
+    let delay: i64 = base_secs
+    let k: u32 = 0
+    while k < capped {
+        delay = delay * 2
+        if delay >= 300 {
+            return 300
+        }
+        k += 1
+    }
+    if delay > 300 { 300 } else { delay }
+}
+
+/// Enqueues a new durable run enforcing idempotency and concurrency-key conflict rules.
+pub fn BgRunStore.enqueue(mut store: BgRunStore, move nr: BgNewRun, now_secs: i64) -> BgEnqueueResult {
+    // 1. Idempotency check
+    if nr.idempotency_key is .Some(ikey) {
+        for r in store.runs {
+            if r.idempotency_key == .Some(ikey.clone()) {
+                return .Existing { run_id: r.run_id.clone() }
+            }
+        }
+    }
+    // 2. Concurrency key check against unfinished runs
+    if nr.concurrency_key is .Some(ckey) {
+        let i: u64 = 0
+        while i < store.runs.len() {
+            if store.runs[i].concurrency_key == .Some(ckey.clone()) && !store.runs[i].state.is_terminal() {
+                if nr.on_conflict == .Reject {
+                    return .Rejected { blocking_run_id: store.runs[i].run_id.clone() }
+                }
+                if nr.on_conflict == .Interrupt {
+                    store.runs[i].cancel_requested = true
+                    if store.runs[i].state == .Queued || store.runs[i].state == .Waiting {
+                        store.runs[i].state = .Cancelled
+                        store.runs[i].updated_at_secs = now_secs
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    let rid = "run_${store.next_seq}"
+    store.next_seq += 1
+    let max_att: u32 = if nr.max_attempts == 0 { 1 } else { nr.max_attempts }
+    store.runs.push(BgRunRecord {
+        run_id: rid.clone()
+        queue: nr.queue
+        app_name: nr.app_name
+        user_id: nr.user_id
+        authenticated: nr.authenticated
+        target: nr.target
+        input_json: nr.input_json
+        state: .Queued
+        epoch: 0
+        lease_expires_secs: 0
+        attempt: 0
+        max_attempts: max_att
+        cancel_requested: false
+        wake_pending: false
+        not_before_secs: nr.not_before_secs
+        idempotency_key: nr.idempotency_key
+        concurrency_key: nr.concurrency_key
+        on_conflict: nr.on_conflict
+        session_id: nr.session_id
+        checkpoint: .None
+        result_json: .None
+        error: .None
+        logs: ["enqueued at ${now_secs}"]
+        created_at_secs: now_secs
+        updated_at_secs: now_secs
+    })
+    .Created { run_id: rid }
+}
+
+/// Claims the next eligible run on `queue` at `now_secs` with `lease_ttl_secs`, incrementing its fencing epoch.
+/// Eligible: `Queued` (with `not_before <= now`), `Waiting` (with `wake_pending` or `not_before <= now`), or expired `Running` lease.
+pub fn BgRunStore.claim(mut store: BgRunStore, queue: view str, now_secs: i64, lease_ttl_secs: i64) -> Option<BgRunRecord> {
+    let i: u64 = 0
+    while i < store.runs.len() {
+        let r_state = store.runs[i].state
+        if store.runs[i].queue != queue {
+            i += 1
+            continue
+        }
+        let not_before_ok = match store.runs[i].not_before_secs {
+            .Some(nb) => nb <= now_secs
+            .None => true
+        }
+        let claimable = if r_state == .Queued {
+            not_before_ok
+        } else if r_state == .Waiting {
+            store.runs[i].wake_pending || (store.runs[i].not_before_secs is .Some(_) && not_before_ok)
+        } else if r_state == .Running {
+            store.runs[i].lease_expires_secs <= now_secs
+        } else {
+            false
+        }
+        if claimable {
+            // Skip if another active Running run shares the same concurrency_key
+            let blocked = false
+            if store.runs[i].concurrency_key is .Some(ckey) {
+                let j: u64 = 0
+                while j < store.runs.len() {
+                    if j != i && store.runs[j].concurrency_key == .Some(ckey.clone()) && store.runs[j].state == .Running && store.runs[j].lease_expires_secs > now_secs {
+                        blocked = true
+                        break
+                    }
+                    j += 1
+                }
+            }
+            if !blocked {
+                let was_waiting = r_state == .Waiting
+                store.runs[i].state = .Running
+                store.runs[i].epoch += 1
+                if !was_waiting {
+                    store.runs[i].attempt += 1
+                }
+                store.runs[i].wake_pending = false
+                store.runs[i].lease_expires_secs = now_secs + lease_ttl_secs
+                store.runs[i].updated_at_secs = now_secs
+                store.runs[i].logs.push("claimed epoch=${store.runs[i].epoch} attempt=${store.runs[i].attempt}")
+                return .Some(store.runs[i].clone())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Extends a claimed run's lease if `epoch` matches; returns `.Ok(cancel_requested)` or `.Err(stale_epoch)`.
+pub fn BgRunStore.heartbeat(
+    mut store: BgRunStore,
+    run_id: view str,
+    epoch: u64,
+    now_secs: i64,
+    lease_ttl_secs: i64,
+) -> Result<bool, badk_core.AdkError> {
+    let i: u64 = 0
+    while i < store.runs.len() {
+        if store.runs[i].run_id == run_id {
+            if store.runs[i].epoch != epoch {
+                return .Err(badk_core.run_stale_epoch_error(run_id, epoch))
+            }
+            store.runs[i].lease_expires_secs = now_secs + lease_ttl_secs
+            store.runs[i].updated_at_secs = now_secs
+            return .Ok(store.runs[i].cancel_requested)
+        }
+        i += 1
+    }
+    .Err(badk_core.run_not_found_error(run_id))
+}
+
+/// Persists a checkpoint fenced by `epoch`.
+pub fn BgRunStore.set_checkpoint(
+    mut store: BgRunStore,
+    run_id: view str,
+    epoch: u64,
+    move cp: BgCheckpoint,
+    now_secs: i64,
+) -> Result<(), badk_core.AdkError> {
+    let i: u64 = 0
+    while i < store.runs.len() {
+        if store.runs[i].run_id == run_id {
+            if store.runs[i].epoch != epoch {
+                return .Err(badk_core.run_stale_epoch_error(run_id, epoch))
+            }
+            store.runs[i].checkpoint = move cp
+            store.runs[i].updated_at_secs = now_secs
+            return .Ok(())
+        }
+        i += 1
+    }
+    .Err(badk_core.run_not_found_error(run_id))
+}
+
+/// Parks a running run in `Waiting` state fenced by `epoch`.
+pub fn BgRunStore.wait(
+    mut store: BgRunStore,
+    run_id: view str,
+    epoch: u64,
+    not_before_secs: Option<i64>,
+    note: view str,
+    now_secs: i64,
+) -> Result<(), badk_core.AdkError> {
+    let i: u64 = 0
+    while i < store.runs.len() {
+        if store.runs[i].run_id == run_id {
+            if store.runs[i].epoch != epoch {
+                return .Err(badk_core.run_stale_epoch_error(run_id, epoch))
+            }
+            store.runs[i].state = .Waiting
+            store.runs[i].not_before_secs = not_before_secs
+            store.runs[i].updated_at_secs = now_secs
+            store.runs[i].logs.push("parked: ${note}")
+            return .Ok(())
+        }
+        i += 1
+    }
+    .Err(badk_core.run_not_found_error(run_id))
+}
+
+/// Marks a `Waiting` run as `wake_pending = true` so the next claim resumes it.
+pub fn BgRunStore.wake(mut store: BgRunStore, run_id: view str, now_secs: i64) -> Result<(), badk_core.AdkError> {
+    let i: u64 = 0
+    while i < store.runs.len() {
+        if store.runs[i].run_id == run_id {
+            if store.runs[i].state == .Waiting {
+                store.runs[i].wake_pending = true
+                store.runs[i].not_before_secs = .None
+                store.runs[i].updated_at_secs = now_secs
+                store.runs[i].logs.push("woken at ${now_secs}")
+            }
+            return .Ok(())
+        }
+        i += 1
+    }
+    .Err(badk_core.run_not_found_error(run_id))
+}
+
+/// Requests cancellation of `run_id` (cancels immediately if Queued/Waiting, or sets `cancel_requested` if Running).
+pub fn BgRunStore.request_cancel(mut store: BgRunStore, run_id: view str, now_secs: i64) -> Result<(), badk_core.AdkError> {
+    let i: u64 = 0
+    while i < store.runs.len() {
+        if store.runs[i].run_id == run_id {
+            store.runs[i].cancel_requested = true
+            if store.runs[i].state == .Queued || store.runs[i].state == .Waiting {
+                store.runs[i].state = .Cancelled
+                store.runs[i].logs.push("cancelled before execution")
+            } else {
+                store.runs[i].logs.push("cancel requested while running")
+            }
+            store.runs[i].updated_at_secs = now_secs
+            return .Ok(())
+        }
+        i += 1
+    }
+    .Err(badk_core.run_not_found_error(run_id))
+}
+
+/// Completes a claimed run fenced by `epoch` (`Succeeded`, `Failed { retryable }`, or `Cancelled`).
+pub fn BgRunStore.finish_success(
+    mut store: BgRunStore,
+    run_id: view str,
+    epoch: u64,
+    result_json: view str,
+    now_secs: i64,
+) -> Result<BgRunRecord, badk_core.AdkError> {
+    let i: u64 = 0
+    while i < store.runs.len() {
+        if store.runs[i].run_id == run_id {
+            if store.runs[i].epoch != epoch {
+                return .Err(badk_core.run_stale_epoch_error(run_id, epoch))
+            }
+            store.runs[i].state = .Completed
+            store.runs[i].result_json = .Some(result_json.to_owned())
+            store.runs[i].updated_at_secs = now_secs
+            store.runs[i].logs.push("completed")
+            return .Ok(store.runs[i].clone())
+        }
+        i += 1
+    }
+    .Err(badk_core.run_not_found_error(run_id))
+}
+
+/// Records an attempt failure fenced by `epoch`; requeues with exponential backoff when `retryable && attempt < max_attempts`.
+pub fn BgRunStore.finish_failure(
+    mut store: BgRunStore,
+    run_id: view str,
+    epoch: u64,
+    error_msg: view str,
+    retryable: bool,
+    now_secs: i64,
+) -> Result<BgRunRecord, badk_core.AdkError> {
+    let i: u64 = 0
+    while i < store.runs.len() {
+        if store.runs[i].run_id == run_id {
+            if store.runs[i].epoch != epoch {
+                return .Err(badk_core.run_stale_epoch_error(run_id, epoch))
+            }
+            store.runs[i].error = .Some(error_msg.to_owned())
+            if retryable && store.runs[i].attempt < store.runs[i].max_attempts {
+                let delay = bg_retry_backoff_secs(store.retry_base_secs, store.runs[i].attempt)
+                store.runs[i].state = .Queued
+                store.runs[i].not_before_secs = .Some(now_secs + delay)
+                store.runs[i].logs.push("failed (retryable, next in ${delay}s): ${error_msg}")
+            } else {
+                store.runs[i].state = .Failed
+                store.runs[i].logs.push("failed (terminal): ${error_msg}")
+            }
+            store.runs[i].updated_at_secs = now_secs
+            return .Ok(store.runs[i].clone())
+        }
+        i += 1
+    }
+    .Err(badk_core.run_not_found_error(run_id))
+}
+
+/// Finishes a claimed run as `Cancelled` fenced by `epoch`.
+pub fn BgRunStore.finish_cancelled(
+    mut store: BgRunStore,
+    run_id: view str,
+    epoch: u64,
+    now_secs: i64,
+) -> Result<BgRunRecord, badk_core.AdkError> {
+    let i: u64 = 0
+    while i < store.runs.len() {
+        if store.runs[i].run_id == run_id {
+            if store.runs[i].epoch != epoch {
+                return .Err(badk_core.run_stale_epoch_error(run_id, epoch))
+            }
+            store.runs[i].state = .Cancelled
+            store.runs[i].updated_at_secs = now_secs
+            store.runs[i].logs.push("cancelled")
+            return .Ok(store.runs[i].clone())
+        }
+        i += 1
+    }
+    .Err(badk_core.run_not_found_error(run_id))
+}
+
+/// Gets a run by `run_id`.
+pub fn BgRunStore.get(store: BgRunStore, run_id: view str) -> Option<BgRunRecord> {
+    for r in store.runs {
+        if r.run_id == run_id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Durable Worker, Scheduler Tick & Background Subagents
+// ---------------------------------------------------------------------------
+
+/// Hook trace event recorded by `BgDurableWorker` during execution.
+@derive(Eq)
+pub struct BgHookEvent {
+    pub kind: str
+    pub run_id: str
+    pub detail: str
+}
+
+/// Durable worker executing claimed runs from `BgRunStore` with governance freeze-park, live `AgentTable`, and hooks.
+pub struct BgDurableWorker {
+    pub queue: str
+    pub lease_ttl_secs: i64
+    pub poll_interval_secs: i64
+    pub on_governance_refusal: BgGovernanceRefusal
+    pub table: BgAgentTable
+    pub workflows: Set<str>
+    pub governance: Option<badk_core.GovernanceControl>
+    pub frozen_parked_runs: Vec<str>
+    pub hook_events: Vec<BgHookEvent>
+}
+
+/// Creates a default `BgDurableWorker` for `queue`.
+pub fn BgDurableWorker.new(queue: view str) -> BgDurableWorker {
+    BgDurableWorker {
+        queue: queue.to_owned()
+        lease_ttl_secs: 30
+        poll_interval_secs: 5
+        on_governance_refusal: .Park
+        table: BgAgentTable.new()
+        workflows: Set.new()
+        governance: .None
+        frozen_parked_runs: []
+        hook_events: []
+    }
+}
+
+/// Steps one claim-and-execute cycle of `worker` against `store` at `now_secs`.
+/// `handler` receives `(target, input_json)` and returns `.Ok(result_json)` or `.Err((msg, retryable))`.
+pub fn BgDurableWorker.step_once(
+    mut worker: BgDurableWorker,
+    mut store: BgRunStore,
+    now_secs: i64,
+    handler: (view str, view str) -> Result<str, (str, bool)>,
+) -> Option<BgRunRecord> {
+    if worker.governance is .Some(g) {
+        if g.is_frozen() {
+            return .None
+        }
+    }
+    let claimed = match store.claim(worker.queue, now_secs, worker.lease_ttl_secs) {
+        .Some(r) => r
+        .None => return .None
+    }
+    if claimed.cancel_requested {
+        let _ = store.finish_cancelled(claimed.run_id, claimed.epoch, now_secs)
+        worker.hook_events.push(BgHookEvent { kind: "on_finish", run_id: claimed.run_id.clone(), detail: "cancelled" })
+        return store.get(claimed.run_id)
+    }
+    let is_agent = worker.table.contains(claimed.target)
+    let is_workflow = worker.workflows.contains(claimed.target)
+    if !is_agent && !is_workflow {
+        if worker.table.is_expected(claimed.target) {
+            let _ = store.wait(
+                claimed.run_id,
+                claimed.epoch,
+                .Some(now_secs + worker.poll_interval_secs),
+                "handed_back",
+                now_secs,
+            )
+            worker.hook_events.push(BgHookEvent { kind: "on_park", run_id: claimed.run_id.clone(), detail: "handed_back" })
+            return store.get(claimed.run_id)
+        }
+        let _ = store.finish_failure(claimed.run_id, claimed.epoch, "unknown target '${claimed.target}'", false, now_secs)
+        worker.hook_events.push(BgHookEvent { kind: "on_finish", run_id: claimed.run_id.clone(), detail: "unknown_target" })
+        return store.get(claimed.run_id)
+    }
+    worker.hook_events.push(BgHookEvent { kind: "on_claim", run_id: claimed.run_id.clone(), detail: claimed.target.clone() })
+    let sid = claimed.session_id.clone() ?? "run-${claimed.run_id}"
+    let _ = store.set_checkpoint(
+        claimed.run_id,
+        claimed.epoch,
+        if is_agent { .Session { session_id: sid, invocation_id: "inv-${claimed.epoch}" } } else { .Graph { thread_id: claimed.run_id.clone(), checkpoint_id: .None } },
+        now_secs,
+    )
+    match handler(claimed.target, claimed.input_json) {
+        .Ok(res) => {
+            let _ = store.finish_success(claimed.run_id, claimed.epoch, res, now_secs)
+            worker.hook_events.push(BgHookEvent { kind: "on_finish", run_id: claimed.run_id.clone(), detail: "completed" })
+        }
+        .Err((msg, retryable)) => {
+            let _ = store.finish_failure(claimed.run_id, claimed.epoch, msg, retryable, now_secs)
+            worker.hook_events.push(BgHookEvent { kind: "on_finish", run_id: claimed.run_id.clone(), detail: "failed" })
+        }
+    }
+    store.get(claimed.run_id)
+}
+
+/// Freeze-parks a currently running run (records `BG_FREEZE_PAUSED_NOTICE` and remembers it for `wake_frozen`).
+pub fn BgDurableWorker.freeze_park_run(
+    mut worker: BgDurableWorker,
+    mut store: BgRunStore,
+    run_id: view str,
+    epoch: u64,
+    now_secs: i64,
+) -> Result<(), badk_core.AdkError> {
+    store.wait(run_id, epoch, .None, BG_FREEZE_PAUSED_NOTICE, now_secs)?
+    worker.frozen_parked_runs.push(run_id.to_owned())
+    worker.hook_events.push(BgHookEvent { kind: "on_park", run_id: run_id.to_owned(), detail: "frozen" })
+    .Ok(())
+}
+
+/// Wakes only the runs parked by `freeze_park_run` once governance unfreezes (`wake_frozen` parity).
+pub fn BgDurableWorker.wake_frozen(mut worker: BgDurableWorker, mut store: BgRunStore, now_secs: i64) -> u64 {
+    if worker.governance is .Some(g) {
+        if g.is_frozen() {
+            return 0
+        }
+    }
+    let woken: u64 = 0
+    for rid in worker.frozen_parked_runs {
+        if store.wake(rid, now_secs) is .Ok(()) {
+            woken += 1
+        }
+    }
+    worker.frozen_parked_runs.clear()
+    woken
+}
+
+/// Executes one durable scheduler tick over `schedules` -> `runs` at `now_secs`.
+pub fn bg_scheduler_tick(
+    mut schedules: BgScheduleStore,
+    mut runs: BgRunStore,
+    governance: Option<badk_core.GovernanceControl>,
+    now_secs: i64,
+    max_jitter_secs: u64,
+) -> BgSchedulerTick {
+    let tick = BgSchedulerTick { enqueued: 0, existing: 0, rejected: 0, advanced: 0, lost_race: 0, frozen: false }
+    if governance is .Some(g) {
+        if g.is_frozen() {
+            tick.frozen = true
+            return tick
+        }
+    }
+    let due_list = schedules.due(now_secs, 100)
+    for sched in due_list {
+        let fire_at = match sched.next_fire_secs {
+            .Some(t) => t
+            .None => continue
+        }
+        let expr = match BgCronExpr.parse(sched.cron_expression) {
+            .Ok(e) => e
+            .Err(_) => continue
+        }
+        let next_fire = expr.next_after_secs(now_secs)
+        let idem_key = "schedule:${sched.id}:${fire_at}"
+        let ckey: Option<str> = match sched.concurrency_policy {
+            .Allow => .None
+            _ => .Some("cron:${sched.id}")
+        }
+        let on_conf: badk_core.OnConflict = match sched.concurrency_policy {
+            .Skip => .Reject
+            .Queue => .Enqueue
+            .Allow => .Enqueue
+        }
+        let delay = bg_jitter_delay_secs(sched.id, fire_at, max_jitter_secs)
+        let nb: Option<i64> = if delay > 0 { .Some(fire_at + delay) } else { .None }
+        let nr = BgNewRun {
+            queue: "default"
+            app_name: "cron"
+            user_id: sched.owner.clone() ?? "cron"
+            authenticated: sched.owner is .Some(_)
+            target: sched.workflow_id.clone()
+            input_json: sched.input_json.clone()
+            max_attempts: 3
+            session_id: .None
+            idempotency_key: .Some(idem_key)
+            concurrency_key: ckey
+            on_conflict: on_conf
+            not_before_secs: nb
+        }
+        match runs.enqueue(move nr, now_secs) {
+            .Created { .. } => tick.enqueued += 1
+            .Existing { .. } => tick.existing += 1
+            .Rejected { .. } => tick.rejected += 1
+        }
+        if schedules.advance(sched.id, sched.revision, next_fire) {
+            tick.advanced += 1
+        } else {
+            tick.lost_race += 1
+        }
+    }
+    tick
+}
+
+// ---------------------------------------------------------------------------
+// Background Subagents (`subagents.rs` parity)
+// ---------------------------------------------------------------------------
+
+/// Configuration governing background sub-agent launches.
+@derive(Copy, Eq)
+pub struct BgSubagentConfig {
+    pub max_depth: u32
+    pub max_active: u64
+    pub notice_chars: u64
+    pub max_attempts: u32
+}
+
+/// Default `BgSubagentConfig` (`max_depth: 2`, `max_active: 4`, `notice_chars: 4000`, `max_attempts: 3`).
+pub fn BgSubagentConfig.default() -> BgSubagentConfig {
+    BgSubagentConfig { max_depth: 2, max_active: 4, notice_chars: 4000, max_attempts: 3 }
+}
+
+/// Tracked background sub-agent record.
+@derive(Eq)
+pub struct BgSubagentRecord {
+    pub subagent_id: str
+    pub parent_session_id: str
+    pub session_id: str
+    pub target: str
+    pub depth: u32
+    pub run_ids: Vec<str>
+    pub status: str
+    pub parent_notified: bool
+}
+
+/// Background sub-agent coordinator over `BgRunStore`.
+pub struct BgDurableSubagents {
+    pub config: BgSubagentConfig
+    pub records: Vec<BgSubagentRecord>
+    pub next_seq: u64
+}
+
+/// Creates a new `BgDurableSubagents` coordinator.
+pub fn BgDurableSubagents.new(config: BgSubagentConfig) -> BgDurableSubagents {
+    BgDurableSubagents { config, records: [], next_seq: 1 }
+}
+
+/// Starts a background sub-agent enforcing `max_depth` and `max_active` per parent session.
+pub fn BgDurableSubagents.start(
+    mut host: BgDurableSubagents,
+    mut store: BgRunStore,
+    parent_session_id: view str,
+    parent_depth: u32,
+    user_id: view str,
+    target: view str,
+    prompt: view str,
+    now_secs: i64,
+) -> Result<BgSubagentRecord, badk_core.AdkError> {
+    let next_depth = parent_depth + 1
+    if next_depth > host.config.max_depth {
+        return .Err(badk_core.AdkError.forbidden(.Agent, "subagent.max_depth", "sub-agent depth ${next_depth} exceeds max ${host.config.max_depth}"))
+    }
+    let active: u64 = 0
+    for rec in host.records {
+        if rec.parent_session_id == parent_session_id && (rec.status == "running" || rec.status == "waitingForHuman") {
+            active += 1
+        }
+    }
+    if active >= host.config.max_active {
+        return .Err(badk_core.AdkError.new(.Agent, .ResourceExhausted, "subagent.max_active", "parent session already has ${active} active sub-agents"))
+    }
+    let sid = "sub_${host.next_seq}"
+    host.next_seq += 1
+    let child_session = "subagent-${sid}"
+    let enq = store.enqueue(
+        BgNewRun {
+            queue: "default"
+            app_name: "subagents"
+            user_id: user_id.to_owned()
+            authenticated: true
+            target: target.to_owned()
+            input_json: "{\"text\":\"${prompt}\"}"
+            max_attempts: host.config.max_attempts
+            session_id: .Some(child_session.clone())
+            idempotency_key: .None
+            concurrency_key: .Some("subagent:${sid}")
+            on_conflict: .Enqueue
+            not_before_secs: .None
+        },
+        now_secs,
+    )
+    let rid = match enq {
+        .Created { run_id } => run_id
+        .Existing { run_id } => run_id
+        .Rejected { blocking_run_id } => return .Err(badk_core.AdkError.conflict(.Agent, "subagent.rejected", "blocked by ${blocking_run_id}"))
+    }
+    let rec = BgSubagentRecord {
+        subagent_id: sid
+        parent_session_id: parent_session_id.to_owned()
+        session_id: child_session
+        target: target.to_owned()
+        depth: next_depth
+        run_ids: [rid]
+        status: "running"
+        parent_notified: false
+    }
+    host.records.push(rec.clone())
+    .Ok(rec)
+}
+
+/// Cancels all unfinished runs of `subagent_id`.
+pub fn BgDurableSubagents.cancel(
+    mut host: BgDurableSubagents,
+    mut store: BgRunStore,
+    subagent_id: view str,
+    now_secs: i64,
+) -> bool {
+    let i: u64 = 0
+    while i < host.records.len() {
+        if host.records[i].subagent_id == subagent_id {
+            for rid in host.records[i].run_ids {
+                let _ = store.request_cancel(rid, now_secs)
+            }
+            host.records[i].status = "cancelled"
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Notifies the parent session once (idempotently keyed `subagent:<id>:<run>:<status>`) when a child run finishes.
+pub fn BgDurableSubagents.on_run_finished(
+    mut host: BgDurableSubagents,
+    mut store: BgRunStore,
+    child_run: BgRunRecord,
+    now_secs: i64,
+) -> Option<str> {
+    let i: u64 = 0
+    while i < host.records.len() {
+        if host.records[i].run_ids.contains(child_run.run_id) {
+            let st = child_run.state.as_str_view().to_owned()
+            host.records[i].status = st.clone()
+            let key = "subagent:${host.records[i].subagent_id}:${child_run.run_id}:${st}"
+            let enq = store.enqueue(
+                BgNewRun {
+                    queue: "default"
+                    app_name: "subagents"
+                    user_id: child_run.user_id.clone()
+                    authenticated: child_run.authenticated
+                    target: "parent"
+                    input_json: "{\"notice\":\"subagent ${host.records[i].subagent_id} finished: ${st}\"}"
+                    max_attempts: 3
+                    session_id: .Some(host.records[i].parent_session_id.clone())
+                    idempotency_key: .Some(key)
+                    concurrency_key: .None
+                    on_conflict: .Enqueue
+                    not_before_secs: .None
+                },
+                now_secs,
+            )
+            host.records[i].parent_notified = true
+            return match enq {
+                .Created { run_id } => .Some(run_id)
+                .Existing { run_id } => .Some(run_id)
+                .Rejected { .. } => .None
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Background Runs & Cron REST Router (`/api/runs*` & `/api/cron*`)
+// ---------------------------------------------------------------------------
+
+/// Combined REST router state for `/api/runs*` and `/api/cron*`.
+pub struct BgRestState {
+    pub runs: BgRunStore
+    pub schedules: BgScheduleStore
+    pub now_secs: i64
+    pub audit_log: Vec<str>
+}
+
+/// Creates a fresh `BgRestState`.
+pub fn BgRestState.new() -> BgRestState {
+    BgRestState {
+        runs: BgRunStore.new()
+        schedules: BgScheduleStore.new()
+        now_secs: 1761382800
+        audit_log: []
+    }
+}
+
+priv fn bg_scope_key(owner: Option<str>, key: Option<str>) -> Option<str> {
+    match key {
+        .Some(k) => match owner {
+            .Some(ow) => .Some("auth:${ow.len()}:${ow}:${k}")
+            .None => .Some("open:${k}")
+        }
+        .None => .None
+    }
+}
+
+priv fn bg_run_visible(r: BgRunRecord, caller: Option<badk_core.RequestContext>) -> bool {
+    match caller {
+        .Some(ctx) => r.authenticated && r.user_id == ctx.user_id
+        .None => true
+    }
+}
+
+/// Dispatches `/api/runs*` and `/api/cron*` REST endpoints with owner isolation.
+pub fn BgRestState.handle(mut state: BgRestState, req: RestHttpRequest) -> RestHttpResponse {
+    let m = req.method.clone()
+    let p = req.path.clone()
+    let owner: Option<str> = match req.caller {
+        .Some(c) => .Some(c.user_id.clone())
+        .None => .None
+    }
+
+    // POST /api/runs
+    if m == "POST" && (p == "/api/runs" || p == "/runs") {
+        let parsed = match (try badk_core.JsonValue.parse(req.body)) {
+            .Ok(v) => v
+            .Err(_) => return RestHttpResponse.json(400, badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str("invalid JSON")]))
+        }
+        let target: str = match parsed.get_cloned("target") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match parsed.get_cloned("workflowId") { .Some(v2) => v2.as_str() ?? "", .None => "" }
+        }
+        if target.is_empty() {
+            return RestHttpResponse.json(400, badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str("target or workflowId is required")]))
+        }
+        let req_user = match parsed.get_cloned("userId") { .Some(v) => v.as_str() ?? "anonymous", .None => "anonymous" }
+        let eff_user = owner.clone() ?? req_user
+        let max_retries = match parsed.get_cloned("maxRetries") { .Some(v) => (v.as_u64() ?? 0).to_u32(), .None => 0 }
+        let sid: Option<str> = match parsed.get_cloned("sessionId") { .Some(v) => v.as_str(), .None => .None }
+        let raw_idem: Option<str> = match parsed.get_cloned("idempotencyKey") { .Some(v) => v.as_str(), .None => .None }
+        let raw_conc: Option<str> = match parsed.get_cloned("concurrencyKey") { .Some(v) => v.as_str(), .None => .None }
+        let on_conf: badk_core.OnConflict = match parsed.get_cloned("onConflict") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => badk_core.OnConflict.from_str(s) ?? badk_core.OnConflict.Enqueue
+                .None => badk_core.OnConflict.Enqueue
+            }
+            .None => badk_core.OnConflict.Enqueue
+        }
+        let inp_json = match parsed.get_cloned("input") { .Some(v) => v.encode(), .None => "{}" }
+        let res = state.runs.enqueue(
+            BgNewRun {
+                queue: "default"
+                app_name: "default"
+                user_id: eff_user
+                authenticated: owner is .Some(_)
+                target
+                input_json: inp_json
+                max_attempts: max_retries + 1
+                session_id: sid
+                idempotency_key: bg_scope_key(owner, raw_idem)
+                concurrency_key: bg_scope_key(owner, raw_conc)
+                on_conflict: on_conf
+                not_before_secs: .None
+            },
+            state.now_secs,
+        )
+        return match res {
+            .Created { run_id } => RestHttpResponse.json(202, badk_core.JsonValue.from_entries(
+                ["runId", "status", "createdAt", "existing"],
+                [
+                    badk_core.JsonValue.from_str(run_id),
+                    badk_core.JsonValue.from_str("queued"),
+                    badk_core.JsonValue.from_i64(state.now_secs),
+                    badk_core.JsonValue.from_bool(false),
+                ],
+            ))
+            .Existing { run_id } => RestHttpResponse.json(200, badk_core.JsonValue.from_entries(
+                ["runId", "status", "createdAt", "existing"],
+                [
+                    badk_core.JsonValue.from_str(run_id),
+                    badk_core.JsonValue.from_str("queued"),
+                    badk_core.JsonValue.from_i64(state.now_secs),
+                    badk_core.JsonValue.from_bool(true),
+                ],
+            ))
+            .Rejected { blocking_run_id } => RestHttpResponse.json(409, badk_core.JsonValue.from_entries(
+                ["error", "blockingRunId"],
+                [badk_core.JsonValue.from_str("concurrency conflict"), badk_core.JsonValue.from_str(blocking_run_id)],
+            ))
+        }
+    }
+
+    // GET /api/runs
+    if m == "GET" && (p == "/api/runs" || p == "/runs") {
+        let state_filter = req.query_param("state")
+        let sess_filter = req.query_param("sessionId")
+        let out: Vec<badk_core.JsonValue> = []
+        for r in state.runs.runs {
+            if !bg_run_visible(r, req.caller) { continue }
+            if state_filter is .Some(sf) {
+                if r.state.as_str_view() != sf { continue }
+            }
+            if sess_filter is .Some(ssf) {
+                if r.session_id != .Some(ssf.clone()) { continue }
+            }
+            out.push(r.to_json_value())
+        }
+        return RestHttpResponse.json(200, badk_core.JsonValue.from_list(move out))
+    }
+
+    // /api/runs/{id}[/wake|/logs]
+    let run_prefix: view str = if p.starts_with("/api/runs/") { "/api/runs/" } else if p.starts_with("/runs/") { "/runs/" } else { "" }
+    if !run_prefix.is_empty() {
+        let tail_v: view str = p[run_prefix.len()..p.len()]
+        let parts = tail_v.to_owned().split("/")
+        let rid = parts[0].clone()
+        let found = match state.runs.get(rid) {
+            .Some(r) => if bg_run_visible(r, req.caller) { move r } else { return RestHttpResponse.empty(404) }
+            .None => return RestHttpResponse.empty(404)
+        }
+        if parts.len() == 1 && m == "GET" {
+            return RestHttpResponse.json(200, found.to_json_value())
+        }
+        if parts.len() == 1 && m == "DELETE" {
+            let _ = state.runs.request_cancel(rid, state.now_secs)
+            return RestHttpResponse.empty(204)
+        }
+        if parts.len() == 2 && parts[1] == "wake" && m == "POST" {
+            let _ = state.runs.wake(rid, state.now_secs)
+            return RestHttpResponse.json(200, badk_core.JsonValue.from_entries(["woken"], [badk_core.JsonValue.from_bool(true)]))
+        }
+        if parts.len() == 2 && parts[1] == "logs" && m == "GET" {
+            let ls: Vec<badk_core.JsonValue> = []
+            for line in found.logs { ls.push(badk_core.JsonValue.from_str(line)) }
+            return RestHttpResponse.json(200, badk_core.JsonValue.from_entries(["runId", "logs"], [badk_core.JsonValue.from_str(rid), badk_core.JsonValue.from_list(move ls)]))
+        }
+    }
+
+    // POST /api/cron
+    if m == "POST" && (p == "/api/cron" || p == "/cron") {
+        let parsed = match (try badk_core.JsonValue.parse(req.body)) {
+            .Ok(v) => v
+            .Err(_) => return RestHttpResponse.json(400, badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str("invalid JSON")]))
+        }
+        let name = match parsed.get_cloned("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let wf = match parsed.get_cloned("workflowId") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match parsed.get_cloned("target") { .Some(v2) => v2.as_str() ?? "", .None => "" }
+        }
+        let expr_s = match parsed.get_cloned("cronExpression") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let tz = match parsed.get_cloned("timezone") { .Some(v) => v.as_str() ?? "UTC", .None => "UTC" }
+        let expr = match BgCronExpr.parse(expr_s) {
+            .Ok(e) => e
+            .Err(reason) => return RestHttpResponse.json(400, badk_core.JsonValue.from_entries(
+                ["error", "expression", "reason"],
+                [badk_core.JsonValue.from_str("invalid cron expression"), badk_core.JsonValue.from_str(expr_s), badk_core.JsonValue.from_str(reason)],
+            ))
+        }
+        let id = bg_schedule_id(owner, name)
+        if state.schedules.get(id) is .Some(_) {
+            return RestHttpResponse.json(409, badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str("a cron job named '${name}' already exists")]))
+        }
+        let conc: BgConcurrencyPolicy = match parsed.get_cloned("concurrencyPolicy") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => BgConcurrencyPolicy.from_str(s) ?? BgConcurrencyPolicy.Skip
+                .None => BgConcurrencyPolicy.Skip
+            }
+            .None => BgConcurrencyPolicy.Skip
+        }
+        let next_fire = expr.next_after_secs(state.now_secs)
+        let stored = state.schedules.upsert(BgScheduleRecord {
+            id
+            name
+            owner
+            workflow_id: wf
+            cron_expression: expr_s
+            timezone: tz
+            input_json: "{}"
+            concurrency_policy: conc
+            missed_fire_policy: .Skip
+            paused: false
+            next_fire_secs: next_fire
+            revision: 1
+        })
+        return RestHttpResponse.json(201, stored.to_json_value())
+    }
+
+    // GET /api/cron
+    if m == "GET" && (p == "/api/cron" || p == "/cron") {
+        let out: Vec<badk_core.JsonValue> = []
+        for s in state.schedules.schedules {
+            let visible = match owner.clone() {
+                .Some(ow) => s.owner == .Some(ow)
+                .None => true
+            }
+            if visible {
+                out.push(s.to_json_value())
+            }
+        }
+        return RestHttpResponse.json(200, badk_core.JsonValue.from_list(move out))
+    }
+
+    // /api/cron/{job_id}[/run]
+    let cron_prefix: view str = if p.starts_with("/api/cron/") { "/api/cron/" } else if p.starts_with("/cron/") { "/cron/" } else { "" }
+    if !cron_prefix.is_empty() {
+        let tail_v: view str = p[cron_prefix.len()..p.len()]
+        let parts = tail_v.to_owned().split("/")
+        let jname = parts[0].clone()
+        let id = bg_schedule_id(owner, jname)
+        let sched = match state.schedules.get(id) {
+            .Some(s) => s
+            .None => return RestHttpResponse.json(404, badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str("cron job '${jname}' not found")]))
+        }
+        if parts.len() == 1 && m == "GET" {
+            return RestHttpResponse.json(200, sched.to_json_value())
+        }
+        if parts.len() == 1 && m == "PATCH" {
+            if (try badk_core.JsonValue.parse(req.body)) is .Ok(v) {
+                if v.get_cloned("status") is .Some(sv) {
+                    if sv.as_str() is .Some(st) {
+                        if st == "paused" {
+                            sched.paused = true
+                        } else if st == "active" {
+                            sched.paused = false
+                            if BgCronExpr.parse(sched.cron_expression) is .Ok(e) {
+                                sched.next_fire_secs = e.next_after_secs(state.now_secs)
+                            }
+                        }
+                    }
+                }
+            }
+            let updated = state.schedules.upsert(move sched)
+            return RestHttpResponse.json(200, updated.to_json_value())
+        }
+        if parts.len() == 1 && m == "DELETE" {
+            let _ = state.schedules.delete(id)
+            return RestHttpResponse.empty(204)
+        }
+        if parts.len() == 2 && parts[1] == "run" && m == "POST" {
+            let req_key = req.header(BG_RUN_NOW_IDEMPOTENCY_HEADER) ?? "manual-${state.now_secs}"
+            let idem = "schedule:${id}:manual:${req_key}"
+            let enq = state.runs.enqueue(
+                BgNewRun {
+                    queue: "default"
+                    app_name: "cron"
+                    user_id: owner ?? "cron"
+                    authenticated: req.caller is .Some(_)
+                    target: sched.workflow_id
+                    input_json: sched.input_json
+                    max_attempts: 3
+                    session_id: .None
+                    idempotency_key: .Some(idem)
+                    concurrency_key: .None
+                    on_conflict: .Enqueue
+                    not_before_secs: .None
+                },
+                state.now_secs,
+            )
+            let rid = match enq {
+                .Created { run_id } => run_id
+                .Existing { run_id } => run_id
+                .Rejected { blocking_run_id } => blocking_run_id
+            }
+            state.audit_log.push("schedule.run_now:${id}:${rid}")
+            return RestHttpResponse.json(202, badk_core.JsonValue.from_entries(
+                ["jobId", "runId"],
+                [badk_core.JsonValue.from_str(jname), badk_core.JsonValue.from_str(rid)],
+            ))
+        }
+    }
+
+    RestHttpResponse.json(404, badk_core.JsonValue.from_entries(["error"], [badk_core.JsonValue.from_str("not_found")]))
+}

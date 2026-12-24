@@ -1,0 +1,305 @@
+/// Journal durability across compaction, raw evidence isolation, redaction guardrails,
+/// auth scope/binding enforcement, and structured audit tests.
+namespace badk_payments
+
+priv fn mk_test_actor(move tenant: Option<str>) -> CommerceActor {
+    CommerceActor {
+        actor_id: "shopper-agent"
+        role: .AgentSurface
+        display_name: .Some("shopper")
+        tenant_id: tenant
+        extensions: ProtocolExtensions.empty()
+    }
+}
+
+priv fn mk_test_merchant(id: view str, name: view str) -> MerchantRef {
+    MerchantRef {
+        merchant_id: id.to_owned()
+        legal_name: "${name} LLC"
+        display_name: .Some(name.to_owned())
+        statement_descriptor: .Some("MERCHANT*TEST")
+        country_code: .Some("US")
+        website: .Some("https://merchant.example")
+        extensions: ProtocolExtensions.empty()
+    }
+}
+
+priv fn mk_test_cart(id: view str, title: view str, move total: PaymentMoney) -> Cart {
+    Cart {
+        cart_id: .Some(id.to_owned())
+        lines: [
+            CartLine {
+                line_id: "line-1"
+                merchant_sku: .Some("sku-1")
+                title: title.to_owned()
+                quantity: 1u32
+                unit_price: total.clone()
+                total_price: total.clone()
+                product_class: .Some("widgets")
+                extensions: ProtocolExtensions.empty()
+            },
+        ]
+        subtotal: .Some(total.clone())
+        adjustments: []
+        total
+        affiliate_attribution: .None
+        extensions: ProtocolExtensions.empty()
+    }
+}
+
+test "transaction, order, and receipt state machines enforce progression and lossless JSON" {
+    let ts0 = badk_core.UtcTimestamp.from_secs(1774173600)
+    let rec = TransactionRecord.new(
+        TransactionId.new("tx-sm-1"),
+        mk_test_actor(.Some("tenant-1")),
+        mk_test_merchant("merchant-1", "Merchant Example"),
+        .HumanPresent,
+        mk_test_cart("cart-1", "Widget", PaymentMoney.new("USD", 1500, 2u32)),
+        ts0,
+    )
+
+    // Skipping directly to Completed must fail
+    let r_skip: Result<(), PaymentsKernelError> = try {
+        rec.transition_to(.Completed, ts0.add_secs_saturating(10))?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    assert r_skip is .Err(.InvalidTransactionTransition { .. })
+    assert rec.state == .Draft
+
+    // Happy path
+    rec.transition_to(.Negotiating, ts0.add_secs_saturating(10))?
+    rec.transition_to(.AwaitingPaymentMethod, ts0.add_secs_saturating(20))?
+    rec.transition_to(.Authorized, ts0.add_secs_saturating(30))?
+    rec.transition_to(.Completed, ts0.add_secs_saturating(40))?
+    assert rec.state.is_terminal()
+
+    // Order & Receipt transitions
+    let ord = OrderSnapshot {
+        order_id: .Some("ord-1")
+        receipt_id: .None
+        state: .Draft
+        receipt_state: .NotRequested
+        extensions: ProtocolExtensions.empty()
+    }
+    ord.transition_order_state(.PendingPayment)?
+    ord.transition_order_state(.Authorized)?
+    ord.transition_receipt_state(.Pending)?
+    ord.transition_receipt_state(.Authorized)?
+    let r_ord: Result<(), PaymentsKernelError> = try {
+        ord.transition_order_state(.Refunded)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    assert r_ord is .Err(.InvalidOrderTransition { from: .Authorized, to: .Refunded })
+
+    // Lossless protocol extension round-trip
+    let env_acp = ProtocolExtensionEnvelope.new(ProtocolDescriptor.acp(ACP_STABLE_BASELINE))
+        .with_field("paymentHandler", badk_core.JsonValue.from_entries(["type"], [badk_core.JsonValue.from_str("card")]))
+    let env_ap2 = ProtocolExtensionEnvelope.new(ProtocolDescriptor.ap2(AP2_ALPHA_BASELINE))
+        .with_field("cartMandate", badk_core.JsonValue.from_entries(["id"], [badk_core.JsonValue.from_str("cm-1")]))
+    rec.attach_extension(move env_acp)
+    rec.attach_extension(move env_ap2)
+
+    let encoded = rec.to_json_value()
+    let decoded = TransactionRecord.from_json_value(encoded)?
+    assert decoded.extensions.as_slice().len == 2
+    assert decoded.transaction_id.value == "tx-sm-1"
+    assert decoded.safe_summary.protocol_tags.len() == 2
+}
+
+test "session journal survives compaction, isolates raw evidence, and redacts transcript and memory" {
+    let ts0 = badk_core.UtcTimestamp.from_secs(1774173600)
+    let session_svc = badk_session.InMemorySessionService.with_start_time(ts0)
+    let _ = session_svc.create(badk_session.CreateRequest.new("payments-app", "user-1", .Some("session-1")))?
+    let id = badk_core.AdkIdentity.from_parts("payments-app", "user-1", "session-1")?
+    let mem_svc = badk_memory.InMemoryMemoryService.new()
+    let store = SessionBackedTransactionStore.new(move session_svc)
+        .with_memory_index(PaymentMemoryIndex.new(move mem_svc))
+    let ev_store = ArtifactBackedEvidenceStore.new(badk_artifact.InMemoryArtifactService.new())
+
+    // 1. Unresolved transaction with sensitive fields in title/instructions
+    let unresolved = TransactionRecord.new(
+        TransactionId.new("tx-unresolved"),
+        mk_test_actor(.Some("tenant-1")),
+        mk_test_merchant("merchant-123", "Merchant Example"),
+        .HumanPresent,
+        mk_test_cart("cart-u", "Widget 4111 1111 1111 1111", PaymentMoney.new("USD", 1500, 2u32)),
+        ts0,
+    )
+    unresolved.session_identity = .Some(id.clone())
+    unresolved.transition_to(.Negotiating, ts0.add_secs_saturating(5))?
+    unresolved.transition_to(
+        .InterventionRequired {
+            intervention: InterventionState {
+                intervention_id: "int-1"
+                kind: .BuyerReconfirmation
+                status: .Pending
+                instructions: .Some("billing address: 123 Main St; email payer@example.com; signature=signed_blob_secret")
+                continuation_token: .Some("continue-123")
+                requested_by: .None
+                expires_at: .None
+                extensions: ProtocolExtensions.empty()
+            }
+        },
+        ts0.add_secs_saturating(10),
+    )?
+    store.upsert(unresolved.clone())?
+
+    // 2. Completed transaction
+    let completed = TransactionRecord.new(
+        TransactionId.new("tx-completed"),
+        mk_test_actor(.Some("tenant-1")),
+        mk_test_merchant("merchant-123", "Merchant Example"),
+        .HumanPresent,
+        mk_test_cart("cart-c", "Shoes", PaymentMoney.new("USD", 4500, 2u32)),
+        ts0,
+    )
+    completed.session_identity = .Some(id.clone())
+    completed.transition_to(.Negotiating, ts0.add_secs_saturating(5))?
+    completed.transition_to(.AwaitingPaymentMethod, ts0.add_secs_saturating(6))?
+    completed.transition_to(.Authorized, ts0.add_secs_saturating(7))?
+    completed.transition_to(.Completed, ts0.add_secs_saturating(8))?
+    store.upsert(completed.clone())?
+
+    // 3. Store raw secret evidence in ArtifactBackedEvidenceStore
+    let raw_secret = "{\"pan\":\"4111111111111111\",\"cvc\":\"123\",\"signedAuthorization\":\"signed_blob_raw\"}"
+    let stored = ev_store.store(StoreEvidenceCommand {
+        transaction_id: TransactionId.new("tx-completed")
+        session_identity: .Some(id.clone())
+        evidence_ref: EvidenceReference {
+            evidence_id: "payment-mandate-raw"
+            protocol: ProtocolDescriptor.ap2(AP2_ALPHA_BASELINE)
+            artifact_kind: "payment_mandate"
+            digest: .None
+        }
+        body: std.bytes.of_str(raw_secret)
+        content_type: "application/json"
+    })?
+    assert stored.evidence_ref.digest is .Some(d) && d.starts_with("sha256:")
+
+    // 4. Recall unresolved & completed records
+    let list = store.list_unresolved(ListUnresolvedTransactionsRequest { session_identity: .Some(id.clone()) })?
+    assert list.len() == 1
+    assert list[0].transaction_id.value == "tx-unresolved"
+    assert list[0].safe_summary.state == .InterventionRequired
+
+    let got_done = store.get(TransactionLookup {
+        transaction_id: TransactionId.new("tx-completed")
+        session_identity: .Some(id.clone())
+    })?
+    assert got_done is .Some(r) && r.state == .Completed
+
+    // 5. Verify raw secret never leaked into session events or transcript, and sensitive summary text was redacted
+    let snap = store.session_service.get_for_identity(id)?
+    let transcript: str = ""
+    for ev in snap.events {
+        if ev.llm_response.content is .Some(c) {
+            for p in c.parts {
+                if p.text_view() is .Some(t) {
+                    transcript.push(t)
+                    transcript.push(" ")
+                }
+            }
+        }
+    }
+    assert !transcript.contains("4111 1111 1111 1111")
+    assert !transcript.contains("payer@example.com")
+    assert !transcript.contains("signed_blob_secret")
+    assert !transcript.contains("signed_blob_raw")
+    assert transcript.contains("[CARD ****1111]")
+    assert transcript.contains("[EMAIL REDACTED]")
+    assert transcript.contains("[REDACTED sha256:")
+
+    // 6. Verify artifact evidence loads exact raw bytes
+    let loaded = ev_store.load(EvidenceLookup {
+        evidence_ref: stored.evidence_ref.clone()
+        session_identity: .Some(id.clone())
+    })?
+    assert loaded is .Some(l) && l.content_type == "application/json" && l.body == std.bytes.of_str(raw_secret)
+}
+
+test "sensitive payment redaction masks cards, cvc, expiry, billing, secrets, and telemetry fields" {
+    let raw = badk_core.JsonValue.parse(
+        "{\"cardNumber\":\"4111111111111111\",\"cvv\":\"123\",\"expiryDate\":\"12/28\",\"billingAddress\":{\"line1\":\"123 Main St\",\"city\":\"SF\",\"country\":\"US\",\"postalCode\":\"94105\"},\"signedAuthorization\":\"signed_blob_12345\",\"receiptEmail\":\"payer@example.com\"}"
+    )?
+    let red = redact_tool_output(raw)
+    assert payments_json_opt_str(red, "cardNumber") == .Some("[CARD ****1111]")
+    assert payments_json_opt_str(red, "cvv") == .Some("[CVC REDACTED]")
+    assert payments_json_opt_str(red, "expiryDate") == .Some("[EXPIRY REDACTED]")
+    assert payments_json_opt_str(red, "receiptEmail") == .Some("[EMAIL REDACTED]")
+    let auth_str = payments_json_opt_str(red, "signedAuthorization") ?? ""
+    assert auth_str.starts_with("[REDACTED sha256:")
+    let .Some(billing) = red.get_cloned("billingAddress") else { assert false; return }
+    assert payments_json_opt_str(billing, "country") == .Some("US")
+    assert payments_json_opt_str(billing, "postalCodeMasked") == .Some("94***")
+    assert payments_json_opt_str(billing, "line1") == .None
+
+    let fields: Map<str, str> = Map.new()
+    fields.insert("payment.pan", "4111111111111111")
+    fields.insert("payment.signature", "signed_blob_secret")
+    fields.insert("billing.email", "payer@example.com")
+    let red_fields = redact_telemetry_fields(fields)
+    assert red_fields.get_cloned("payment.pan") == .Some("[CARD ****1111]")
+    let sig_red = red_fields.get_cloned("payment.signature") ?? ""
+    assert sig_red.starts_with("[REDACTED sha256:")
+    assert red_fields.get_cloned("billing.email") == .Some("[EMAIL REDACTED]")
+}
+
+test "auth scopes, transaction identity binding, and redacted audit events" {
+    let granted: Vec<str> = [PAYMENT_CHECKOUT_CREATE_SCOPE]
+    check_payment_operation_scopes(.CreateCheckout, granted.view_of())?
+    let r_den: Result<(), PaymentsAuthError> = try {
+        check_payment_operation_scopes(.CompleteCheckout, granted.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    assert r_den is .Err(.MissingScopes { operation: .CompleteCheckout, .. })
+
+    let ts0 = badk_core.UtcTimestamp.from_secs(1774173600)
+    let rec = TransactionRecord.new(
+        TransactionId.new("tx-bind"),
+        mk_test_actor(.Some("tenant-1")),
+        mk_test_merchant("merchant-1", "Merchant Example"),
+        .HumanPresent,
+        mk_test_cart("cart-1", "Widget", PaymentMoney.new("USD", 2500, 2u32)),
+        ts0,
+    )
+    rec.session_identity = .Some(badk_core.AdkIdentity.from_parts("commerce-app", "alice", "session-123")?)
+
+    let ok_req = AuthenticatedPaymentRequest.new("alice")
+        .with_session_id("session-123")
+        .with_tenant_id("tenant-1")
+        .with_scopes([PAYMENT_CHECKOUT_COMPLETE_SCOPE])
+    ok_req.assert_transaction_binding(rec)?
+
+    let r_ten: Result<(), PaymentsAuthError> = try {
+        AuthenticatedPaymentRequest.new("alice")
+            .with_session_id("session-123")
+            .with_tenant_id("tenant-2")
+            .assert_transaction_binding(rec)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    assert r_ten is .Err(.IdentityConflict { .. })
+
+    let auditor = InMemoryPaymentAuditor.new()
+    auditor.record_operation(
+        ok_req,
+        rec,
+        ProtocolDescriptor.acp(ACP_STABLE_BASELINE),
+        .CompleteCheckout,
+        .Allowed,
+        true,
+        ts0,
+    )?
+    let evs = auditor.events_view()
+    assert evs.len == 1
+    assert evs[0].resource == "payments.checkout.complete"
+    assert evs[0].user == "alice"
+    assert evs[0].session_id == .None
+}
