@@ -1,5 +1,7 @@
 # BAdk by Six
 
+[![BloodPkg](https://bloodpkg.org/badge/six-tech/badk.svg)](https://bloodpkg.org/pkg/six-tech/badk/)
+
 [![CI](https://github.com/six-tech/BAdk/actions/workflows/ci.yml/badge.svg)](https://github.com/six-tech/BAdk/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-six--tech.github.io%2FBAdk-141414)](https://six-tech.github.io/BAdk/)
 
